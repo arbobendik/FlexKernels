@@ -3,13 +3,17 @@
 #ifdef __CUDACC__
 #include "pathtracer.cuh"
 typedef float3 Vec;
+typedef float2 Vec2;
 __device__ Vec vec(const float* a) { return make_float3(a[0], a[1], a[2]); }
+__device__ Vec2 vec2(const float* a) { return make_float2(a[0], a[1]); }
 #else
 #include "pathtracer.cpp"
 #define __device__
 #define __global__
 typedef Vector<float, 3> Vec;
+typedef Vector<float, 2> Vec2;
 Vec vec(const float* a) { return Vec(a[0], a[1], a[2]); }
+Vec2 vec2(const float* a) { return Vec2(a[0], a[1]); }
 #endif
 
 // in_dir out_dir n g_n albedo metallic roughness transparency eta_i eta_o
@@ -18,6 +22,7 @@ struct Result {
     unsigned hash, stream, pcg_state; float pcg_value, greyscale, smith_g1, trowbridge_reitz, fresnel;
     unsigned h_state; Vec h, cosine_hemisphere, tangent_to_world, world_to_tangent, vndf, safe_divide;
     unsigned normal_state; float normal_value; unsigned sphere_state; Vec sphere; unsigned hemisphere_state; Vec hemisphere;
+    float g1; Vec normal_map;
 };
 
 __device__ float dot3(Vec a, Vec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
@@ -45,6 +50,16 @@ __device__ Result evaluate(const Case& c) {
     r.normal_value = normal.value;
     r.sphere_state = sphere.state;
     r.sphere = sphere.value;
+    r.g1 = G1(alpha, fabsf(n_dot_in));
+    const float uv[][2] = {{c.in[12], c.in[13]}, {c.in[12] + 0.5f, c.in[13] + 0.1f * c.in[14]},
+        {c.in[12] + 0.2f * c.in[12], c.in[13] + 0.6f}};
+    // The stored values are a right-handed frame's, whose T ran against u where this one is left-handed
+    const auto tbn = normalMapTBN(in_dir, out_dir, vec(c.in + 9), vec2(uv[0]), vec2(uv[1]), vec2(uv[2]), n);
+    const Vec map_x = tbn[0], map_y = tbn[1];
+    const float map_z[] = {map_x.y * map_y.z - map_x.z * map_y.y, map_x.z * map_y.x - map_x.x * map_y.z,
+        map_x.x * map_y.y - map_x.y * map_y.x};
+    const float right_handed[] = {dot3(vec(map_z), n) < 0 ? - out_dir.x : out_dir.x, out_dir.y, out_dir.z};
+    r.normal_map = tangentToWorldNormalMap(vec(right_handed), tbn);
     return r;
 }
 
@@ -75,6 +90,17 @@ int main() {
     kernel<<<(cases.size() + 63) / 64, 64>>>(device_cases, device_results, cases.size());
     cudaMemcpy(results.data(), device_results, results.size() * sizeof(Result), cudaMemcpyDeviceToHost);
 #else
+    // A normal map's x runs along u and its y up the image, against v, on a triangle with edges (1, 0, 0) and (0, 1, 0),
+    // along which u and v rise or fall, mirrored where one of them does
+    for (const float u : {1.0f, -1.0f}) for (const float v : {1.0f, -1.0f}) {
+        const float corners[3][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, uv[3][2] = {{0, 0}, {u, 0}, {0, v}}, up[] = {0, 0, 1};
+        const auto tbn = normalMapTBN(vec(corners[0]), vec(corners[1]), vec(corners[2]), vec2(uv[0]), vec2(uv[1]),
+            vec2(uv[2]), vec(up));
+        if (!(fabsf(tbn[0].x - u) < 1e-6f && fabsf(tbn[1].y + v) < 1e-6f)) {
+            fprintf(stderr, "normal map with u %g, v %g: x %g along u, y %g against v\n", u, v, tbn[0].x * u, - tbn[1].y * v);
+            return 1;
+        }
+    }
     kernel(cases.data(), results.data(), cases.size());
 #endif
     for (size_t i = 0; i < cases.size(); i++) {
@@ -89,6 +115,7 @@ int main() {
         print(r.safe_divide);
         printf(" %u %.9g %u", r.normal_state, r.normal_value, r.sphere_state); print(r.sphere);
         printf(" %u", r.hemisphere_state); print(r.hemisphere);
+        printf(" %.9g", r.g1); print(r.normal_map);
         printf("\n");
     }
 }
