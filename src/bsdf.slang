@@ -600,6 +600,17 @@ __extern_cpp public struct BSDFLobes {
     return material.transmission * (1.0f - F_greyscale) * sqrt(material.albedo);
 }
 
+// A relative 1e-4 short of the end
+[CudaDeviceExport] public func shadowLength(shadow: float3) -> float {
+    return length(shadow) * (1.0f - 1e-4f);
+}
+
+// Covered share straight through at IOR 1, else blocked; the uncovered rest passes
+[CudaDeviceExport] public func occluderTransmittance(toward: float3, n: float3, material: Material, coverage: float) -> float3 {
+    let through: float3 = material.ior == 1.0f ? straightThrough(material) : float3(0.0f);
+    return through * coverage + (1.0f - coverage);
+}
+
 public static const uint PATH_END = 0u;
 public static const uint PATH_TYPE = 12u;
 
