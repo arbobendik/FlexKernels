@@ -65,7 +65,7 @@ __device__ Result evaluate(const Case& c) {
     r.normal_value = normal.value;
     r.sphere_state = sphere.state;
     r.sphere = sphere.value;
-    r.g1 = G1(alpha, fabsf(n_dot_in));
+    r.g1 = smithG1(alpha, fabsf(n_dot_in));
     const float uv[][2] = {{c.in[12], c.in[13]}, {c.in[12] + 0.5f, c.in[13] + 0.1f * c.in[14]},
         {c.in[12] + 0.2f * c.in[12], c.in[13] + 0.6f}};
     // The stored values are a right-handed frame's, whose T ran against u where this one is left-handed
