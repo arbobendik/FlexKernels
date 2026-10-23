@@ -356,20 +356,21 @@ __extern_cpp public struct BSDFLobes {
     // Try refraction through the properly oriented half vector
     let eta: float = eta_i / eta_o;
     let refracted: float3 = normalize(refract(in_dir, ggx_n, eta));
-    // Calculate fresnel term
-    var F: float3 = mix(float3(fresnel(abs(v_dot_h), eta_i, eta_o)), material.albedo, material.metallic);
+    let F_dielectric: float = fresnel(abs(v_dot_h), eta_i, eta_o);
+    var F: float3 = mix(float3(F_dielectric), material.albedo, material.metallic);
     let F_greyscale: float = rgb_to_greyscale(F);
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
-    // The reflection returns F * G1_l, G1_l its masking toward reflect(in_dir, ggx_n)
-    // => diffuse_weight = (1 - transmission) * (1 - metallic) * (1 - F_dielectric * G1_l)
-    let G1_l: float = smithG1(material.roughness * material.roughness, max(dot(n_i, reflect(in_dir, ggx_n)), 0.0f));
+    // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n)
+    // => diffuse_weight = 1 - F_dielectric * G1_l, the rest of what it receives
+    let l_r: float3 = reflect(in_dir, ggx_n);
+    let G1_l: float = smithG1(material.roughness * material.roughness, max(dot(n_i, l_r), 0.0f));
     let diffuse_weight: float = (1.0f - material.transmission) * (1.0f - material.metallic)
-        * (1.0f - fresnel(abs(v_dot_h), eta_i, eta_o) * G1_l);
+        * (1.0f - F_dielectric * G1_l);
     let refract_weight: float = material.transmission;
     // Add fresnel term for improved sampling performance
     let reflect_component: float = max(reflect_weight * F_greyscale, 0.0f);
-    let diffuse_component: float = max(diffuse_weight * (1.0f - F_greyscale), 0.0f);
+    let diffuse_component: float = max(diffuse_weight, 0.0f);
     let refract_component: float = max(refract_weight * (1.0f - F_greyscale) * sign(length(refracted)), 0.0f);
     // Calculate sampling probabilities
     let total_component: float = reflect_component + diffuse_component + refract_component;
