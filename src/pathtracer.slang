@@ -368,11 +368,11 @@ __extern_cpp public struct BSDFLobes {
     let G1_l: float = smithG1(material.roughness * material.roughness, max(dot(n_i, l_r), 0.0f));
     let diffuse_weight: float = (1.0f - material.transmission) * (1.0f - material.metallic)
         * (1.0f - F_dielectric * G1_l);
-    let refract_weight: float = material.transmission;
+    let refract_weight: float = material.transmission * (1.0f - material.metallic) * (1.0f - F_dielectric);
     // Add fresnel term for improved sampling performance
     let reflect_component: float = max(reflect_weight * F_greyscale, 0.0f);
     let diffuse_component: float = max(diffuse_weight, 0.0f);
-    let refract_component: float = max(refract_weight * (1.0f - F_greyscale) * sign(length(refracted)), 0.0f);
+    let refract_component: float = max(refract_weight * sign(length(refracted)), 0.0f);
     // Calculate sampling probabilities
     let total_component: float = reflect_component + diffuse_component + refract_component;
     let total_component_inv: float = 1.0f / max(total_component, BIAS);
@@ -435,16 +435,17 @@ __extern_cpp public struct BSDFLobes {
     let m_n_i_dot_l: float = - dot(n_i, l);
     // Microfacet term
     let G1_l: float = smithG1(alpha, max(m_n_i_dot_l, 0.0f));
-    // BSDF = refract_weight * v_dot_h / n_dot_v / n_dot_l * D * G * (1 - F) * JACOBIAN * sqrt(albedo), sqrt(albedo)
-    // per crossing
-    // => BSDF * n_dot_l = refract_weight * v_dot_h / n_dot_v * D * G * (1 - F) * JACOBIAN * sqrt(albedo)
+    // BSDF = refract_weight * v_dot_h / n_dot_v / n_dot_l * D * G * JACOBIAN * sqrt(albedo), refract_weight holding (1
+    // - F), sqrt(albedo) per crossing
+    // => BSDF * n_dot_l = refract_weight * v_dot_h / n_dot_v * D * G * JACOBIAN * sqrt(albedo)
 
     // throughput = BSDF * n_dot_l / PDF
-    //            = refract_weight * v_dot_h / n_dot_v * D * G * (1 - F) * JACOBIAN * sqrt(albedo) / G1_v / v_dot_h / D * n_dot_v / JACOBIAN
-    //            = refract_weight * G * (1 - F) * sqrt(albedo) / G1_v
+    //            = refract_weight * v_dot_h / n_dot_v * D * G * JACOBIAN * sqrt(albedo) / G1_v / v_dot_h / D * n_dot_v / JACOBIAN
+    //            = refract_weight * G * sqrt(albedo) / G1_v
 
     // G = G1_v * G1_l
-    return lobes.refract_weight * G1_l * (1.0f - lobes.F_greyscale) * sqrt(material.albedo) / lobes.p_refract;
+    // => throughput = refract_weight * G1_l * sqrt(albedo)
+    return lobes.refract_weight * G1_l * sqrt(material.albedo) / lobes.p_refract;
 }
 
 // Refractive case of sampleBSDF, through its half vector ggx_n
@@ -596,8 +597,7 @@ __extern_cpp public struct BSDFLobes {
 // eta_i = eta_o => F = 0, l = -v, G1_l = 1
 // => throughput = transmission * (1 - metallic) * sqrt(albedo), a pane's two crossings tinted by the albedo once
 [CudaDeviceExport] public func straightThrough(material: Material) -> float3 {
-    let F_greyscale: float = rgb_to_greyscale(material.albedo * material.metallic);
-    return material.transmission * (1.0f - F_greyscale) * sqrt(material.albedo);
+    return material.transmission * (1.0f - material.metallic) * sqrt(material.albedo);
 }
 
 
