@@ -1,6 +1,6 @@
 implementing pathtracer;
 
-#if FK_RESTIR
+#ifdef FK_RESTIR
 
 public static const uint END_NEE = 0u;
 public static const uint END_EMIT = 1u;
@@ -15,12 +15,12 @@ public static const uint RC_ENV = 3u;
 #endif
 
 public static const uint PATH_END = 0u;
-#if FK_RESTIR
+#ifdef FK_RESTIR
 public static const uint PATH_K = 5u;
 public static const uint PATH_RC = 10u;
 #endif
 public static const uint PATH_TYPE = 12u;
-#if FK_RESTIR
+#ifdef FK_RESTIR
 public static const uint PATH_LOBE_PREV = 15u;
 public static const uint PATH_LOBE = 18u;
 public static const uint PATH_NEE = 21u;
@@ -88,7 +88,7 @@ __extern_cpp public struct LightBounds {
     __extern_cpp public float cos_theta_o;
 };
 
-#if FK_RESTIR
+#ifdef FK_RESTIR
 __target_intrinsic(wgsl, "Ray")
 __target_intrinsic(cuda, "FKRay")
 __extern_cpp public struct Ray {
@@ -164,9 +164,7 @@ __extern_cpp public struct SkySample {
     __extern_cpp public float3 color;
     __extern_cpp public uint random_state;
 }
-#endif
 
-#ifdef FK_RESTIR
 #endif
 
 [CudaDeviceExport] public func safeDivide(a: float3, b: float3) -> float3 {
@@ -326,7 +324,7 @@ float interpolate(float a, float b, float t) {
     return tangentToWorld(float3(sin_theta * cos(phi), 1.0f - one_minus_cos, sin_theta * sin(phi)), normalize(center - p));
 }
 
-#if FK_RESTIR
+#ifdef FK_RESTIR
 // Ray sphere intersection test.
 func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float {
     let L: float3 = center - ray.origin;
@@ -369,9 +367,7 @@ func facingRay(surface: Surface, dir: float3) -> Surface {
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
 }
-#endif
 
-#if FK_RESTIR
 // The zero Surface
 [ForceInline] func emptySurface() -> Surface {
     __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
@@ -407,16 +403,12 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL)
 }
-#endif
 
-#if FK_RESTIR
 #define SCENE_HOOK(T, N, P, W, C) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) public T N P;
 public struct HookScene : IScene {
     SCENE_LIST_1(SCENE_HOOK)
 }
-#endif
 
-#if FK_RESTIR
 [ForceInline] uint select(uint f, uint t, bool cond) { return select(cond, t, f); }
 
 func occluded<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_offset: float, light_dir: float3) -> bool {
@@ -557,9 +549,7 @@ func emissionWeight<S: IScene>(scene: S, vertex: NEEVertex, hit: Hit, light_poin
     }
     return powerHeuristic(vertex.pdf, lightPdf(scene, vertex.origin, vertex.smooth_n, vertex.start, scene.lightSlot(hit), light_point));
 }
-#endif
 
-#if FK_RESTIR
 func environmentMapped<S: IScene>(scene: S) -> bool {
     return scene.environmentMapSize().x > 1u && scene.environmentMapSize().y > 1u;
 }
