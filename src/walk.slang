@@ -408,13 +408,26 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(uint2, environmentMapSize, (), "uniforms_uint.environment_map_size", "fcptEnvironmentMapSize()") \
     X(float3, ambient, (), "uniforms_float.ambient", "fcptAmbient()") \
     X(uint, maxBounces, (), "uniforms_uint.max_bounces", "fcptMaxBounces()")
+#define SCENE_LIST_4(X) \
+    X(uint2, renderSize, (), "uniforms_uint.render_size", "fcptRenderSize()") \
+    X(uint, frame, (), "uniforms_uint.frame", "fcptFrame()") \
+    X(float3x3, viewMatrix, (), "uniforms_float.view_matrix", "fcptViewMatrix()") \
+    X(float3, cameraPosition, (), "uniforms_float.camera_position", "fcptCameraPosition()") \
+    X(float3x3, prevViewMatrix, (), "uniforms_float.prev_view_matrix", "fcptPrevViewMatrix()") \
+    X(float3, prevCameraPosition, (), "uniforms_float.prev_camera_position", "fcptPrevCameraPosition()") \
+    X(int4, pairing, (int2 texel, uint t), "textureLoad(pairing, $0, $1, 0)", "fcptPairing($0, $1)") \
+    X(uint4, reservoirPrevious, (int2 q, uint layer), "textureLoad(reservoir_prev, $0, $1, 0)", \
+        "fcptReservoirPrevious($0, $1)") \
+    X(Domain, previousDomain, (int2 q), "previousDomain($0)", "fcptPreviousDomain($0)")
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL)
+    SCENE_LIST_4(SCENE_DECL)
 }
 
 #define SCENE_HOOK(T, N, P, W, C) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) public T N P;
 public struct HookScene : IScene {
     SCENE_LIST_1(SCENE_HOOK)
+    SCENE_LIST_4(SCENE_HOOK)
 }
 
 [ForceInline] uint select(uint f, uint t, bool cond) { return select(cond, t, f); }
