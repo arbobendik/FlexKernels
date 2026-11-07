@@ -131,6 +131,16 @@ __extern_cpp public struct Surface {
     __extern_cpp public uint random_state;
 }
 
+__target_intrinsic(wgsl, "Light")
+__target_intrinsic(cuda, "FKLight")
+__extern_cpp public struct Light {
+    __extern_cpp public float3 position;
+    __extern_cpp public float is_area_light;
+    __extern_cpp public float3 color;
+    __extern_cpp public float intensity;
+    __extern_cpp public float variance;
+}
+
 __extern_cpp public struct TreeSample {
     // Direction to the light point, radiance / PDF and PDF, 0 for point lights of no radius
     __extern_cpp public float3 dir;
@@ -350,10 +360,42 @@ func isTranslucent(material: Material) -> bool {
 // Opaque surfaces face the ray with both normals
 func facingRay(surface: Surface, dir: float3) -> Surface {
     let facing: float = facingSign(surface.material.transmission, surface.geometry_n, dir);
-    return Surface(surface.smooth_n * facing, surface.geometry_n * facing, surface.geometry_offset, surface.material, surface.skip, surface.random_state);
+    var faced: Surface = surface;
+    faced.smooth_n = surface.smooth_n * facing;
+    faced.geometry_n = surface.geometry_n * facing;
+    return faced;
 }
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
+}
+#endif
+
+#if FK_RESTIR
+// The zero Surface
+[ForceInline] func emptySurface() -> Surface {
+    __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
+}
+public interface IScene {
+    public Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len);
+    public bool shadowTraverseInstanceBVH(Ray ray, float l, bool two_sided);
+    public Surface surfaceAt(Hit hit, float3 origin, uint init_random_state);
+    public float3 hitPosition(Hit hit);
+    public float3x3 worldTriangle(uint instance_index, uint triangle_index);
+    public LightBounds lightBounds(uint n);
+    public uint4 lightNode(uint n);
+    public uint lightSecond(uint n);
+    public uint lightSlot(Hit hit);
+    public uint2 lightTrail(uint j);
+    public bool slotLeaf(uint n, uint j);
+    public Light light(uint index);
+    public uint triangleOffset(uint instance_index);
+    public float3 calculatePointLightContrib(uint index);
+    public float3 env_map_sample(float3 dir);
+    public float4 environmentCdf(uint2 cell);
+    public uint2 environmentCdfSize();
+    public uint2 environmentMapSize();
+    public float3 ambient();
+    public uint maxBounces();
 }
 #endif
