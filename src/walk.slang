@@ -1597,3 +1597,27 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
     }
 }
 #endif
+
+#define HOOK_EXPORT(N, P, ...) [CudaDeviceExport] public func N##_hook P { HookScene scene; N(scene, __VA_ARGS__); }
+#ifdef FK_RESTIR
+[CudaDeviceExport] public func walk_hook(dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection) -> Shift {
+    HookScene scene;
+    return walk(scene, dom, r, replay, scale, sel);
+}
+[CudaDeviceExport] public func restir_initial_hook(global_invocation_id: uint3) { HookScene scene; restir_initial(scene, global_invocation_id); }
+[CudaDeviceExport] public func restir_temporal_hook(global_invocation_id: uint3) { HookScene scene; restir_temporal(scene, global_invocation_id); }
+HOOK_EXPORT(restir_temporal_count, (global_invocation_id: uint3, local_invocation_index: uint),
+    global_invocation_id, local_invocation_index)
+HOOK_EXPORT(restir_temporal_prepass, (global_invocation_id: uint3, local_invocation_index: uint),
+    global_invocation_id, local_invocation_index)
+HOOK_EXPORT(restir_temporal_shift, (workgroup_id: uint3, local_invocation_index: uint),
+    workgroup_id, local_invocation_index)
+HOOK_EXPORT(restir_count, (global_invocation_id: uint3, local_invocation_index: uint),
+    global_invocation_id, local_invocation_index)
+HOOK_EXPORT(restir_prepass, (global_invocation_id: uint3, local_invocation_index: uint),
+    global_invocation_id, local_invocation_index)
+HOOK_EXPORT(restir_shift, (workgroup_id: uint3, local_invocation_index: uint), workgroup_id, local_invocation_index)
+HOOK_EXPORT(restir_spatial, (global_invocation_id: uint3), global_invocation_id)
+HOOK_EXPORT(restir_duplicates, (global_invocation_id: uint3, local_invocation_id: uint3, local_invocation_index: uint),
+    global_invocation_id, local_invocation_id, local_invocation_index)
+#endif
