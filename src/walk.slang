@@ -418,16 +418,39 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(int4, pairing, (int2 texel, uint t), "textureLoad(pairing, $0, $1, 0)", "fcptPairing($0, $1)") \
     X(uint4, reservoirPrevious, (int2 q, uint layer), "textureLoad(reservoir_prev, $0, $1, 0)", \
         "fcptReservoirPrevious($0, $1)") \
-    X(Domain, previousDomain, (int2 q), "previousDomain($0)", "fcptPreviousDomain($0)")
+    X(Domain, previousDomain, (int2 q), "previousDomain($0)", "fcptPreviousDomain($0)") \
+    X(uint, restirNeighbours, (), "uniforms_uint.restir_neighbours", "fcptRestirNeighbours()") \
+    X(Reservoir, loadReservoirPrevious, (int2 q), "loadReservoir(reservoir_prev, $0)", \
+        "fcptLoadReservoirPrevious($0)") \
+    X(Reservoir, loadReservoirInitial, (int2 p), "loadReservoir(reservoir_initial, $0)", \
+        "fcptLoadReservoirInitial($0)") \
+    X(Reservoir, loadReservoirTemporal, (int2 p), "loadReservoir(reservoir_temp, $0)", \
+        "fcptLoadReservoirTemporal($0)") \
+    X(bool, storedDomainInitial, (int2 p, out Domain dom), "storedDomain(reservoir_initial, $0, &$1)", \
+        "fcptStoredDomainInitial($0, $1)") \
+    X(bool, storedDomainTemporal, (int2 p, out Domain dom), "storedDomain(reservoir_temp, $0, &$1)", \
+        "fcptStoredDomainTemporal($0, $1)")
+#define SCENE_LIST_5(X) \
+    X(uint, queueCountAdd, (uint bin, uint jobs), "atomicAdd(&shift_queue.counts[$0], $1)", \
+        "fcptQueueCountAdd($0, $1)") \
+    X(uint, queueCountLoad, (uint bin), "atomicLoad(&shift_queue.counts[$0])", "fcptQueueCountLoad($0)") \
+    X(uint, queueCursorAdd, (uint bin, uint jobs), "atomicAdd(&shift_queue.cursors[$0], $1)", \
+        "fcptQueueCursorAdd($0, $1)") \
+    X(void, queueJobStore, (uint index, uint job), "shift_queue.jobs[$0] = $1", "fcptQueueJobStore($0, $1)") \
+    X(void, queueDispatchStore, (uint x, uint y, uint z), "shift_queue.dispatch = array<u32, 3>($0, $1, $2)", \
+        "fcptQueueDispatchStore($0, $1, $2)") \
+    X(uint, queuedShifts, (uint index), "queued_shifts[$0]", "fcptQueuedShifts($0)")
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL)
     SCENE_LIST_4(SCENE_DECL)
+    SCENE_LIST_5(SCENE_DECL)
 }
 
 #define SCENE_HOOK(T, N, P, W, C) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) public T N P;
 public struct HookScene : IScene {
     SCENE_LIST_1(SCENE_HOOK)
     SCENE_LIST_4(SCENE_HOOK)
+    SCENE_LIST_5(SCENE_HOOK)
 }
 
 [ForceInline] uint select(uint f, uint t, bool cond) { return select(cond, t, f); }
