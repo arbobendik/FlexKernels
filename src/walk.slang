@@ -376,26 +376,44 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
 [ForceInline] func emptySurface() -> Surface {
     __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
 }
+#define SCENE_DECL(T, N, P, W, C) public T N P;
+#define SCENE_LIST_1(X) \
+    /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
+    X(Hit, traverseInstanceBVH, (Ray ray, bool consider_point_lights, float max_len), \
+        "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2)") \
+    X(bool, shadowTraverseInstanceBVH, (Ray ray, float l, bool two_sided), "shadowTraverseInstanceBVH($0, $1, $2)", \
+        "fcptShadowTraverseInstanceBVH($0, $1, $2)") \
+    X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
+        "fcptSurfaceAt($0, $1, $2)") \
+    X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
+    X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
+        "fcptWorldTriangle($0, $1)") \
+    X(LightBounds, lightBounds, (uint n), "lightBounds($0)", "fcptLightBounds($0)") \
+    X(uint4, lightNode, (uint n), "access_light_tree(4u + 4u * $0)", "fcptLightNode($0)") \
+    X(uint, lightSecond, (uint n), "access_light_tree(3u + 4u * $0).w", "fcptLightSecond($0)") \
+    X(uint, lightSlot, (Hit hit), "lightSlot($0)", "fcptLightSlot($0)") \
+    X(uint2, lightTrail, (uint j), "access_light_tree(access_light_tree(0u).y + $0).xy", "fcptLightTrail($0)") \
+    X(bool, slotLeaf, (uint n, uint j), "(access_light_tree(access_light_tree(0u).y + $1).z == $0)", \
+        "fcptSlotLeaf($0, $1)") \
+    X(Light, light, (uint index), "lights[$0]", "fcptLight($0)") \
+    X(uint, triangleOffset, (uint instance_index), "(instance_uint[$0 * INSTANCE_UINT_SIZE] / TRIANGLE_SIZE)", \
+        "fcptTriangleOffset($0)") \
+    X(float3, calculatePointLightContrib, (uint index), "calculatePointLightContrib($0)", \
+        "fcptCalculatePointLightContrib($0)") \
+    X(float3, env_map_sample, (float3 dir), "env_map_sample($0)", "fcptEnvMapSample($0)") \
+    X(float4, environmentCdf, (uint2 cell), "textureLoad(environment_cdf, $0, 0)", "fcptEnvironmentCdf($0)") \
+    X(uint2, environmentCdfSize, (), "textureDimensions(environment_cdf)", "fcptEnvironmentCdfSize()") \
+    X(uint2, environmentMapSize, (), "uniforms_uint.environment_map_size", "fcptEnvironmentMapSize()") \
+    X(float3, ambient, (), "uniforms_float.ambient", "fcptAmbient()") \
+    X(uint, maxBounces, (), "uniforms_uint.max_bounces", "fcptMaxBounces()")
 public interface IScene {
-    public Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len);
-    public bool shadowTraverseInstanceBVH(Ray ray, float l, bool two_sided);
-    public Surface surfaceAt(Hit hit, float3 origin, uint init_random_state);
-    public float3 hitPosition(Hit hit);
-    public float3x3 worldTriangle(uint instance_index, uint triangle_index);
-    public LightBounds lightBounds(uint n);
-    public uint4 lightNode(uint n);
-    public uint lightSecond(uint n);
-    public uint lightSlot(Hit hit);
-    public uint2 lightTrail(uint j);
-    public bool slotLeaf(uint n, uint j);
-    public Light light(uint index);
-    public uint triangleOffset(uint instance_index);
-    public float3 calculatePointLightContrib(uint index);
-    public float3 env_map_sample(float3 dir);
-    public float4 environmentCdf(uint2 cell);
-    public uint2 environmentCdfSize();
-    public uint2 environmentMapSize();
-    public float3 ambient();
-    public uint maxBounces();
+    SCENE_LIST_1(SCENE_DECL)
+}
+#endif
+
+#if FK_RESTIR
+#define SCENE_HOOK(T, N, P, W, C) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) public T N P;
+public struct HookScene : IScene {
+    SCENE_LIST_1(SCENE_HOOK)
 }
 #endif
