@@ -14,6 +14,7 @@ public static const uint LOBE_REFLECT = 2u;
 public static const uint LOBE_SHEEN_VELVET = 4u;
 
 __target_intrinsic(wgsl, "Material")
+__target_intrinsic(glsl, "Material")
 __target_intrinsic(cuda, "BSDFMaterial")
 __extern_cpp public struct Material {
     __extern_cpp public float3 albedo;
@@ -183,6 +184,7 @@ __extern_cpp public struct Random {
 [CudaDeviceExport] public Random pcg(uint state) {
     __target_switch {
     case wgsl:
+    case glsl:
     // PCG random number generator, in [0, 1): the hash's upper 24 bits, which a float holds exactly
     // Reference: http://www.pcg-random.org/
     return Random(state * 747796405u + 2891336453u, float(hash(state) >> 8u) * 0x1p-24f);
