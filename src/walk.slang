@@ -436,7 +436,34 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(void, queueJobStore, (uint index, uint job), "shift_queue.jobs[$0] = $1", "fcptQueueJobStore($0, $1)") \
     X(void, queueDispatchStore, (uint x, uint y, uint z), "shift_queue.dispatch = array<u32, 3>($0, $1, $2)", \
         "fcptQueueDispatchStore($0, $1, $2)") \
-    X(uint, queuedShifts, (uint index), "queued_shifts[$0]", "fcptQueuedShifts($0)")
+    X(uint, queuedShifts, (uint index), "queued_shifts[$0]", "fcptQueuedShifts($0)") \
+    X(bool, currentDomain, (int2 p, out Domain dom), "currentDomain($0, &$1)", "fcptCurrentDomain($0, $1)") \
+    X(uint, samples, (), "uniforms_uint.samples", "fcptSamples()") \
+    X(uint, restirDecorrelation, (), "uniforms_uint.restir_decorrelation", "fcptRestirDecorrelation()") \
+    X(uint, isTemporal, (), "uniforms_uint.is_temporal", "fcptIsTemporal()") \
+    X(float3x3, invViewMatrix, (), "uniforms_float.inv_view_matrix", "fcptInvViewMatrix()") \
+    X(void, storeReservoirInitial, (int2 p, Reservoir r, Hit x1), "storeReservoir(reservoir_initial_out, $0, $1, $2)", \
+        "fcptStoreReservoirInitial($0, $1, $2)") \
+    X(void, storeReservoirTemporal, (int2 p, Reservoir r, Hit x1), "storeReservoir(reservoir_temp_out, $0, $1, $2)", \
+        "fcptStoreReservoirTemporal($0, $1, $2)") \
+    X(void, storeReservoirPrevious, (int2 p, Reservoir r, Hit x1), "storeReservoir(reservoir_prev_out, $0, $1, $2)", \
+        "fcptStoreReservoirPrevious($0, $1, $2)") \
+    X(void, storePreviousLayer, (int2 p, uint layer, uint4 value), "textureStore(reservoir_prev_out, $0, $1, $2)", \
+        "fcptStorePreviousLayer($0, $1, $2)") \
+    X(uint4, duplication, (int2 q), "textureLoad(duplication, $0, 0, 0)", "fcptDuplication($0)") \
+    X(void, storeDuplication, (int2 p, uint4 value), "textureStore(duplication_out, $0, 0, $1)", \
+        "fcptStoreDuplication($0, $1)") \
+    X(uint4, temporalShift, (int2 p, uint layer), "textureLoad(temporal_shifts, $0, $1, 0)", \
+        "fcptTemporalShift($0, $1)") \
+    X(void, storeTemporalShift, (int2 p, uint layer, uint4 value), "textureStore(temporal_shifts_out, $0, $1, $2)", \
+        "fcptStoreTemporalShift($0, $1, $2)") \
+    X(uint4, shiftData, (int2 p, uint layer), "textureLoad(shift_data, $0, $1, 0)", "fcptShiftData($0, $1)") \
+    X(void, storeShiftData, (int2 p, uint layer, uint4 value), "textureStore(shift_data_out, $0, $1, $2)", \
+        "fcptStoreShiftData($0, $1, $2)") \
+    X(uint4, reservoirTemporal, (int2 q, uint layer), "textureLoad(reservoir_temp, $0, $1, 0)", \
+        "fcptReservoirTemporal($0, $1)") \
+    X(void, storeColor, (int2 p, uint layer, float4 color), "textureStore(compute_out, $0, $1, $2)", \
+        "fcptStoreColor($0, $1, $2)")
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL)
     SCENE_LIST_4(SCENE_DECL)
