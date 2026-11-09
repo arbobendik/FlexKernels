@@ -999,6 +999,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     var threshold: float = 0.0f;
     var reconnection: float3 = {};
     var prev: Vertex = {};
+    // Density of the direction an escape leaves along, which the escape weighs against sky light sampling
+    var sky_pdf: float = 0.0f;
     // Template for generated paths reconnecting at the first vertex meeting both footprint criteria
     var chain: Reservoir = emptyReservoir();
     chain.seed = r.seed;
@@ -1342,6 +1344,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 chain_throughput = throughput;
             }
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
+            sky_pdf = select(lobe.pdf, sky_pdf, !wrong_side && lobe_index == LOBE_REFRACT && eta.x == eta.y);
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
                 // => spread += 2 * theta = 2 * sqrt(1 / (PI * PDF)), at most PI; delta lobes keep it
@@ -1371,8 +1374,10 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
         } else {
             prev.rough = false;
-            // Environment next event estimation never passes texels, escapes through them take the full weight
+            // Environment next event estimation never passes texels, escapes through them take the full weight; it passes
+            // lamps, past which escapes keep theirs
             prev.pdf = 0.0f;
+            if (!point_light_lighting) sky_pdf = 0.0f;
         }
         // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
         // a vertex or medium collision ends it
@@ -1440,25 +1445,41 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     width += spread * along;
                     spread += PI;
                 }
+                let light: TreeSample = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, stream(r.seed, b + STREAM_NEE)
+                    , ShadowContext(extinction_in, extinction_in, uint2(filling), ray.unit_direction, b, prev.lobe)
+                    );
+                let f: float3 = throughput * light.radiance * (0.25f * INV_PI * powerHeuristic(light.density, select(0.0f, 0.25f * INV_PI, b < scene.maxBounces())));
                 if (replay && b == stop) {
+                    if (rc == RC_LIGHT && rgb_to_greyscale(f) > 0.0f) {
+                        return Shift(f, 1.0f);
+                    }
                     return fail;
                 }
                 if (!replay) {
+                    var candidate: Reservoir = chain;
+                    if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
+                        candidate.radiance = safeDivide(f, chain_throughput);
+                    } else {
+                        candidate.path = insertBits(insertBits(0u, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
+                    }
+                    offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
                     let survival_probability: float = survivalProbability(throughput, density);
                     if (survival_probability <= pcg(stream(r.seed, b + STREAM_RR)).value || b >= scene.maxBounces()) {
                         return fail;
                     }
                     density *= survival_probability;
                 }
-                nee_vertex.none = true;
+                nee_vertex = NEEVertex(false, 0.25f * INV_PI, ray.origin, float3(0.0f), ray.origin);
                 ray.unit_direction = isotropic(stream(r.seed, b));
-                prev = Vertex(false, LOBE_DIFFUSE, 0.25f * INV_PI, 1.0f, is_inside);
+                // Scattering vertex: never reconnected, PDF 0 against the sky
+                prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
+                sky_pdf = prev.pdf;
                 hit = scene.traverseInstanceBVH(ray, true, POW32);
             }
         }
         if (hit.instance_index == UINT_MAX) {
             // BSDF sampled escapes share the environment with its next event estimation
-            let weight: float = escapeWeight(scene, select(0.0f, prev.pdf, !nee_vertex.none), ray.unit_direction);
+            let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, !nee_vertex.none), ray.unit_direction);
             let f: float3 = throughput * environment(scene, ray.unit_direction);
             if (replay) {
                 if (b == stop && rc == RC_ENV) {
