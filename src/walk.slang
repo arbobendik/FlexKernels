@@ -138,6 +138,21 @@ __extern_cpp public struct Vertex {
     __extern_cpp public bool inside;
 }
 
+// Homogeneous medium: scattering, extinction, Henyey-Greenstein g
+__target_intrinsic(cuda, "FKMedium")
+__extern_cpp public struct Medium {
+    __extern_cpp public float3 scatter = float3(0.0f);
+    __extern_cpp public float3 extinction = float3(0.0f);
+}
+
+// Media behind and in front of a hit's face
+__extern_cpp public struct MediumSides {
+    __extern_cpp public Medium behind;
+    __extern_cpp public Medium front;
+    __extern_cpp public uint2 fillings;
+    __extern_cpp public float3 face;
+}
+
 __target_intrinsic(wgsl, "Surface")
 __target_intrinsic(cuda, "FKSurface")
 __extern_cpp public struct Surface {
@@ -149,6 +164,10 @@ __extern_cpp public struct Surface {
     __extern_cpp public uint random_state;
     // Share of rays the surface stops, the rest pass straight through
     __extern_cpp public float coverage = 1.0f;
+    // Volume behind the face: its medium and a varying one's material key, else UINT_MAX
+    __extern_cpp public bool encloses = false;
+    __extern_cpp public Medium volume;
+    __extern_cpp public uint fills = UINT_MAX;
 }
 
 __target_intrinsic(wgsl, "Light")
@@ -221,12 +240,13 @@ __extern_cpp public struct ShiftJob {
     }
 }
 
-[ForceInline] public bool coneUsed() {
+[ForceInline] public bool fullTarget() {
     __target_switch {
     case wgsl: case glsl: return false;
     default: return true;
     }
 }
+[ForceInline] public bool coneUsed() { return fullTarget(); }
 [ForceInline] func coneOf(dom: Domain) -> float2 {
     return float2(dom.width, dom.spread);
 }
@@ -236,12 +256,22 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
     return select(LOBE_NONE, prev_lobe, b > 0u);
 }
 
-[ForceInline] public bool layersUsed() {
-    __target_switch {
-    case wgsl: case glsl: return false;
-    default: return true;
+[ForceInline] public bool mediaUsed() { return fullTarget(); }
+
+func mediumSides(surface: Surface, medium: Medium, filling: uint, dir: float3) -> MediumSides {
+    var sides: MediumSides = MediumSides(medium, medium, uint2(filling), surface.geometry_n);
+    if (surfaceEncloses(surface)) {
+        sides.behind = surfaceVolume(surface);
+        sides.fillings.x = surfaceFills(surface);
+        if (dot(dir, surface.geometry_n) > 0.0f) {
+            sides.front = {};
+            sides.fillings.y = UINT_MAX;
+        }
     }
+    return sides;
 }
+
+[ForceInline] public bool layersUsed() { return fullTarget(); }
 
 // Inside a layer passed on to when arriving behind its face
 func arrivesBehind(dir: float3, n: float3) -> bool {
@@ -443,12 +473,7 @@ func isTranslucent(material: Material) -> bool {
     return rgb_to_greyscale(material.translucent) > 0.0f;
 }
 
-[ForceInline] public bool coverageUsed() {
-    __target_switch {
-    case wgsl: case glsl: return false;
-    default: return true;
-    }
-}
+[ForceInline] public bool coverageUsed() { return fullTarget(); }
 [ForceInline] func coverageOf(surface: Surface) -> float {
     return surfaceCoverage(surface);
 }
@@ -489,6 +514,9 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
 #define SURFACE_FIELD(T, field, F, none) [ForceInline] func F(surface: Surface) -> T { \
     __target_switch { case wgsl: return none; default: return surface.field; } }
 SURFACE_FIELD(float, coverage, surfaceCoverage, 1.0f)  // coverage of a surface; on wgsl one without it
+SURFACE_FIELD(bool, encloses, surfaceEncloses, false)  // encloses of a surface; on wgsl one without it
+SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; on wgsl one without it
+SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
 #define SCENE_DECL(T, N, P, W, C) public T N P;
 #define SCENE_LIST_1(X) \
     /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
@@ -883,6 +911,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     var layer: uint = 0u;
     var passed: bool = false;
     var passes: bool = false;
+    // Medium the ray travels in, a varying one's material key or UINT_MAX, and whether facing the ray turned the face
+    var scatter_in: float3 = float3(0.0f);
+    var extinction_in: float3 = float3(0.0f);
+    var filling: uint = UINT_MAX;
+    var face_n: float3 = float3(0.0f);
     if (coneUsed()) {
         spread = coneOf(dom).y;
         width = coneOf(dom).x + spread * length(dom.x1 - dom.x0);
@@ -925,6 +958,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 surface = uncovered(surface, pcg(stream(r.seed, b + STREAM_COVERAGE)).value);
             }
             front_n = surface.smooth_n;
+            if (mediaUsed()) {
+                face_n = surface.geometry_n;
+            }
             surface = facingRay(surface, ray.unit_direction);
             if (layersUsed() && passed) {
                 is_inside = arrivesBehind(ray.unit_direction, surface.geometry_n);
@@ -1234,6 +1270,16 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             if (refracted && !through) {
                 is_inside = !is_inside;
             }
+            if (mediaUsed() && !(layersUsed() && passes)) {
+                // Into the medium on the side the ray leaves by
+                var faced: Surface = surface;
+                faced.geometry_n = face_n;
+                let sides: MediumSides = mediumSides(faced, Medium(scatter_in, extinction_in), filling, ray.unit_direction);
+                let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, face_n) > 0.0f);
+                scatter_in = select(sides.behind.scatter, sides.front.scatter, front);
+                extinction_in = select(sides.behind.extinction, sides.front.extinction, front);
+                filling = select(sides.fillings.x, sides.fillings.y, front);
+            }
             ray.unit_direction = dir;
             if (!(layersUsed() && passes)) {
                 ray.origin += surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
@@ -1316,6 +1362,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         // Project ray origin to hit point
         ray.origin += hit.distance * ray.unit_direction;
+        if (mediaUsed()) {
+            throughput *= exp(- extinction_in * hit.distance);
+        }
         if (coneUsed()) {
             width += spread * hit.distance;
         }
