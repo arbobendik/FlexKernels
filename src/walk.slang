@@ -34,6 +34,9 @@ public static const uint STREAM_COVERAGE = 256u;
 // Sky samples, apart from STREAM_COVERAGE where coverage is drawn
 public static const uint STREAM_SKY = 448u;
 
+// No lobe: camera rays
+public static const uint LOBE_NONE = 3u;
+
 public static const uint SHIFT_DEPTHS = 8u;
 public static const uint SHIFT_BINS = 40u;
 
@@ -216,6 +219,11 @@ __extern_cpp public struct ShiftJob {
 }
 [ForceInline] func coneOf(dom: Domain) -> float2 {
     return float2(dom.width, dom.spread);
+}
+
+// Lobe the ray arriving at vertex b left by, LOBE_NONE for camera rays
+func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
+    return select(LOBE_NONE, prev_lobe, b > 0u);
 }
 
 [ForceInline] public bool layersUsed() {
@@ -479,8 +487,9 @@ SURFACE_FIELD(float, coverage, surfaceCoverage, 1.0f)  // coverage of a surface;
         "fcptShadowTransmittance($0, $1)") \
     X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
         "fcptSurfaceAt($0, $1, $2)") \
-    X(Surface, surfaceAtPath, (Hit hit, float3 origin, uint init_random_state, float width, uint layer), \
-        "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4)") \
+    X(Surface, surfaceAtPath, \
+        (Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe), \
+        "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6)") \
     X(uint, layers, (Hit hit), "1u", "fcptLayers($0)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
     X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
@@ -879,7 +888,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         var geometry_density: float = 0.0f;
         if (!point_light_lighting) {
             if (coneUsed() || layersUsed()) {
-                surface = scene.surfaceAtPath(hit, ray.origin, stream(r.seed, b), width, layer);
+                surface = scene.surfaceAtPath(hit, ray.origin, stream(r.seed, b), width, layer, b, arrivalLobe(b, prev.lobe));
             } else {
                 surface = scene.surfaceAt(hit, ray.origin, stream(r.seed, b));
             }
