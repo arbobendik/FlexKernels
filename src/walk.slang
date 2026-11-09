@@ -33,6 +33,8 @@ public static const uint STREAM_SELECT = 193u;
 public static const uint STREAM_COVERAGE = 256u;
 // Free flight
 public static const uint STREAM_MEDIUM = 320u;
+// Tracking from the camera
+public static const uint STREAM_CAMERA = 384u;
 // Sky samples, apart from STREAM_COVERAGE where coverage is drawn
 public static const uint STREAM_SKY = 448u;
 
@@ -575,6 +577,11 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
         "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6)") \
     X(uint, layers, (Hit hit), "1u", "fcptLayers($0)") \
     X(float, majorant, (uint filling), "0.0f", "fcptMajorant($0)") \
+    /* Medium the camera is in, its varying material key or UINT_MAX */ \
+    X(Medium, cameraMedium, (out uint filling), "Medium()", "fcptCameraMedium($0)") \
+    X(float3, passMedium, \
+        (uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 glowed), \
+        "vec3<f32>(1.0f)", "fcptPassMedium($0, $1, $2, $3, $4, $5)") \
     X(float, trackMedium, (uint filling, float3 origin, float3 dir, float distance, inout uint random_state, \
         inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, uint depth, \
         uint lobe), "0.0f", "fcptTrackMedium($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)") \
@@ -964,6 +971,22 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         width = coneOf(dom).x + spread * length(dom.x1 - dom.x0);
     }
     var throughput: float3 = float3(1.0f);
+    if (mediaUsed()) {
+        let camera: Medium = scene.cameraMedium(filling);
+        scatter_in = camera.scatter;
+        extinction_in = camera.extinction;
+        let first: float = length(dom.x1 - dom.x0);
+        if (filling != UINT_MAX) {
+            var tracking: uint = stream(r.seed, STREAM_CAMERA);
+            var approach: float3 = float3(0.0f);
+            throughput *= scene.passMedium(filling, dom.x0, ray.unit_direction, first, tracking, approach);
+            if (!replay) {
+                addGlow(sel, approach);
+            }
+        } else {
+            throughput *= exp((scatter_in - extinction_in) * first);
+        }
+    }
     // Replaying the densities of the reconnection, generating the product of Russian roulette survival probabilities
     var density: float = 1.0f;
     var is_inside: bool = false;
