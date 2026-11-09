@@ -164,7 +164,9 @@ __extern_cpp public struct SkySample {
     __extern_cpp public float3 color;
     __extern_cpp public uint random_state;
 }
+#endif
 
+#ifdef FK_RESTIR_PASSES
 __extern_cpp public struct ShiftJob {
     __extern_cpp public Domain dom;
     __extern_cpp public Reservoir r;
@@ -494,15 +496,19 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
         "fcptStoreColor($0, $1, $2)")
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL)
+#ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_DECL)
     SCENE_LIST_5(SCENE_DECL)
+#endif
 }
 
 #define SCENE_HOOK(T, N, P, W, C) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) public T N P;
 public struct HookScene : IScene {
     SCENE_LIST_1(SCENE_HOOK)
+#ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_HOOK)
     SCENE_LIST_5(SCENE_HOOK)
+#endif
 }
 
 [ForceInline] uint select(uint f, uint t, bool cond) { return select(cond, t, f); }
@@ -1154,7 +1160,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     }
     return fail;
 }
+#endif
 
+#ifdef FK_RESTIR_PASSES
 [ForceInline] int2 select(int2 f, int2 t, bool cond) { return select(cond, t, f); }
 [ForceInline] int2 select(int2 f, int2 t, bool2 cond) { return select(cond, t, f); }
 
@@ -1194,6 +1202,9 @@ public func partner<S: IScene>(scene: S, p: int2, t: uint) -> int2 {
     return p + select(delta, delta.yx, transpose);
 }
 
+#endif
+
+#ifdef FK_RESTIR
 public func shift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
     var sel: Selection = emptySelection();
     if (r.w <= 0.0f) {
@@ -1205,7 +1216,9 @@ public func shift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
 public func sameDomain(a: Domain, b: Domain) -> bool {
     return all(a.x0 == b.x0) && a.hit.instance_index == b.hit.instance_index && a.hit.triangle_index == b.hit.triangle_index && all(a.hit.uv == b.hit.uv);
 }
+#endif
 
+#ifdef FK_RESTIR_PASSES
 // Temporal round job t of p: previous sample into the current domain (t = 0), current into the previous (t = 1)
 public func temporalJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob) -> bool {
     var dom: Domain = {};
@@ -1550,7 +1563,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
 }
 #endif
 
-#ifdef FK_RESTIR
+#ifdef FK_RESTIR_PASSES
 groupshared uint duplication_seeds[576];
 
 // Seed of last frame's reservoir at q, 0 for none or outside the image
@@ -1606,6 +1619,7 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
     HookScene scene;
     return walk(scene, dom, r, replay, scale, sel);
 }
+#ifdef FK_RESTIR_PASSES
 [CudaDeviceExport] public func restir_initial_hook(global_invocation_id: uint3) { HookScene scene; restir_initial(scene, global_invocation_id); }
 [CudaDeviceExport] public func restir_temporal_hook(global_invocation_id: uint3) { HookScene scene; restir_temporal(scene, global_invocation_id); }
 HOOK_EXPORT(restir_temporal_count, (global_invocation_id: uint3, local_invocation_index: uint),
@@ -1622,4 +1636,5 @@ HOOK_EXPORT(restir_shift, (workgroup_id: uint3, local_invocation_index: uint), w
 HOOK_EXPORT(restir_spatial, (global_invocation_id: uint3), global_invocation_id)
 HOOK_EXPORT(restir_duplicates, (global_invocation_id: uint3, local_invocation_id: uint3, local_invocation_index: uint),
     global_invocation_id, local_invocation_id, local_invocation_index)
+#endif
 #endif
