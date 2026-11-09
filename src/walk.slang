@@ -122,6 +122,9 @@ __extern_cpp public struct Domain {
     __extern_cpp public float3 x0;
     __extern_cpp public float3 x1;
     __extern_cpp public Hit hit;
+    // Pixel cone: width at x0 and spread angle
+    __extern_cpp public float width;
+    __extern_cpp public float spread;
 }
 
 __extern_cpp public struct Vertex {
@@ -213,6 +216,16 @@ __extern_cpp public struct ShiftJob {
     case cuda: __intrinsic_asm "fcptWithReservoirHit($0, $1)";
     default: r.rc = uint4(hit.instance_index, hit.triangle_index, asuint(hit.uv));
     }
+}
+
+[ForceInline] public bool coneUsed() {
+    __target_switch {
+    case wgsl: case glsl: return false;
+    default: return true;
+    }
+}
+[ForceInline] func coneOf(dom: Domain) -> float2 {
+    return float2(dom.width, dom.spread);
 }
 #endif
 
@@ -459,6 +472,8 @@ SURFACE_FIELD(float, coverage, surfaceCoverage, 1.0f)  // coverage of a surface;
         "fcptShadowTransmittance($0, $1)") \
     X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
         "fcptSurfaceAt($0, $1, $2)") \
+    X(Surface, surfaceAtCone, (Hit hit, float3 origin, uint init_random_state, float width), "surfaceAt($0, $1, $2)", \
+        "fcptSurfaceAtCone($0, $1, $2, $3)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
     X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
         "fcptWorldTriangle($0, $1)") \
@@ -832,6 +847,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     let rc_hit: Hit = reservoirHit(r);
     var ray: Ray = Ray(dom.x1, normalize(dom.x1 - dom.x0));
     var hit: Hit = dom.hit;
+    // Path cone: width at the hit and spread
+    var spread: float = 0.0f;
+    var width: float = 0.0f;
+    if (coneUsed()) {
+        spread = coneOf(dom).y;
+        width = coneOf(dom).x + spread * length(dom.x1 - dom.x0);
+    }
     var throughput: float3 = float3(1.0f);
     // Replaying the densities of the reconnection, generating the product of Russian roulette survival probabilities
     var density: float = 1.0f;
@@ -858,7 +880,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         var scatter: bool = false;
         var geometry_density: float = 0.0f;
         if (!point_light_lighting) {
-            surface = scene.surfaceAt(hit, ray.origin, stream(r.seed, b));
+            if (coneUsed()) {
+                surface = scene.surfaceAtCone(hit, ray.origin, stream(r.seed, b), width);
+            } else {
+                surface = scene.surfaceAt(hit, ray.origin, stream(r.seed, b));
+            }
             if (coverageUsed()) {
                 surface = uncovered(surface, pcg(stream(r.seed, b + STREAM_COVERAGE)).value);
             }
@@ -1151,6 +1177,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 chain_throughput = throughput;
             }
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
+            if (coneUsed()) {
+                // Omega = 1 / PDF ~= PI * theta^2
+                // => spread += 2 * theta = 2 * sqrt(1 / (PI * PDF)), at most PI; delta lobes keep it
+                spread += select(0.0f, min(2.0f * sqrt(1.0f / (PI * lobe.pdf)), PI), !delta);
+            }
             if (refracted && !through) {
                 is_inside = !is_inside;
             }
@@ -1218,6 +1249,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         // Project ray origin to hit point
         ray.origin += hit.distance * ray.unit_direction;
+        if (coneUsed()) {
+            width += spread * hit.distance;
+        }
     }
     return fail;
 }
