@@ -422,8 +422,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
     X(Hit, traverseInstanceBVH, (Ray ray, bool consider_point_lights, float max_len), \
         "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2)") \
-    X(bool, shadowTraverseInstanceBVH, (Ray ray, float l, bool two_sided), "shadowTraverseInstanceBVH($0, $1, $2)", \
-        "fcptShadowTraverseInstanceBVH($0, $1, $2)") \
+    X(float3, shadowTransmittance, (Ray ray, float l), "shadowTransmittance($0, $1)", \
+        "fcptShadowTransmittance($0, $1)") \
     X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
         "fcptSurfaceAt($0, $1, $2)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
@@ -536,16 +536,16 @@ func largest(corners: float3x3) -> float {
 }
 
 // Shadow test toward a light sample, to its end, off any face there
-func occluded<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_offset: float, light_dir: float3) -> bool {
+func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_offset: float, light_dir: float3) -> float3 {
     let unit_light_dir: float3 = normalize(light_dir);
     // Compute quick exit criterion to potentially skip expensive shadow test
     if (dot(smooth_n, unit_light_dir) < 0.0f) {
-        return true;
+        return float3(0.0f);
     }
     // Apply geometry offset
     let offset_target: float3 = origin + geometry_offset * smooth_n;
     let light_ray: Ray = Ray(offset_target, unit_light_dir);
-    return scene.shadowTraverseInstanceBVH(light_ray, length(light_dir), true);
+    return scene.shadowTransmittance(light_ray, length(light_dir));
 }
 
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
@@ -618,9 +618,8 @@ public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float
         let face: float3 = cross(t[1] - t[0], t[2] - t[0]);
         shadow = offFace(point, normalize(face) * sign(dot(face, start - point)), largest(t) + length(point - start)) - start;
     }
-    if (occluded(scene, origin, lift_n, geometry_offset, shadow)) {
-        sample.radiance = float3(0.0f);
-    }
+    let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow);
+    sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     return sample;
 }
 
@@ -714,7 +713,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 func skyRadiance<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_inside: bool, dir: float3) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
-    return select(scene.env_map_sample(dir), float3(0.0f), scene.shadowTraverseInstanceBVH(ray, POW32, true));
+    return scene.env_map_sample(dir) * scene.shadowTransmittance(ray, POW32);
 }
 
 func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, eta: float2, is_inside: bool, init_random_state: uint, lobe_state: uint) -> SkySample {
