@@ -699,7 +699,7 @@ public interface IScene {
     public Light light(uint index);
     public uint triangleOffset(uint instance_index);
     public float3 calculatePointLightContrib(uint index);
-    public float3 env_map_sample(float3 dir);
+    public float3 env_map_sample(float3 dir, uint depth, uint lobe);
     public float4 environmentCdf(uint2 cell);
     public uint2 environmentCdfSize();
     public uint2 environmentMapSize();
@@ -813,8 +813,8 @@ public struct HookScene : IScene {
     __target_intrinsic(cuda, "fcptCalculatePointLightContrib($0)")
     public float3 calculatePointLightContrib(uint index);
     __target_intrinsic(wgsl, "env_map_sample($0)")
-    __target_intrinsic(cuda, "fcptEnvMapSample($0)")
-    public float3 env_map_sample(float3 dir);
+    __target_intrinsic(cuda, "fcptEnvMapSample($0, $1, $2)")
+    public float3 env_map_sample(float3 dir, uint depth, uint lobe);
     __target_intrinsic(wgsl, "textureLoad(environment_cdf, $0, 0)")
     __target_intrinsic(cuda, "fcptEnvironmentCdf($0)")
     public float4 environmentCdf(uint2 cell);
@@ -1137,7 +1137,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
-    return scene.env_map_sample(dir) * scene.shadowTransmittance(ray, POW32);
+    return scene.env_map_sample(dir, 0u, LOBE_NONE) * scene.shadowTransmittance(ray, POW32);
 }
 
 // Next event estimation toward the environment map, drawing a direction by its luminance
@@ -1193,9 +1193,12 @@ func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
     return pdf / (pdf + environmentPdf(scene, dir));
 }
 
-func environment<S: IScene>(scene: S, dir: float3) -> float3 {
+// Environment toward dir, from the depth and lobe of the vertex the ray left
+func environment<S: IScene>(scene: S, dir: float3
+    , depth: uint, lobe: uint
+    ) -> float3 {
     if (scene.environmentMapSize().x > 1u && scene.environmentMapSize().y > 1u) {
-        return scene.env_map_sample(dir);
+        return scene.env_map_sample(dir, depth, lobe);
     }
     // If no environment map is present, use ambient color
     return scene.ambient();
@@ -1303,7 +1306,9 @@ uint extractBits(uint e, uint offset, uint count) {
     if (hit.instance_index == UINT_MAX) {
         // BSDF sampled escapes share the environment with its next event estimation
         let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, !nee_vertex.none), ray.unit_direction);
-        let f: float3 = throughput * environment(scene, ray.unit_direction);
+        let f: float3 = throughput * environment(scene, ray.unit_direction
+            , b, prev.lobe
+            );
         if (replay) {
             if (b == stop && rc == RC_ENV) {
                 ended = Shift(f * weight / r.jac, density / r.jac);
@@ -2186,7 +2191,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
         case wgsl:
             // FlexLight shows the environment where a pixel has no hit, its temporal layer empty
             let screen_space: float2 = float2(global_invocation_id.xy) / float2(scene.renderSize().xy) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
-            scene.storeColor(p, 0u, float4(environment(scene, normalize(mul(float3(screen_space, 1.0f), scene.invViewMatrix()))), 1.0f));
+            scene.storeColor(p, 0u, float4(environment(scene, normalize(mul(float3(screen_space, 1.0f), scene.invViewMatrix())), 0u, LOBE_NONE), 1.0f));
             if (scene.isTemporal() == 1u) {
                 scene.storeColor(p, 1u, float4(0.0f));
             }
@@ -2195,7 +2200,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
         }
         let screen_space: float2 = float2(global_invocation_id.xy) / float2(scene.renderSize().xy) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
         // If there is no triangle render ambient color
-        scene.storeColor(p, 0u, float4(environment(scene, normalize(mul(float3(screen_space, 1.0f), scene.invViewMatrix()))), 1.0f));
+        scene.storeColor(p, 0u, float4(environment(scene, normalize(mul(float3(screen_space, 1.0f), scene.invViewMatrix())), 0u, LOBE_NONE), 1.0f));
         if (scene.isTemporal() == 1u) {
             scene.storeColor(p, 1u, float4(0.0f));
         }
