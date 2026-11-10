@@ -24,19 +24,20 @@ static Hit last_shaded = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static int skips = 0, skip_misfits = 0;
 static V last_point;
 static float last_ior = 1;
-Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool, Hit left) {
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left) {
     if (left.instance_index != 0xFFFFFFFFu)
         skips++, skip_misfits += left.instance_index != last_shaded.instance_index
             || left.distance != last_shaded.distance
             || ray.origin.x != last_point.x || ray.origin.y != last_point.y || ray.origin.z != last_point.z
             || last_ior != 1;
     Hit hit = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, max_len};
+    const float near = surface ? 1e-4f : 0.0f;
     for (unsigned i = 0; i < scene.size(); i++) {
         const V oc = ray.origin - scene[i].center;
         const float b = dotv(oc, ray.unit_direction), c = dotv(oc, oc) - scene[i].radius * scene[i].radius;
         if (b * b - c < 0) continue;
-        const float s = sqrtf(b * b - c), t = -b - s > 1e-4f ? -b - s : -b + s;
-        if (t > 1e-4f && t < hit.distance) hit.instance_index = i, hit.distance = t;
+        const float s = sqrtf(b * b - c), t = -b - s > near ? -b - s : -b + s;
+        if (t > near && t < hit.distance) hit.instance_index = i, hit.distance = t;
     }
     return hit;
 }
@@ -66,11 +67,11 @@ uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
 V HookScene_calculatePointLightContrib_0(uint32_t) { return ZERO; }
 V HookScene_hitPosition_0(Hit) { return ZERO; }
-// Shadows pass index-matched clear surfaces and the uncovered share of others
-V HookScene_shadowTransmittance_0(Ray ray, float l) {
+// Shadows pass index-matched clear surfaces and the uncovered share of others, media by exp(-extinction * d)
+static V shadowThrough(Ray ray, float l, bool surface) {
     float share = 1;
-    for (float along = 0;;) {
-        const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, true, NO_HIT);
+    for (float along = 0;; surface = true) {
+        const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, NO_HIT);
         if (hit.instance_index == 0xFFFFFFFFu) return scaled(ONE, share);
         const Material& m = scene[hit.instance_index].layer[0];
         if (!(m.transmission == 1 && m.ior == 1 && scene[hit.instance_index].layers == 1))
@@ -79,9 +80,11 @@ V HookScene_shadowTransmittance_0(Ray ray, float l) {
         along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
     }
 }
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
-    const float inside = fminf(HookScene_traverseInstanceBVH_0(ray, false, l, true, NO_HIT).distance, l);
-    const V through = HookScene_shadowTransmittance_0(ray, l);
+V HookScene_shadowTransmittance_0(Ray ray, float l) { return shadowThrough(ray, l, true); }
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, uint32_t, uint32_t, uint32_t, uint32_t,
+    bool surface) {
+    const float inside = fminf(HookScene_traverseInstanceBVH_0(ray, false, l, surface, NO_HIT).distance, l);
+    const V through = shadowThrough(ray, l, surface);
     return V(through.x * expf(-extinction.x * inside), through.y * expf(-extinction.y * inside),
         through.z * expf(-extinction.z * inside));
 }
@@ -204,7 +207,11 @@ int main() {
     camera_fog = {scaled(ONE, 0.2f), scaled(ONE, 0.2f)};
     scene = {{center, 1, false, {dielectric(1)}, 1, 1, true, camera_fog}};
     furnace("sun in fog 0.2, bounces 1", center, V(0, 0, -1), 0, 0.014264, failed);
+    // (s / 4 pi) int_0^T exp(-s (t + sqrt(1 - t^2) - x)) dt at the camera's x, by scipy's quad
     bounces = 0;
+    camera_fog = {scaled(ONE, 10), scaled(ONE, 10)};
+    scene = {{center, 1, false, {dielectric(1)}, 1, 1, true, camera_fog}};
+    furnace("sun in fog by its face", V(1 - 0.5e-4f, 0, 0), V(1 - 0.5e-4f, 0, -1), 0, 0.00757074921909657, failed);
     // Black shell covered at 0.5 around an emitter of 1: 0.5 without a bounce too, its pass the last vertex's BSDF ray
     bounces = 0, sky = 0, sun = false, camera_fog = none;
     scene = {{center, 2, false, {lambert(0, 0)}, 1, 0.5f, false, none}, {center, 1, false, {lambert(0, 1)}, 1, 1, false,
