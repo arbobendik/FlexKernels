@@ -620,7 +620,7 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
         "fcptCameraMedium($0, $1, $2)") \
     X(float, trackMedium, (uint filling, float3 origin, float3 dir, float distance, inout uint random_state, \
         inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, uint depth, \
-        uint lobe), "0.0f", "fcptTrackMedium($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)") \
+        uint lobe, bool camera), "0.0f", "fcptTrackMedium($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
     X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
         "fcptWorldTriangle($0, $1)") \
@@ -1020,7 +1020,8 @@ uint extractBits(uint e, uint offset, uint count) {
             b == UINT_MAX))).value) / sigma;
         if (varying) {
             along = scene.trackMedium(filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight, glowed,
-                scatter_in, extinction_in, select(b, 0u, b == UINT_MAX), select(prev.lobe, LOBE_NONE, b == UINT_MAX));
+                scatter_in, extinction_in, select(b, 0u, b == UINT_MAX), select(prev.lobe, LOBE_NONE, b == UINT_MAX),
+                b == UINT_MAX);
         }
         if (!(along < hit.distance)) {
             break;
