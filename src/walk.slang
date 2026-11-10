@@ -178,6 +178,7 @@ __extern_cpp public struct ShadowContext {
     __extern_cpp public float3 side;
     __extern_cpp public uint depth;
     __extern_cpp public uint lobe;
+    __extern_cpp public bool surface;
 }
 
 __target_intrinsic(wgsl, "Light")
@@ -290,9 +291,9 @@ func shadowContext(surface: Surface, turned: bool, side_n: float3, extinction: f
     var faced: Surface = surface;
     faced.geometry_n = select(surface.geometry_n, - surface.geometry_n, turned);
     let sides: MediumSides = mediumSides(faced, Medium(float3(0.0f), extinction), filling, dir);
-    var context: ShadowContext = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, side_n, depth, lobe);
+    var context: ShadowContext = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, side_n, depth, lobe, true);
     if (turned) {
-        context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.yx, side_n, depth, lobe);
+        context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.yx, side_n, depth, lobe, true);
     }
     return context;
 }
@@ -571,14 +572,14 @@ SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; 
 SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
 #define SCENE_DECL(T, N, P, W, C) public T N P;
 #define SCENE_LIST_1(X) \
-    X(Hit, traverseInstanceBVH, (Ray ray, bool consider_point_lights, float max_len), \
-        "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2)") \
+    X(Hit, traverseInstanceBVH, (Ray ray, bool consider_point_lights, float max_len, bool surface), \
+        "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2, $3)") \
     X(float3, shadowTransmittance, (Ray ray, float l), "shadowTransmittance($0, $1)", \
         "fcptShadowTransmittance($0, $1)") \
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, \
-        (Ray ray, float l, float3 extinction, uint filling, uint random_state, uint depth, uint lobe), \
-        "shadowTransmittance($0, $1)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6)") \
+        (Ray ray, float l, float3 extinction, uint filling, uint random_state, uint depth, uint lobe, bool surface), \
+        "shadowTransmittance($0, $1)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7)") \
     X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
         "fcptSurfaceAt($0, $1, $2)") \
     X(Surface, surfaceAtPath, \
@@ -703,7 +704,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     let light_ray: Ray = Ray(offset_target, unit_light_dir);
     // Medium on the side of the light
     let front: bool = dot(context.side, light_dir + geometry_offset * smooth_n) > 0.0f;
-    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe);
+    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe, context.surface);
 }
 
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
@@ -989,7 +990,7 @@ uint extractBits(uint e, uint offset, uint count) {
         }
         let light: TreeSample = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, stream(r.seed, b + STREAM_NEE)
             , ShadowContext(extinction_in, extinction_in, uint2(filling), ray.unit_direction, b,
-                arrivalLobe(b, prev.lobe))
+                arrivalLobe(b, prev.lobe), false)
             );
         // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends: of one a
         // surface's sky sample ends, none, as a scattering vertex draws none itself
@@ -1029,7 +1030,7 @@ uint extractBits(uint e, uint offset, uint count) {
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         sky_pdf = prev.pdf;
-        hit = scene.traverseInstanceBVH(ray, true, POW32);
+        hit = scene.traverseInstanceBVH(ray, true, POW32, false);
     }
     return false;
 }
@@ -1566,7 +1567,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
         }
         // Only occluders in front of the reconnection vertex matter, passing through a point light no other
-        hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE));
+        hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE), true);
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
             hit.uv = rc_hit.uv;
