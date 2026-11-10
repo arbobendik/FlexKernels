@@ -608,6 +608,8 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
         "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9)") \
     X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
         "fcptSurfaceAt($0, $1, $2)") \
+    X(Surface, lightSurfaceAt, (Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length), \
+        "surfaceAt($0, $1, $2)", "fcptLightSurfaceAt($0, $1, $2, $3, $4, $5)") \
     X(Surface, surfaceAtPath, \
         (Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe, float3 dir), \
         "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6, $7)") \
@@ -810,7 +812,8 @@ public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
         }
-        let surface: Surface = scene.surfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, random_along.state);
+        let surface: Surface = scene.lightSurfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, random_along.state,
+            normalize(point - start), context.depth, length(point - origin));
         sample.random_state = surface.random_state;
         sample.dir = normalize(point - start);
         sample.density = solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]), point - start);
