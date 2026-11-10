@@ -609,8 +609,8 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
     X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
         "fcptSurfaceAt($0, $1, $2)") \
     X(Surface, surfaceAtPath, \
-        (Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe), \
-        "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6)") \
+        (Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe, float3 dir), \
+        "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6, $7)") \
     X(uint, layers, (Hit hit), "1u", "fcptLayers($0)") \
     X(float, majorant, (uint filling), "0.0f", "fcptMajorant($0)") \
     /* Medium the camera is in, its varying material key or UINT_MAX */ \
@@ -1229,7 +1229,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         var geometry_density: float = 0.0f;
         if (!point_light_lighting) {
             if (coneUsed() || layersUsed()) {
-                surface = scene.surfaceAtPath(hit, ray.origin, stream(r.seed, b), width, layer, b, arrivalLobe(b, prev.lobe));
+                surface = scene.surfaceAtPath(hit, ray.origin, stream(r.seed, b), width, layer, b, arrivalLobe(b, prev.lobe), ray.unit_direction);
             } else {
                 surface = scene.surfaceAt(hit, ray.origin, stream(r.seed, b));
             }
