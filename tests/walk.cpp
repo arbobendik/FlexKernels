@@ -199,6 +199,12 @@ int main() {
             furnace(name, center, V(0, 0, -1), 0, exp(-double(sigma)), failed);
         }
     }
+    // Single and double scattering: 0.0123111 + 0.001953, the double by Monte Carlo
+    bounces = 1, sun = true, seen = false, varying = summing = false;
+    camera_fog = {scaled(ONE, 0.2f), scaled(ONE, 0.2f)};
+    scene = {{center, 1, false, {dielectric(1)}, 1, 1, true, camera_fog}};
+    furnace("sun in fog 0.2, bounces 1", center, V(0, 0, -1), 0, 0.014264, failed);
+    bounces = 0;
     // Black shell covered at 0.5 around an emitter of 1: 0.5 without a bounce too, its pass the last vertex's BSDF ray
     bounces = 0, sky = 0, sun = false, camera_fog = none;
     scene = {{center, 2, false, {lambert(0, 0)}, 1, 0.5f, false, none}, {center, 1, false, {lambert(0, 1)}, 1, 1, false,
