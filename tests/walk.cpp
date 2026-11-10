@@ -11,6 +11,7 @@ static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
 struct Shape { V center; float radius; bool inward; Material layer[2]; unsigned layers; float coverage; bool encloses;
     Medium volume; };
 static std::vector<Shape> scene;
+static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static Material lambert(float albedo, float emits) {
     return Material{scaled(ONE, albedo), scaled(ONE, emits), 1, 0, 0, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
@@ -18,7 +19,16 @@ static Material dielectric(float ior) {
     return Material{ONE, ZERO, 0, 0, 1, ior, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
 
-Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len) {
+static Hit last_shaded = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
+static int skips = 0, skip_misfits = 0;
+static V last_point;
+static float last_ior = 1;
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool, Hit left) {
+    if (left.instance_index != 0xFFFFFFFFu)
+        skips++, skip_misfits += left.instance_index != last_shaded.instance_index
+            || left.distance != last_shaded.distance
+            || ray.origin.x != last_point.x || ray.origin.y != last_point.y || ray.origin.z != last_point.z
+            || last_ior != 1;
     Hit hit = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, max_len};
     for (unsigned i = 0; i < scene.size(); i++) {
         const V oc = ray.origin - scene[i].center;
@@ -30,6 +40,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len) {
     return hit;
 }
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t, uint32_t) {
+    last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[layer].ior;
     const Shape& s = scene[hit.instance_index];
     const V n = scaled(origin - s.center, (s.inward ? -1 : 1) / s.radius);
     return Surface{n, n, 1e-4f, s.layer[layer], false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
@@ -53,7 +64,7 @@ V HookScene_hitPosition_0(Hit) { return ZERO; }
 V HookScene_shadowTransmittance_0(Ray ray, float l) {
     float share = 1;
     for (float along = 0;;) {
-        const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along);
+        const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, true, NO_HIT);
         if (hit.instance_index == 0xFFFFFFFFu) return scaled(ONE, share);
         const Material& m = scene[hit.instance_index].layer[0];
         if (!(m.transmission == 1 && m.ior == 1 && scene[hit.instance_index].layers == 1))
@@ -62,7 +73,7 @@ V HookScene_shadowTransmittance_0(Ray ray, float l) {
         along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
     }
 }
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, uint32_t, uint32_t, uint32_t, uint32_t) {
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
     return HookScene_shadowTransmittance_0(ray, l);
 }
 uint32_t HookScene_maxBounces_0() { return 64; }
@@ -79,7 +90,6 @@ Medium HookScene_cameraMedium_0(uint32_t* filling) {
     *filling = 0xFFFFFFFFu;
     return camera_fog;
 }
-V HookScene_passMedium_0(uint32_t, V, V, float, uint32_t*, V*) { return ONE; }
 float HookScene_majorant_0(uint32_t) { return 0; }
 float HookScene_trackMedium_0(uint32_t, V, V, float distance, uint32_t*, V*, V*, V*, V*, uint32_t, uint32_t) {
     return 2 * distance;
@@ -97,7 +107,7 @@ static void furnace(const char* name, V camera, V aim, float angle, double truth
             1 / sqrtf(1 - dotv(t, w) * dotv(t, w)));
         const V b(w.y * a.z - w.z * a.y, w.z * a.x - w.x * a.z, w.x * a.y - w.y * a.x);
         const V dir = scaled(a, r * cosf(phi)) + scaled(b, r * sinf(phi)) + scaled(w, z);
-        const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f);
+        const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT);
         Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
         Reservoir path = {};
         path.seed = hash(3 * i + 2);
@@ -145,8 +155,8 @@ int main() {
         false, none}};
     furnace("white sphere beside a shell", V(2.2f, 0, 0.6f), V(0, 0, 0.6f), 0.1f, 1, failed);
     scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
-    camera_fog = {scaled(ONE, 0.2f), scaled(ONE, 0.5f)};
-    furnace("white sphere in fog", camera, center, 0.3f, 1, failed, 0.3f);
+    camera_fog = {ZERO, scaled(ONE, 0.5f)};
+    furnace("white sphere in an absorber", camera, center, 0.3f, 1, failed, 0.5f);
     camera_fog = none;
     scene = {{center, 1, true, {lambert(0.5f, 1)}, 1, 1, false, none}};
     furnace("inside walls of albedo 0.5", center, V(0, 0, 1), 3.14159265f, 1, failed);

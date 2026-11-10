@@ -7,12 +7,12 @@ RWStructuredBuffer<uint> queue;
 
 #ifdef FK_RESTIR
 struct TestScene : IScene {
-    Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len) {
-        return Hit(ray.origin.xy, ray.unit_direction.x > 0.0f ? 0u : UINT_MAX, uint(consider_point_lights), 0u, max_len * 0.5f);
+    Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left) {
+        return Hit(ray.origin.xy, ray.unit_direction.x > 0.0f ? 0u : UINT_MAX, uint(consider_point_lights) + uint(surface) + left.triangle_index, 0u, max_len * 0.5f);
     }
     float3 shadowTransmittance(Ray ray, float l) { return float3(l > ray.origin.x ? 0.0f : 1.0f, 1.0f, 0.5f); }
-    float3 shadowTransmittanceIn(Ray ray, float l, float3 extinction, uint filling, uint random_state, uint depth, uint lobe) {
-        return shadowTransmittance(ray, l) * exp(- extinction * l) * float(filling + random_state + depth + lobe);
+    float3 shadowTransmittanceIn(Ray ray, float l, float3 extinction, uint filling, uint random_state, uint depth, uint lobe, bool surface) {
+        return shadowTransmittance(ray, l) * exp(- extinction * l) * float(filling + random_state + depth + lobe + uint(surface));
     }
     Surface surfaceAt(Hit hit, float3 origin, uint init_random_state) {
         return Surface(normalize(origin), float3(0.0f, 0.0f, 1.0f), 1e-4f, Material(origin, float3(hit.uv, 0.0f), 0.5f,
@@ -26,11 +26,6 @@ struct TestScene : IScene {
     Medium cameraMedium(out uint filling) {
         filling = 7u;
         return Medium(float3(0.25f), float3(0.5f));
-    }
-    float3 passMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 glowed) {
-        random_state += filling;
-        glowed += dir;
-        return exp(- origin * distance);
     }
     float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, uint depth, uint lobe) {
         random_state += depth + lobe;
