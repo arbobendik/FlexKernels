@@ -588,9 +588,6 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
     X(float, majorant, (uint filling), "0.0f", "fcptMajorant($0)") \
     /* Medium the camera is in, its varying material key or UINT_MAX */ \
     X(Medium, cameraMedium, (out uint filling), "Medium()", "fcptCameraMedium($0)") \
-    X(float3, passMedium, \
-        (uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 glowed), \
-        "vec3<f32>(1.0f)", "fcptPassMedium($0, $1, $2, $3, $4, $5)") \
     X(float, trackMedium, (uint filling, float3 origin, float3 dir, float distance, inout uint random_state, \
         inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, uint depth, \
         uint lobe), "0.0f", "fcptTrackMedium($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)") \
@@ -957,7 +954,7 @@ uint extractBits(uint e, uint offset, uint count) {
         return true;
     }
     prev.rough = prev.rough && !(sigma > 0.0f);
-    var tracking: uint = stream(r.seed, b + STREAM_MEDIUM);
+    var tracking: uint = stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA, b == UINT_MAX));
     // Tracking weight and emission up to the next collision
     weight = float3(1.0f);
     glowed = float3(0.0f);
@@ -965,9 +962,11 @@ uint extractBits(uint e, uint offset, uint count) {
         // PDF(t) = sigma * exp(-sigma * t)
         // CDF(t) = 1 - exp(-sigma * t) = u
         // => t = -ln(1 - u) / sigma
-        var along: float = - log(1.0f - pcg(stream(r.seed, b + STREAM_MEDIUM)).value) / sigma;
+        var along: float = - log(1.0f - pcg(stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA,
+            b == UINT_MAX))).value) / sigma;
         if (varying) {
-            along = scene.trackMedium(filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight, glowed, scatter_in, extinction_in, b, prev.lobe);
+            along = scene.trackMedium(filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight, glowed,
+                scatter_in, extinction_in, select(b, 0u, b == UINT_MAX), select(prev.lobe, LOBE_NONE, b == UINT_MAX));
         }
         if (!(along < hit.distance)) {
             break;
@@ -989,7 +988,8 @@ uint extractBits(uint e, uint offset, uint count) {
             spread += PI;
         }
         let light: TreeSample = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, stream(r.seed, b + STREAM_NEE)
-            , ShadowContext(extinction_in, extinction_in, uint2(filling), ray.unit_direction, b, prev.lobe)
+            , ShadowContext(extinction_in, extinction_in, uint2(filling), ray.unit_direction, b,
+                arrivalLobe(b, prev.lobe))
             );
         // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends: of one a
         // surface's sky sample ends, none, as a scattering vertex draws none itself
@@ -1120,22 +1120,6 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         width = coneOf(dom).x + spread * length(dom.x1 - dom.x0);
     }
     var throughput: float3 = float3(1.0f);
-    if (mediaUsed()) {
-        let camera: Medium = scene.cameraMedium(filling);
-        scatter_in = camera.scatter;
-        extinction_in = camera.extinction;
-        let first: float = length(dom.x1 - dom.x0);
-        if (filling != UINT_MAX) {
-            var tracking: uint = stream(r.seed, STREAM_CAMERA);
-            var approach: float3 = float3(0.0f);
-            throughput *= scene.passMedium(filling, dom.x0, ray.unit_direction, first, tracking, approach);
-            if (!replay) {
-                addGlow(sel, approach);
-            }
-        } else {
-            throughput *= exp((scatter_in - extinction_in) * first);
-        }
-    }
     // Replaying the densities of the reconnection, generating the product of Russian roulette survival probabilities
     var density: float = 1.0f;
     var is_inside: bool = false;
@@ -1150,7 +1134,31 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     var chain: Reservoir = emptyReservoir();
     chain.seed = r.seed;
     var chain_throughput: float3 = float3(0.0f);
-    for (var b: uint = 0u; ; b++) {
+    // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
+    var b: uint = UINT_MAX;
+    if (mediaUsed()) {
+        let camera: Medium = scene.cameraMedium(filling);
+        scatter_in = camera.scatter;
+        extinction_in = camera.extinction;
+        ray.origin = dom.x0;
+        hit.distance = length(dom.x1 - dom.x0);
+        if (coneUsed()) {
+            width = coneOf(dom).x;
+        }
+        var ended: Shift = {};
+        if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
+            throughput, density, weight, glowed, scatter_in, extinction_in, width, spread, prev, nee_vertex, sky_pdf,
+            sel, ended)) {
+            return ended;
+        }
+        if (arrive(scene, r, replay, stop, rc, end, end_type, scale, b, chain, chain_throughput, nee_vertex, prev,
+            sky_pdf, density, hit, filling, scatter_in, extinction_in, weight, glowed, spread, ray, throughput, width,
+            sel, ended)) {
+            return ended;
+        }
+    }
+    let primary: uint = b + 1u;
+    for (b = primary; ; b++) {
         let point_light_lighting: bool = hit.is_point_light == 1u;
         // A reconnection ray meeting another surface first is not in the image of the shift
         if (replay && rc == RC_SURFACE && b == k
@@ -1189,7 +1197,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // PDF_area = PDF_solid_angle * |cos_theta| / distance^2
             // => PDF_area / PDF_solid_angle = |dot(geometry_n, direction)| / distance^2
             geometry_density = abs(dot(surface.geometry_n, ray.unit_direction)) / (hit.distance * hit.distance);
-            if (b == 0u) {
+            if (b == primary) {
                 // Primary ray footprint (Eq. 5) of the camera's hit
                 threshold = RESTIR_FOOTPRINT / geometry_density;
             }
@@ -1291,6 +1299,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     candidate = here;
                 }
                 offer(sel, withEnd(candidate, END_EMIT, b, throughput * emission), throughput * emission * scale / density);
+            }
+            else {
+                addGlow(sel, throughput * emission);
             }
             if (nee) {
                 let light: TreeSample = sampleLightTree(scene, ray.origin, surface.smooth_n, surface.geometry_n, surface.geometry_offset, isTranslucent(material), stream(r.seed, b + STREAM_NEE)
@@ -1967,7 +1978,8 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     scene.storeReservoirPrevious(p, finalize(sel, c_sum), dom.hit);
     scene.storePreviousLayer(p, 5u, uint4(asuint(dom.hit.uv), 0u, 0u));
     let primary: Surface = scene.surfaceAt(dom.hit, dom.x1, sel.random_state);
-    let emission: float3 = select(primary.material.emissive * max(sign(dot(normalize(dom.x0 - dom.x1), primary.smooth_n)), 0.0f), float3(0.0f), primary.skip);
+    // Primary hit's emission added by the walk
+    let emission: float3 = float3(0.0f);
     // Clamp color to 16 bit float
     let final_color: float3 = clamp(sel.color + emission, float3(0.0f), float3(65519.0f));
     scene.storeColor(p, 0u, float4(final_color, 1.0f));
