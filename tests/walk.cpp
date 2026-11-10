@@ -13,6 +13,11 @@ struct Shape { V center; float radius; bool inward; Material layer[2]; unsigned 
     Medium volume; };
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
+static V handed_direction;
+static float handed_distance;
+static V segment_start;
+static bool checking = false;
+static int segments = 0, misfits = 0;
 static Material lambert(float albedo, float emits) {
     return Material{scaled(ONE, albedo), scaled(ONE, emits), 1, 0, 0, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
@@ -61,7 +66,8 @@ LightBounds HookScene_lightBounds_0(uint32_t) {
 }
 Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit) { return 0; }
-bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return false; }
+static bool slot_leaf = false;
+bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf; }
 Light HookScene_light_0(uint32_t) { return Light{SUN, 0, ONE, 1e8f, 0}; }
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
@@ -82,7 +88,9 @@ static V shadowThrough(Ray ray, float l, bool surface) {
 }
 V HookScene_shadowTransmittance_0(Ray ray, float l) { return shadowThrough(ray, l, true); }
 V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, uint32_t, uint32_t, uint32_t, uint32_t,
-    bool surface) {
+    bool surface, float length, float) {
+    const V from = ray.origin - segment_start;
+    if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
     const float inside = fminf(HookScene_traverseInstanceBVH_0(ray, false, l, surface, NO_HIT).distance, l);
     const V through = shadowThrough(ray, l, surface);
     return V(through.x * expf(-extinction.x * inside), through.y * expf(-extinction.y * inside),
@@ -101,7 +109,8 @@ Vector<float, 4> HookScene_environmentCdf_0(Vector<uint32_t, 2> cell) {
 }
 static Medium camera_fog = {ZERO, ZERO};
 static bool varying = false;
-Medium HookScene_cameraMedium_0(uint32_t* filling) {
+Medium HookScene_cameraMedium_0(V direction, float distance, uint32_t* filling) {
+    handed_direction = direction, handed_distance = distance;
     *filling = varying ? 0 : 0xFFFFFFFFu;
     return camera_fog;
 }
@@ -137,7 +146,10 @@ static void furnace(const char* name, V camera, V aim, float angle, double truth
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
+        segment_start = camera;
         walk_hook(dom, path, false, 1, &sel);
+        misfits += dotv(handed_direction, dir) < 1 - 1e-6f
+            || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;
         const double y = sel.color.x + (seen ? sel.glow.x : 0);
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
@@ -211,7 +223,9 @@ int main() {
     bounces = 0;
     camera_fog = {scaled(ONE, 10), scaled(ONE, 10)};
     scene = {{center, 1, false, {dielectric(1)}, 1, 1, true, camera_fog}};
+    checking = true;
     furnace("sun in fog by its face", V(1 - 0.5e-4f, 0, 0), V(1 - 0.5e-4f, 0, -1), 0, 0.00757074921909657, failed);
+    checking = false;
     // Black shell covered at 0.5 around an emitter of 1: 0.5 without a bounce too, its pass the last vertex's BSDF ray
     bounces = 0, sky = 0, sun = false, camera_fog = none;
     scene = {{center, 2, false, {lambert(0, 0)}, 1, 0.5f, false, none}, {center, 1, false, {lambert(0, 1)}, 1, 1, false,
@@ -223,5 +237,14 @@ int main() {
     printf("straight passes: %d skipped, %d misfits%s\n", skips, skip_misfits,
         skips == 0 || skip_misfits > 0 ? "  FAILED" : "");
     bounces = 64, sky = 1;
+    sun = slot_leaf = true;
+    const float unslotted = lightPdf_0(ZERO, ZERO, ZERO, 0xFFFFFFFFu, SUN), slotted = lightPdf_0(ZERO, ZERO, ZERO, 0, SUN);
+    sun = slot_leaf = false;
+    failed += unslotted != 0 || !(slotted > 0);
+    printf("light of no slot: density %g, the sun's %g%s\n", unslotted, slotted,
+        unslotted != 0 || !(slotted > 0) ? "  FAILED" : "");
+    failed += misfits > 0 || segments == 0;
+    printf("handed segments: %d misfits, %d medium vertices checked%s\n", misfits, segments,
+        misfits > 0 || segments == 0 ? "  FAILED" : "");
     return failed;
 }
