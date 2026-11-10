@@ -13,7 +13,7 @@ struct Shape { V center; float radius; bool inward; Material layer[2]; unsigned 
     Medium volume; };
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
-static V handed_direction;
+static Medium camera_fog = {ZERO, ZERO};
 static float handed_distance;
 static V segment_start;
 static bool checking = false;
@@ -46,14 +46,19 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
     }
     return hit;
 }
-Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t, uint32_t) {
+static V handed_direction;
+static int shaded_misfits = 0;
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t depth, uint32_t,
+    V dir) {
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[layer].ior;
+    shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
+        && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
     const Shape& s = scene[hit.instance_index];
     const V n = scaled(origin - s.center, (s.inward ? -1 : 1) / s.radius);
     return Surface{n, n, 1e-4f, s.layer[layer], false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
 }
 Surface HookScene_surfaceAt_0(Hit hit, V origin, uint32_t state) {
-    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 0, 0);
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 1, 0, ZERO);
 }
 uint32_t HookScene_layers_0(Hit hit) { return scene[hit.instance_index].layers; }
 // Sun: irradiance 1 along -x, a delta light 1e4 along +x of intensity 1e8
@@ -115,7 +120,6 @@ Vector<float, 4> HookScene_environmentCdf_0(Vector<uint32_t, 2> cell) {
     return cell.x == 4 ? Vector<float, 4>((cell.y + 1) / 2.0f, 0.5f, 0, 0)
         : Vector<float, 4>((cell.x + 1) / 4.0f, 0.25f, 0, 0);
 }
-static Medium camera_fog = {ZERO, ZERO};
 static bool varying = false;
 Medium HookScene_cameraMedium_0(V direction, float distance, uint32_t* filling) {
     handed_direction = direction, handed_distance = distance;
@@ -259,6 +263,8 @@ int main() {
     failed += unslotted != 0 || !(slotted > 0);
     printf("light of no slot: density %g, the sun's %g%s\n", unslotted, slotted,
         unslotted != 0 || !(slotted > 0) ? "  FAILED" : "");
+    failed += shaded_misfits > 0;
+    printf("shaded directions: %d misfits%s\n", shaded_misfits, shaded_misfits > 0 ? "  FAILED" : "");
     failed += escapes != 1 << 17 || escape_misfits > 0;
     printf("escape context: %d of %d escapes off the sphere's vertex, %d misfits%s\n", escapes, 1 << 17, escape_misfits,
         escapes != 1 << 17 || escape_misfits > 0 ? "  FAILED" : "");
