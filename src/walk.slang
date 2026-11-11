@@ -245,6 +245,7 @@ __extern_cpp public struct ShiftJob {
 }
 
 #ifdef FK_RESTIR
+[ForceInline] Hit noHit() { return Hit(float2(0.0f), UINT_MAX, 0u, 0u, 0.0f); }
 
 [ForceInline] public Hit reservoirHit(Reservoir r) {
     __target_switch {
@@ -609,7 +610,7 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     __target_switch { case wgsl: return UINT_MAX; default: return surface.fills; }
 }
 public interface IScene {
-    public Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len, bool surface);
+    public Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left);
     public float3 shadowTransmittance(Ray ray, float l);
     public float3 shadowTransmittanceIn(Ray ray, float l, float3 extinction, uint filling, uint random_state, uint depth, uint lobe, bool surface, float length, float width);
     public Surface surfaceAt(Hit hit, float3 origin, uint init_random_state);
@@ -682,8 +683,8 @@ public interface IScene {
 #ifdef FK_RESTIR
 public struct HookScene : IScene {
     __target_intrinsic(wgsl, "traverseInstanceBVH($0, $1, $2)")
-    __target_intrinsic(cuda, "fcptTraverseInstanceBVH($0, $1, $2, $3)")
-    public Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len, bool surface);
+    __target_intrinsic(cuda, "fcptTraverseInstanceBVH($0, $1, $2, $3, $4)")
+    public Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left);
     __target_intrinsic(wgsl, "shadowTransmittance($0, $1)")
     __target_intrinsic(cuda, "fcptShadowTransmittance($0, $1)")
     public float3 shadowTransmittance(Ray ray, float l);
@@ -1249,7 +1250,7 @@ uint extractBits(uint e, uint offset, uint count) {
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         sky_pdf = prev.pdf;
-        hit = scene.traverseInstanceBVH(ray, true, POW32, false);
+        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit());
     }
     return false;
 }
@@ -1396,6 +1397,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         // Smooth normal the surface emits along, before it faces the ray
         var front_n: float3 = float3(0.0f);
         var scatter: bool = false;
+        // Leaving straight through the hit at IOR 1
+        var straight: bool = false;
         var geometry_density: float = 0.0f;
         if (!point_light_lighting) {
             if (coneUsed() || layersUsed()) {
@@ -1662,6 +1665,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // Diffuse and sheen lobes are never delta
             let spread_out: bool = lobe_index == LOBE_DIFFUSE || lobe_index == LOBE_SHEEN_VELVET;
             let delta: bool = !spread_out && (material.roughness == 0.0f || (lobe_index == LOBE_REFRACT && eta.x == eta.y));
+            straight = lobe_index == LOBE_REFRACT && material.ior == 1.0f;
             // Translucent surfaces are thin, as in the path tracer
             let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
             if (nee && !delta && !wrong_side) {
@@ -1738,7 +1742,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             ray.unit_direction = dir;
             if (!(layersUsed() && passes)) {
-                ray.origin += surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
+                // Straight passes leave from the hit itself, fibers from their vertex
+                ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
             }
         } else {
             prev.rough = false;
@@ -1783,7 +1788,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
         }
         // Only occluders in front of the reconnection vertex matter, passing through a point light no other
-        hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE), true);
+        hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE), true,
+            straight ? hit : noHit()
+            );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
             hit.uv = rc_hit.uv;
