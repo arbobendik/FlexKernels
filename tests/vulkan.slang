@@ -32,14 +32,6 @@ struct TestScene : IScene {
         filling = 7u;
         return Medium(float3(0.25f) * direction, float3(0.5f * distance));
     }
-    float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, uint depth, uint lobe, bool camera) {
-        random_state += depth + lobe + uint(camera);
-        weight *= 0.5f;
-        glowed += origin;
-        scatter = dir;
-        extinction = float3(float(filling));
-        return distance * 0.5f;
-    }
     Medium mediumAt(uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow) {
         glow = p + float3(float(ray.depth + ray.lobe + uint(ray.camera)));
         return Medium(dir, float3(float(filling)));
