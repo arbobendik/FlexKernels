@@ -58,6 +58,8 @@ build/cuda/pathtracer.slang-module build/cuda-restir/pathtracer.slang-module \
 
 # Where a function takes a struct it reads by its address (HELD)
 build/cuda-restir/%.cuh build/cpp%.cpp: SLANGFLAGS += -DFK_HELD=1
+# The CPU tests' builds: FK_CPU keeps random unexported, as glibc's random() takes its C name there
+build/cpp%: SLANGFLAGS += -DFK_CPU=1
 build/cpp/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp
 	$(SLANGC) $(SLANGFLAGS) $< -target cpp -o $@
