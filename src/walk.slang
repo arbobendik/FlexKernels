@@ -583,8 +583,9 @@ SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; 
 SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
 #define SCENE_DECL(T, N, P, W, C) public T N P;
 #define SCENE_LIST_1(X) \
-    X(Hit, traverseInstanceBVH, (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left), \
-        "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4)") \
+    X(Hit, traverseInstanceBVH, \
+        (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed), \
+        "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5)") \
     X(float3, shadowTransmittance, (Ray ray, float l), "shadowTransmittance($0, $1)", \
         "fcptShadowTransmittance($0, $1)") \
     /* Shadow ray transmittance through media and occluders */ \
@@ -1055,7 +1056,7 @@ uint extractBits(uint e, uint offset, uint count) {
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         sky_pdf = prev.pdf;
-        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit());
+        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false);
     }
     return false;
 }
@@ -1156,6 +1157,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     // Replaying the densities of the reconnection, generating the product of Russian roulette survival probabilities
     var density: float = 1.0f;
     var is_inside: bool = false;
+    var viewed: bool = true;
     // Light sampling at the vertex the ray left, none at the camera
     var nee_vertex: NEEVertex = NEEVertex(true, 0.0f, float3(0.0f), float3(0.0f), float3(0.0f));
     var threshold: float = 0.0f;
@@ -1179,11 +1181,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             width = coneOf(dom).x;
         }
         var ended: Shift = {};
+        let unscattered: uint = b;
         if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
             throughput, density, weight, glowed, scatter_in, extinction_in, width, spread, prev, nee_vertex, sky_pdf,
             sel, ended)) {
             return ended;
         }
+        viewed = viewed && b == unscattered;
         if (arrive(scene, r, replay, stop, rc, end, end_type, scale, b, chain, chain_throughput, nee_vertex, prev,
             sky_pdf, density, hit, filling, scatter_in, extinction_in, weight, glowed, spread, ray, throughput, width,
             sel, ended)) {
@@ -1473,6 +1477,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             let spread_out: bool = lobe_index == LOBE_DIFFUSE || lobe_index == LOBE_SHEEN_VELVET;
             let delta: bool = !spread_out && (material.roughness == 0.0f || (lobe_index == LOBE_REFRACT && eta.x == eta.y));
             straight = lobe_index == LOBE_REFRACT && material.ior == 1.0f;
+            viewed = viewed && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             // Translucent surfaces are thin, as in the path tracer: through is across the face, from inside toward its
             // normal, behind against it from either side
             let thin: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE;
@@ -1599,7 +1604,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         // Only occluders in front of the reconnection vertex matter, passing through a point light no other
         hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE), true,
-            straight ? hit : noHit()
+            straight ? hit : noHit(), viewed
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
@@ -1612,11 +1617,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         if (mediaUsed()) {
             var ended: Shift = {};
+            let unscattered: uint = b;
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, width, spread, prev, nee_vertex,
                 sky_pdf, sel, ended)) {
                 return ended;
             }
+            viewed = viewed && b == unscattered;
         }
         var arrived_end: Shift = {};
         if (arrive(scene, r, replay, stop, rc, end, end_type, scale, b, chain, chain_throughput, nee_vertex, prev,
