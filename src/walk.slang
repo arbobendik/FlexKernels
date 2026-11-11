@@ -188,6 +188,8 @@ __extern_cpp public struct Surface {
     __extern_cpp public bool encloses = false;
     __extern_cpp public Medium volume;
     __extern_cpp public uint fills = UINT_MAX;
+    // Fiber tangent, its length the table level + 1, 0 off hair
+    __extern_cpp public float3 hair = float3(0.0f);
 }
 
 // Media on either side of the vertex and the segment reaching it, for its shadow rays
@@ -201,6 +203,8 @@ __extern_cpp public struct ShadowContext {
     __extern_cpp public bool surface;
     __extern_cpp public float length;
     __extern_cpp public float width;
+    __extern_cpp public Hit own;
+    __extern_cpp public bool fiber;
 }
 
 __target_intrinsic(wgsl, "Light")
@@ -319,13 +323,13 @@ func glassExtinction(material: Material) -> float3 {
     return - log(max(material.absorption, float3(BIAS)));
 }
 
-func shadowContext(HELD surface: Surface, turned: bool, side_n: float3, extinction: float3, filling: uint, dir: float3, depth: uint, lobe: uint, length: float, width: float) -> ShadowContext {
+func shadowContext(HELD surface: Surface, turned: bool, side_n: float3, extinction: float3, filling: uint, dir: float3, depth: uint, lobe: uint, length: float, width: float, HELD own: Hit, fiber: bool) -> ShadowContext {
     var faced: Surface = surface;
     faced.geometry_n = select(surface.geometry_n, - surface.geometry_n, turned);
     let sides: MediumSides = mediumSides(faced, Medium(float3(0.0f), extinction), filling, dir);
-    var context: ShadowContext = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, side_n, depth, lobe, true, length, width);
+    var context: ShadowContext = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, side_n, depth, lobe, true, length, width, own, fiber);
     if (turned) {
-        context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.yx, side_n, depth, lobe, true, length, width);
+        context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.yx, side_n, depth, lobe, true, length, width, own, fiber);
     }
     if (absorbs(surface)) {
         context.extinction_behind = glassExtinction(surface.material);
@@ -606,6 +610,7 @@ SURFACE_FIELD(float, coverage, surfaceCoverage, 1.0f)  // coverage of a surface;
 SURFACE_FIELD(bool, encloses, surfaceEncloses, false)  // encloses of a surface; on wgsl one without it
 SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; on wgsl one without it
 SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
+SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 #define SCENE_DECL(T, N, P, W, C) public T N P;
 #define SCENE_LIST_1(X) \
     /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
@@ -616,10 +621,15 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
         "fcptShadowTransmittance($0, $1)") \
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint filling, uint random_state, \
-        uint depth, uint lobe, bool surface, float length, float width), "shadowTransmittance($0, $1, $2)", \
-        "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9)") \
+        uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
+        "shadowTransmittance($0, $1, $2)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
     X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
         "fcptSurfaceAt($0, $1, $2)") \
+    /* Hair's baked far field: throughput, PDF and a sampled direction */ \
+    X(SampleBSDF, connectHair, (float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir), \
+        "SampleBSDF()", "fcptConnectHair($0, $1, $2, $3, $4)") \
+    X(SampleBSDF, sampleHair, (float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state), \
+        "SampleBSDF()", "fcptSampleHair($0, $1, $2, $3, $4)") \
     X(Surface, lightSurfaceAt, (Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length), \
         "surfaceAt($0, $1, $2)", "fcptLightSurfaceAt($0, $1, $2, $3, $4, $5)") \
     X(Surface, surfaceAtPath, \
@@ -809,7 +819,7 @@ func largest(corners: float3x3) -> float {
 
 // Shadow test toward a light sample, to its end, off any face there
 func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_offset: float, light_dir: float3
-    , context: ShadowContext, random_state: uint
+    , context: ShadowContext, random_state: uint, light: Hit
     ) -> float3 {
     let unit_light_dir: float3 = normalize(light_dir);
     // Compute quick exit criterion to potentially skip expensive shadow test
@@ -821,7 +831,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     let light_ray: Ray = Ray(offset_target, unit_light_dir);
     // Medium on the side of the light
     let front: bool = dot(context.side, light_dir + geometry_offset * smooth_n) > 0.0f;
-    return scene.shadowTransmittanceIn(light_ray, length(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe, context.surface, context.length, context.width);
+    return scene.shadowTransmittanceIn(light_ray, length(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, context.fiber ? context.own : noHit(), light);
 }
 
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
@@ -854,6 +864,7 @@ public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float
     }
     let leaf: uint4 = scene.lightNode(n);
     var shadow: float3;
+    var emitter: Hit = noHit();
     if (leaf.x == 2u) {
         let light: Light = scene.light(leaf.y);
         // A sphere, which the face's plane may cut, drawn from the unlifted point and lifted to the side drawn
@@ -888,7 +899,8 @@ public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
         }
-        let surface: Surface = scene.lightSurfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, random_along.state,
+        emitter = Hit(uv, leaf.y, triangle_index, 0u, 0.0f);
+        let surface: Surface = scene.lightSurfaceAt(emitter, point, random_along.state,
             normalize(point - start), context.depth, length(point - origin));
         sample.random_state = surface.random_state;
         sample.dir = normalize(point - start);
@@ -898,7 +910,7 @@ public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float
         shadow = offFace(point, normalize(face) * sign(dot(face, start - point)), largest(t) + length(point - start)) - start;
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow
-        , context, random_along.state
+        , context, random_along.state, emitter
         );
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     return sample;
@@ -930,6 +942,14 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
     }
     let t: float3x3 = scene.worldTriangle(leaf.y, scene.triangleOffset(leaf.y) + leaf.z);
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]), light_point - start);
+}
+
+// throughput * PDF_hair = f * cos, radiance = L / PDF_light
+// w_light = PDF_light^2 / (PDF_light^2 + PDF_hair^2) = 1 / (1 + PDF_hair^2 / PDF_light^2)
+// Delta lights or no competing sample: w_light = 1
+func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: TreeSample, competing: bool) -> float3 {
+    let l: SampleBSDF = scene.connectHair(surfaceHair(surface), surface.material.albedo, surface.material.specular_tint, in_dir, light.dir);
+    return l.throughput * l.pdf / select(1.0f, 1.0f + l.pdf * l.pdf / (light.density * light.density), competing && light.density > 0.0f) * light.radiance;
 }
 
 // radiance = L / PDF_light
@@ -1121,13 +1141,17 @@ uint extractBits(uint e, uint offset, uint count) {
             width += spread * along;
             spread += PI;
         }
-        let light: TreeSample = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, stream(r.seed, b + STREAM_NEE)
-            , ShadowContext(extinction_in, extinction_in, uint2(filling), ray.unit_direction, b,
-                arrivalLobe(b, prev.lobe), false, along, width)
-            );
         // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends: of one a
         // surface's sky sample ends, none, as a scattering vertex draws none itself
         let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
+        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
+        if (sampled) {
+            light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, stream(r.seed, b + STREAM_NEE)
+                , ShadowContext(extinction_in, extinction_in, uint2(filling), ray.unit_direction, b,
+                    arrivalLobe(b, prev.lobe), false, along, width,
+                noHit(), false)
+                );
+        }
         // radiance = L * T / PDF_light
         // f = throughput * p(mu) * radiance * w_light, w_light = powerHeuristic(PDF_light, p(mu))
         // Delta lights and the last bounce: no competing phase sample, w_light = 1
@@ -1360,6 +1384,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         if (layersUsed() && (passed || layer != 0u)) {
             nee = false;
         }
+        let hair: bool = dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;  // A strand's fiber: no side of it wrong, none opaque
         // Emission met, of the surface or a point light, weighted against light sampling at the vertex the ray left
         var emission: float3 = material.emissive;  // On both sides
         if (point_light_lighting) {
@@ -1397,7 +1422,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // Light sampling at the reconnection vertex replays its random numbers, as the light may have moved
             if (k == end && end_type == END_NEE) {
                 let light: TreeSample = sampleLightTree(scene, ray.origin, surface.smooth_n, surface.geometry_n, surface.geometry_offset, isTranslucent(material), stream(r.seed, b + STREAM_NEE)
-                    , shadowContext(surface, turned, surface.geometry_n, extinction_in, filling, ray.unit_direction, b, arrivalLobe(b, prev.lobe), hit.distance, width)
+                    , shadowContext(surface, turned, surface.geometry_n, extinction_in, filling, ray.unit_direction, b, arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair)
                     );
                 if (!nee || !(rgb_to_greyscale(light.radiance) > 0.0f)) {
                     return fail;
@@ -1423,7 +1448,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 // Forced reconnection to the light vertex of next event estimation (Sec. 6.2.3), the point its replayed
                 // random numbers pick again (unit Jacobian)
                 let light: TreeSample = sampleLightTree(scene, ray.origin, surface.smooth_n, surface.geometry_n, surface.geometry_offset, isTranslucent(material), stream(r.seed, b + STREAM_NEE)
-                    , shadowContext(surface, turned, surface.geometry_n, extinction_in, filling, ray.unit_direction, b, arrivalLobe(b, prev.lobe), hit.distance, width)
+                    , shadowContext(surface, turned, surface.geometry_n, extinction_in, filling, ray.unit_direction, b, arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair)
                     );
                 if (!(rgb_to_greyscale(light.radiance) > 0.0f)) {
                     return fail;
@@ -1454,7 +1479,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             if (nee) {
                 let light: TreeSample = sampleLightTree(scene, ray.origin, surface.smooth_n, surface.geometry_n, surface.geometry_offset, isTranslucent(material), stream(r.seed, b + STREAM_NEE)
-                    , shadowContext(surface, turned, surface.geometry_n, extinction_in, filling, ray.unit_direction, b, arrivalLobe(b, prev.lobe), hit.distance, width)
+                    , shadowContext(surface, turned, surface.geometry_n, extinction_in, filling, ray.unit_direction, b, arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair)
                     );
                 let f: float3 = throughput * lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y, b < scene.maxBounces(), surface.random_state);
                 var candidate: Reservoir = chain;
