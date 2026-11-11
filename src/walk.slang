@@ -248,6 +248,7 @@ __extern_cpp public struct ShiftJob {
 }
 
 #ifdef FK_RESTIR
+[ForceInline] Hit noHit() { return Hit(float2(0.0f), UINT_MAX, 0u, 0u, 0.0f); }
 
 [ForceInline] public Hit reservoirHit(Reservoir r) {
     __target_switch {
@@ -585,8 +586,8 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
 #define SCENE_DECL(T, N, P, W, C) public T N P;
 #define SCENE_LIST_1(X) \
     /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
-    X(Hit, traverseInstanceBVH, (Ray ray, bool consider_point_lights, float max_len, bool surface), \
-        "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2, $3)") \
+    X(Hit, traverseInstanceBVH, (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left), \
+        "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4)") \
     X(float3, shadowTransmittance, (Ray ray, float l), "shadowTransmittance($0, $1)", \
         "fcptShadowTransmittance($0, $1)") \
     /* Shadow ray transmittance through media and occluders */ \
@@ -1071,7 +1072,7 @@ uint extractBits(uint e, uint offset, uint count) {
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         sky_pdf = prev.pdf;
-        hit = scene.traverseInstanceBVH(ray, true, POW32, false);
+        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit());
     }
     return false;
 }
@@ -1176,7 +1177,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     var nee_vertex: NEEVertex = NEEVertex(true, 0.0f, float3(0.0f), float3(0.0f), float3(0.0f));
     var threshold: float = 0.0f;
     var reconnection: float3 = {};
-    var prev: Vertex = {};
+    var prev: Vertex = Vertex(false, LOBE_NONE, 0.0f, 0.0f, false);
     // Density of the direction an escape leaves along, which the escape weighs against sky light sampling
     var sky_pdf: float = 0.0f;
     // Template for generated paths reconnecting at the first vertex meeting both footprint criteria
@@ -1218,6 +1219,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         // Smooth normal the surface emits along, before it faces the ray
         var front_n: float3 = float3(0.0f);
         var scatter: bool = false;
+        var straight: bool = false;
         var geometry_density: float = 0.0f;
         if (!point_light_lighting) {
             if (coneUsed() || layersUsed()) {
@@ -1486,6 +1488,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // Diffuse and sheen lobes are never delta
             let spread_out: bool = lobe_index == LOBE_DIFFUSE || lobe_index == LOBE_SHEEN_VELVET;
             let delta: bool = !spread_out && (material.roughness == 0.0f || (lobe_index == LOBE_REFRACT && eta.x == eta.y));
+            straight = lobe_index == LOBE_REFRACT && material.ior == 1.0f;
             // Translucent surfaces are thin, as in the path tracer: through is across the face, from inside toward its
             // normal, behind against it from either side
             let thin: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE;
@@ -1544,7 +1547,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 throughput = max(throughput, float3(0x1p-64f * max(throughput.x, max(throughput.y, throughput.z))));
                 chain_throughput = throughput;
             }
-            prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
+            // Past a straight pass the ray stays of the kind it arrived as
+            prev = Vertex(rough, select(lobe_index, prev.lobe, straight), lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
             sky_pdf = select(lobe.pdf, sky_pdf, !wrong_side && lobe_index == LOBE_REFRACT && eta.x == eta.y);
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
@@ -1566,7 +1570,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             ray.unit_direction = dir;
             if (!(layersUsed() && passes)) {
-                ray.origin += surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
+                ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
             }
         } else {
             prev.rough = false;
@@ -1611,7 +1615,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         // Only occluders in front of the reconnection vertex matter, passing through a point light no other
         // Past a lamp from no margin, as a wall may stand right behind it
-        hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE), !point_light_lighting);
+        hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE), !point_light_lighting,
+            straight ? hit : noHit()
+            );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
             hit.uv = rc_hit.uv;
