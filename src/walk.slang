@@ -729,7 +729,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
 // Triangle: uniform point, PDF = solidAngle(P(light))
 // Sphere: uniform in its cone, PDF = P(light) * sphereDensity
 // radiance = L * T / PDF; sided: light all around, origin lifted to the light's side of the face
-public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
+[noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
     , context: ShadowContext
     ) -> TreeSample {
     let random_pick: Random = pcg(init_random_state);
@@ -903,7 +903,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     return low;
 }
 
-func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3) -> float3 {
+[noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
     return scene.env_map_sample(dir, 0u, LOBE_NONE) * scene.shadowTransmittance(ray, POW32);
@@ -960,7 +960,7 @@ func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
     return pdf / (pdf + environmentPdf(scene, dir));
 }
 
-func environment<S: IScene>(scene: S, dir: float3
+[noinline] func environment<S: IScene>(scene: S, dir: float3
     , depth: uint, lobe: uint
     ) -> float3 {
     if (all(scene.environmentMapSize() > 1u)) {
