@@ -39,7 +39,7 @@ for sha in $commits; do
     fi
     # A commit the consumer cannot build alone is skipped as above; the last must still build
     if ! case ${1%%:*} in
-        cuda) make -C "$consumer" ;;
+        cuda*) make -C "$consumer" ;;
         wgsl) (cd "$consumer" && bash ./build-script) ;;
     esac; then
         [ "$sha" != "${commits##*[[:space:]]}" ] || exit 1
