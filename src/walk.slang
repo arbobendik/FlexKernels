@@ -606,9 +606,6 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
     /* Medium the camera is in, its varying material key or UINT_MAX */ \
     X(Medium, cameraMedium, (float3 direction, float distance, out uint filling), "Medium()", \
         "fcptCameraMedium($0, $1, $2)") \
-    X(float, trackMedium, (uint filling, float3 origin, float3 dir, float distance, inout uint random_state, \
-        inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, uint depth, \
-        uint lobe, bool camera), "0.0f", "fcptTrackMedium($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
     X(Medium, mediumAt, (uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow), "Medium()", \
         "fcptMediumAt($0, $1, $2, $3, $4)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
@@ -1044,7 +1041,8 @@ uint extractBits(uint e, uint offset, uint count) {
     ended = Shift(float3(0.0f), 0.0f);
     // Free flight by the mean scattering coefficient, or tracking under a varying medium's majorant
     let varying: bool = filling != UINT_MAX;
-    let sigma: float = select((scatter_in.x + scatter_in.y + scatter_in.z) / 3.0f, scene.majorant(filling), varying);
+    let sigma: float = select((scatter_in.x + scatter_in.y + scatter_in.z) / 3.0f, abs(scene.majorant(filling)),
+        varying);
     if (replay && b == stop && rc == RC_SURFACE && sigma > 0.0f) {
         return true;
     }
@@ -1060,9 +1058,11 @@ uint extractBits(uint e, uint offset, uint count) {
         var along: float = - log(1.0f - pcg(stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA,
             b == UINT_MAX))).value) / sigma;
         if (varying) {
-            along = scene.trackMedium(filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight, glowed,
-                scatter_in, extinction_in, select(b, 0u, b == UINT_MAX), select(prev.lobe, LOBE_NONE, b == UINT_MAX),
-                b == UINT_MAX);
+            var medium: Medium = Medium(scatter_in, extinction_in);
+            along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
+                glowed, MediumRay(prev.lobe == LOBE_NONE, prev.lobe,
+                select(b, 0u, b == UINT_MAX), hit.distance, 0.0f));
+            scatter_in = medium.scatter, extinction_in = medium.extinction;
         }
         if (!(along < hit.distance)) {
             break;
