@@ -162,7 +162,11 @@ Medium HookScene_cameraMedium_0(V direction, float distance, uint32_t* filling) 
     *filling = varying ? 0 : 0xFFFFFFFFu;
     return camera_fog;
 }
-float HookScene_majorant_0(uint32_t) { return camera_fog.extinction.x; }
+static int majorants_of_none = 0;
+float HookScene_majorant_0(uint32_t filling) {
+    majorants_of_none += filling == 0xFFFFFFFFu;
+    return camera_fog.extinction.x;
+}
 static int tracked = 0, tracked_misfits = 0;
 // The camera's fog alike at every point; the camera's own segment the one its rays leave by no lobe
 Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay ray, V* glow) {
@@ -426,6 +430,8 @@ int main() {
     failed += misfits > 0 || segments == 0;
     printf("handed segments: %d misfits, %d medium vertices checked%s\n", misfits, segments,
         misfits > 0 || segments == 0 ? "  FAILED" : "");
+    failed += majorants_of_none != 0;
+    printf("majorants asked of no medium: %d%s\n", majorants_of_none, majorants_of_none != 0 ? "  FAILED" : "");
     {
         // FlexKernels' ratio tracking through a fog of extinction 0.5 glowing 1 over d = 2, its majorant the
         // extinction, 2^18 seeds: it passes T = exp(-0.5 d) and gathers the glow g (1 - T) / sigma (the walk's furnaces
