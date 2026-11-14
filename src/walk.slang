@@ -618,7 +618,7 @@ SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; 
 SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
 SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 #define SCENE_DECL(T, N, P, W, C) public T N P;
-#define SCENE_LIST_1(X) \
+#define SCENE_LIST_1(X, XB) \
     /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
     X(Hit, traverseInstanceBVH, \
         (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed), \
@@ -643,6 +643,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
         "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6, $7)") \
     X(uint, layers, (Hit hit), "1u", "fcptLayers($0)") \
     X(float, majorant, (uint filling), "0.0f", "fcptMajorant($0)") \
+    XB(bool, varyingUsed, (), false, "fcptVaryingUsed()") \
     /* Medium the camera is in, its varying material key or UINT_MAX */ \
     X(Medium, cameraMedium, (float3 direction, float distance, out uint filling), "Medium()", \
         "fcptCameraMedium($0, $1, $2)") \
@@ -729,7 +730,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
     X(void, storeColor, (int2 p, uint layer, float4 color), "textureStore(compute_out, $0, $1, $2)", \
         "fcptStoreColor($0, $1, $2)")
 public interface IScene {
-    SCENE_LIST_1(SCENE_DECL)
+    SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_DECL)
     SCENE_LIST_5(SCENE_DECL)
@@ -737,8 +738,10 @@ public interface IScene {
 }
 
 #define SCENE_HOOK(T, N, P, W, C) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) public T N P;
+#define SCENE_BOOL(T, N, P, W, C, ...) [ForceInline] __VA_ARGS__ public T N P { \
+    __target_switch { case wgsl: return W; default: __intrinsic_asm C; } }
 public struct HookScene : IScene {
-    SCENE_LIST_1(SCENE_HOOK)
+    SCENE_LIST_1(SCENE_HOOK, SCENE_BOOL)
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_HOOK)
     SCENE_LIST_5(SCENE_HOOK)
@@ -803,7 +806,7 @@ public float3 passing<S: IScene>(S scene, Medium medium, uint material, float3 o
 }
 public float3 passing<S: IScene>(S scene, Medium medium, uint material, float3 origin, float3 direction, float from,
     float to, inout uint state, MediumRay ray, bool absorbing, inout float3 glowed) {
-    if (!mediaUsed() || material == UINT_MAX)
+    if (!mediaUsed() || !scene.varyingUsed() || material == UINT_MAX)
         return exp(select(medium.extinction * (from - to), (medium.scatter - medium.extinction) * (to - from),
             absorbing));
     float3 passed = float3(1, 1, 1);
@@ -1106,7 +1109,7 @@ uint extractBits(uint e, uint offset, uint count) {
     inout nee_vertex: NEEVertex, inout sky_pdf: float, inout sel: Selection, out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
     // Free flight by the mean scattering coefficient, or tracking under a varying medium's majorant
-    let varying: bool = filling != UINT_MAX;
+    let varying: bool = scene.varyingUsed() && filling != UINT_MAX;
     // sigma: majorant of a varying medium, else mean scattering
     let sigma: float = varying ? abs(scene.majorant(filling)) : (scatter_in.x + scatter_in.y + scatter_in.z) / 3.0f;
     if (replay && b == stop && (rc == RC_SURFACE || rc == RC_ENV) && sigma > 0.0f) {
@@ -1240,7 +1243,7 @@ uint extractBits(uint e, uint offset, uint count) {
     ray.origin += hit.distance * ray.unit_direction;
     if (mediaUsed()) {
         // Medium transmittance to the hit, and a varying medium's emission
-        if (filling != UINT_MAX) {
+        if (scene.varyingUsed() && filling != UINT_MAX) {
             if (!replay) {
                 addGlow(sel, throughput * glowed / density);
             }
@@ -1316,6 +1319,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         ray.origin = dom.x0;
         hit.distance = length(dom.x1 - dom.x0);
         let camera: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
+        filling = select(UINT_MAX, filling, scene.varyingUsed());
         scatter_in = camera.scatter;
         extinction_in = camera.extinction;
         if (coneUsed()) {
@@ -1726,7 +1730,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced.geometry_n) > 0.0f);
                 scatter_in = select(sides.behind.scatter, sides.front.scatter, front);
                 extinction_in = select(sides.behind.extinction, sides.front.extinction, front);
-                filling = select(sides.fillings.x, sides.fillings.y, front);
+                filling = select(UINT_MAX, select(sides.fillings.x, sides.fillings.y, front), scene.varyingUsed());
             }
             ray.unit_direction = dir;
             if (!(layersUsed() && passes)) {
