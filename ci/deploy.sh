@@ -40,7 +40,7 @@ for sha in $commits; do
     # A commit the consumer cannot build alone is skipped as above; the last must still build
     if ! case ${1%%:*} in
         cuda*) make -C "$consumer" ;;
-        wgsl) (cd "$consumer" && bash ./build-script) ;;
+        wgsl*) (cd "$consumer" && bash ./build-script) ;;
     esac; then
         [ "$sha" != "${commits##*[[:space:]]}" ] || exit 1
         echo "::warning::$sha does not build the consumer alone; skipped, its changes deploy with the next commit that builds"
