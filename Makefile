@@ -71,6 +71,7 @@ $(SLANGC):
 	curl -sSfL https://github.com/shader-slang/slang/releases/download/v$(SLANG_VERSION)/slang-$(SLANG_VERSION)-linux-x86_64.tar.gz \
 		| tar -xz -C $(SLANG_PATH)
 
+build/%-cpu: CXX += -include tests/hooks.h
 build/parity-cpu: tests/parity.cpp build/cpp/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -Ibuild/cpp $< -o $@
 
