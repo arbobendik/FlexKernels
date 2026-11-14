@@ -291,6 +291,9 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
 
 [ForceInline] public bool mediaUsed() { return fullTarget(); }
 
+func boundsVolume(surface: Surface) -> bool {
+    return surfaceEncloses(surface);
+}
 func mediumSides(surface: Surface, medium: Medium, filling: uint, dir: float3) -> MediumSides {
     var sides: MediumSides = MediumSides(medium, medium, uint2(filling), surface.geometry_n);
     if (surfaceEncloses(surface)) {
@@ -305,12 +308,15 @@ func mediumSides(surface: Surface, medium: Medium, filling: uint, dir: float3) -
 }
 
 func shadowContext(surface: Surface, turned: bool, side_n: float3, extinction: float3, filling: uint, dir: float3, depth: uint, lobe: uint, length: float, width: float, own: Hit, fiber: bool) -> ShadowContext {
-    var faced: Surface = surface;
-    faced.geometry_n = select(surface.geometry_n, - surface.geometry_n, turned);
-    let sides: MediumSides = mediumSides(faced, Medium(float3(0.0f), extinction), filling, dir);
-    var context: ShadowContext = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, side_n, depth, lobe, true, length, width, own, fiber);
-    if (turned) {
-        context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.yx, side_n, depth, lobe, true, length, width, own, fiber);
+    var context: ShadowContext = ShadowContext(extinction, extinction, uint2(filling), side_n, depth, lobe, true, length, width, own, fiber);
+    if (surfaceEncloses(surface)) {
+        var faced: Surface = surface;
+        faced.geometry_n = select(surface.geometry_n, - surface.geometry_n, turned);
+        let sides: MediumSides = mediumSides(faced, Medium(float3(0.0f), extinction), filling, dir);
+        context = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, side_n, depth, lobe, true, length, width, own, fiber);
+        if (turned) {
+            context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.yx, side_n, depth, lobe, true, length, width, own, fiber);
+        }
     }
     return context;
 }
@@ -1652,7 +1658,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             if (refracted && !through) {
                 is_inside = !is_inside;
             }
-            if (mediaUsed() && !(layersUsed() && passes)) {
+            if (mediaUsed() && boundsVolume(surface) && !(layersUsed() && passes)) {
                 // Into the medium on the side the ray leaves by
                 var faced: Surface = surface;
                 faced.geometry_n = select(surface.geometry_n, - surface.geometry_n, turned);
