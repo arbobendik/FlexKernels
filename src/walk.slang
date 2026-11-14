@@ -587,8 +587,8 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
         "fcptShadowTransmittance($0, $1)") \
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint filling, uint random_state, \
-        uint depth, uint lobe, bool surface, float length, float width, Hit left), "shadowTransmittance($0, $1)", \
-        "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)") \
+        uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
+        "shadowTransmittance($0, $1)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
     X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
         "fcptSurfaceAt($0, $1, $2)") \
     /* Hair's baked far field: throughput, PDF and a sampled direction */ \
@@ -710,7 +710,7 @@ public struct HookScene : IScene {
 
 // Shadow test toward a light sample, short of its end
 func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_offset: float, light_dir: float3
-    , context: ShadowContext, random_state: uint
+    , context: ShadowContext, random_state: uint, light: Hit
     ) -> float3 {
     let unit_light_dir: float3 = normalize(light_dir);
     // Compute quick exit criterion to potentially skip expensive shadow test
@@ -722,7 +722,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     let light_ray: Ray = Ray(offset_target, unit_light_dir);
     // Medium on the side of the light
     let front: bool = dot(context.side, light_dir + geometry_offset * smooth_n) > 0.0f;
-    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, context.fiber ? context.own : noHit());
+    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, context.fiber ? context.own : noHit(), light);
 }
 
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
@@ -755,6 +755,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     }
     let leaf: uint4 = scene.lightNode(n);
     var shadow: float3;
+    var emitter: Hit = noHit();
     if (leaf.x == 2u) {
         let light: Light = scene.light(leaf.y);
         if (sided) {
@@ -785,7 +786,8 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
         }
-        let surface: Surface = scene.lightSurfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, random_along.state,
+        emitter = Hit(uv, leaf.y, triangle_index, 0u, 0.0f);
+        let surface: Surface = scene.lightSurfaceAt(emitter, point, random_along.state,
             normalize(point - start), context.depth, length(point - origin));
         sample.random_state = surface.random_state;
         sample.dir = normalize(point - start);
@@ -794,7 +796,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         shadow = point + shadowLift(surface.smooth_n, surface.geometry_offset, start, point) - start;
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow
-        , context, random_along.state
+        , context, random_along.state, emitter
         );
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     return sample;
