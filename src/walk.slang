@@ -620,6 +620,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
     X(uint, layers, (Hit hit), "1u", "fcptLayers($0)") \
     X(float, majorant, (uint filling), "0.0f", "fcptMajorant($0)") \
     XB(bool, varyingUsed, (), false, "fcptVaryingUsed()") \
+    XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     /* Medium the camera is in, its varying material key or UINT_MAX */ \
     X(Medium, cameraMedium, (float3 direction, float distance, out uint filling), "Medium()", \
         "fcptCameraMedium($0, $1, $2)") \
@@ -1340,7 +1341,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         if (layersUsed() && (passed || layer != 0u)) {
             nee = false;
         }
-        let hair: bool = dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;  // A strand's fiber: no side of it wrong, none opaque
+        let hair: bool = scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces of one layer
         let sided: bool = hair || isTranslucent(material) || (material.transmission > 0.0f && scene.layers(hit) == 1u);
         // Emission met, of the surface or a point light, weighted against light sampling at the vertex the ray left
