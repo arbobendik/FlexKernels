@@ -602,7 +602,7 @@ SURFACE_FIELD(bool, encloses, surfaceEncloses, false)  // encloses of a surface;
 SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; on wgsl one without it
 SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
 SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
-#define SCENE_DECL(T, N, P, W, C) public T N P;
+#define SCENE_DECL(T, N, P, W, C, ...) public T N P;
 #define SCENE_LIST_1(X, XB) \
     X(Hit, traverseInstanceBVH, \
         (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed), \
@@ -629,6 +629,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
     X(float, majorant, (uint filling), "0.0f", "fcptMajorant($0)") \
     XB(bool, varyingUsed, (), false, "fcptVaryingUsed()") \
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
+    XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
     /* Medium the camera is in, its varying material key or UINT_MAX */ \
     X(Medium, cameraMedium, (float3 direction, float distance, out uint filling), "Medium()", \
         "fcptCameraMedium($0, $1, $2)") \
@@ -650,6 +651,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
         "fcptCalculatePointLightContrib($0)") \
     X(float3, env_map_sample, (float3 dir, uint depth, uint lobe), "env_map_sample($0)", \
         "fcptEnvMapSample($0, $1, $2)") \
+    X(bool, twoSided, (), "(false)", "(true)", __target_intrinsic(cpp, "(true)")) \
     X(float4, environmentCdf, (uint2 cell), "textureLoad(environment_cdf, $0, 0)", "fcptEnvironmentCdf($0)") \
     X(uint2, environmentCdfSize, (), "textureDimensions(environment_cdf)", "fcptEnvironmentCdfSize()") \
     X(uint2, environmentMapSize, (), "uniforms_uint.environment_map_size", "fcptEnvironmentMapSize()") \
@@ -722,7 +724,7 @@ public interface IScene {
 #endif
 }
 
-#define SCENE_HOOK(T, N, P, W, C) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) public T N P;
+#define SCENE_HOOK(T, N, P, W, C, ...) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) __VA_ARGS__ public T N P;
 #define SCENE_BOOL(T, N, P, W, C, ...) [ForceInline] __VA_ARGS__ public T N P { \
     __target_switch { case wgsl: return W; default: __intrinsic_asm C; } }
 public struct HookScene : IScene {
@@ -848,6 +850,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     let leaf: uint4 = scene.lightNode(n);
     var shadow: float3;
     var emitter: Hit = noHit();
+    var emitter_point: float3 = float3(0.0f);
     if (leaf.x == 2u) {
         let light: Light = scene.light(leaf.y);
         // A sphere, which the face's plane may cut, drawn from the unlifted point and lifted to the side drawn
@@ -881,19 +884,34 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
             return sample;
         }
         emitter = Hit(uv, leaf.y, triangle_index, 0u, 0.0f);
-        let surface: Surface = scene.lightSurfaceAt(emitter, point, random_along.state,
-            normalize(point - start), context.depth, length(point - origin));
-        sample.random_state = surface.random_state;
+        emitter_point = point;
         sample.dir = normalize(point - start);
         sample.density = solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]), point - start);
-        sample.radiance = select(surface.material.emissive, float3(0.0f), surface.skip) / sample.density;
-        shadow = point + shadowLift(surface.smooth_n, surface.geometry_offset, start, point) - start;
+        shadow = point - start;
+        if (!scene.shadowFirst()) {
+            // Emitters emit on both sides
+            let surface: Surface = scene.lightSurfaceAt(emitter, point, random_along.state, sample.dir,
+                context.depth, length(point - origin));
+            sample.random_state = surface.random_state;
+            sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
+        }
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow
         , context, random_along.state, emitter
         );
+    // Emitter shaded after its shadow test passes
+    if (scene.shadowFirst() && emitter.instance_index != UINT_MAX && !all(transmitted == float3(0.0f))) {
+        let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, random_along.state, sample.dir,
+            context.depth, length(emitter_point - origin));
+        sample.random_state = surface.random_state;
+        sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
+    }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     return sample;
+}
+
+func emitted<S: IScene>(scene: S, emissive: float3, dir: float3, n: float3) -> float3 {
+    return select(emissive * max(sign(dot(- dir, n)), 0.0f), emissive, scene.twoSided());
 }
 
 // PDF = solidAngle(P(light)) or P(light) * sphereDensity, P(light) the product of child shares down the trail
@@ -1353,7 +1371,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces of one layer
         let sided: bool = hair || isTranslucent(material) || (material.transmission > 0.0f && scene.layers(hit) == 1u);
         // Emission met, of the surface or a point light, weighted against light sampling at the vertex the ray left
-        var emission: float3 = material.emissive;  // On both sides
+        var emission: float3 = emitted(scene, material.emissive, ray.unit_direction, front_n);
         if (point_light_lighting) {
             emission = scene.calculatePointLightContrib(hit.instance_index);
         }
