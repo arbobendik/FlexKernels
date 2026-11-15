@@ -638,6 +638,7 @@ public interface IScene {
     public float majorant(uint filling);
     public bool varyingUsed();
     public bool hairUsed();
+    public bool shadowFirst();
     public Medium cameraMedium(float3 direction, float distance, out uint filling);
     public float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, uint depth, uint lobe, bool camera);
     public float3 hitPosition(Hit hit);
@@ -652,6 +653,7 @@ public interface IScene {
     public uint triangleOffset(uint instance_index);
     public float3 calculatePointLightContrib(uint index);
     public float3 env_map_sample(float3 dir, uint depth, uint lobe);
+    public bool twoSided();
     public float4 environmentCdf(uint2 cell);
     public uint2 environmentCdfSize();
     public uint2 environmentMapSize();
@@ -740,6 +742,10 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "(false)")
     __target_intrinsic(cuda, "fcptHairUsed()")
     public bool hairUsed();
+    // Whether an emitter is shaded only after its shadow test passes
+    __target_intrinsic(wgsl, "(false)")
+    __target_intrinsic(cuda, "fcptShadowFirst()")
+    public bool shadowFirst();
     // Medium the camera is in, its varying material key or UINT_MAX
     __target_intrinsic(wgsl, "Medium()")
     __target_intrinsic(cuda, "fcptCameraMedium($0, $1, $2)")
@@ -783,6 +789,11 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "env_map_sample($0)")
     __target_intrinsic(cuda, "fcptEnvMapSample($0, $1, $2)")
     public float3 env_map_sample(float3 dir, uint depth, uint lobe);
+    // Whether emitters emit on both sides, else toward their front alone
+    __target_intrinsic(wgsl, "(false)")
+    __target_intrinsic(cuda, "(true)")
+    __target_intrinsic(cpp, "(true)")
+    public bool twoSided();
     __target_intrinsic(wgsl, "textureLoad(environment_cdf, $0, 0)")
     __target_intrinsic(cuda, "fcptEnvironmentCdf($0)")
     public float4 environmentCdf(uint2 cell);
@@ -970,6 +981,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     // Vector from start to the end of the shadow ray
     var shadow: float3;
     var emitter: Hit = noHit();
+    var emitter_point: float3 = float3(0.0f);
     if (leaf.x == 2u) {
         let light: Light = scene.light(leaf.y);
         if (sided) {
@@ -1002,19 +1014,35 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         }
         // Emission at the point as the path tracer shades it
         emitter = Hit(uv, leaf.y, triangle_index, 0u, 0.0f);
-        let surface: Surface = scene.lightSurfaceAt(emitter, point, random_along.state,
-            normalize(point - start), context.depth, length(point - origin));
-        sample.random_state = surface.random_state;
+        emitter_point = point;
         sample.dir = normalize(point - start);
         sample.density = solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]), point - start);
-        sample.radiance = select(surface.material.emissive, float3(0.0f), surface.skip) / sample.density;
-        shadow = point + shadowLift(surface.smooth_n, surface.geometry_offset, start, point) - start;
+        shadow = point - start;
+        if (!scene.shadowFirst()) {
+            // Emitters emit on both sides
+            let surface: Surface = scene.lightSurfaceAt(emitter, point, random_along.state, sample.dir,
+                context.depth, length(point - origin));
+            sample.random_state = surface.random_state;
+            sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
+        }
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow
         , context, random_along.state, emitter
         );
+    // Emitter shaded after its shadow test passes
+    if (scene.shadowFirst() && emitter.instance_index != UINT_MAX && !all(transmitted == float3(0.0f))) {
+        let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, random_along.state, sample.dir,
+            context.depth, length(emitter_point - origin));
+        sample.random_state = surface.random_state;
+        sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
+    }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     return sample;
+}
+
+// Emission of a face of normal n seen along dir
+func emitted<S: IScene>(scene: S, emissive: float3, dir: float3, n: float3) -> float3 {
+    return select(emissive * max(sign(dot(- dir, n)), 0.0f), emissive, scene.twoSided());
 }
 
 // PDF = solidAngle(P(light)) or P(light) * sphereDensity, P(light) the product of child shares down the trail
@@ -1492,7 +1520,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces of one layer
         let sided: bool = hair || isTranslucent(material) || (material.transmission > 0.0f && scene.layers(hit) == 1u);
         // Emission met, of the surface or a point light, weighted against light sampling at the vertex the ray left
-        var emission: float3 = material.emissive;  // On both sides
+        var emission: float3 = emitted(scene, material.emissive, ray.unit_direction, front_n);
         if (point_light_lighting) {
             emission = scene.calculatePointLightContrib(hit.instance_index);
         }
