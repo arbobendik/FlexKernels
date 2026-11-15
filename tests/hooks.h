@@ -1,2 +1,2 @@
 // The constant hooks, called by name from the generated CPU code
-bool fcptVaryingUsed();
+bool fcptVaryingUsed(), fcptHairUsed();
