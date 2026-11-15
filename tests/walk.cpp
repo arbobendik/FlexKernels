@@ -246,6 +246,8 @@ int main() {
     furnace("coat over glass", camera, center, 0.3f, 1, failed);
     scene = {{center, 1, false, {dielectric(1)}, 1, 1, true, fog}};
     furnace("medium of albedo 1", camera, center, 0.3f, 1, failed);
+    scene[0].volume.g = 0.8f;
+    furnace("medium of albedo 1 scattering forward", camera, center, 0.3f, 1, failed);
     scene = {{center, 1, false, {dielectric(1)}, 1, 1, false, none}, {center, 0.5f, false, {lambert(1, 0)}, 1, 1, false,
         none}};
     furnace("white sphere in a shell", camera, center, 0.15f, 1, failed);
