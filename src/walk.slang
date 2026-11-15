@@ -143,6 +143,7 @@ __target_intrinsic(cuda, "FKMedium")
 __extern_cpp public struct Medium {
     __extern_cpp public float3 scatter = float3(0.0f);
     __extern_cpp public float3 extinction = float3(0.0f);
+    __extern_cpp public float g = 0.0f;
 }
 
 // The path a varying medium is shaded for: the camera's own segment, the lobe it left by, its bounce, length and width
@@ -312,7 +313,7 @@ func shadowContext(surface: Surface, turned: bool, extinction: float3, filling: 
     if (surfaceEncloses(surface)) {
         var faced: Surface = surface;
         faced.geometry_n = select(surface.geometry_n, - surface.geometry_n, turned);
-        let sides: MediumSides = mediumSides(faced, Medium(float3(0.0f), extinction), filling, dir);
+        let sides: MediumSides = mediumSides(faced, Medium(float3(0.0f), extinction, 0.0f), filling, dir);
         context = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
         if (turned) {
             context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.yx, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
@@ -338,6 +339,38 @@ func isotropic(random_state: uint) -> float3 {
     let r: float = sqrt(max(1.0f - z * z, 0.0f));
     let angle: float = 2.0f * PI * v.value;
     return float3(r * cos(angle), r * sin(angle), z);
+}
+// Henyey-Greenstein phase function, mu = cos(theta) between the ray before and after scattering
+// p(mu) = (1 - g^2) / (4 * PI * (1 + g^2 - 2 * g * mu)^(3/2))
+func phaseHG(g: float, mu: float) -> float {
+    // g = 0 => p(mu) = 1 / (4 * PI)
+    if (abs(g) < 1e-3f) {
+        return 0.25f * INV_PI;
+    }
+    let x: float = 1.0f + g * g - 2.0f * g * mu;
+    return (1.0f - g * g) * 0.25f * INV_PI / (x * sqrt(x));
+}
+// Sample Henyey-Greenstein phase function around dir
+// PDF = p(mu)
+func samplePhase(g: float, dir: float3, random_state: uint, out pdf: float) -> float3 {
+    if (abs(g) < 1e-3f) {
+        pdf = 0.25f * INV_PI;
+        return isotropic(random_state);
+    }
+    let u: Random = pcg(random_state);
+    let v: Random = pcg(u.state);
+    // CDF(mu) = 2 * PI * integral_-1^mu p(t) dt
+    //         = (1 - g^2) / (2 * g) * (1 / sqrt(1 + g^2 - 2 * g * mu) - 1 / (1 + g))
+    //
+    // CDF(mu) = u
+    // => square = sqrt(1 + g^2 - 2 * g * mu) = (1 - g^2) / (1 - g + 2 * g * u)
+    // => mu = (1 + g^2 - square^2) / (2 * g)
+    let square: float = (1.0f - g * g) / (1.0f - g + 2.0f * g * u.value);
+    let mu: float = clamp((1.0f + g * g - square * square) / (2.0f * g), -1.0f, 1.0f);
+    let r: float = sqrt(max(1.0f - mu * mu, 0.0f));
+    let angle: float = 2.0f * PI * v.value;
+    pdf = phaseHG(g, mu);
+    return normalize(tangentToWorld(float3(r * cos(angle), mu, r * sin(angle)), dir));
 }
 
 [ForceInline] public bool layersUsed() { return fullTarget(); }
@@ -469,7 +502,8 @@ float interpolate(float a, float b, float t) {
 // PDF = PDF_area * |toward|^2 / |cos| , |cos| = |dot(normal, toward)| / (|normal| * |toward|)
 // => PDF = 2 * probability * |toward|^3 / |dot(normal, toward)|
 [CudaDeviceExport] public func solidAngle(probability: float, normal: float3, toward: float3) -> float {
-    return 2.0f * probability * pow(length(toward), 3.0f) / abs(dot(normal, toward));
+    let d2: float = dot(toward, toward);
+    return 2.0f * probability * d2 * sqrt(d2) / abs(dot(normal, toward));
 }
 
 // One step down the light tree by the children's importance, pick rescaled
@@ -1086,8 +1120,9 @@ uint extractBits(uint e, uint offset, uint count) {
 [ForceInline] func crossMedium<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
     chain: Reservoir, chain_throughput: float3, is_inside: bool, filling: uint, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
-    inout scatter_in: float3, inout extinction_in: float3, inout width: float, inout spread: float, inout prev: Vertex,
-    inout nee_vertex: NEEVertex, inout sky_pdf: float, inout sel: Selection, out ended: Shift) -> bool {
+    inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
+    inout prev: Vertex, inout nee_vertex: NEEVertex, inout sky_pdf: float, inout sel: Selection,
+    out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
     // Free flight by the mean scattering coefficient, or tracking under a varying medium's majorant
     let varying: bool = scene.varyingUsed() && filling != UINT_MAX;
@@ -1108,11 +1143,11 @@ uint extractBits(uint e, uint offset, uint count) {
         var along: float = - log(1.0f - pcg(stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA,
             b == UINT_MAX))).value) / sigma;
         if (varying) {
-            var medium: Medium = Medium(scatter_in, extinction_in);
+            var medium: Medium = Medium(scatter_in, extinction_in, g_in);
             along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
                 glowed, MediumRay(prev.lobe == LOBE_NONE, prev.lobe,
                 select(b, 0u, b == UINT_MAX), hit.distance, 0.0f));
-            scatter_in = medium.scatter, extinction_in = medium.extinction;
+            scatter_in = medium.scatter, extinction_in = medium.extinction, g_in = medium.g;
         }
         if (!(along < hit.distance)) {
             break;
@@ -1147,8 +1182,9 @@ uint extractBits(uint e, uint offset, uint count) {
         // radiance = L * T / PDF_light
         // f = throughput * p(mu) * radiance * w_light, w_light = powerHeuristic(PDF_light, p(mu))
         // Delta lights and the last bounce: no competing phase sample, w_light = 1
-        let competing: float = select(0.0f, 0.25f * INV_PI, b < scene.maxBounces() && light.density > 0.0f);
-        let f: float3 = select(float3(0.0f), throughput * light.radiance * (0.25f * INV_PI
+        let phase: float = phaseHG(g_in, dot(ray.unit_direction, light.dir));
+        let competing: float = select(0.0f, phase, b < scene.maxBounces() && light.density > 0.0f);
+        let f: float3 = select(float3(0.0f), throughput * light.radiance * (phase
             * powerHeuristic(light.density, competing)), sampled);
         if (replay && b == stop) {
             if (rc == RC_LIGHT && rgb_to_greyscale(f) > 0.0f) {
@@ -1174,8 +1210,9 @@ uint extractBits(uint e, uint offset, uint count) {
             }
             density *= survival_probability;
         }
-        nee_vertex = NEEVertex(false, 0.25f * INV_PI, ray.origin, float3(0.0f), ray.origin);
-        ray.unit_direction = isotropic(stream(r.seed, b));
+        var phase_pdf: float = 0.0f;
+        ray.unit_direction = samplePhase(g_in, ray.unit_direction, stream(r.seed, b), phase_pdf);
+        nee_vertex = NEEVertex(false, phase_pdf, ray.origin, float3(0.0f), ray.origin);
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         sky_pdf = prev.pdf;
@@ -1215,6 +1252,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     var weight: float3 = float3(1.0f);
     var glowed: float3 = float3(0.0f);
     var extinction_in: float3 = float3(0.0f);
+    var g_in: float = 0.0f;
     var filling: uint = UINT_MAX;
     var turned: bool = false;
     if (coneUsed()) {
@@ -1247,14 +1285,15 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         filling = select(UINT_MAX, filling, scene.varyingUsed());
         scatter_in = camera.scatter;
         extinction_in = camera.extinction;
+        g_in = camera.g;
         if (coneUsed()) {
             width = coneOf(dom).x;
         }
         var ended: Shift = {};
         let unscattered: uint = b;
         if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
-            throughput, density, weight, glowed, scatter_in, extinction_in, width, spread, prev, nee_vertex, sky_pdf,
-            sel, ended)) {
+            throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev, nee_vertex,
+            sky_pdf, sel, ended)) {
             return ended;
         }
         viewed = viewed && b == unscattered;
@@ -1684,10 +1723,12 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 // Into the medium on the side the ray leaves by
                 var faced: Surface = surface;
                 faced.geometry_n = select(surface.geometry_n, - surface.geometry_n, turned);
-                let sides: MediumSides = mediumSides(faced, Medium(scatter_in, extinction_in), filling, ray.unit_direction);
+                let sides: MediumSides = mediumSides(faced, Medium(scatter_in, extinction_in, g_in), filling,
+                    ray.unit_direction);
                 let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced.geometry_n) > 0.0f);
                 scatter_in = select(sides.behind.scatter, sides.front.scatter, front);
                 extinction_in = select(sides.behind.extinction, sides.front.extinction, front);
+                g_in = select(sides.behind.g, sides.front.g, front);
                 filling = select(UINT_MAX, select(sides.fillings.x, sides.fillings.y, front), scene.varyingUsed());
             }
             ray.unit_direction = dir;
@@ -1752,8 +1793,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             var ended: Shift = {};
             let unscattered: uint = b;
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
-                hit, throughput, density, weight, glowed, scatter_in, extinction_in, width, spread, prev, nee_vertex,
-                sky_pdf, sel, ended)) {
+                hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
+                nee_vertex, sky_pdf, sel, ended)) {
                 return ended;
             }
             viewed = viewed && b == unscattered;
