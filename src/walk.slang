@@ -791,6 +791,12 @@ public interface IScene {
     public Shift walkCallable(Domain dom, Reservoir r, bool replay, float scale, inout Selection sel);
     // Pixel coordinates of position seen by the previous or the current frame's camera
     public float2 pixelOf(float3 position, bool previous);
+    // Reuse on, or each path's contribution summed
+    public bool restirUsed();
+    // A path of p whose camera ray dom met nothing, its weight scale
+    public void missed(int2 p, Domain dom, float scale);
+    // Color added to p's accumulation, w its sample count
+    public void addColor(int2 p, float4 color);
     public uint queueCountAdd(uint bin, uint jobs);
     public uint queueCountLoad(uint bin);
     public uint queueCursorAdd(uint bin, uint jobs);
@@ -984,6 +990,15 @@ public struct HookScene : IScene {
     public Shift walkCallable(Domain dom, Reservoir r, bool replay, float scale, inout Selection sel);
     __target_intrinsic(cuda, "fcptPixelOf($0, $1)")
     public float2 pixelOf(float3 position, bool previous);
+    __target_intrinsic(wgsl, "(true)")
+    __target_intrinsic(cuda, "fcptRestirUsed()")
+    public bool restirUsed();
+    __target_intrinsic(wgsl, "_ = $2")
+    __target_intrinsic(cuda, "fcptMissed($0, $1, $2)")
+    public void missed(int2 p, Domain dom, float scale);
+    __target_intrinsic(wgsl, "_ = $1")
+    __target_intrinsic(cuda, "fcptAddColor($0, $1)")
+    public void addColor(int2 p, float4 color);
     __target_intrinsic(wgsl, "atomicAdd(&shift_queue.counts[$0], $1)")
     __target_intrinsic(cuda, "fcptQueueCountAdd($0, $1)")
     public uint queueCountAdd(uint bin, uint jobs);
@@ -2386,6 +2401,15 @@ public func queuedShift<S: IScene>(scene: S, workgroup_id: uint3, local_invocati
 #endif
 
 #ifdef FK_RESTIR_PASSES
+// The domain of the path of seed at p, on wgsl the pixel's own, dom as given
+func seedDomain<S: IScene>(scene: S, p: int2, seed: uint, inout dom: Domain) -> bool {
+    __target_switch {
+    case wgsl: return true;
+    default: return scene.storedDomainInitial(p, seed, dom);
+    }
+}
+
+// Initial candidates of p, each path from the domain of its own seed
 public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
     var dom: Domain = {};
@@ -2396,12 +2420,28 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let pixel_seed: uint = stream(hash(scene.frame()), global_invocation_id.x + scene.renderSize().x * global_invocation_id.y);
     var initial: Selection = emptySelection();
     initial.random_state = stream(pixel_seed, STREAM_SELECT);
+    initial.sums = !scene.restirUsed();
+    // Seed of a selection of nothing, the first path's
+    initial.r.seed = stream(pixel_seed, 0u);
+    // The pixel's own hit where the selection holds no path
+    var hit: Hit = dom.hit;
+    let scale: float = 1.0f / float(scene.samples());
     for (var i: uint = 0u; i < scene.samples(); i++) {
         var r: Reservoir = emptyReservoir();
         r.seed = stream(pixel_seed, i);
-        passWalk(scene, dom, r, false, 1.0f / float(scene.samples()), initial);
+        var path: Domain = dom;
+        if (!seedDomain(scene, p, r.seed, path)) {
+            scene.missed(p, path, scale);
+            continue;
+        }
+        passWalk(scene, path, r, false, scale, initial);
+        // Hit of the path the selection holds
+        if (initial.r.seed == r.seed) {
+            hit = path.hit;
+        }
     }
-    scene.storeReservoirInitial(p, finalize(initial, 1.0f), dom.hit);
+    scene.addColor(p, float4(initial.glow + select(float3(0.0f), initial.color, initial.sums), 1.0f));
+    scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 // Pixel coordinates of position seen by the previous or the current frame's camera, on wgsl through its view matrix
 [ForceInline] func pixelOf<S: IScene>(scene: S, position: float3, previous: bool) -> float2 {
