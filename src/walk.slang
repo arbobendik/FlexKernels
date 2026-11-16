@@ -704,7 +704,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
     X(int4, pairing, (int2 texel, uint t), "textureLoad(pairing, $0, $1, 0)", "fcptPairing($0, $1)") \
     X(uint4, reservoirPrevious, (int2 q, uint layer), "textureLoad(reservoir_prev, $0, $1, 0)", \
         "fcptReservoirPrevious($0, $1)") \
-    X(Domain, previousDomain, (int2 q), "previousDomain($0)", "fcptPreviousDomain($0)") \
+    X(Domain, previousDomain, (int2 q, uint seed), "previousDomain($0)", "fcptPreviousDomain($0, $1)") \
     X(uint, restirNeighbours, (), "uniforms_uint.restir_neighbours", "fcptRestirNeighbours()") \
     X(Reservoir, loadReservoirPrevious, (int2 q), "loadReservoir(reservoir_prev, $0)", \
         "fcptLoadReservoirPrevious($0)") \
@@ -712,10 +712,10 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
         "fcptLoadReservoirInitial($0)") \
     X(Reservoir, loadReservoirTemporal, (int2 p), "loadReservoir(reservoir_temp, $0)", \
         "fcptLoadReservoirTemporal($0)") \
-    X(bool, storedDomainInitial, (int2 p, out Domain dom), "storedDomain(reservoir_initial, $0, &$1)", \
-        "fcptStoredDomainInitial($0, $1)") \
-    X(bool, storedDomainTemporal, (int2 p, out Domain dom), "storedDomain(reservoir_temp, $0, &$1)", \
-        "fcptStoredDomainTemporal($0, $1)")
+    X(bool, storedDomainInitial, (int2 p, uint seed, out Domain dom), "storedDomain(reservoir_initial, $0, &$2)", \
+        "fcptStoredDomainInitial($0, $1, $2)") \
+    X(bool, storedDomainTemporal, (int2 p, uint seed, out Domain dom), "storedDomain(reservoir_temp, $0, &$2)", \
+        "fcptStoredDomainTemporal($0, $1, $2)")
 #define SCENE_LIST_5(X) \
     X(uint, queueCountAdd, (uint bin, uint jobs), "atomicAdd(&shift_queue.counts[$0], $1)", \
         "fcptQueueCountAdd($0, $1)") \
@@ -757,6 +757,9 @@ public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_DECL)
+    // The scene the previous frame saw, and whether shifts into it reach it
+    public bool sceneUnchanged();
+    public bool previousScenes();
     SCENE_LIST_5(SCENE_DECL)
 #endif
 }
@@ -768,6 +771,8 @@ public struct HookScene : IScene {
     SCENE_LIST_1(SCENE_HOOK, SCENE_BOOL)
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_HOOK)
+    SCENE_HOOK(bool, sceneUnchanged, (), "(false)", "fcptSceneUnchanged()")
+    SCENE_HOOK(bool, previousScenes, (), "(false)", "fcptPreviousScenes()")
     SCENE_LIST_5(SCENE_HOOK)
 #endif
 }
@@ -1924,13 +1929,18 @@ func previousValid<S: IScene>(scene: S, q: int2) -> bool {
     return all(q >= int2(0)) && all(q < int2(scene.renderSize())) && asfloat(scene.reservoirPrevious(q, 0u).w) > 0.0f;
 }
 
-public func temporalNeighbor<S: IScene>(scene: S, p: int2, dom: Domain) -> int2 {
+public func temporalNeighbor<S: IScene>(scene: S, p: int2, dom: Domain
+    , seed: uint
+    ) -> int2 {
+    if (previousValid(scene, p) && sameDomain(scene.previousDomain(p, seed), dom)) {
+        return p;
+    }
     // Primary hits are rasterized at pixel centers
     let q: int2 = int2(floor(project(scene, scene.prevViewMatrix(), scene.prevCameraPosition(), dom.x1)));
     if (!previousValid(scene, q)) {
         return int2(-1);
     }
-    let previous: Domain = scene.previousDomain(q);
+    let previous: Domain = scene.previousDomain(q, scene.reservoirPrevious(q, 0u).x);
     if (previous.hit.instance_index == dom.hit.instance_index && distance(previous.x1, dom.x1) <= dom.hit.distance * 8.0f / float(scene.renderSize().x)) {
         return q;
     }
@@ -1978,22 +1988,31 @@ public func sameDomain(a: Domain, b: Domain) -> bool {
     }
 }
 
-// Temporal round job t of p: previous sample into the current domain (t = 0), current into the previous (t = 1)
+// Shift t of the temporal round returns its sample unchanged: the same domain in an unchanged scene, for t = 1 also
+// without a previous scene to shift into
+func temporalIdentity<S: IScene>(scene: S, t: uint, source: Domain, target: Domain) -> bool {
+    return sameDomain(source, target) && (scene.sceneUnchanged() || (t == 1u && !scene.previousScenes()));
+}
+
+// Temporal round job t of p, previous sample into its current domain (t = 0), current into its previous (t = 1), with
+// the domains of the sample shifted, none for the identity
 public func temporalJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob) -> bool {
+    let initial: Reservoir = scene.loadReservoirInitial(p);
     var dom: Domain = {};
-    if (t > 1u || !scene.storedDomainInitial(p, dom)) {
+    if (t > 1u || !scene.storedDomainInitial(p, initial.seed, dom)) {
         return false;
     }
-    let q: int2 = temporalNeighbor(scene, p, dom);
+    let q: int2 = temporalNeighbor(scene, p, dom, initial.seed);
     if (q.x < 0) {
         return false;
     }
     if (t == 0u) {
-        job = ShiftJob(dom, scene.loadReservoirPrevious(q));
-    } else {
-        job = ShiftJob(scene.previousDomain(q), scene.loadReservoirInitial(p));
+        job.r = scene.loadReservoirPrevious(q);
+        return job.r.w > 0.0f && scene.storedDomainInitial(p, job.r.seed, job.dom)
+            && !temporalIdentity(scene, 0u, scene.previousDomain(q, job.r.seed), job.dom);
     }
-    return job.r.w > 0.0f && (t == 0u || !sameDomain(job.dom, dom));
+    job = ShiftJob(scene.previousDomain(q, initial.seed), initial);
+    return job.r.w > 0.0f && !temporalIdentity(scene, 1u, job.dom, dom);
 }
 
 public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob) -> bool {
@@ -2001,7 +2020,7 @@ public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJo
         return false;
     }
     job.r = scene.loadReservoirTemporal(p);
-    return job.r.w > 0.0f && scene.storedDomainTemporal(partner(scene, p, t), job.dom);
+    return job.r.w > 0.0f && scene.storedDomainTemporal(partner(scene, p, t), job.r.seed, job.dom);
 }
 
 public func shiftBin(r: Reservoir) -> uint {
@@ -2165,7 +2184,12 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         return;
     }
     var r: Reservoir = scene.loadReservoirInitial(p);
-    let q: int2 = temporalNeighbor(scene, p, dom);
+    // Neighbour of the domain of r's sample, as the temporal round found it
+    var stored: Domain = {};
+    var q: int2 = int2(-1);
+    if (scene.storedDomainInitial(p, r.seed, stored)) {
+        q = temporalNeighbor(scene, p, stored, r.seed);
+    }
     if (q.x >= 0) {
         let temporal: Reservoir = scene.loadReservoirPrevious(q);
         // Temporal confidence cap (Sec. 5), optionally lowered where the previous frame duplicated samples, biased
@@ -2174,11 +2198,14 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
             let duplicated: float = asfloat(scene.duplication(q).x);
             c_t = min(temporal.c, interpolate(RESTIR_CAP, RESTIR_CAP_MIN, pow(duplicated, RESTIR_DUPLICATION_ALPHA)));
         }
-        let to_current: float4 = asfloat(scene.temporalShift(p, 0u));
-        var to_previous: float4 = float4(r.f, 1.0f);
-        if (!sameDomain(scene.previousDomain(q), dom)) {
-            to_previous = asfloat(scene.temporalShift(p, 1u));
-        }
+        // Slots of the shifts the temporal round ran, the samples unchanged for its identities
+        var target: Domain = {};
+        let current_identity: bool = temporal.w > 0.0f && scene.storedDomainInitial(p, temporal.seed, target)
+            && temporalIdentity(scene, 0u, scene.previousDomain(q, temporal.seed), target);
+        let to_current: float4 = current_identity ? float4(temporal.f, 1.0f) : asfloat(scene.temporalShift(p, 0u));
+        let previous_identity: bool = r.w > 0.0f
+            && temporalIdentity(scene, 1u, scene.previousDomain(q, r.seed), stored);
+        let to_previous: float4 = previous_identity ? float4(r.f, 1.0f) : asfloat(scene.temporalShift(p, 1u));
         let p_c: float = rgb_to_greyscale(r.f);
         let p_t: float = rgb_to_greyscale(temporal.f);
         var sel: Selection = emptySelection();
