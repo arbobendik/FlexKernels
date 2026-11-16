@@ -129,7 +129,7 @@ int main() {
     }
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) for (uint32_t t = 0; t < 3; t++) {
         ShiftJob job = {};
-        if (spatialJob_0(Vector<int32_t, 2>(x, y), t, &job)) expected.push_back(x | y << 14 | t << 28);
+        if (spatialJob_0(Vector<int32_t, 2>(x, y), t, &job, false)) expected.push_back(x | y << 14 | t << 28);
     }
     std::vector<uint32_t> sorted = run;
     std::sort(sorted.begin(), sorted.end()), std::sort(expected.begin(), expected.end());
@@ -158,14 +158,14 @@ int main() {
         int count = 0;
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
             ShiftJob job = {};
-            if (temporalJob_0(Vector<int32_t, 2>(x, y), t, &job)) count++, misfits += job.dom.x0.x != float(job.r.seed);
+            if (temporalJob_0(Vector<int32_t, 2>(x, y), t, &job, true)) count++, misfits += job.dom.x0.x != float(job.r.seed);
         }
         return count;
     };
     int misfits = 0;
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) for (uint32_t t = 0; t < 3; t++) {
         ShiftJob job = {};
-        if (spatialJob_0(Vector<int32_t, 2>(x, y), t, &job)) misfits += job.dom.x0.x != float(job.r.seed);
+        if (spatialJob_0(Vector<int32_t, 2>(x, y), t, &job, true)) misfits += job.dom.x0.x != float(job.r.seed);
     }
     const int moved_current = jobs(0, misfits), moved_previous = jobs(1, misfits);
     scenes = false;
