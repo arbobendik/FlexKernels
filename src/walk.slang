@@ -2129,7 +2129,7 @@ func temporalIdentity<S: IScene>(scene: S, t: uint, source: Domain, target: Doma
 
 // Temporal round job t of p, previous sample into its current domain (t = 0), current into its previous (t = 1), with
 // the domains of the sample shifted, none for the identity
-public func temporalJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob) -> bool {
+public func temporalJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob, target: bool) -> bool {
     let initial: Reservoir = scene.loadReservoirInitial(p);
     var dom: Domain = {};
     if (t > 1u || !scene.storedDomainInitial(p, initial.seed, dom)) {
@@ -2139,21 +2139,35 @@ public func temporalJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJ
     if (q.x < 0) {
         return false;
     }
+    // Count and prepass, target false, trace the target only where the identity can hold
     if (t == 0u) {
         job.r = scene.loadReservoirPrevious(q);
+        if (!target && !scene.sceneUnchanged()) {
+            return job.r.w > 0.0f;
+        }
         return job.r.w > 0.0f && scene.storedDomainInitial(p, job.r.seed, job.dom)
             && !temporalIdentity(scene, 0u, scene.previousDomain(q, job.r.seed), job.dom);
     }
-    job = ShiftJob(scene.previousDomain(q, initial.seed), initial);
+    job.r = initial;
+    if (!target && !scene.sceneUnchanged() && scene.previousScenes()) {
+        return job.r.w > 0.0f;
+    }
+    job.dom = scene.previousDomain(q, initial.seed);
     return job.r.w > 0.0f && !temporalIdentity(scene, 1u, job.dom, dom);
 }
 
-public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob) -> bool {
+public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob
+    , target: bool
+    ) -> bool {
     if (t > 2u || any(p >= int2(scene.renderSize()))) {
         return false;
     }
     job.r = scene.loadReservoirTemporal(p);
-    return job.r.w > 0.0f && scene.storedDomainTemporal(partner(scene, p, t), job.r.seed, job.dom);
+    let q: int2 = partner(scene, p, t);
+    if (!target) {
+        return job.r.w > 0.0f && all(q >= int2(0)) && all(q < int2(scene.renderSize()));
+    }
+    return job.r.w > 0.0f && scene.storedDomainTemporal(q, job.r.seed, job.dom);
 }
 
 public func shiftBin(r: Reservoir) -> uint {
@@ -2167,7 +2181,7 @@ public func temporalBins<S: IScene>(scene: S, p: int2) -> uint[3] {
     var bins: uint[3] = { SHIFT_BINS, SHIFT_BINS, SHIFT_BINS };
     for (var t: uint = 0u; t < 2u; t++) {
         var job: ShiftJob = emptyShiftJob();
-        if (temporalJob(scene, p, t, job)) {
+        if (temporalJob(scene, p, t, job, false)) {
             bins[t] = shiftBin(job.r);
         }
     }
@@ -2178,7 +2192,7 @@ public func spatialBins<S: IScene>(scene: S, p: int2) -> uint[3] {
     var bins: uint[3] = { SHIFT_BINS, SHIFT_BINS, SHIFT_BINS };
     for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
         var job: ShiftJob = emptyShiftJob();
-        if (spatialJob(scene, p, t, job)) {
+        if (spatialJob(scene, p, t, job, false)) {
             bins[t] = shiftBin(job.r);
         }
     }
@@ -2416,10 +2430,11 @@ public func restir_temporal_shift<S: IScene>(scene: S, workgroup_id: uint3, loca
     if (job != UINT_MAX) {
         let p: int2 = int2(uint2(job, job >> 14u) & uint2(16383u));
         var shift_job: ShiftJob = emptyShiftJob();
-        temporalJob(scene, p, job >> 28u, shift_job);
-        // Job 1 shifts into the previous frame's scene
-        let shifted: Shift = job >> 28u == 1u ? shiftPrevious(scene, shift_job.dom, shift_job.r)
-            : passShift(scene, shift_job.dom, shift_job.r);
+        var shifted: Shift = Shift(float3(0.0f), 0.0f);
+        if (temporalJob(scene, p, job >> 28u, shift_job, true)) {
+            shifted = job >> 28u == 1u ? shiftPrevious(scene, shift_job.dom, shift_job.r)
+                : passShift(scene, shift_job.dom, shift_job.r);
+        }
         scene.storeTemporalShift(p, job >> 28u, uint4(asuint(shifted.f), asuint(shifted.jac)));
     }
 }
@@ -2444,8 +2459,10 @@ public func restir_shift<S: IScene>(scene: S, workgroup_id: uint3, local_invocat
     if (job != UINT_MAX) {
         let p: int2 = int2(uint2(job, job >> 14u) & uint2(16383u));
         var shift_job: ShiftJob = emptyShiftJob();
-        spatialJob(scene, p, job >> 28u, shift_job);
-        let shifted: Shift = passShift(scene, shift_job.dom, shift_job.r);
+        var shifted: Shift = Shift(float3(0.0f), 0.0f);
+        if (spatialJob(scene, p, job >> 28u, shift_job, true)) {
+            shifted = passShift(scene, shift_job.dom, shift_job.r);
+        }
         scene.storeShiftData(p, job >> 28u, uint4(asuint(shifted.f), asuint(shifted.jac)));
     }
 }
@@ -2462,19 +2479,13 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
         case wgsl:
             // No hit: its temporal layer empty
             let screen_space: float2 = float2(global_invocation_id.xy) / float2(scene.renderSize().xy) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+            // If there is no triangle render ambient color
             scene.storeColor(p, 0u, float4(environment(scene, normalize(mul(float3(screen_space, 1.0f), scene.invViewMatrix())), 0u, LOBE_NONE), 1.0f));
             if (scene.isTemporal() == 1u) {
                 scene.storeColor(p, 1u, float4(0.0f));
             }
             break;
         default: break;
-        }
-        let screen_space: float2 = float2(global_invocation_id.xy) / float2(scene.renderSize().xy) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
-        // If there is no triangle render ambient color
-        scene.storeColor(p, 0u, float4(environment(scene, normalize(mul(float3(screen_space, 1.0f), scene.invViewMatrix())),
-            0u, LOBE_NONE), 1.0f));
-        if (scene.isTemporal() == 1u) {
-            scene.storeColor(p, 1u, float4(0.0f));
         }
         return;
     }
@@ -2518,14 +2529,19 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     offerShifted(sel, r, Shift(r.f, 1.0f), canonical_mis);
     scene.storeReservoirPrevious(p, finalize(sel, c_sum), dom.hit);
     scene.storePreviousLayer(p, 5u, uint4(asuint(dom.hit.uv), 0u, 0u));
-    let primary: Surface = scene.surfaceAt(dom.hit, dom.x1, sel.random_state);
-    // Primary hit's emission added by the walk
-    let emission: float3 = float3(0.0f);
-    // Clamp color to 16 bit float
-    let final_color: float3 = clamp(sel.color + emission, float3(0.0f), float3(65519.0f));
-    scene.storeColor(p, 0u, float4(final_color, 1.0f));
-    if (scene.isTemporal() == 1u) {
-        scene.storeColor(p, 1u, float4(dom.x1, float(dom.hit.instance_index)));
+    __target_switch {
+    case wgsl:
+        let primary: Surface = scene.surfaceAt(dom.hit, dom.x1, sel.random_state);
+        let emission: float3 = select(primary.material.emissive * max(sign(dot(normalize(dom.x0 - dom.x1), primary.smooth_n)), 0.0f), float3(0.0f), primary.skip);
+        // Clamp color to 16 bit float
+        let final_color: float3 = clamp(sel.color + emission, float3(0.0f), float3(65519.0f));
+        scene.storeColor(p, 0u, float4(final_color, 1.0f));
+        if (scene.isTemporal() == 1u) {
+            scene.storeColor(p, 1u, float4(dom.x1, float(dom.hit.instance_index)));
+        }
+        break;
+    default:
+        scene.addColor(p, float4(sel.color, 0.0f));
     }
 }
 #endif
