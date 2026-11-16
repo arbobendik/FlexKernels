@@ -657,8 +657,6 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
     X(Hit, traverseInstanceBVH, \
         (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed), \
         "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5)") \
-    X(float3, shadowTransmittance, (Ray ray, float l), "shadowTransmittance($0, $1)", \
-        "fcptShadowTransmittance($0, $1)") \
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
@@ -1082,13 +1080,21 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     return low;
 }
 
-[noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_inside: bool, dir: float3) -> float3 {
+[noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_inside: bool, dir: float3
+    , HELD context: ShadowContext, random_state: uint
+    ) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
-    return scene.env_map_sample(dir, 0u, LOBE_NONE) * scene.shadowTransmittance(ray, POW32);
+    let front: bool = dot(context.side, dir) > 0.0f;
+    return scene.env_map_sample(dir, 0u, LOBE_NONE) * scene.shadowTransmittanceIn(ray, POW32,
+        select(context.extinction_behind, context.extinction_front, front),
+        select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe,
+        context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
 }
 
-func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, eta: float2, is_inside: bool, init_random_state: uint, lobe_state: uint) -> SkySample {
+func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, eta: float2, is_inside: bool, init_random_state: uint, lobe_state: uint
+    , HELD context: ShadowContext
+    ) -> SkySample {
     let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
     let random_0: Random = pcg(init_random_state);
     let random_1: Random = pcg(random_0.state);
@@ -1103,7 +1109,9 @@ func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, eta: f
     if (!(pdf > 0.0f) || all(f == float3(0.0f))) {
         return SkySample(dir, float3(0.0f), float3(0.0f), random_3.state);
     }
-    let radiance: float3 = skyRadiance(scene, ray.origin, surface, is_inside, dir);
+    let radiance: float3 = skyRadiance(scene, ray.origin, surface, is_inside, dir
+        , context, random_3.state
+        );
     return SkySample(dir, radiance, f * radiance, random_3.state);
 }
 
@@ -1475,9 +1483,15 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         let samples_light: bool = nee && select(replay, replayed, scatter);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
         var lit: float3 = float3(0.0f);
+        var context: ShadowContext = ShadowContext(float3(0.0f), float3(0.0f), uint2(0u), float3(0.0f), 0u, 0u, false,
+            0.0f, 0.0f, noHit(), false);
+        if (nee && used) {
+            context = shadowContext(surface, turned, extinction_in, filling, ray.unit_direction, b,
+                arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair, scene.outsideMedium(hit));
+        }
         if (samples_light) {
             light = sampleLightTree(scene, ray.origin, AT_HAIR(float3(0.0f), surface.smooth_n), surface.geometry_n, surface.geometry_offset, sided, stream(r.seed, b + STREAM_NEE)
-                , shadowContext(surface, turned, extinction_in, filling, ray.unit_direction, b, arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair, scene.outsideMedium(hit))
+                , context
                 );
             if (any(light.radiance != float3(0.0f))) {
                 lit = AT_HAIR(hairLight(scene, surface, ray.unit_direction, light, b < scene.maxBounces()), lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y, b < scene.maxBounces(), surface.random_state));
@@ -1512,7 +1526,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         } else if (replay && b == stop && (!scatter || (rc != RC_SURFACE && rc != RC_ENV))) {
             if (rc == RC_LIGHT && nee && !footprint && end_type == END_SKY) {
                 // Forced reconnection to the environment direction, drawn independently of the vertex (unit Jacobian)
-                let sky: SkySample = sampleSky(scene, ray, surface, eta, is_inside, stream(r.seed, b + STREAM_SKY), surface.random_state);
+                let sky: SkySample = sampleSky(scene, ray, surface, eta, is_inside, stream(r.seed, b + STREAM_SKY), surface.random_state
+                    , context
+                    );
                 return Shift(throughput * sky.color, 1.0f);
             }
             if (rc == RC_LIGHT && nee && !footprint) {
@@ -1562,7 +1578,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
             }
             if (nee && AT_HAIR(false, environmentMapped(scene)) && b < scene.maxBounces()) {
-                let sky: SkySample = sampleSky(scene, ray, surface, eta, is_inside, stream(r.seed, b + STREAM_SKY), surface.random_state);
+                let sky: SkySample = sampleSky(scene, ray, surface, eta, is_inside, stream(r.seed, b + STREAM_SKY), surface.random_state
+                    , context
+                    );
                 let f: float3 = throughput * sky.color;
                 var candidate: Reservoir = chain;
                 if (chain_found) {
