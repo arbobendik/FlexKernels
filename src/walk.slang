@@ -785,6 +785,12 @@ public interface IScene {
     // The scene the previous frame saw, and whether shifts into it reach it
     public bool sceneUnchanged();
     public bool previousScenes();
+    // Shift of r into dom in the previous frame's scene
+    public Shift shiftPrevious(Domain dom, Reservoir r);
+    // The walk, run on cuda by the consumer
+    public Shift walkCallable(Domain dom, Reservoir r, bool replay, float scale, inout Selection sel);
+    // Pixel coordinates of position seen by the previous or the current frame's camera
+    public float2 pixelOf(float3 position, bool previous);
     public uint queueCountAdd(uint bin, uint jobs);
     public uint queueCountLoad(uint bin);
     public uint queueCursorAdd(uint bin, uint jobs);
@@ -972,6 +978,12 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "(false)")
     __target_intrinsic(cuda, "fcptPreviousScenes()")
     public bool previousScenes();
+    __target_intrinsic(cuda, "fcptShiftPrevious($0, $1)")
+    public Shift shiftPrevious(Domain dom, Reservoir r);
+    __target_intrinsic(cuda, "fcptWalk($0, $1, $2, $3, $4)")
+    public Shift walkCallable(Domain dom, Reservoir r, bool replay, float scale, inout Selection sel);
+    __target_intrinsic(cuda, "fcptPixelOf($0, $1)")
+    public float2 pixelOf(float3 position, bool previous);
     __target_intrinsic(wgsl, "atomicAdd(&shift_queue.counts[$0], $1)")
     __target_intrinsic(cuda, "fcptQueueCountAdd($0, $1)")
     public uint queueCountAdd(uint bin, uint jobs);
@@ -2112,8 +2124,11 @@ public func temporalNeighbor<S: IScene>(scene: S, p: int2, dom: Domain
     if (previousValid(scene, p) && sameDomain(scene.previousDomain(p, seed), dom)) {
         return p;
     }
-    // Primary hits are rasterized at pixel centers
-    let q: int2 = int2(floor(project(scene, scene.prevViewMatrix(), scene.prevCameraPosition(), dom.x1)));
+    // A missed sample keeps no other neighbour
+    if (dom.hit.instance_index == UINT_MAX) {
+        return int2(-1);
+    }
+    let q: int2 = int2(floor(pixelOf(scene, dom.x1, true)));
     if (!previousValid(scene, q)) {
         return int2(-1);
     }
@@ -2122,7 +2137,7 @@ public func temporalNeighbor<S: IScene>(scene: S, p: int2, dom: Domain
     if (previous.hit.instance_index == dom.hit.instance_index && distance(previous.x1, dom.x1) <= dom.hit.distance * 8.0f / float(scene.renderSize().x)) {
         return q;
     }
-    let dual: int2 = int2(floor(float2(p + q) + 1.0f - project(scene, scene.viewMatrix(), scene.cameraPosition(), previous.x1)));
+    let dual: int2 = int2(floor(float2(p + q) + 1.0f - pixelOf(scene, previous.x1, false)));
     return select(int2(-1), dual, previousValid(scene, dual));
 }
 
@@ -2153,6 +2168,24 @@ public func shift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
     }
     return walk(scene, dom, r, true, 0.0f, sel);
 }
+
+#ifdef FK_RESTIR_PASSES
+// The passes' walk, on cuda one callable of the consumer's in place of a copy per pass
+func passWalk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection)
+    -> Shift {
+    __target_switch {
+    case cuda: case cpp: return scene.walkCallable(dom, r, replay, scale, sel);
+    default: return walk(scene, dom, r, replay, scale, sel);
+    }
+}
+func passShift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
+    var sel: Selection = emptySelection();
+    if (r.w <= 0.0f) {
+        return Shift(float3(0.0f), 0.0f);
+    }
+    return passWalk(scene, dom, r, true, 0.0f, sel);
+}
+#endif
 
 // Shifting into an identical domain is the identity
 public func sameDomain(a: Domain, b: Domain) -> bool {
@@ -2366,10 +2399,27 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     for (var i: uint = 0u; i < scene.samples(); i++) {
         var r: Reservoir = emptyReservoir();
         r.seed = stream(pixel_seed, i);
-        walk(scene, dom, r, false, 1.0f / float(scene.samples()), initial);
+        passWalk(scene, dom, r, false, 1.0f / float(scene.samples()), initial);
     }
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), dom.hit);
 }
+// Pixel coordinates of position seen by the previous or the current frame's camera, on wgsl through its view matrix
+[ForceInline] func pixelOf<S: IScene>(scene: S, position: float3, previous: bool) -> float2 {
+    __target_switch {
+    case wgsl: if (previous) return project(scene, scene.prevViewMatrix(), scene.prevCameraPosition(), position);
+        return project(scene, scene.viewMatrix(), scene.cameraPosition(), position);
+    default: return scene.pixelOf(position, previous);
+    }
+}
+
+// Job 1's shift into the previous frame's scene, on wgsl in this frame's, the one it keeps
+[ForceInline] func shiftPrevious<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
+    __target_switch {
+    case wgsl: return passShift(scene, dom, r);
+    default: return scene.shiftPrevious(dom, r);
+    }
+}
+
 
 // Temporal reuse with the shifts of the temporal round
 public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
@@ -2435,7 +2485,9 @@ public func restir_temporal_shift<S: IScene>(scene: S, workgroup_id: uint3, loca
         let p: int2 = int2(uint2(job, job >> 14u) & uint2(16383u));
         var shift_job: ShiftJob = emptyShiftJob();
         temporalJob(scene, p, job >> 28u, shift_job);
-        let shifted: Shift = shift(scene, shift_job.dom, shift_job.r);
+        // Job 1 shifts into the previous frame's scene
+        let shifted: Shift = job >> 28u == 1u ? shiftPrevious(scene, shift_job.dom, shift_job.r)
+            : passShift(scene, shift_job.dom, shift_job.r);
         scene.storeTemporalShift(p, job >> 28u, uint4(asuint(shifted.f), asuint(shifted.jac)));
     }
 }
@@ -2462,7 +2514,7 @@ public func restir_shift<S: IScene>(scene: S, workgroup_id: uint3, local_invocat
         let p: int2 = int2(uint2(job, job >> 14u) & uint2(16383u));
         var shift_job: ShiftJob = emptyShiftJob();
         spatialJob(scene, p, job >> 28u, shift_job);
-        let shifted: Shift = shift(scene, shift_job.dom, shift_job.r);
+        let shifted: Shift = passShift(scene, shift_job.dom, shift_job.r);
         scene.storeShiftData(p, job >> 28u, uint4(asuint(shifted.f), asuint(shifted.jac)));
     }
 }
