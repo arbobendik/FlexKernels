@@ -640,7 +640,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 #define SCENE_LIST_1(X, XB) \
     X(Hit, traverseInstanceBVH, \
         (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed), \
-        "traverseInstanceBVH($0, $1, $2)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5)") \
+        "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5)") \
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
