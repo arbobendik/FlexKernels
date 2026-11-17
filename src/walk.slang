@@ -809,7 +809,7 @@ public interface IScene {
 
 #ifdef FK_RESTIR
 public struct HookScene : IScene {
-    __target_intrinsic(wgsl, "traverseInstanceBVH($0, $1, $2)")
+    __target_intrinsic(wgsl, "traverseInstanceBVH($0, $1, $2, $4)")
     __target_intrinsic(cuda, "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5)")
     public Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed);
     // Shadow ray transmittance through media and occluders
