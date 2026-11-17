@@ -629,6 +629,7 @@ SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; 
 SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
 SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
+#define SCENE_DECL_CUDA(T, N, P, C) public T N P;
 #define SCENE_LIST_1(X, XB) \
     X(Hit, traverseInstanceBVH, \
         (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed), \
@@ -683,7 +684,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
     X(uint2, environmentMapSize, (), "uniforms_uint.environment_map_size", "fcptEnvironmentMapSize()") \
     X(float3, ambient, (), "uniforms_float.ambient", "fcptAmbient()") \
     X(uint, maxBounces, (), "uniforms_uint.max_bounces", "fcptMaxBounces()")
-#define SCENE_LIST_4(X) \
+#define SCENE_LIST_4(X, XC, XB) \
     X(uint2, renderSize, (), "uniforms_uint.render_size", "fcptRenderSize()") \
     X(uint, frame, (), "uniforms_uint.frame", "fcptFrame()") \
     X(float3x3, viewMatrix, (), "uniforms_float.view_matrix", "fcptViewMatrix()") \
@@ -704,7 +705,17 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
     X(bool, storedDomainInitial, (int2 p, uint seed, out Domain dom), "storedDomain(reservoir_initial, $0, &$2)", \
         "fcptStoredDomainInitial($0, $1, $2)") \
     X(bool, storedDomainTemporal, (int2 p, uint seed, out Domain dom), "storedDomain(reservoir_temp, $0, &$2)", \
-        "fcptStoredDomainTemporal($0, $1, $2)")
+        "fcptStoredDomainTemporal($0, $1, $2)") \
+    XB(bool, sceneUnchanged, (), false, "fcptSceneUnchanged()") \
+    XB(bool, previousScenes, (), false, "fcptPreviousScenes()") \
+    XC(Domain, centerDomain, (int2 p, bool previous), "fcptCenterDomain($0, $1)") \
+    X(void, storeTemporalNeighbor, (int2 p, int2 q), "_ = $0", "fcptStoreTemporalNeighbor($0, $1)") \
+    XC(int2, loadTemporalNeighbor, (int2 p), "fcptLoadTemporalNeighbor($0)") \
+    X(Shift, shiftPrevious, (Domain dom, Reservoir r), "(true)", "fcptShiftPrevious($0, $1)") \
+    XC(Shift, walkCallable, (Domain dom, Reservoir r, bool replay, float scale, inout Selection sel), \
+        "fcptWalk($0, $1, $2, $3, $4)") \
+    XC(float2, pixelOf, (float3 position, bool previous), "fcptPixelOf($0, $1)") \
+    XB(bool, restirUsed, (), true, "fcptRestirUsed()")
 #define SCENE_LIST_5(X) \
     X(uint, queueCountAdd, (uint bin, uint jobs), "atomicAdd(&shift_queue.counts[$0], $1)", \
         "fcptQueueCountAdd($0, $1)") \
@@ -745,14 +756,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
 #ifdef FK_RESTIR_PASSES
-    SCENE_LIST_4(SCENE_DECL)
-    // The scene the previous frame saw, and whether shifts into it reach it
-    public bool sceneUnchanged();
-    public bool previousScenes();
-    public Shift shiftPrevious(Domain dom, Reservoir r);
-    public Shift walkCallable(Domain dom, Reservoir r, bool replay, float scale, inout Selection sel);
-    public float2 pixelOf(float3 position, bool previous);
-    public bool restirUsed();
+    SCENE_LIST_4(SCENE_DECL, SCENE_DECL_CUDA, SCENE_DECL)
     // A path of p whose camera ray dom met nothing, its weight scale
     public void missed(int2 p, Domain dom, float scale);
     public void addColor(int2 p, float4 color);
@@ -761,21 +765,13 @@ public interface IScene {
 }
 
 #define SCENE_HOOK(T, N, P, W, C, ...) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) __VA_ARGS__ public T N P;
+#define SCENE_CUDA(T, N, P, C) __target_intrinsic(cuda, C) public T N P;
 #define SCENE_BOOL(T, N, P, W, C, ...) [ForceInline] __VA_ARGS__ public T N P { \
     __target_switch { case wgsl: return W; default: __intrinsic_asm C; } }
 public struct HookScene : IScene {
     SCENE_LIST_1(SCENE_HOOK, SCENE_BOOL)
 #ifdef FK_RESTIR_PASSES
-    SCENE_LIST_4(SCENE_HOOK)
-    SCENE_HOOK(bool, sceneUnchanged, (), "(false)", "fcptSceneUnchanged()")
-    SCENE_HOOK(bool, previousScenes, (), "(false)", "fcptPreviousScenes()")
-    __target_intrinsic(cuda, "fcptShiftPrevious($0, $1)")
-    public Shift shiftPrevious(Domain dom, Reservoir r);
-    __target_intrinsic(cuda, "fcptWalk($0, $1, $2, $3, $4)")
-    public Shift walkCallable(Domain dom, Reservoir r, bool replay, float scale, inout Selection sel);
-    __target_intrinsic(cuda, "fcptPixelOf($0, $1)")
-    public float2 pixelOf(float3 position, bool previous);
-    SCENE_HOOK(bool, restirUsed, (), "(true)", "fcptRestirUsed()")
+    SCENE_LIST_4(SCENE_HOOK, SCENE_CUDA, SCENE_BOOL)
     SCENE_HOOK(void, missed, (int2 p, Domain dom, float scale), "_ = $2", "fcptMissed($0, $1, $2)")
     SCENE_HOOK(void, addColor, (int2 p, float4 color), "_ = $1", "fcptAddColor($0, $1)")
     SCENE_LIST_5(SCENE_HOOK)
@@ -1915,29 +1911,67 @@ func project<S: IScene>(scene: S, view: float3x3, camera: float3, position: floa
     return float2(screen_space.x, 1.0f - screen_space.y) * float2(scene.renderSize());
 }
 
+func pixelOf<S: IScene>(scene: S, position: float3, previous: bool) -> float2 {
+    __target_switch {
+    case wgsl: return project(scene, previous ? scene.prevViewMatrix() : scene.viewMatrix(),
+        select(scene.cameraPosition(), scene.prevCameraPosition(), previous), position);
+    default: return scene.pixelOf(position, previous);
+    }
+}
+
 func previousValid<S: IScene>(scene: S, q: int2) -> bool {
     return all(q >= int2(0)) && all(q < int2(scene.renderSize())) && asfloat(scene.reservoirPrevious(q, 0u).w) > 0.0f;
 }
 
-public func temporalNeighbor<S: IScene>(scene: S, p: int2, dom: Domain
-    , seed: uint
-    ) -> int2 {
-    if (previousValid(scene, p) && sameDomain(scene.previousDomain(p, seed), dom)) {
+// The domain of p's center, whatever its samples see; on wgsl a pixel's one point
+func centerOf<S: IScene>(scene: S, p: int2, previous: bool) -> Domain {
+    __target_switch {
+    case wgsl:
+        var dom: Domain = {};
+        if (previous) dom = scene.previousDomain(p, 0u);
+        else scene.storedDomainInitial(p, 0u, dom);
+        return dom;
+    default: return scene.centerDomain(p, previous);
+    }
+}
+
+// Found by the pixels' centers alone: a neighbour that depended on a sample reused would leave the weights of both frames
+// not summing to 1
+public func temporalNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
+    let dom: Domain = centerOf(scene, p, false);
+    if (previousValid(scene, p) && sameDomain(centerOf(scene, p, true), dom)) {
         return p;
     }
-    if (dom.hit.instance_index == UINT_MAX) {
+    // A center past every surface sees infinity, where samples of the pixel may still hit: a point of its ray does where
+    // rays are parallel, their cone's spread 0; a blind pixel, its spread below 0, or one of no ray finds none
+    let missed: bool = dom.hit.instance_index == UINT_MAX;
+    if (missed && (dom.spread < 0.0f || dom.hit.distance == 0.0f)) {
         return int2(-1);
     }
-    let q: int2 = int2(floor(pixelOf(scene, dom.x1, true)));
+    let q: int2 = int2(floor(pixelOf(scene, select(dom.x1, dom.x0 + POW32 * (dom.x1 - dom.x0),
+        missed && dom.spread > 0.0f), true)));
     if (!previousValid(scene, q)) {
         return int2(-1);
     }
-    let previous: Domain = scene.previousDomain(q, scene.reservoirPrevious(q, 0u).x);
+    if (missed) {
+        return q;
+    }
+    let previous: Domain = centerOf(scene, q, true);
     if (previous.hit.instance_index == dom.hit.instance_index && distance(previous.x1, dom.x1) <= dom.hit.distance * 8.0f / float(scene.renderSize().x)) {
         return q;
     }
     let dual: int2 = int2(floor(float2(p + q) + 1.0f - pixelOf(scene, previous.x1, false)));
     return select(int2(-1), dual, previousValid(scene, dual));
+}
+
+func pixelNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
+    if (scene.sceneUnchanged()) {
+        return select(int2(-1), p, previousValid(scene, p));
+    }
+    if (any(p >= int2(scene.renderSize()))) {
+        return int2(-1);
+    }
+    return temporalNeighbor(scene, p);
 }
 
 public func partner<S: IScene>(scene: S, p: int2, t: uint) -> int2 {
@@ -1994,39 +2028,29 @@ public func sameDomain(a: Domain, b: Domain) -> bool {
     }
 }
 
-// Shift t of the temporal round returns its sample unchanged: the same domain in an unchanged scene, for t = 1 also
-// without a previous scene to shift into
-func temporalIdentity<S: IScene>(scene: S, t: uint, source: Domain, target: Domain) -> bool {
-    return sameDomain(source, target) && (scene.sceneUnchanged() || (t == 1u && !scene.previousScenes()));
-}
-
-// Temporal round job t of p, previous sample into its current domain (t = 0), current into its previous (t = 1), with
-// the domains of the sample shifted, none for the identity
+// Temporal round job t of p: previous sample into its current domain (t = 0), current into its previous (t = 1);
+// none in an unchanged view, where both keep their domains, or off the image
 public func temporalJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob, target: bool) -> bool {
-    let initial: Reservoir = scene.loadReservoirInitial(p);
-    var dom: Domain = {};
-    if (t > 1u || !scene.storedDomainInitial(p, initial.seed, dom)) {
+    if (t > 1u || any(p >= int2(scene.renderSize())) || scene.sceneUnchanged()) {
         return false;
     }
-    let q: int2 = temporalNeighbor(scene, p, dom, initial.seed);
+    let q: int2 = storedNeighbor(scene, p);
     if (q.x < 0) {
         return false;
     }
-    // Count and prepass, target false, trace the target only where the identity can hold
     if (t == 0u) {
+        // Count and prepass, target false, trace no target; the shift pass finds none where the sample misses
         job.r = scene.loadReservoirPrevious(q);
-        if (!target && !scene.sceneUnchanged()) {
-            return job.r.w > 0.0f;
-        }
-        return job.r.w > 0.0f && scene.storedDomainInitial(p, job.r.seed, job.dom)
-            && !temporalIdentity(scene, 0u, scene.previousDomain(q, job.r.seed), job.dom);
+        return job.r.w > 0.0f && (!target || scene.storedDomainInitial(p, job.r.seed, job.dom));
     }
-    job.r = initial;
-    if (!target && !scene.sceneUnchanged() && scene.previousScenes()) {
+    job.r = scene.loadReservoirInitial(p);
+    if (!target && scene.previousScenes()) {
         return job.r.w > 0.0f;
     }
-    job.dom = scene.previousDomain(q, initial.seed);
-    return job.r.w > 0.0f && !temporalIdentity(scene, 1u, job.dom, dom);
+    job.dom = scene.previousDomain(q, job.r.seed);
+    var own: Domain = {};
+    return job.r.w > 0.0f && (scene.previousScenes()
+        || !(scene.storedDomainInitial(p, job.r.seed, own) && sameDomain(job.dom, own)));
 }
 
 public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob
@@ -2215,11 +2239,11 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     scene.addColor(p, float4(initial.glow + select(float3(0.0f), initial.color, initial.sums), 1.0f));
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
-[ForceInline] func pixelOf<S: IScene>(scene: S, position: float3, previous: bool) -> float2 {
+// The temporal neighbour of p's sample as the round's count pass stored it, on wgsl found again by each pass
+[ForceInline] func storedNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
     __target_switch {
-    case wgsl: if (previous) return project(scene, scene.prevViewMatrix(), scene.prevCameraPosition(), position);
-        return project(scene, scene.viewMatrix(), scene.cameraPosition(), position);
-    default: return scene.pixelOf(position, previous);
+    case wgsl: return pixelNeighbor(scene, p);
+    default: return scene.loadTemporalNeighbor(p);
     }
 }
 
@@ -2240,12 +2264,8 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         return;
     }
     var r: Reservoir = scene.loadReservoirInitial(p);
-    // Neighbour of the domain of r's sample, as the temporal round found it
-    var stored: Domain = {};
-    var q: int2 = int2(-1);
-    if (scene.storedDomainInitial(p, r.seed, stored)) {
-        q = temporalNeighbor(scene, p, stored, r.seed);
-    }
+    // Neighbour of r's sample: its own pixel in an unchanged view, else the count pass's
+    let q: int2 = scene.sceneUnchanged() ? pixelNeighbor(scene, p) : storedNeighbor(scene, p);
     if (q.x >= 0) {
         let temporal: Reservoir = scene.loadReservoirPrevious(q);
         // Temporal confidence cap (Sec. 5), optionally lowered where the previous frame duplicated samples, biased
@@ -2254,13 +2274,12 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
             let duplicated: float = asfloat(scene.duplication(q).x);
             c_t = min(temporal.c, interpolate(RESTIR_CAP, RESTIR_CAP_MIN, pow(duplicated, RESTIR_DUPLICATION_ALPHA)));
         }
-        // Slots of the shifts the temporal round ran, the samples unchanged for its identities
-        var target: Domain = {};
-        let current_identity: bool = temporal.w > 0.0f && scene.storedDomainInitial(p, temporal.seed, target)
-            && temporalIdentity(scene, 0u, scene.previousDomain(q, temporal.seed), target);
-        let to_current: float4 = current_identity ? float4(temporal.f, 1.0f) : asfloat(scene.temporalShift(p, 0u));
-        let previous_identity: bool = r.w > 0.0f
-            && temporalIdentity(scene, 1u, scene.previousDomain(q, r.seed), stored);
+        // Both samples keep their domains in an unchanged view; else the shifts the round ran, zero where none ran
+        let unchanged: bool = scene.sceneUnchanged();
+        let to_current: float4 = unchanged ? float4(temporal.f, 1.0f) : asfloat(scene.temporalShift(p, 0u));
+        var own: Domain = {};
+        let previous_identity: bool = unchanged || (!scene.previousScenes() && r.w > 0.0f
+            && scene.storedDomainInitial(p, r.seed, own) && sameDomain(scene.previousDomain(q, r.seed), own));
         let to_previous: float4 = previous_identity ? float4(r.f, 1.0f) : asfloat(scene.temporalShift(p, 1u));
         let p_c: float = rgb_to_greyscale(r.f);
         let p_t: float = rgb_to_greyscale(temporal.f);
@@ -2278,6 +2297,11 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
 }
 
 public func restir_temporal_count<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_index: uint) {
+    // The neighbour once per pixel and frame, which the round's later passes load; none to store unchanged
+    let p: int2 = int2(global_invocation_id.xy);
+    if (!scene.sceneUnchanged() && all(p < int2(scene.renderSize()))) {
+        scene.storeTemporalNeighbor(p, pixelNeighbor(scene, p));
+    }
     countShifts(scene, temporalBins(scene, int2(global_invocation_id.xy)), local_invocation_index);
 }
 
