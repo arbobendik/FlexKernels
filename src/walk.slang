@@ -2641,7 +2641,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
         let primary: Surface = scene.surfaceAt(dom.hit, dom.x1, sel.random_state);
         let emission: float3 = select(primary.material.emissive * max(sign(dot(normalize(dom.x0 - dom.x1), primary.smooth_n)), 0.0f), float3(0.0f), primary.skip);
         // Clamp color to 16 bit float
-        let final_color: float3 = clamp(sel.color + emission, float3(0.0f), float3(65519.0f));
+        let final_color: float3 = clamp(sel.color + emission, float3(-65519.0f), float3(65519.0f));
         scene.storeColor(p, 0u, float4(final_color, 1.0f));
         if (scene.isTemporal() == 1u) {
             scene.storeColor(p, 1u, float4(dom.x1, float(dom.hit.instance_index)));
