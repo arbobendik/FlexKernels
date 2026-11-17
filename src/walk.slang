@@ -706,8 +706,7 @@ public interface IScene {
     public Shift walkCallable(Domain dom, Reservoir r, bool replay, float scale, inout Selection sel);
     public float2 pixelOf(float3 position, bool previous);
     public bool restirUsed();
-    // A path of p whose camera ray dom met nothing, its weight scale
-    public void missed(int2 p, Domain dom, float scale);
+    public float3 missed(int2 p, Domain dom, float scale);
     public void addColor(int2 p, float4 color);
     public uint queueCountAdd(uint bin, uint jobs);
     public uint queueCountLoad(uint bin);
@@ -913,9 +912,9 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "(true)")
     __target_intrinsic(cuda, "fcptRestirUsed()")
     public bool restirUsed();
-    __target_intrinsic(wgsl, "_ = $2")
+    __target_intrinsic(wgsl, "vec3<f32>(0.0f)")
     __target_intrinsic(cuda, "fcptMissed($0, $1, $2)")
-    public void missed(int2 p, Domain dom, float scale);
+    public float3 missed(int2 p, Domain dom, float scale);
     __target_intrinsic(wgsl, "_ = $1")
     __target_intrinsic(cuda, "fcptAddColor($0, $1)")
     public void addColor(int2 p, float4 color);
@@ -2362,12 +2361,13 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     initial.r.seed = stream(pixel_seed, 0u);
     var hit: Hit = dom.hit;
     let scale: float = 1.0f / float(scene.samples());
+    var seen: float3 = float3(0.0f);
     for (var i: uint = 0u; i < scene.samples(); i++) {
         var r: Reservoir = emptyReservoir();
         r.seed = stream(pixel_seed, i);
         var path: Domain = dom;
         if (!seedDomain(scene, p, r.seed, path)) {
-            scene.missed(p, path, scale);
+            seen += scene.missed(p, path, scale);
             continue;
         }
         passWalk(scene, path, r, false, scale, initial);
@@ -2375,7 +2375,8 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
             hit = path.hit;
         }
     }
-    scene.addColor(p, float4(initial.glow + select(float3(0.0f), initial.color, initial.sums), 1.0f));
+    seen += initial.glow / float(scene.samples());
+    scene.addColor(p, float4(select(seen, seen + initial.color, initial.sums), 1.0f));
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
