@@ -78,7 +78,7 @@ static int missed_paths = 0;
 static Vector<float, 4> added[W * H];
 static Reservoir stored[W * H];
 static Hit stored_hit[W * H];
-bool HookScene_restirUsed_0() { return reuse; }
+bool fcptRestirUsed() { return reuse; }
 uint32_t HookScene_samples_0() { return 4; }
 void HookScene_missed_0(Vector<int32_t, 2>, Domain, float) { missed_paths++; }
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) { added[p.y * W + p.x] = color; }
@@ -91,8 +91,8 @@ Vector<float, 2> HookScene_pixelOf_0(Vector<float, 3> x, bool previous) {
     return Vector<float, 2>((x.x / x.z * 0.5f + 0.5f) * W, (0.5f - x.y / x.z * 0.5f) * H);
 }
 bool HookScene_currentDomain_0(Vector<int32_t, 2> p, Domain* dom) { return *dom = domainOf(p, 0), inside(p); }
-bool HookScene_sceneUnchanged_0() { return unchanged; }
-bool HookScene_previousScenes_0() { return scenes; }
+bool fcptSceneUnchanged() { return unchanged; }
+bool fcptPreviousScenes() { return scenes; }
 Matrix<float, 3, 3> HookScene_viewMatrix_0() { return Matrix<float, 3, 3>(1, 0, 0, 0, 1, 0, 0, 0, 1); }
 Matrix<float, 3, 3> HookScene_prevViewMatrix_0() { return HookScene_viewMatrix_0(); }
 Vector<float, 3> HookScene_cameraPosition_0() { return Vector<float, 3>(0, 0, 0); }
@@ -109,6 +109,10 @@ void HookScene_storeTemporalShift_0(Vector<int32_t, 2> p, uint32_t t, Vector<uin
 Vector<uint32_t, 4> HookScene_duplication_0(Vector<int32_t, 2>) { return Vector<uint32_t, 4>(0); }
 uint32_t HookScene_restirDecorrelation_0() { return 0; }
 void HookScene_storeReservoirTemporal_0(Vector<int32_t, 2>, Reservoir, Hit) {}
+// The neighbours the count pass stored this frame
+static Vector<int32_t, 2> neighbors[W * H];
+void HookScene_storeTemporalNeighbor_0(Vector<int32_t, 2> p, Vector<int32_t, 2> q) { neighbors[p.y * W + p.x] = q; }
+Vector<int32_t, 2> HookScene_loadTemporalNeighbor_0(Vector<int32_t, 2> p) { return neighbors[p.y * W + p.x]; }
 uint32_t HookScene_queueCountAdd_0(uint32_t bin, uint32_t jobs) { return (queue[3 + bin] += jobs) - jobs; }
 uint32_t HookScene_queueCountLoad_0(uint32_t bin) { return queue[3 + bin]; }
 uint32_t HookScene_queueCursorAdd_0(uint32_t bin, uint32_t jobs) { return (queue[3 + BINS + bin] += jobs) - jobs; }
