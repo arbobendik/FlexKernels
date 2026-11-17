@@ -24,10 +24,13 @@ Reservoir HookScene_loadReservoirTemporal_0(Vector<int32_t, 2> p) { return tempo
 // in x by edge pixels
 static float edge = 0;
 static bool missed = false;
+// Pixels half covered, by the samples of odd seeds
+static bool halved = false;
+static bool uncovered(uint32_t seed) { return halved && seed % 2 == 0; }
 static Domain domainOf(Vector<int32_t, 2> p, uint32_t seed) {
     const float x = (p.x + 0.5f + edge) / W * 2 - 1, y = (1 - (p.y + 0.5f) / H) * 2 - 1;
     return Domain{Vector<float, 3>(float(seed), 0, 0), Vector<float, 3>(x, y, 1),
-        Hit{Vector<float, 2>(0, 0), missed ? 0xFFFFFFFFu : uint32_t(p.y * W + p.x), seed, 0,
+        Hit{Vector<float, 2>(0, 0), missed || uncovered(seed) ? 0xFFFFFFFFu : uint32_t(p.y * W + p.x), seed, 0,
             sqrtf(x * x + y * y + 1)}, 0};
 }
 // Partners off the image and in its last column have no domain
@@ -56,7 +59,7 @@ bool HookScene_storedDomainInitial_0(Vector<int32_t, 2> p, uint32_t seed, Domain
     if (recording) asked_seeds.push_back(seed);
     target_traces += seed >= 2000;
     *dom = domainOf(p, seed);
-    return inside(p) && !(previous_unseen && seed >= 2000) && !all_miss;
+    return inside(p) && !(previous_unseen && seed >= 2000) && !all_miss && !uncovered(seed);
 }
 // The previous frame's domains moved off the current ones by moved in x0
 static float moved = 0;
@@ -65,8 +68,23 @@ Domain HookScene_previousDomain_0(Vector<int32_t, 2> q, uint32_t seed) {
     dom.x0.y = moved;
     return dom;
 }
+// The pixels' centers, seen from 0 through cones of spread cone, past every surface where open
+static float cone = 1;
+static bool open = false;
+static int center_asks[2] = {};
+Domain HookScene_centerDomain_0(Vector<int32_t, 2> p, bool previous) {
+    center_asks[previous]++;
+    const bool samples = halved;
+    halved = false;
+    Domain dom = domainOf(p, 0);
+    halved = samples, dom.x0.y = previous ? moved : 0, dom.spread = cone;
+    if (open) dom.hit.instance_index = 0xFFFFFFFFu;
+    return dom;
+}
 static int shifted_previous = 0, walked = 0, asked[2] = {};
-Shift HookScene_shiftPrevious_0(Domain, Reservoir) { return shifted_previous++, Shift{Vector<float, 3>(1, 1, 1), 1}; }
+Shift HookScene_shiftPrevious_0(Domain dom, Reservoir) {
+    return shifted_previous++, dom.hit.instance_index == 0xFFFFFFFFu ? Shift{} : Shift{Vector<float, 3>(1, 1, 1), 1};
+}
 // A path offers its own sample at its scale
 Shift HookScene_walkCallable_0(Domain, Reservoir r, bool replay, float scale, Selection* sel) {
     r.f = Vector<float, 3>(1, 1, 1);
@@ -78,21 +96,23 @@ static int missed_paths = 0;
 static Vector<float, 4> added[W * H];
 static Reservoir stored[W * H];
 static Hit stored_hit[W * H];
-bool HookScene_restirUsed_0() { return reuse; }
+bool fcptRestirUsed() { return reuse; }
 uint32_t HookScene_samples_0() { return 4; }
 void HookScene_missed_0(Vector<int32_t, 2>, Domain, float) { missed_paths++; }
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) { added[p.y * W + p.x] = color; }
 void HookScene_storeReservoirInitial_0(Vector<int32_t, 2> p, Reservoir r, Hit hit) {
     stored[p.y * W + p.x] = r, stored_hit[p.y * W + p.x] = hit;
 }
-// The pinhole of domainOf
+// The pinhole of domainOf, the previous one's panned by columns and moved along x
+static int panned = 0;
+static float slid = 0;
 Vector<float, 2> HookScene_pixelOf_0(Vector<float, 3> x, bool previous) {
     asked[previous]++;
-    return Vector<float, 2>((x.x / x.z * 0.5f + 0.5f) * W, (0.5f - x.y / x.z * 0.5f) * H);
+    return Vector<float, 2>(((x.x - (previous ? slid : 0)) / x.z * 0.5f + 0.5f) * W + (previous ? panned : 0), (0.5f - x.y / x.z * 0.5f) * H);
 }
 bool HookScene_currentDomain_0(Vector<int32_t, 2> p, Domain* dom) { return *dom = domainOf(p, 0), inside(p); }
-bool HookScene_sceneUnchanged_0() { return unchanged; }
-bool HookScene_previousScenes_0() { return scenes; }
+bool fcptSceneUnchanged() { return unchanged; }
+bool fcptPreviousScenes() { return scenes; }
 Matrix<float, 3, 3> HookScene_viewMatrix_0() { return Matrix<float, 3, 3>(1, 0, 0, 0, 1, 0, 0, 0, 1); }
 Matrix<float, 3, 3> HookScene_prevViewMatrix_0() { return HookScene_viewMatrix_0(); }
 Vector<float, 3> HookScene_cameraPosition_0() { return Vector<float, 3>(0, 0, 0); }
@@ -109,6 +129,10 @@ void HookScene_storeTemporalShift_0(Vector<int32_t, 2> p, uint32_t t, Vector<uin
 Vector<uint32_t, 4> HookScene_duplication_0(Vector<int32_t, 2>) { return Vector<uint32_t, 4>(0); }
 uint32_t HookScene_restirDecorrelation_0() { return 0; }
 void HookScene_storeReservoirTemporal_0(Vector<int32_t, 2>, Reservoir, Hit) {}
+// The neighbours the count pass stored this frame
+static Vector<int32_t, 2> neighbors[W * H];
+void HookScene_storeTemporalNeighbor_0(Vector<int32_t, 2> p, Vector<int32_t, 2> q) { neighbors[p.y * W + p.x] = q; }
+Vector<int32_t, 2> HookScene_loadTemporalNeighbor_0(Vector<int32_t, 2> p) { return neighbors[p.y * W + p.x]; }
 uint32_t HookScene_queueCountAdd_0(uint32_t bin, uint32_t jobs) { return (queue[3 + bin] += jobs) - jobs; }
 uint32_t HookScene_queueCountLoad_0(uint32_t bin) { return queue[3 + bin]; }
 uint32_t HookScene_queueCursorAdd_0(uint32_t bin, uint32_t jobs) { return (queue[3 + BINS + bin] += jobs) - jobs; }
@@ -217,8 +241,7 @@ int main() {
     edge = -0.5f - 1e-4f;
     int off = 0;
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
-        Domain dom = domainOf(Vector<int32_t, 2>(x, y), 1000 + y * W + x);
-        const Vector<int32_t, 2> q = temporalNeighbor_0(Vector<int32_t, 2>(x, y), &dom, 1000 + y * W + x);
+        const Vector<int32_t, 2> q = temporalNeighbor_0(Vector<int32_t, 2>(x, y));
         off += q.x != x || q.y != y;
     }
     edge = 0;
@@ -248,27 +271,25 @@ int main() {
     failed += !through;
     printf("shift passes: %d previous-scene shifts, %d walks in the temporal and %d in the spatial round%s\n",
         shifted_previous, temporal_walked, walked, through ? "" : "  FAILED");
-    // Reprojection by the consumer's pixelOf; a missed sample keeps no neighbour but its own pixel's
+    // Reprojection by the consumer's pixelOf; a center that misses keeps its own pixel's, found at infinity once
+    // the camera moved, a blind pixel's none
     asked[0] = asked[1] = 0;
-    int kept = 0, lost = 0;
+    int kept = 0, far = 0, blind = 0;
     for (int run = 0; run < 2; run++) {
-        moved = run, missed = true;
+        moved = slid = run, missed = true;
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
-            Domain dom = domainOf(Vector<int32_t, 2>(x, y), 1000 + y * W + x);
-            const Vector<int32_t, 2> q = temporalNeighbor_0(Vector<int32_t, 2>(x, y), &dom, 1000 + y * W + x);
-            run ? lost += q.x < 0 : kept += q.x == x && q.y == y;
+            const Vector<int32_t, 2> q = temporalNeighbor_0(Vector<int32_t, 2>(x, y));
+            (run ? far : kept) += q.x == x && q.y == y;
+            cone = -1, blind += run && temporalNeighbor_0(Vector<int32_t, 2>(x, y)).x < 0, cone = 1;
         }
         missed = false;
-        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
-            Domain dom = domainOf(Vector<int32_t, 2>(x, y), 1000 + y * W + x);
-            temporalNeighbor_0(Vector<int32_t, 2>(x, y), &dom, 1000 + y * W + x);
-        }
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) temporalNeighbor_0(Vector<int32_t, 2>(x, y));
     }
-    moved = 0;
-    const bool projected = kept == W * H && lost == W * H && asked[1] == W * H;
+    moved = slid = 0;
+    const bool projected = kept == W * H && far == W * H && blind == W * H && asked[1] == 2 * W * H;
     failed += !projected;
-    printf("reprojection: %d previous pixels asked of pixelOf; missed samples %d kept still, %d without a neighbour "
-        "moved%s\n", asked[1], kept, lost, projected ? "" : "  FAILED");
+    printf("reprojection: %d previous pixels asked of pixelOf; missed centers %d kept still, %d at infinity "
+        "moved, %d blind without a neighbour%s\n", asked[1], kept, far, blind, projected ? "" : "  FAILED");
     // A previous sample without a domain here runs no shift, and restir_temporal reads the zero its prepass wrote
     unchanged = false, scenes = true, moved = 1, previous_unseen = true, slot_reads = stale_reads = 0;
     for (auto& slots : written) for (bool& w : slots) w = false;
