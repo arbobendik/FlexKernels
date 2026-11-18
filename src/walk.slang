@@ -780,6 +780,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     XB(bool, dispersionUsed, (), true, "fcptDispersionUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
+    XB(bool, worldReadsPath, (), false, "fcptWorldReadsPath()") \
     X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
     /* Medium the camera is in, its varying material key or UINT_MAX */ \
     X(Medium, cameraMedium, (float3 direction, float distance, out uint filling), "Medium()", \
@@ -1209,7 +1210,8 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
     let front: bool = dot(context.side, dir) > 0.0f;
-    return scene.env_map_sample(dir, 0u, LOBE_NONE) * scene.shadowTransmittanceIn(ray, POW32,
+    let world: float3 = scene.worldReadsPath() ? float3(1.0f) : scene.env_map_sample(dir, 0u, LOBE_NONE);
+    return world * scene.shadowTransmittanceIn(ray, POW32,
         select(context.extinction_behind, context.extinction_front, front),
         select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe,
         context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
@@ -1232,10 +1234,16 @@ func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, eta: f
     if (!(pdf > 0.0f) || all(f == float3(0.0f))) {
         return SkySample(dir, float3(0.0f), float3(0.0f), random_3.state);
     }
+    // Where the world reads Light Path, the world as each lobe's ray sees it, the ray toward the sky being the path's
+    // next; taken before the shadow ray, so nothing of the surface stays live across its trace
+    var seen: float3 = f;
+    if (scene.worldReadsPath()) {
+        seen = skyColor(scene, ray.unit_direction, dir, surface, eta, is_inside, pdf, lobe_state, context.depth);
+    }
     let radiance: float3 = skyRadiance(scene, ray.origin, surface, is_inside, dir
         , context, random_3.state
         );
-    return SkySample(dir, radiance, f * radiance, random_3.state);
+    return SkySample(dir, radiance, seen * radiance, random_3.state);
 }
 
 // Per lobe against the BSDF sampled escape of PDF pdf: w_balance = pdf / (pdf + PDF_lobe)
@@ -1260,6 +1268,29 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, eta: float2, is_ins
     var terms: float3[5];
     var pdfs: float[5];
     return skyLobes(in_dir, dir, surface, eta, is_inside, pdf, random_state, terms, pdfs);
+}
+
+// skyBSDF with the world toward dir as the ray leaving by each lobe at depth sees it; a call of its own on every
+// target, as skyBSDF is, so the sky sample's own code stays main's
+[noinline] func skyColor<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface, eta: float2,
+    is_inside: bool, pdf: float, random_state: uint, depth: uint) -> float3 {
+    // skyBSDF's balance heuristic, lobe by lobe
+    var terms: float3[5];
+    var pdfs: float[5];
+    skyLobes(in_dir, dir, surface, eta, is_inside, pdf, random_state, terms, pdfs);
+    var color: float3 = float3(0.0f);
+    var world: float3 = float3(0.0f);
+    var shaded: bool = false;
+    for (var i: uint = 0u; i < 5u; i++) {
+        if (pdfs[i] > 0.0f) {
+            if (scene.worldReadsPath() || !shaded) {
+                world = scene.env_map_sample(dir, depth, i == 3u ? LOBE_SHEEN_VELVET : i == 4u ? LOBE_TOON : i);
+                shaded = true;
+            }
+            color += terms[i] * world;
+        }
+    }
+    return color;
 }
 
 // w = PDF_lobe / (PDF_lobe + PDF_env), 1 for delta lobes and without environment sampling
@@ -1658,6 +1689,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             if (k == end && end_type == END_SKY) {
                 if (!nee) {
                     return fail;
+                }
+                if (scene.worldReadsPath()) {
+                    return Shift(throughput * (skyColor(scene, ray.unit_direction, r.dir, surface, eta, is_inside,
+                        environmentPdf(scene, r.dir), surface.random_state, b) * r.radiance) / r.jac,
+                        density / r.jac);
                 }
                 return Shift(throughput * skyBSDF(ray.unit_direction, r.dir, surface, eta, is_inside, environmentPdf(scene, r.dir), surface.random_state) * r.radiance / r.jac, density / r.jac);
             }
