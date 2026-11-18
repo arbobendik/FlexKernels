@@ -130,6 +130,9 @@ Vector<uint32_t, 4> HookScene_temporalShift_0(Vector<int32_t, 2> p, uint32_t t) 
 void HookScene_storeTemporalShift_0(Vector<int32_t, 2> p, uint32_t t, Vector<uint32_t, 4>) {
     written[t][p.y * W + p.x] = true;
 }
+// The temporal round's shifts from its queue, else made by restir_temporal
+static bool queued_round = true;
+bool fcptTemporalQueued() { return queued_round; }
 Vector<uint32_t, 4> HookScene_duplication_0(Vector<int32_t, 2>) { return Vector<uint32_t, 4>(0); }
 uint32_t HookScene_restirDecorrelation_0() { return 0; }
 static Reservoir reused[W * H];
@@ -225,7 +228,7 @@ int main() {
             restir_temporal_count_hook(Vector<uint32_t, 3>(x, y, 0), 0);
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
             ShiftJob job = {};
-            if (temporalJob_0(Vector<int32_t, 2>(x, y), t, &job, true))
+            if (temporalJob_0(Vector<int32_t, 2>(x, y), neighbors[y * W + x], t, &job, true))
                 count++, misfits += job.dom.x0.x != float(job.r.seed);
         }
         return count;
@@ -300,6 +303,32 @@ int main() {
     failed += !projected;
     printf("reprojection: %d previous pixels asked of pixelOf; missed centers %d kept still, %d at infinity "
         "moved, %d blind without a neighbour%s\n", asked[1], kept, far, blind, projected ? "" : "  FAILED");
+    // Reuse between two frames of half covered pixels keeps their mean, 1/2, over fresh and stored samples that hit or
+    // miss alike, whether the center hits or misses, the camera still or panned
+    const std::vector<Reservoir> held(initial, initial + W * H), held_previous(previous, previous + W * H);
+    queued_round = false;
+    for (int run = 0; run < 4; run++) {
+        halved = true, open = run % 2, panned = moved = run / 2;
+        std::vector<float> mean(W * H, 0);
+        for (int pair = 0; pair < 4; pair++) {
+            for (int i = 0; i < W * H; i++) {
+                const auto sample = [&](uint32_t seed) {
+                    Reservoir r = {};
+                    r.seed = seed, r.w = r.f.x = r.f.y = r.f.z = seed % 2, r.c = r.jac = 1;
+                    return r;
+                };
+                initial[i] = sample(2000 + 4 * i + pair % 2), previous[i] = sample(1000 + 4 * i + pair / 2);
+            }
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) restir_temporal_hook(Vector<uint32_t, 3>(x, y, 0));
+            for (int i = 0; i < W * H; i++) mean[i] += reused[i].f.x * reused[i].w / 4;
+        }
+        const int dark = std::count_if(mean.begin(), mean.end(), [](float m) { return !(fabsf(m - 0.5f) < 1e-6f); });
+        failed += dark > 0;
+        printf("half covered pixels, center %s, camera %s: %d of %d off 1/2, the first %.4f%s\n", open ? "missed"
+            : "hit", panned ? "panned" : "still", dark, W * H, mean.front(), dark > 0 ? "  FAILED" : "");
+    }
+    std::copy(held.begin(), held.end(), initial), std::copy(held_previous.begin(), held_previous.end(), previous);
+    queued_round = true, halved = open = false, panned = moved = 0;
     // A previous sample without a domain here runs no shift, and restir_temporal reads the zero its prepass wrote
     unchanged = false, scenes = true, moved = 1, previous_unseen = true, slot_reads = stale_reads = 0;
     for (auto& slots : written) for (bool& w : slots) w = false;
