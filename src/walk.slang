@@ -700,9 +700,10 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
         "fcptStoredDomainTemporal($0, $1, $2)") \
     XB(bool, sceneUnchanged, (), false, "fcptSceneUnchanged()") \
     XB(bool, previousScenes, (), false, "fcptPreviousScenes()") \
-    X(void, storeTemporalNeighbor, (int2 p, int2 q), "_ = $0", "fcptStoreTemporalNeighbor($0, $1)") \
+    XC(void, storeTemporalNeighbor, (int2 p, int2 q), "fcptStoreTemporalNeighbor($0, $1)") \
     XC(int2, loadTemporalNeighbor, (int2 p), "fcptLoadTemporalNeighbor($0)") \
-    X(Shift, shiftPrevious, (Domain dom, Reservoir r), "(true)", "fcptShiftPrevious($0, $1)") \
+    XB(bool, temporalQueued, (), true, "fcptTemporalQueued()") \
+    XC(Shift, shiftPrevious, (Domain dom, Reservoir r), "fcptShiftPrevious($0, $1)") \
     XC(Shift, walkCallable, (Domain dom, Reservoir r, bool replay, float scale, inout Selection sel), \
         "fcptWalk($0, $1, $2, $3, $4)") \
     XC(float2, pixelOf, (float3 position, bool previous), "fcptPixelOf($0, $1)") \
@@ -1862,6 +1863,14 @@ func sampleNeighbor<S: IScene>(scene: S, p: int2, seed: uint) -> int2 {
     return temporalNeighbor(scene, p, dom, seed);
 }
 
+// The temporal neighbour of p's sample as the round's count pass stored it, on wgsl found again by each pass
+func storedNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
+    __target_switch {
+    case wgsl: return sampleNeighbor(scene, p, scene.loadReservoirInitial(p).seed);
+    default: return scene.loadTemporalNeighbor(p);
+    }
+}
+
 public func partner<S: IScene>(scene: S, p: int2, t: uint) -> int2 {
     var sizes: int[3] = { 254, 230, 210 };
     let size: int = sizes[t];
@@ -1913,12 +1922,8 @@ public func sameDomain(a: Domain, b: Domain) -> bool {
 
 // Temporal round job t of p: previous sample into its current domain (t = 0), current into its previous (t = 1);
 // none in an unchanged view, where both keep their domains, or off the image
-public func temporalJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob, target: bool) -> bool {
-    if (t > 1u || any(p >= int2(scene.renderSize())) || scene.sceneUnchanged()) {
-        return false;
-    }
-    let q: int2 = storedNeighbor(scene, p);
-    if (q.x < 0) {
+public func temporalJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job: ShiftJob, target: bool) -> bool {
+    if (t > 1u || any(p >= int2(scene.renderSize())) || scene.sceneUnchanged() || q.x < 0) {
         return false;
     }
     if (t == 0u) {
@@ -1934,6 +1939,17 @@ public func temporalJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJ
     var own: Domain = {};
     return job.r.w > 0.0f && (scene.previousScenes()
         || !(scene.storedDomainInitial(p, job.r.seed, own) && sameDomain(job.dom, own)));
+}
+func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
+    var job: ShiftJob = emptyShiftJob();
+    if (!temporalJob(scene, p, q, t, job, true)) {
+        return Shift(float3(0.0f), 0.0f);
+    }
+    // On wgsl job 1 too in this frame's scene, the one it keeps
+    __target_switch {
+    case wgsl: return passShift(scene, job.dom, job.r);
+    default: return t == 1u ? scene.shiftPrevious(job.dom, job.r) : passShift(scene, job.dom, job.r);
+    }
 }
 
 public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob
@@ -1959,9 +1975,10 @@ public func shiftBin(r: Reservoir) -> uint {
 
 public func temporalBins<S: IScene>(scene: S, p: int2) -> uint[3] {
     var bins: uint[3] = { SHIFT_BINS, SHIFT_BINS, SHIFT_BINS };
+    let q: int2 = storedNeighbor(scene, p);
     for (var t: uint = 0u; t < 2u; t++) {
         var job: ShiftJob = emptyShiftJob();
-        if (temporalJob(scene, p, t, job, false)) {
+        if (temporalJob(scene, p, q, t, job, false)) {
             bins[t] = shiftBin(job.r);
         }
     }
@@ -2122,22 +2139,6 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     scene.addColor(p, float4(initial.glow + select(float3(0.0f), initial.color, initial.sums), 1.0f));
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
-// The temporal neighbour of p's sample as the round's count pass stored it, on wgsl found again by each pass
-[ForceInline] func storedNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
-    __target_switch {
-    case wgsl: return sampleNeighbor(scene, p, scene.loadReservoirInitial(p).seed);
-    default: return scene.loadTemporalNeighbor(p);
-    }
-}
-
-// Job 1's shift into the previous frame's scene, on wgsl in this frame's, the one it keeps
-[ForceInline] func shiftPrevious<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
-    __target_switch {
-    case wgsl: return passShift(scene, dom, r);
-    default: return scene.shiftPrevious(dom, r);
-    }
-}
-
 
 public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
@@ -2147,8 +2148,8 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         return;
     }
     var r: Reservoir = scene.loadReservoirInitial(p);
-    // Neighbour of r's sample: its own pixel in an unchanged view, else the count pass's
-    let q: int2 = scene.sceneUnchanged() ? sampleNeighbor(scene, p, r.seed) : storedNeighbor(scene, p);
+    let queued: bool = scene.temporalQueued();
+    let q: int2 = scene.sceneUnchanged() || !queued ? sampleNeighbor(scene, p, r.seed) : storedNeighbor(scene, p);
     if (q.x >= 0) {
         let temporal: Reservoir = scene.loadReservoirPrevious(q);
         // Temporal confidence cap (Sec. 5), optionally lowered where the previous frame duplicated samples, biased
@@ -2157,13 +2158,25 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
             let duplicated: float = asfloat(scene.duplication(q).x);
             c_t = min(temporal.c, interpolate(RESTIR_CAP, RESTIR_CAP_MIN, pow(duplicated, RESTIR_DUPLICATION_ALPHA)));
         }
-        // Both samples keep their domains in an unchanged view; else the shifts the round ran, zero where none ran
+        // Unchanged view: both samples keep their domains; else the round's shifts, zero where none ran
         let unchanged: bool = scene.sceneUnchanged();
-        let to_current: float4 = unchanged ? float4(temporal.f, 1.0f) : asfloat(scene.temporalShift(p, 0u));
+        var to_current: float4 = float4(temporal.f, 1.0f);
+        if (!unchanged && queued) {
+            to_current = asfloat(scene.temporalShift(p, 0u));
+        } else if (!unchanged && !queued) {
+            let shifted: Shift = temporalShiftAt(scene, p, q, 0u);
+            to_current = float4(shifted.f, shifted.jac);
+        }
         var own: Domain = {};
         let previous_identity: bool = unchanged || (!scene.previousScenes() && r.w > 0.0f
             && scene.storedDomainInitial(p, r.seed, own) && sameDomain(scene.previousDomain(q, r.seed), own));
-        let to_previous: float4 = previous_identity ? float4(r.f, 1.0f) : asfloat(scene.temporalShift(p, 1u));
+        var to_previous: float4 = float4(r.f, 1.0f);
+        if (!previous_identity && queued) {
+            to_previous = asfloat(scene.temporalShift(p, 1u));
+        } else if (!previous_identity && !queued) {
+            let shifted: Shift = temporalShiftAt(scene, p, q, 1u);
+            to_previous = float4(shifted.f, shifted.jac);
+        }
         let p_c: float = rgb_to_greyscale(r.f);
         let p_t: float = rgb_to_greyscale(temporal.f);
         var sel: Selection = emptySelection();
@@ -2180,10 +2193,15 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
 }
 
 public func restir_temporal_count<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_index: uint) {
-    // The neighbour once per pixel and frame, which the round's later passes load; none to store unchanged
+    // The neighbour once per pixel and frame, which the round's later passes load; none to store unchanged, nor on
+    // wgsl, whose passes find it again
     let p: int2 = int2(global_invocation_id.xy);
-    if (!scene.sceneUnchanged() && all(p < int2(scene.renderSize()))) {
-        scene.storeTemporalNeighbor(p, sampleNeighbor(scene, p, scene.loadReservoirInitial(p).seed));
+    __target_switch {
+    case wgsl: break;
+    default:
+        if (!scene.sceneUnchanged() && all(p < int2(scene.renderSize()))) {
+            scene.storeTemporalNeighbor(p, sampleNeighbor(scene, p, scene.loadReservoirInitial(p).seed));
+        }
     }
     countShifts(scene, temporalBins(scene, int2(global_invocation_id.xy)), local_invocation_index);
 }
@@ -2203,12 +2221,7 @@ public func restir_temporal_shift<S: IScene>(scene: S, workgroup_id: uint3, loca
     let job: uint = queuedShift(scene, workgroup_id, local_invocation_index);
     if (job != UINT_MAX) {
         let p: int2 = int2(uint2(job, job >> 14u) & uint2(16383u));
-        var shift_job: ShiftJob = emptyShiftJob();
-        var shifted: Shift = Shift(float3(0.0f), 0.0f);
-        if (temporalJob(scene, p, job >> 28u, shift_job, true)) {
-            shifted = job >> 28u == 1u ? shiftPrevious(scene, shift_job.dom, shift_job.r)
-                : passShift(scene, shift_job.dom, shift_job.r);
-        }
+        let shifted: Shift = temporalShiftAt(scene, p, storedNeighbor(scene, p), job >> 28u);
         scene.storeTemporalShift(p, job >> 28u, uint4(asuint(shifted.f), asuint(shifted.jac)));
     }
 }
