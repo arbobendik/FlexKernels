@@ -29,14 +29,10 @@ public static const uint PATH_SPECTRAL = 23u;
 public static const uint PATH_STRATIFIED = 24u;
 public static const uint PATH_STRATUM = 25u;
 
-// Random streams besides the per vertex ones
-public static const uint STREAM_NEE = 64u;
 public static const uint STREAM_SELECT = 193u;
 public static const uint STREAM_MEDIUM = 320u;
 // Tracking from the camera
 public static const uint STREAM_CAMERA = 384u;
-// Sky samples
-public static const uint STREAM_SKY = 448u;
 // Wavelength at the first dispersive hit
 public static const uint STREAM_WAVELENGTH = 512u;
 
@@ -336,8 +332,8 @@ func flightWeight(scatter: float3, extinction: float3, distance: float, scatters
 // z = 1 - 2 * u uniform in [-1, 1], phi = 2 * PI * v
 // => uniform on the sphere, PDF = 1 / (4 * PI)
 func isotropic(random_state: uint) -> float3 {
-    let u: Random = pcg(random_state);
-    let v: Random = pcg(u.state);
+    let u: Random = draw(random_state, NOISE_PHASE_1);
+    let v: Random = draw(random_state, NOISE_PHASE_2);
     let z: float = 1.0f - 2.0f * u.value;
     let r: float = sqrt(max(1.0f - z * z, 0.0f));
     let angle: float = 2.0f * PI * v.value;
@@ -360,8 +356,8 @@ func samplePhase(g: float, dir: float3, random_state: uint, out pdf: float) -> f
         pdf = 0.25f * INV_PI;
         return isotropic(random_state);
     }
-    let u: Random = pcg(random_state);
-    let v: Random = pcg(u.state);
+    let u: Random = draw(random_state, NOISE_PHASE_1);
+    let v: Random = draw(random_state, NOISE_PHASE_2);
     // CDF(mu) = 2 * PI * integral_-1^mu p(t) dt
     //         = (1 - g^2) / (2 * g) * (1 / sqrt(1 + g^2 - 2 * g * mu) - 1 / (1 + g))
     //
@@ -872,10 +868,9 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
 [noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
     , context: ShadowContext
     ) -> TreeSample {
-    let random_pick: Random = pcg(init_random_state);
-    let random_side: Random = pcg(random_pick.state);
-    let random_along: Random = pcg(random_side.state);
-    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, random_along.state);
+    let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
+    // The point's draws, a sphere's or a triangle's, past the descent
+    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, init_random_state);
     let normal: float3 = select(smooth_n, float3(0.0f), sided);
     var lift_n: float3 = smooth_n;
     var start: float3 = origin + geometry_offset * lift_n;
@@ -909,7 +904,8 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
             sample.dir = normalize(light.position - start);
             sample.radiance = light.color * light.intensity / (dot(light.position - start, light.position - start) * probability);
         } else {
-            sample.dir = sampleSphere(light.position, light.variance, start, random_side.value, random_along.value);
+            sample.dir = sampleSphere(light.position, light.variance, start,
+                draw(init_random_state, NOISE_LIGHT_U).value, draw(init_random_state, NOISE_LIGHT_V).value);
             sample.density = probability * sphereDensity(light.position, light.variance, start);
             sample.radiance = pointLightRadiance(light.color, light.intensity, light.variance) / sample.density;
             shadow = sample.dir * raySphere(light.position, light.variance, Ray(start, sample.dir), POW32);
@@ -918,7 +914,8 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         let triangle_index: uint = scene.triangleOffset(leaf.y) + leaf.z;
         let t: float3x3 = scene.worldTriangle(leaf.y, triangle_index);
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v)
-        let side: float = sqrt(random_side.value);
+        let random_along: Random = draw(init_random_state, NOISE_LIGHT_V);
+        let side: float = sqrt(draw(init_random_state, NOISE_LIGHT_U).value);
         let uv: float2 = float2(side * (1.0f - random_along.value), side * random_along.value);
         let point: float3 = mul(float3(1.0f - side, uv), t);
         if (sided) {
@@ -934,18 +931,18 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         shadow = point - start;
         if (!scene.shadowFirst()) {
             // Emitters emit on both sides
-            let surface: Surface = scene.lightSurfaceAt(emitter, point, random_along.state, sample.dir,
+            let surface: Surface = scene.lightSurfaceAt(emitter, point, init_random_state, sample.dir,
                 context.depth, length(point - origin));
             sample.random_state = surface.random_state;
             sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
         }
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow
-        , context, random_along.state, emitter
+        , context, init_random_state, emitter
         );
     // Emitter shaded after its shadow test passes
     if (scene.shadowFirst() && emitter.instance_index != UINT_MAX && !all(transmitted == float3(0.0f))) {
-        let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, random_along.state, sample.dir,
+        let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
             context.depth, length(emitter_point - origin));
         sample.random_state = surface.random_state;
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
@@ -1084,10 +1081,10 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     , context: ShadowContext
     ) -> SkySample {
     let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
-    let random_0: Random = pcg(init_random_state);
-    let random_1: Random = pcg(random_0.state);
-    let random_2: Random = pcg(random_1.state);
-    let random_3: Random = pcg(random_2.state);
+    let random_0: Random = draw(init_random_state, NOISE_SKY_ROW);
+    let random_1: Random = draw(init_random_state, NOISE_SKY_COLUMN);
+    let random_2: Random = draw(init_random_state, NOISE_SKY_U);
+    let random_3: Random = draw(init_random_state, NOISE_SKY_V);
     let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random_0.value);
     let column: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random_1.value);
     let angles: float2 = (float2(float(column), float(row)) + float2(random_2.value, random_3.value)) / float2(size) * float2(2.0f * PI, PI);
@@ -1252,7 +1249,7 @@ uint extractBits(uint e, uint offset, uint count) {
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
         var f: float3 = float3(0.0f);
         if (sampled) {
-            light = sampleLightTree(scene, ray.origin, ray.unit_direction, ray.unit_direction, 0.0f, true, stream(r.seed, b + STREAM_NEE)
+            light = sampleLightTree(scene, ray.origin, ray.unit_direction, ray.unit_direction, 0.0f, true, noiseAddress(r.seed, b)
                 , ShadowContext(extinction_in, extinction_in, uint2(filling), ray.unit_direction, b,
                     arrivalLobe(b, prev.lobe), false, along, width,
                 noHit(), false)
@@ -1291,7 +1288,7 @@ uint extractBits(uint e, uint offset, uint count) {
             density *= survival_probability;
         }
         var phase_pdf: float = 0.0f;
-        ray.unit_direction = samplePhase(g_in, ray.unit_direction, stream(r.seed, b), phase_pdf);
+        ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
         nee_vertex = NEEVertex(false, phase_pdf, ray.origin, float3(0.0f), ray.origin);
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
@@ -1463,9 +1460,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         var geometry_density: float = 0.0f;
         if (!point_light_lighting) {
             if (coneUsed() || layersUsed()) {
-                surface = scene.surfaceAtPath(hit, ray.origin, stream(r.seed, b), width, layer, b, arrivalLobe(b, prev.lobe), ray.unit_direction);
+                surface = scene.surfaceAtPath(hit, ray.origin, noiseAddress(r.seed, b), width, layer, b, arrivalLobe(b, prev.lobe), ray.unit_direction);
             } else {
-                surface = scene.surfaceAt(hit, ray.origin, stream(r.seed, b));
+                surface = scene.surfaceAt(hit, ray.origin, noiseAddress(r.seed, b));
             }
             if (layersUsed()) {
                 surface = emitting(surface, !passed);
@@ -1561,7 +1558,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair, scene.outsideMedium(hit));
         }
         if (samples_light) {
-            light = sampleLightTree(scene, ray.origin, AT_HAIR(float3(0.0f), surface.smooth_n), surface.geometry_n, surface.geometry_offset, sided, stream(r.seed, b + STREAM_NEE)
+            light = sampleLightTree(scene, ray.origin, AT_HAIR(float3(0.0f), surface.smooth_n), surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
                 , context
                 );
             if (any(light.radiance != float3(0.0f))) {
@@ -1611,8 +1608,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     return fail;
                 }
                 // Forced reconnection to the environment direction, drawn independently of the vertex (unit Jacobian)
-                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside,
-                    stream(r.seed, b + STREAM_SKY), surface.random_state
+                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b),
+                    surface.random_state
                     , context
                     );
                 return Shift(pathColor(throughput * sky.color, spectral_weight, wavelength), 1.0f);
@@ -1665,8 +1662,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
             }
             if (nee && AT_HAIR(false, environmentMapped(scene)) && b < scene.maxBounces()) {
-                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside,
-                    stream(r.seed, b + STREAM_SKY), surface.random_state
+                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b),
+                    surface.random_state
                     , context
                     );
                 let f: float3 = pathColor(throughput * sky.color, spectral_weight, wavelength);
