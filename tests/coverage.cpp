@@ -16,7 +16,7 @@ static uint32_t coverageVariable(const std::string& code) {
 
 // The variable of sampleSky_0's first draw, its row
 static uint32_t skyVariable(const std::string& code) {
-    const size_t at = code.find("draw(", code.find("static SkySample sampleSky_0("));
+    const size_t at = code.find("drawPair(", code.find("static SkySample sampleSky_0("));
     return at == std::string::npos ? UINT32_MAX : uint32_t(std::stoul(code.substr(code.find(", ", at) + 2)));
 }
 
