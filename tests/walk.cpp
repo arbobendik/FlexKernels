@@ -203,20 +203,12 @@ float HookScene_majorant_0(uint32_t filling) {
     majorants_of_none += filling == 0xFFFFFFFFu;
     return camera_fog.extinction.x;
 }
-static int tracked = 0, tracked_misfits = 0, walk_tracks = 0;
-float HookScene_trackMedium_0(uint32_t, V, V, float distance, uint32_t* state, V* weight, V*, V* scatter, V* extinction,
-    float* g, uint32_t, uint32_t, bool camera) {
-    tracked++, tracked_misfits += camera != (walk_tracks++ == 0);
-    const Random u = pcg(*state);
-    *state = u.state;
-    const float along = -logf(1 - u.value) / camera_fog.extinction.x;
-    if (along < distance) {
-        *weight = scaled(*weight, camera_fog.scatter.x / camera_fog.extinction.x);
-        *scatter = camera_fog.scatter, *extinction = camera_fog.extinction, *g = camera_fog.g;
-    }
-    return along < distance ? along : 2 * distance;
+static int tracked = 0, tracked_misfits = 0;
+// The camera's fog alike at every point; the camera's own segment the one its rays leave by no lobe
+Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay ray, V* glow) {
+    tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
+    return *glow = ZERO, camera_fog;
 }
-Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { return *glow = ZERO, camera_fog; }
 
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
@@ -252,7 +244,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
-        segment_start = camera, walk_tracks = 0;
+        segment_start = camera;
         walk_hook(dom, path, false, 1, &sel);
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
             || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;

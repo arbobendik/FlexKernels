@@ -761,7 +761,6 @@ public interface IScene {
     public bool worldReadsPath();
     public Medium outsideMedium(Hit hit);
     public Medium cameraMedium(float3 direction, float distance, out uint filling);
-    public float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, inout float g, uint depth, uint lobe, bool camera);
     public Medium mediumAt(uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow);
     public float3 hitPosition(Hit hit);
     public float3x3 worldTriangle(uint instance_index, uint triangle_index);
@@ -903,9 +902,6 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "Medium()")
     __target_intrinsic(cuda, "fcptCameraMedium($0, $1, $2)")
     public Medium cameraMedium(float3 direction, float distance, out uint filling);
-    __target_intrinsic(wgsl, "0.0f")
-    __target_intrinsic(cuda, "fcptTrackMedium($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)")
-    public float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, inout float g, uint depth, uint lobe, bool camera);
     __target_intrinsic(wgsl, "Medium()")
     __target_intrinsic(cuda, "fcptMediumAt($0, $1, $2, $3, $4)")
     public Medium mediumAt(uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow);
@@ -1547,7 +1543,7 @@ uint extractBits(uint e, uint offset, uint count) {
     // Free flight by the mean scattering coefficient, or tracking under a varying medium's majorant
     let varying: bool = scene.varyingUsed() && filling != UINT_MAX;
     // sigma: majorant of a varying medium, else mean scattering
-    let sigma: float = varying ? scene.majorant(filling) : (scatter_in.x + scatter_in.y + scatter_in.z) / 3.0f;
+    let sigma: float = varying ? abs(scene.majorant(filling)) : (scatter_in.x + scatter_in.y + scatter_in.z) / 3.0f;
     if (replay && b == stop && rc == RC_SURFACE && sigma > 0.0f) {
         return true;
     }
@@ -1559,9 +1555,11 @@ uint extractBits(uint e, uint offset, uint count) {
     while (hit.instance_index != UINT_MAX) {
         var along: float = freeFlight(draw(noiseAddress(r.seed, b), NOISE_FLIGHT).value, sigma);
         if (varying) {
-            along = scene.trackMedium(filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight, glowed,
-                scatter_in, extinction_in, g_in, select(b, 0u, b == UINT_MAX),
-                select(prev.lobe, LOBE_NONE, b == UINT_MAX), b == UINT_MAX);
+            var medium: Medium = Medium(scatter_in, extinction_in, g_in);
+            along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
+                glowed, MediumRay(b == UINT_MAX, select(prev.lobe, LOBE_NONE, b == UINT_MAX),
+                select(b, 0u, b == UINT_MAX), hit.distance, 0.0f));
+            scatter_in = medium.scatter, extinction_in = medium.extinction, g_in = medium.g;
         }
         if (!(along < hit.distance)) {
             break;
