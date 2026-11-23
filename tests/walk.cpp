@@ -223,9 +223,13 @@ static double furnace_se = 0;
 // Channel the furnace reads
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7
-static const uint64_t UNMARKED_DIGEST = 0x4c66b20f61d8da8full;
+static const uint64_t UNMARKED_DIGEST = 0x9ea7bfa009738b90ull;
+// The digest of main's replays of those paths onto hair
+static const uint64_t HAIR_SKY_DIGEST = 0xad36a645e1141a53ull;
 // FNV-1a over each path's colour, kept sample and stored radiance, bit for bit
 static uint64_t digest = 0;
+// The furnace's domains and kept paths, when kept
+static std::vector<std::pair<Domain, Reservoir>>* keeping = nullptr;
 static void digested(float x) {
     uint32_t bits;
     memcpy(&bits, &x, 4);
@@ -254,6 +258,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
             || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;
         const Reservoir kept = finalize(sel, 1);
+        if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
         const double y = resampled ? kept.f[furnace_channel] * kept.w
@@ -307,6 +312,32 @@ int main() {
         printf("world reading no Light Path: walk %s main's (digest %016llx)%s\n", kept_main ? "equals" : "differs from",
             (unsigned long long)digest, kept_main ? "" : "  FAILED");
         sky = 1, scene[0].layer[0] = lambert(1, 0);
+    }
+    {
+        // Paths ending at the sky from a glossy sphere, replayed with it as hair under a world reading the ray's kind
+        // and one reading none: its sky lobes by the facets main draws there
+        lobe_world = true;
+        scene.push_back({V(1.5f, 0, 0), 0.6f, false, {Material{ONE, ZERO, 0.4f, 0, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO,
+            0.5f, 0, 0, ZERO}}, 1, 1, false, none});
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        furnace("  paths for hair at the sky", camera, center, 0.3f, NAN, failed);
+        keeping = nullptr, scene[1].hair = true, digest = 1469598103934665603ull;
+        int replayed = 0;
+        for (const bool world : {true, false}) for (const auto& [dom, r] : paths) {
+            lobe_world = world;
+            // Its type END_SKY (4) at bit 12, its reconnection RC_SURFACE (1) at bit 10, on the glossy sphere
+            if ((r.path >> 12 & 7) != 4 || (r.path >> 10 & 3) != 1 || r.rc.x != 1) continue;
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            for (int k = 0; k < 3; k++) digested(shift.f[k]);
+            digested(shift.jac), replayed++;
+        }
+        scene.pop_back(), lobe_world = false, light_connects = 0;
+        const bool kept_main = replayed > 0 && digest == HAIR_SKY_DIGEST;
+        failed += !kept_main;
+        printf("hair at the sky, replayed: %d paths %s main's (digest %016llx)%s\n", replayed,
+            kept_main ? "equal" : "differ from", (unsigned long long)digest, kept_main ? "" : "  FAILED");
     }
     summing = true;
     furnace("white sphere, ReSTIR off", camera, center, 0.3f, 1, failed);
