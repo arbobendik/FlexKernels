@@ -216,6 +216,7 @@ float HookScene_trackMedium_0(uint32_t, V, V, float distance, uint32_t* state, V
     }
     return along < distance ? along : 2 * distance;
 }
+Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { return *glow = ZERO, camera_fog; }
 
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
