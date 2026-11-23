@@ -294,14 +294,7 @@ public func noiseSize() -> uint {
 // Each epoch also shifts each pair's texel by the halves of its own stream(e, v), so that no two variables keep one
 // epoch's correlation: a shift, unlike a rotation of the ranks, keeps each layer's rank order, its blue noise
 [noinline] [CudaDeviceExport] public func draw(address: uint, variable: uint) -> Random {
-    let f: uint = address >> 22u;
-    let e: uint = f / NOISE_LAYERS;
-    let size: uint = noiseSize();
-    let moved: uint = stream(e, variable & ~NOISE_SECOND);
-    let at: uint2 = (uint2(address & 2047u, address >> 11u & 2047u) + noiseOffset(variable & ~NOISE_SECOND, size)
-        + noiseOffset(4096u + e, size) + uint2(moved, moved >> 16u)) & (size - 1u);
-    // L(e) in 32-bit fixed point, NOISE_LAYERS = 2^5
-    let texel: uint = noiseRank(at.x, at.y, (f + (e * 2654435769u >> 27u)) % NOISE_LAYERS);
+    let texel: uint = noiseTexel(address, variable);
     let second: bool = (variable & NOISE_SECOND) != 0u;
     // White numbers only without a tensor, a pair's second member only where asked
     // An if: NVIDIA's Vulkan driver (620.70.06) miscompiles this choice as a select, the white numbers run eagerly
@@ -312,5 +305,33 @@ public func noiseSize() -> uint {
         }
         return Random(address, white.value);
     }
-    return Random(address, (float(select(texel & 0xFFFFu, texel >> 16u, second)) + 0.5f) / 65536.0f);
+    let shift: uint = select(0u, 16u, second);
+    return Random(address, noiseValue(texel >> shift));
+}
+
+// Both members of the pair of first member v at a vertex's address, each what draw gives it, from one texel
+[noinline] [CudaDeviceExport] public func drawPair(address: uint, variable: uint) -> float2 {
+    let texel: uint = noiseTexel(address, variable);
+    if (texel == NOISE_UNBOUND) {
+        let white: Random = pcg(stream(address, variable));
+        return float2(white.value, pcg(white.state).value);
+    }
+    return float2(noiseValue(texel), noiseValue(texel >> 16u));
+}
+
+// The texel of v's pair at a vertex's address, draw's, NOISE_UNBOUND without a tensor
+func noiseTexel(address: uint, variable: uint) -> uint {
+    let f: uint = address >> 22u;
+    let e: uint = f / NOISE_LAYERS;
+    let size: uint = noiseSize();
+    let moved: uint = stream(e, variable & ~NOISE_SECOND);
+    let at: uint2 = (uint2(address & 2047u, address >> 11u & 2047u) + noiseOffset(variable & ~NOISE_SECOND, size)
+        + noiseOffset(4096u + e, size) + uint2(moved, moved >> 16u)) & (size - 1u);
+    // L(e) in 32-bit fixed point, NOISE_LAYERS = 2^5
+    return noiseRank(at.x, at.y, (f + (e * 2654435769u >> 27u)) % NOISE_LAYERS);
+}
+
+// A channel's rank, its low 16 bits, as a number in (0, 1)
+func noiseValue(rank: uint) -> float {
+    return (float(rank & 0xFFFFu) + 0.5f) / 65536.0f;
 }
