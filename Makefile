@@ -17,11 +17,12 @@ all: build/cuda/pathtracer.cuh build/cuda-restir/noise.cuh build/cuda-restir/noi
 	build/cuda-restir/noise-start.spv build/cuda-restir/noise-sweep.spv \
 	build/wgsl/pathtracer.wgsl build/glsl/pathtracer.glsl build/cuda/pathtracer.slang-module build/cuda/noise.slang-module \
 	build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl \
-	build/cuda-restir/pathtracer.slang-module
+	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh
 
 # ReSTIR variants
 build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR=1
-build/cuda-restir/pathtracer.cuh: SLANGFLAGS += -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1
+build/cuda-restir/pathtracer.cuh: SLANGFLAGS += -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1
+build/cuda-restir/passes.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_PASS_KERNELS=1
 build/cuda-restir/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_HAIR=1 \
 	-DFK_TOON=1 -DFK_RESTIR_PASSES=1
 build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cpp/pathtracer.cpp build/cpp-restir/pathtracer.cpp \
@@ -33,17 +34,19 @@ build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR_PASSES=1
 build/restir-passes/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1
 
 # Prelude included by name, Matrix renamed SlangMatrix
-build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh: $(SOURCE) $(SLANGC)
+build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh: $(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) $< -target cuda -o $@
 	sed -i 's|^#include ".*/slang-cuda-prelude.h"|#pragma once\n#define Matrix SlangMatrix\n#include "slang-cuda-prelude.h"|' $@
-	sed -i -E 's/^__device__ (float3  (sampled|reflected|refracted)Half)\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (float3  (reflected|refracted|coat)Half)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (Weights lobeWeights)\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (Facets drawFacets)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (ToonProfile toonProfile|SheenProfile sheenProfile)\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (float (toonP|toonIntegral))\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (float3  (diffuse|refract|reflect|sheenVelvet|toon)BSDF)\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (CoatFrame coatFrame|float3  coatSeries)\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (float (toonP|toonIntegral|coatFresnel))\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (float3  (diffuse|refract|reflect|sheenVelvet|toon|coat)BSDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (SampleBSDF [a-zA-Z]+Sample|float [a-zA-Z]+PDF)\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (float3  BSDF|SampleBSDF sampleBSDF)\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  sampleHalfVector)\(/__device__ __forceinline__ \1(/' $@
 	sed -i '/ skyColor_0(/!s/^static __device__ __noinline__ /static __device__ /' $@
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightBSDF_0|float3  skyLobes_0)\(/static __device__ __forceinline__ \1(/' $@
