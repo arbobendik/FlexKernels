@@ -358,11 +358,10 @@ func flightWeight(scatter: float3, extinction: float3, distance: float, scatters
 // z = 1 - 2 * u uniform in [-1, 1], phi = 2 * PI * v
 // => uniform on the sphere, PDF = 1 / (4 * PI)
 func isotropic(random_state: uint) -> float3 {
-    let u: Random = draw(random_state, NOISE_PHASE_1);
-    let v: Random = draw(random_state, NOISE_PHASE_2);
-    let z: float = 1.0f - 2.0f * u.value;
+    let uv: float2 = drawPair(random_state, NOISE_PHASE_1);
+    let z: float = 1.0f - 2.0f * uv.x;
     let r: float = sqrt(max(1.0f - z * z, 0.0f));
-    let angle: float = 2.0f * PI * v.value;
+    let angle: float = 2.0f * PI * uv.y;
     return float3(r * cos(angle), r * sin(angle), z);
 }
 // Henyey-Greenstein phase function, mu = cos(theta) between the ray before and after scattering
@@ -382,19 +381,18 @@ func samplePhase(g: float, dir: float3, random_state: uint, out pdf: float) -> f
         pdf = 0.25f * INV_PI;
         return isotropic(random_state);
     }
-    let u: Random = draw(random_state, NOISE_PHASE_1);
-    let v: Random = draw(random_state, NOISE_PHASE_2);
+    let uv: float2 = drawPair(random_state, NOISE_PHASE_1);
     // CDF(mu) = 2 * PI * integral_-1^mu p(t) dt
     //         = (1 - g^2) / (2 * g) * (1 / sqrt(1 + g^2 - 2 * g * mu) - 1 / (1 + g))
     //
     // CDF(mu) = u
     // => square = sqrt(1 + g^2 - 2 * g * mu) = (1 - g^2) / (1 - g + 2 * g * u)
     // => mu = (1 + g^2 - square^2) / (2 * g)
-    let square: float = (1.0f - g * g) / (1.0f - g + 2.0f * g * u.value);
+    let square: float = (1.0f - g * g) / (1.0f - g + 2.0f * g * uv.x);
     let mu: float = clamp((1.0f + g * g - square * square) / (2.0f * g), -1.0f, 1.0f);
     // Uniform azimuth around dir
     let r: float = sqrt(max(1.0f - mu * mu, 0.0f));
-    let angle: float = 2.0f * PI * v.value;
+    let angle: float = 2.0f * PI * uv.y;
     pdf = phaseHG(g, mu);
     return normalize(tangentToWorld(float3(r * cos(angle), mu, r * sin(angle)), dir));
 }
@@ -1081,9 +1079,8 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
 #endif
     ) -> TreeSample {
     let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
-    let random_side: Random = draw(init_random_state, NOISE_LIGHT_U);
-    let random_along: Random = draw(init_random_state, NOISE_LIGHT_V);
-    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, random_along.state);
+    let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
+    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, init_random_state);
     let normal: float3 = select(smooth_n, float3(0.0f), sided);
     var lift_n: float3 = smooth_n;
     var start: float3 = origin + geometry_offset * lift_n;
@@ -1121,7 +1118,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
             sample.dir = normalize(light.position - start);
             sample.radiance = light.color * light.intensity / (dot(light.position - start, light.position - start) * probability);
         } else {
-            sample.dir = sampleSphere(light.position, light.variance, start, random_side.value, random_along.value);
+            sample.dir = sampleSphere(light.position, light.variance, start, random_uv.x, random_uv.y);
             sample.density = probability * sphereDensity(light.position, light.variance, start);
             sample.radiance = pointLightRadiance(light.color, light.intensity, light.variance) / sample.density;
             shadow = sample.dir * raySphere(light.position, light.variance, Ray(start, sample.dir), POW32);
@@ -1130,8 +1127,8 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         let triangle_index: uint = scene.triangleOffset(leaf.y) + leaf.z;
         let t: float3x3 = scene.worldTriangle(leaf.y, triangle_index);
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v)
-        let side: float = sqrt(random_side.value);
-        let uv: float2 = float2(side * (1.0f - random_along.value), side * random_along.value);
+        let side: float = sqrt(random_uv.x);
+        let uv: float2 = float2(side * (1.0f - random_uv.y), side * random_uv.y);
         let point: float3 = mul(float3(1.0f - side, uv), t);
         if (sided) {
             lift_n = smooth_n * sign(dot(geometry_n, point - origin));
@@ -1148,13 +1145,13 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         shadow = point - start;
         if (!scene.shadowFirst()) {
             // Emitters emit on both sides
-            let surface: Surface = scene.lightSurfaceAt(emitter, point, random_along.state, sample.dir,
+            let surface: Surface = scene.lightSurfaceAt(emitter, point, init_random_state, sample.dir,
                 context.depth, length(point - origin));
             sample.random_state = surface.random_state;
             sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
         }
 #else
-        let surface: Surface = scene.surfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, random_along.state);
+        let surface: Surface = scene.surfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, init_random_state);
         sample.random_state = surface.random_state;
         sample.dir = normalize(point - start);
         sample.density = solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]), point - start);
@@ -1164,13 +1161,13 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow
 #ifdef FK_FCPT_WALK
-        , context, random_along.state, emitter
+        , context, init_random_state, emitter
 #endif
         );
 #ifdef FK_FCPT_WALK
     // Emitter shaded after its shadow test passes
     if (scene.shadowFirst() && emitter.instance_index != UINT_MAX && !all(transmitted == float3(0.0f))) {
-        let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, random_along.state, sample.dir,
+        let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
             context.depth, length(emitter_point - origin));
         sample.random_state = surface.random_state;
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
@@ -1339,13 +1336,11 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
 #endif
     ) -> SkySample {
     let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
-    let random_0: Random = draw(init_random_state, NOISE_SKY_ROW);
-    let random_1: Random = draw(init_random_state, NOISE_SKY_COLUMN);
-    let random_2: Random = draw(init_random_state, NOISE_SKY_U);
-    let random_3: Random = draw(init_random_state, NOISE_SKY_V);
-    let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random_0.value);
-    let column: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random_1.value);
-    let angles: float2 = (float2(float(column), float(row)) + float2(random_2.value, random_3.value)) / float2(size) * float2(2.0f * PI, PI);
+    let random_cell: float2 = drawPair(init_random_state, NOISE_SKY_ROW);
+    let random_uv: float2 = drawPair(init_random_state, NOISE_SKY_U);
+    let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random_cell.x);
+    let column: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random_cell.y);
+    let angles: float2 = (float2(float(column), float(row)) + random_uv) / float2(size) * float2(2.0f * PI, PI);
     let dir: float3 = skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
     let pdf: float = environmentPdf(scene, dir);
     // The material at the path's wavelength, before the shadow ray
@@ -1355,7 +1350,7 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     let f: float3 = skyLobes(ray.unit_direction, dir, surface, material, eta, is_inside, facets, pdf, terms, pdfs);
     // Only trace toward directions that contribute
     if (!(pdf > 0.0f) || all(f == float3(0.0f))) {
-        return SkySample(dir, float3(0.0f), float3(0.0f), random_3.state);
+        return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
     }
 #ifdef FK_FCPT_WALK
     // Where the world reads Light Path, the world as each lobe's ray sees it, the ray toward the sky being the path's
@@ -1367,14 +1362,14 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
 #endif
     let radiance: float3 = skyRadiance(scene, ray.origin, surface, is_inside, dir
 #ifdef FK_FCPT_WALK
-        , context, random_3.state
+        , context, init_random_state
 #endif
         );
 #ifdef FK_FCPT_WALK
     // radiance is the transmittance where the world reads Light Path
-    return SkySample(dir, radiance, seen * radiance, random_3.state);
+    return SkySample(dir, radiance, seen * radiance, init_random_state);
 #else
-    return SkySample(dir, radiance, f * radiance, random_3.state);
+    return SkySample(dir, radiance, f * radiance, init_random_state);
 #endif
 }
 

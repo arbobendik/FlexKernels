@@ -648,19 +648,17 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [CudaDeviceExport] public func sampleHalfVector(v: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
     inout random_state: uint, first: uint) -> float3 {
     // Generate random values for sampling
-    let random_h_1: Random = draw(random_state, first);
-    let random_h_2: Random = draw(random_state, first | NOISE_SECOND);
-    random_state = random_h_2.state;
+    let random_h: float2 = drawPair(random_state, first);
     if (frame.alphas.x > 0.0f) {
         // Stretch Ve to alpha = 1, sample the isotropic VNDF, unstretch
         let Ve: float3 = anisotropicLocal(v, frame.tangent, n_i);
         let Nh: float3 = sampleGGXVNDF(normalize(float3(frame.alphas.x * Ve.x, frame.alphas.y * Ve.y, Ve.z)), 1.0f,
-            random_h_1.value, random_h_2.value);
+            random_h.x, random_h.y);
         let h: float3 = normalize(float3(frame.alphas.x * Nh.x, frame.alphas.y * Nh.y, Nh.z));
         return h.x * frame.tangent + h.y * cross(n_i, frame.tangent) + h.z * n_i;
     }
     let v_tangent: float3 = worldToTangent(v, n_i);
-    let ggx_n: float3 = sampleGGXVNDF(v_tangent.xzy, alpha, random_h_1.value, random_h_2.value).xzy;
+    let ggx_n: float3 = sampleGGXVNDF(v_tangent.xzy, alpha, random_h.x, random_h.y).xzy;
     // Transform half vector back to world space
     return tangentToWorld(ggx_n, n_i);
 }
@@ -958,15 +956,14 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // Diffuse case of sampleBSDF, u its draw over the base lobes
 [CudaDeviceExport] public func diffuseSample(u: float, n_i: float3, n_i_dot_v: float, material: Material, w: Weights,
     random_state: uint) -> SampleBSDF {
-    let random_d_1: Random = draw(random_state, NOISE_DIR_1);
-    let random_d_2: Random = draw(random_state, NOISE_DIR_2);
+    let random_d: float2 = drawPair(random_state, NOISE_DIR_1);
     // Sample cosine weighted hemisphere
-    let cosine_hemisphere: float3 = sampleCosWeightedHemisphere(random_d_1.value, random_d_2.value);
+    let cosine_hemisphere: float3 = sampleCosWeightedHemisphere(random_d.x, random_d.y);
     // Behind the surface with probability translucent_share: cosine sample mirrored across the tangent plane
     let through: bool = u < w.p_diffuse * translucentShare(material);
     let toward: float = select(cosine_hemisphere.y, - cosine_hemisphere.y, through);
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
-    return SampleBSDF(dir, diffuseBSDF(dir, n_i, material, w), random_d_2.state, through, LOBE_DIFFUSE,
+    return SampleBSDF(dir, diffuseBSDF(dir, n_i, material, w), random_state, through, LOBE_DIFFUSE,
         diffusePDF(toward, n_i_dot_v, material, w));
 }
 
@@ -1048,14 +1045,13 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // Sheen case of sampleBSDF
 [CudaDeviceExport] public func sheenVelvetSample(v: float3, n_i: float3, n_i_dot_v: float, material: Material,
     w: Weights, random_state: uint) -> SampleBSDF {
-    let random_s_1: Random = draw(random_state, NOISE_DIR_1);
-    let random_s_2: Random = draw(random_state, NOISE_DIR_2);
+    let random_s: float2 = drawPair(random_state, NOISE_DIR_1);
     // Sample uniform hemisphere
-    let across: float = sqrt(max(0.0f, 1.0f - random_s_1.value * random_s_1.value));
-    let phi: float = 2.0f * PI * random_s_2.value;
-    let dir: float3 = tangentToWorld(float3(across * cos(phi), random_s_1.value, across * sin(phi)), n_i);
-    return SampleBSDF(dir, sheenVelvetBSDF(dir, v, n_i, material, w), random_s_2.state, false, LOBE_SHEEN_VELVET,
-        sheenVelvetPDF(random_s_1.value, n_i_dot_v, w));
+    let across: float = sqrt(max(0.0f, 1.0f - random_s.x * random_s.x));
+    let phi: float = 2.0f * PI * random_s.y;
+    let dir: float3 = tangentToWorld(float3(across * cos(phi), random_s.x, across * sin(phi)), n_i);
+    return SampleBSDF(dir, sheenVelvetBSDF(dir, v, n_i, material, w), random_state, false, LOBE_SHEEN_VELVET,
+        sheenVelvetPDF(random_s.x, n_i_dot_v, w));
 }
 
 [CudaDeviceExport] public func sheenVelvetPDF(n_i_dot_l: float, n_i_dot_v: float, w: Weights) -> float {
@@ -1084,12 +1080,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // Toon case of sampleBSDF
 [CudaDeviceExport] public func toonSample(n_i: float3, profile: ToonProfile, w: Weights, random_state: uint)
     -> SampleBSDF {
-    let random_t_1: Random = draw(random_state, NOISE_DIR_1);
-    let random_t_2: Random = draw(random_state, NOISE_DIR_2);
+    let random_t: float2 = drawPair(random_state, NOISE_DIR_1);
     // target = u_1 * K / (2 * PI), t = G^-1(target), H^-1 glossy, closed below a
     // t = t - (G(t) - target) / (P(t) * sin(t) * cos(t)), P(t) * sin(t) glossy, 8 steps from (a + b) / 2
     let a: float = profile.a;
-    let target: float = random_t_1.value * profile.norm / (2.0f * PI);
+    let target: float = random_t.x * profile.norm / (2.0f * PI);
     let core: float = select(asin(min(sqrt(2.0f * target), 1.0f)), acos(clamp(1.0f - target, -1.0f, 1.0f)),
         profile.glossy);
     var t: float = select((a + profile.b) / 2.0f, core, core < a);
@@ -1098,9 +1093,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         t = clamp(t - select(0.0f, (toonIntegral(t, a, profile.s, profile.glossy) - target) / slope, slope > 0.0f),
             0.0f, profile.b);
     }
-    let phi: float = 2.0f * PI * random_t_2.value;
+    let phi: float = 2.0f * PI * random_t.y;
     let dir: float3 = tangentToWorld(float3(sin(t) * cos(phi), cos(t), sin(t) * sin(phi)), profile.axis);
-    return SampleBSDF(dir, toonBSDF(dir, n_i, profile, w), random_t_2.state, dot(n_i, dir) < 0.0f, LOBE_TOON,
+    return SampleBSDF(dir, toonBSDF(dir, n_i, profile, w), random_state, dot(n_i, dir) < 0.0f, LOBE_TOON,
         toonPDF(dir, n_i, profile, w));
 }
 
