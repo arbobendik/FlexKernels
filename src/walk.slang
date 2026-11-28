@@ -1226,10 +1226,7 @@ uint extractBits(uint e, uint offset, uint count) {
         if (!(along < hit.distance)) {
             break;
         }
-        // A varying medium's real scattering, not a tentative collision: its medium to the renderer's guides
-        if (varying) {
-            scene.scattered(scatter_in, extinction_in);
-        }
+        scene.scattered(scatter_in, extinction_in);
         if (varying && !replay && b + 1u <= scene.maxBounces()) {
             addGlow(sel, pathColor(throughput * glowed, spectral_weight, wavelength) / density);
         }
