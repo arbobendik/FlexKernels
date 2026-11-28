@@ -164,7 +164,9 @@ static V below(0, 0, 0);
 // A world reading the ray's kind: half as bright to rays leaving by any lobe but the diffuse one
 static bool lobe_world = false;
 bool HookScene_worldReadsPath_0() { return lobe_world; }
+bool HookScene_flagsEscapes_0() { return true; }
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
+    lobe &= ~8u;  // An escape's flag, pathtracer.slang's LOBE_ESCAPE
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
     return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 ? 0.5f : 1));
 }
