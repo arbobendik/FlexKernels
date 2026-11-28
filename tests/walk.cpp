@@ -217,6 +217,12 @@ float HookScene_trackMedium_0(uint32_t, V, V, float distance, uint32_t* state, V
     }
     return along < distance ? along : 2 * distance;
 }
+// A scattering vertex's medium as the walk hands it on, checked in the homogeneous fog of albedo 1
+static bool scatters_checked = false;
+static int scatters = 0, scatter_misfits = 0;
+void HookScene_scattered_0(V scatter, V extinction) {
+    if (scatters_checked) scatters++, scatter_misfits += scatter.x != 2 || extinction.x != 2;
+}
 
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
@@ -477,7 +483,9 @@ int main() {
     failed += !agree;
     printf("dispersive glass on red: resampled %.5f, summed %.5f%s\n", chosen, summed, agree ? "" : "  FAILED");
     scene = {{center, 1, false, {dielectric(1)}, 1, 1, true, fog}};
+    scatters_checked = true;
     furnace("medium of albedo 1", camera, center, 0.3f, 1, failed);
+    scatters_checked = false;
     scene[0].volume.g = 0.8f;
     furnace("medium of albedo 1 scattering forward", camera, center, 0.3f, 1, failed);
     scene = {{center, 1, false, {dielectric(1)}, 1, 1, false, none}, {center, 0.5f, false, {lambert(1, 0)}, 1, 1, false,
@@ -730,6 +738,9 @@ int main() {
     failed += cell_draws == 0 || cell_misses > 0;
     printf("sky of one cell: %d of %d draws off it%s\n", cell_misses, cell_draws,
         cell_draws == 0 || cell_misses > 0 ? "  FAILED" : "");
+    failed += scatters == 0 || scatter_misfits > 0;
+    printf("scattering media: %d misfits of %d%s\n", scatter_misfits, scatters,
+        scatters == 0 || scatter_misfits > 0 ? "  FAILED" : "");
     failed += tracked_misfits > 0 || tracked == 0;
     printf("camera segments: %d misfits of %d tracked%s\n", tracked_misfits, tracked,
         tracked_misfits > 0 || tracked == 0 ? "  FAILED" : "");

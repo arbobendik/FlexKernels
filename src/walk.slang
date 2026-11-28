@@ -649,6 +649,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
         inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, inout float g, \
         uint depth, uint lobe, bool camera), "0.0f", \
         "fcptTrackMedium($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)") \
+    X(void, scattered, (float3 scatter, float3 extinction), "", "fcptScattered($0, $1)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
     X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
         "fcptWorldTriangle($0, $1)") \
@@ -1139,6 +1140,7 @@ uint extractBits(uint e, uint offset, uint count) {
         if (!(along < hit.distance)) {
             break;
         }
+        scene.scattered(scatter_in, extinction_in);
         if (varying && !replay && b + 1u <= scene.maxBounces()) {
             addGlow(sel, pathColor(throughput * glowed, spectral_weight, wavelength) / density);
         }
