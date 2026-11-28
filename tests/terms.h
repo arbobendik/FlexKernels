@@ -47,7 +47,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
         throughput = coatBSDF(w);
     } else if (lobe == 4) {
         pdf = sheenVelvetPDF(n_i_dot_l, n_i_dot_v, w);
-        throughput = sheenVelvetBSDF(out_dir, v, n_i, m, w);
+        throughput = sheenVelvetBSDF(out_dir, v, h, n_i, m, w);
 #ifndef FK_UNTOON
     } else if (lobe == 6) {
         const ToonProfile profile = toonProfile(v, n_i, m);

@@ -2108,7 +2108,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                         break;
                     case LOBE_SHEEN_VELVET:
                         pdf = sheenVelvetPDF(n_i_dot_l, abs(n_dot_v), w);
-                        lobe_throughput = sheenVelvetBSDF(dir, v, n_i, material, w);
+                        lobe_throughput = sheenVelvetBSDF(dir, v, reflected, n_i, material, w);
                         break;
                     case LOBE_COAT:
                         pdf = coatPDF(v, coat_n, coat_frame, w);

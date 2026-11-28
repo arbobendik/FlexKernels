@@ -664,7 +664,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Sheen
     if (!refracted && w.p_sheen_velvet > 0.0f) {
         pdfs[3] = sheenVelvetPDF(n_i_dot_l, abs(n_dot_v), w);
-        throughputs[3] = sheenVelvetBSDF(out_dir, v, n_i, material, w);
+        throughputs[3] = sheenVelvetBSDF(out_dir, v, ggx_n, n_i, material, w);
     }
 #ifdef FK_TOON
     // Toon
@@ -1077,8 +1077,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return profile;
 }
 
-[CudaDeviceExport] public func sheenVelvetBSDF(l: float3, v: float3, n_i: float3, material: Material, w: Weights)
-    -> float3 {
+// h: l's reflective half vector, normalize(l + v)
+[CudaDeviceExport] public func sheenVelvetBSDF(l: float3, v: float3, h: float3, n_i: float3, material: Material,
+    w: Weights) -> float3 {
     // BSDF = sheen * D * V
     // => BSDF * n_dot_l = sheen * D * V * n_dot_l
 
@@ -1095,7 +1096,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // D = exp(-n_dot_h^2 / (sin2 * s^2)) / (PI * s^2 * sin2^2), V = G / (4 * n_dot_l * n_dot_v)
     // G = min(1, 2 * n_dot_h * n_dot_v / v_dot_h, 2 * n_dot_h * n_dot_l / v_dot_h)
     // => throughput = sheen * f * n_dot_l * 2 * PI / p_sheen_velvet, f holding D * V
-    let h: float3 = normalize(l + v);
     let n_dot_h: float = dot(n_i, h);
     let n_dot_l: float = max(dot(n_i, l), 0.0f);
     let n_dot_v: float = max(dot(n_i, v), 0.0f);
@@ -1123,8 +1123,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let across: float = sqrt(max(0.0f, 1.0f - random_s_1.value * random_s_1.value));
     let phi: float = 2.0f * PI * random_s_2.value;
     let dir: float3 = tangentToWorld(float3(across * cos(phi), random_s_1.value, across * sin(phi)), n_i);
-    return SampleBSDF(dir, sheenVelvetBSDF(dir, v, n_i, material, w), random_s_2.state, false, LOBE_SHEEN_VELVET,
-        sheenVelvetPDF(random_s_1.value, n_i_dot_v, w));
+    return SampleBSDF(dir, sheenVelvetBSDF(dir, v, normalize(dir + v), n_i, material, w), random_s_2.state, false,
+        LOBE_SHEEN_VELVET, sheenVelvetPDF(random_s_1.value, n_i_dot_v, w));
 }
 
 [CudaDeviceExport] public func sheenVelvetPDF(n_i_dot_l: float, n_i_dot_v: float, w: Weights) -> float {
