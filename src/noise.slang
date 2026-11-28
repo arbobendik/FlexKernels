@@ -261,8 +261,8 @@ public func noiseSize() -> uint {
 
 // Texel offset of step k: the R2 sequence's k * (1 / g, 1 / g^2) of S, g the plastic number, in 32-bit fixed point
 // => O(k) = floor(fract(k * (0.7548777, 0.5698403)) * S), the fraction's high 16 bits times S, exact for S <= 2^16
-[CudaDeviceExport] public func noiseOffset(k: uint) -> uint2 {
-    return (uint2(k * 3242174889u, k * 2447445414u) >> 16u) * noiseSize() >> 16u;
+[CudaDeviceExport] public func noiseOffset(k: uint, size: uint) -> uint2 {
+    return (uint2(k * 3242174889u, k * 2447445414u) >> 16u) * size >> 16u;
 }
 
 // Origin of the k-th path of pixel p over all frames: pixel p + O(8192 + k / 1024 + 2^20 * tile), shifted every 1024
@@ -271,7 +271,7 @@ public func noiseSize() -> uint {
 // and white numbers of its own
 [CudaDeviceExport] public func noiseOrigin(p: uint2, k: uint) -> uint {
     let tile: uint = p.x >> 11u | p.y >> 11u << 4u;
-    let at: uint2 = (p + noiseOffset(8192u + (k >> 10u) + (tile << 20u))) & 2047u;
+    let at: uint2 = (p + noiseOffset(8192u + (k >> 10u) + (tile << 20u), noiseSize())) & 2047u;
     return at.x | at.y << 11u | (k & 1023u) << 22u;
 }
 
@@ -279,8 +279,8 @@ public func noiseSize() -> uint {
 // O is linear in its step, O(j) + O(k) = O(j + k) to a texel, so draw's O(v) on top gives each bounce's variables
 // steps of their own, none shared with another bounce's
 [CudaDeviceExport] public func noiseAddress(origin: uint, bounce: uint) -> uint {
-    let at: uint2 = (uint2(origin & 2047u, origin >> 11u & 2047u) + noiseOffset(64u + bounce * NOISE_VARIABLES))
-        & 2047u;
+    let at: uint2 = (uint2(origin & 2047u, origin >> 11u & 2047u)
+        + noiseOffset(64u + bounce * NOISE_VARIABLES, noiseSize())) & 2047u;
     return at.x | at.y << 11u | origin >> 22u << 22u;
 }
 
@@ -293,15 +293,20 @@ public func noiseSize() -> uint {
 [noinline] [CudaDeviceExport] public func draw(address: uint, variable: uint) -> Random {
     let f: uint = address >> 22u;
     let e: uint = f / NOISE_LAYERS;
-    let at: uint2 = (uint2(address & 2047u, address >> 11u & 2047u) + noiseOffset(variable & ~NOISE_SECOND)
-        + noiseOffset(4096u + e)) & (noiseSize() - 1u);
+    let size: uint = noiseSize();
+    let at: uint2 = (uint2(address & 2047u, address >> 11u & 2047u) + noiseOffset(variable & ~NOISE_SECOND, size)
+        + noiseOffset(4096u + e, size)) & (size - 1u);
     // L(e) in 32-bit fixed point, NOISE_LAYERS = 2^5
     let texel: uint = noiseRank(at.x, at.y, (f + (e * 2654435769u >> 27u)) % NOISE_LAYERS);
     let second: bool = (variable & NOISE_SECOND) != 0u;
-    let white: Random = pcg(stream(address, variable & ~NOISE_SECOND));
+    // White numbers only without a tensor, a pair's second member only where asked
     // An if: NVIDIA's Vulkan driver (620.70.06) miscompiles this choice as a select, the white numbers run eagerly
     if (texel == NOISE_UNBOUND) {
-        return Random(address, select(white.value, pcg(white.state).value, second));
+        let white: Random = pcg(stream(address, variable & ~NOISE_SECOND));
+        if (second) {
+            return Random(address, pcg(white.state).value);
+        }
+        return Random(address, white.value);
     }
     let shift: uint = select(0u, 16u, second);
     return Random(address, (float((texel >> shift) + (stream(e, variable & ~NOISE_SECOND) >> shift) & 0xFFFFu) + 0.5f)
