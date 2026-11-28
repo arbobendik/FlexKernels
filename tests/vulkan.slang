@@ -43,6 +43,7 @@ struct TestScene : IScene {
     bool dispersionUsed() { return true; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
+    bool flagsEscapes() { return true; }
     Medium outsideMedium(Hit hit) { return Medium(float3(0.125f), float3(0.25f), 0.0f); }
     Medium cameraMedium(float3 direction, float distance, out uint filling) {
         filling = 7u;
@@ -70,7 +71,7 @@ struct TestScene : IScene {
     Light light(uint index) { return Light(float3(float(index)), 0.0f, float3(1.0f), 1.0f, 0.1f); }
     uint triangleOffset(uint instance_index) { return instance_index; }
     float3 calculatePointLightContrib(uint index) { return float3(float(index)); }
-    float3 env_map_sample(float3 dir, uint depth, uint lobe) { return abs(dir) * float(depth + lobe); }
+    float3 env_map_sample(float3 dir, uint depth, uint lobe) { return abs(dir) * float(depth + (lobe & ~LOBE_ESCAPE)); }
     bool zUp() { return true; }
     bool twoSided() { return true; }
     float4 environmentCdf(uint2 cell) { return float4(float(cell.x + 1u) / 5.0f, 0.25f, 0.0f, 0.0f); }
