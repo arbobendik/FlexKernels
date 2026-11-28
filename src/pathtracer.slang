@@ -92,6 +92,22 @@ __extern_cpp public struct Facets {
     __extern_cpp public float3 coat_h;
 }
 
+// One half vector ggx_n's dielectric terms: v_dot_h, the refraction through it, F_dielectric and the reflection's
+// masking G1_l toward reflect(in_dir, ggx_n)
+struct HalfTerms {
+    float v_dot_h;
+    float3 refracted;
+    float3 F_dielectric;
+    float G1_l;
+}
+
+// The coat at one microfacet coat_h: its own weight, and up and through on the base lobes under it
+struct CoatLayer {
+    float3 coat;
+    float3 up;
+    float3 through;
+}
+
 // Tangent and roughness along tangent and bitangent, 0 when isotropic
 __extern_cpp public struct AnisotropicFrame {
     __extern_cpp public float3 tangent;
@@ -728,17 +744,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return frame;
 }
 
-// The lobes' weights and shares of one half vector ggx_n under one coat microfacet coat_h, over lobeWeights' terms
-// free of both
-[ForceInline] func facetWeights(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, coat_h: float3,
-    coat_frame: CoatFrame, frame: AnisotropicFrame, coat_series: float3, material: Material, eta_i: float, eta_o: float,
-    f0: float, eta_level: float, scale: float3, sheen_component: float, toon_component: float, rebounce: float3,
-    sheen: float3, toon: float3) -> Weights {
+// One half vector ggx_n's dielectric terms
+[ForceInline] func halfTerms(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, frame: AnisotropicFrame,
+    material: Material, eta_i: float, eta_o: float, f0: float, eta_level: float) -> HalfTerms {
     // Calculate shared half vector dot products
     let v_dot_h: float = dot(ggx_n, v);
-    // Try refraction through the properly oriented half vector
-    let eta: float = eta_i / eta_o;
-    let refracted: float3 = normalize(refract(in_dir, ggx_n, eta));
     // F_dielectric = specular_tint * F0 + (1 - specular_tint * F0) * (F(eta_level) - F0) / (1 - F0)
     // F_dielectric = 1 past total internal reflection: eta_i^2 * (1 - v_dot_h^2) >= eta_o^2
     let F_level: float = fresnel(abs(v_dot_h), select(1.0f, eta_level, eta_i > eta_o),
@@ -746,38 +756,58 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let total: bool = eta_i * eta_i * (1.0f - v_dot_h * v_dot_h) >= eta_o * eta_o;
     let F_dielectric: float3 = select(material.specular_tint * f0 + (1.0f - material.specular_tint * f0)
         * (F_level - f0) / (1.0f - f0), float3(1.0f), total);
+    // Try refraction through the properly oriented half vector, where the material transmits short of total internal
+    // reflection
+    var refracted: float3 = float3(0.0f);
+    if (material.transmission > 0.0f && !total) {
+        let eta: float = eta_i / eta_o;
+        refracted = normalize(refract(in_dir, ggx_n, eta));
+    }
+    // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n): the diffuse's alone
+    var G1_l: float = 0.0f;
+    if ((1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f) {
+        G1_l = maskingG1(reflect(in_dir, ggx_n), n_i, 1.0f, material.roughness * material.roughness, frame);
+    }
+    return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l);
+}
+
+// The coat at one microfacet coat_h
+[ForceInline] func coatLayer(in_dir: float3, v: float3, coat_h: float3, coat_frame: CoatFrame, coat_series: float3,
+    material: Material, eta_i: float, eta_o: float) -> CoatLayer {
     // Coat: under the sheen, over the base lobes at coat_h
     // f_c: coatFresnel's, series: coatSeries', 1 behind
     // => coat = material.coat * f_c, behind * coat_tint^2 crossing the coat in and out
     // => up = mix(1, (1 - f_c) * series, material.coat) on the lobes leaving upward
     // => through = mix(1, (1 - f_c) * coat_tint, material.coat) on the refracted lobe crossing the coat once
-    var coat: float3 = float3(0.0f);
-    var up: float3 = float3(1.0f);
-    var through: float3 = float3(1.0f);
+    var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f));
     if (dot(coat_h, coat_h) > 0.0f) {
         let behind: bool = eta_i > eta_o;
         let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, eta_i, behind);
-        coat = material.coat * f_c * select(float3(1.0f), material.coat_tint * material.coat_tint, behind);
-        up = mix(float3(1.0f), (1.0f - f_c) * select(float3(1.0f), coat_series, !behind), material.coat);
-        through = mix(float3(1.0f), (1.0f - f_c) * material.coat_tint, material.coat);
+        layer = CoatLayer(material.coat * f_c * select(float3(1.0f), material.coat_tint * material.coat_tint, behind),
+            mix(float3(1.0f), (1.0f - f_c) * select(float3(1.0f), coat_series, !behind), material.coat),
+            mix(float3(1.0f), (1.0f - f_c) * material.coat_tint, material.coat));
     }
-    let coat_weight: float3 = scale * coat;
+    return layer;
+}
+
+// The lobes' weights and shares of one half vector's terms under one coat layer, over lobeWeights' terms free of both
+[ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, material: Material, scale: float3,
+    sheen_component: float, toon_component: float, rebounce: float3, sheen: float3, toon: float3) -> Weights {
+    let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
-    var F: float3 = mix(F_dielectric, material.albedo * rebounce, material.metallic) * scale * up;
+    var F: float3 = mix(half.F_dielectric, material.albedo * rebounce, material.metallic) * scale * layer.up;
     let F_greyscale: float = rgb_to_greyscale(F);
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
-    // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n)
     // => diffuse_weight = 1 - F_dielectric * G1_l, the rest of what it receives
-    let G1_l: float = maskingG1(reflect(in_dir, ggx_n), n_i, 1.0f, material.roughness * material.roughness, frame);
     let diffuse_weight: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
-        * (1.0f - F_dielectric * G1_l) * scale * up;
-    let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - F_dielectric) * scale
-        * through;
+        * (1.0f - half.F_dielectric * half.G1_l) * scale * layer.up;
+    let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * scale
+        * layer.through;
     // Add fresnel term for improved sampling performance
     let reflect_component: float = max(reflect_weight * F_greyscale, 0.0f);
     let diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f);
-    let refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(refracted)), 0.0f);
+    let refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
     // p_sheen_velvet = min(sheen_component, 1), 1 without base lobes
     // p_lobe = lobe_component / base_component * (1 - p_sheen_velvet)
 #ifdef FK_TOON
@@ -792,7 +822,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_diffuse: float = diffuse_component * base_component_inv;
     let p_reflect: float = reflect_component * base_component_inv;
     let p_refract: float = refract_component * base_component_inv;
-    return Weights(v_dot_h, refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse, p_reflect,
+    return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse, p_reflect,
         p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
         coat_component * base_component_inv);
 }
@@ -863,18 +893,21 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             + smoother * smoother * smoother * smoother * 0.272297f, 1.0f);
         rebounce = min(1.0f / (1.0f - material.albedo * lost), float3(1.0f / max(return_up, BIAS)));
     }
-    let drawn: Weights = facetWeights(in_dir, v, n_i, h, coat_h, coat_frame, frame, coat_series, material, eta_i,
-        eta_o, f0, eta_level, scale, sheen_component, toon_component, rebounce, sheen, toon);
-    // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike without coat
+    // h's terms and coat_h's layer, each once for the pairs sharing it
+    let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level);
+    let drawn_layer: CoatLayer = coatLayer(in_dir, v, coat_h, coat_frame, coat_series, material, eta_i, eta_o);
+    let drawn: Weights = facetWeights(drawn_half, drawn_layer, material, scale, sheen_component, toon_component,
+        rebounce, sheen, toon);
+    // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
     var leaving: Weights = drawn;
     if (any(ggx_n != h)) {
-        leaving = facetWeights(in_dir, v, n_i, ggx_n, coat_h, coat_frame, frame, coat_series, material, eta_i, eta_o,
-            f0, eta_level, scale, sheen_component, toon_component, rebounce, sheen, toon);
+        leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level),
+            drawn_layer, material, scale, sheen_component, toon_component, rebounce, sheen, toon);
     }
     var coated: Weights = drawn;
-    if (any(coat_n != coat_h)) {
-        coated = facetWeights(in_dir, v, n_i, h, coat_n, coat_frame, frame, coat_series, material, eta_i, eta_o, f0,
-            eta_level, scale, sheen_component, toon_component, rebounce, sheen, toon);
+    if (any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
+        coated = facetWeights(drawn_half, coatLayer(in_dir, v, coat_n, coat_frame, coat_series, material, eta_i,
+            eta_o), material, scale, sheen_component, toon_component, rebounce, sheen, toon);
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
