@@ -288,6 +288,8 @@ public func noiseSize() -> uint {
 // time f; without a tensor white, a pair's second member the next number after its first's. Frame f steps through the
 // layers in order within each epoch e = f / NOISE_LAYERS, and each epoch shifts the texel by O(4096 + e) and the layers
 // by L(e) = floor(fract(e / golden ratio) * NOISE_LAYERS). Out of line: its ~30 call sites inlined fault Vulkan shaders
+// Each epoch also rotates each pair's two channels by the halves of its own stream(e, v), modulo 2^16, so that no two
+// variables keep one epoch's correlation
 [noinline] [CudaDeviceExport] public func draw(address: uint, variable: uint) -> Random {
     let f: uint = address >> 22u;
     let e: uint = f / NOISE_LAYERS;
@@ -301,5 +303,7 @@ public func noiseSize() -> uint {
     if (texel == NOISE_UNBOUND) {
         return Random(address, select(white.value, pcg(white.state).value, second));
     }
-    return Random(address, (float(select(texel & 0xFFFFu, texel >> 16u, second)) + 0.5f) / 65536.0f);
+    let shift: uint = select(0u, 16u, second);
+    return Random(address, (float((texel >> shift) + (stream(e, variable & ~NOISE_SECOND) >> shift) & 0xFFFFu) + 0.5f)
+        / 65536.0f);
 }
