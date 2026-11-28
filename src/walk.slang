@@ -681,6 +681,7 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
         "fcptCameraMedium($0, $1, $2)") \
     X(Medium, mediumAt, (uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow), "Medium()", \
         "fcptMediumAt($0, $1, $2, $3, $4)") \
+    X(void, scattered, (float3 scatter, float3 extinction), "", "fcptScattered($0, $1)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
     X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
         "fcptWorldTriangle($0, $1)") \
@@ -1254,6 +1255,10 @@ uint extractBits(uint e, uint offset, uint count) {
         }
         if (!(along < hit.distance)) {
             break;
+        }
+        // A varying medium's real scattering, not a tentative collision: its medium to the renderer's guides
+        if (varying) {
+            scene.scattered(scatter_in, extinction_in);
         }
         if (varying && !replay && b + 1u <= scene.maxBounces()) {
             addGlow(sel, pathColor(throughput * glowed, spectral_weight, wavelength) / density);
