@@ -606,42 +606,56 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let toon_on: bool = !refracted && toon;
     let coat_on: bool = !refracted && coated;
     // out_dir's half vector, facing n_i: refractive half-vector (eq. 16) refracted, else reflective half-vector
-    let h_t: float3 = normalize(negate(eta_i * v + eta_o * out_dir));
-    let reflected: float3 = reflectedHalf(in_dir, out_dir);
-    let ggx_n: float3 = select(reflected, h_t * sign(dot(h_t, n_i)), refracted);
+    var ggx_n: float3 = float3(0.0f);
+    if (refracted) {
+        let h_t: float3 = normalize(negate(eta_i * v + eta_o * out_dir));
+        ggx_n = h_t * sign(dot(h_t, n_i));
+    } else {
+        ggx_n = reflectedHalf(in_dir, out_dir);
+    }
     // Coat: its own microfacet out_dir's reflective one, over the vertex's half vector
-    let coat_n: float3 = select(float3(0.0f), reflected, coat_on);
+    let coat_n: float3 = select(float3(0.0f), ggx_n, coat_on);
     let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, ggx_n, coat_n, frame, sheen_profile,
         coat_frame, coat_series, material, eta_i, eta_o);
     // Directions a lobe can't sample carry no throughput
+    throughputs = {};
+    pdfs = {};
     // Diffuse
-    pdfs[0] = select(0.0f, diffusePDF(n_i_dot_l, abs(n_dot_v), material, w), diffuse_on);
-    throughputs[0] = select(float3(0.0f), diffuseBSDF(out_dir, n_i, material, w), diffuse_on);
-    // The VNDF's density of the half vector for the refraction and the reflection alone
-    let pdf_h: float = vndfPDF(v, ggx_n, n_i, abs(n_dot_v), alpha, frame, w.v_dot_h);
-    // Refraction
-    pdfs[1] = select(0.0f, refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o), refracted);
-    throughputs[1] = select(float3(0.0f), refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), material, w),
-        refracted);
-    // Reflection at out_dir's reflective half vector
-    pdfs[2] = select(0.0f, reflectPDF(pdf_h, w), !refracted);
-    throughputs[2] = select(float3(0.0f), reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w),
-        !refracted);
+    if (diffuse_on && w.p_diffuse > 0.0f) {
+        pdfs[0] = diffusePDF(n_i_dot_l, abs(n_dot_v), material, w);
+        throughputs[0] = diffuseBSDF(out_dir, n_i, material, w);
+    }
+    // The VNDF's density of the half vector for the refraction and the reflection alone, where its lobe has a share
+    if (select(w.p_reflect, w.p_refract, refracted) > 0.0f) {
+        let pdf_h: float = vndfPDF(v, ggx_n, n_i, abs(n_dot_v), alpha, frame, w.v_dot_h);
+        if (refracted) {
+            // Refraction
+            pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o);
+            throughputs[1] = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), material, w);
+        } else {
+            // Reflection at out_dir's reflective half vector
+            pdfs[2] = reflectPDF(pdf_h, w);
+            throughputs[2] = reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w);
+        }
+    }
     // Sheen
-    pdfs[3] = select(0.0f, sheenVelvetPDF(n_i_dot_l, abs(n_dot_v), w), !refracted);
-    throughputs[3] = select(float3(0.0f), sheenVelvetBSDF(out_dir, v, n_i, material, w), !refracted);
-    // Toon
+    if (!refracted && w.p_sheen_velvet > 0.0f) {
+        pdfs[3] = sheenVelvetPDF(n_i_dot_l, abs(n_dot_v), w);
+        throughputs[3] = sheenVelvetBSDF(out_dir, v, n_i, material, w);
+    }
 #ifdef FK_TOON
-    let profile: ToonProfile = toonProfile(v, n_i, material);
-    pdfs[4] = select(0.0f, toonPDF(out_dir, n_i, profile, w), toon_on);
-    throughputs[4] = select(float3(0.0f), toonBSDF(out_dir, n_i, profile, w), toon_on);
-#else
-    pdfs[4] = 0.0f;
-    throughputs[4] = float3(0.0f);
+    // Toon
+    if (toon_on && w.p_toon > 0.0f) {
+        let profile: ToonProfile = toonProfile(v, n_i, material);
+        pdfs[4] = toonPDF(out_dir, n_i, profile, w);
+        throughputs[4] = toonBSDF(out_dir, n_i, profile, w);
+    }
 #endif
     // Coat
-    pdfs[5] = select(0.0f, coatPDF(v, coat_n, coat_frame, w), coat_on);
-    throughputs[5] = select(float3(0.0f), coatBSDF(w), coat_on);
+    if (coat_on && w.p_coat > 0.0f) {
+        pdfs[5] = coatPDF(v, coat_n, coat_frame, w);
+        throughputs[5] = coatBSDF(w);
+    }
 }
 
 // Half vector from the VNDF, an anisotropic material's in its frame
