@@ -681,18 +681,23 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let random_h_1: Random = draw(random_state, first);
     let random_h_2: Random = draw(random_state, first | NOISE_SECOND);
     random_state = random_h_2.state;
-    if (frame.alphas.x > 0.0f) {
-        // Stretch Ve to alpha = 1, sample the isotropic VNDF, unstretch
-        let Ve: float3 = anisotropicLocal(v, frame.tangent, n_i);
-        let Nh: float3 = sampleGGXVNDF(normalize(float3(frame.alphas.x * Ve.x, frame.alphas.y * Ve.y, Ve.z)), 1.0f,
-            random_h_1.value, random_h_2.value);
-        let h: float3 = normalize(float3(frame.alphas.x * Nh.x, frame.alphas.y * Nh.y, Nh.z));
-        return h.x * frame.tangent + h.y * cross(n_i, frame.tangent) + h.z * n_i;
+    // One tangent frame (tangent, n_i x tangent, n_i): the anisotropic frame's, else one about n_i, isotropic
+    var tangent: float3 = frame.tangent;
+    var alphas: float2 = frame.alphas;
+    if (!(frame.alphas.x > 0.0f)) {
+        var a: float3 = float3(0.0, 1.0, 0.0);
+        if (abs(dot(n_i, a)) > 1.0f - BIAS) {
+            a = float3(1.0, 0.0, 0.0);
+        }
+        tangent = normalize(cross(n_i, a));
+        alphas = float2(alpha);
     }
-    let v_tangent: float3 = worldToTangent(v, n_i);
-    let ggx_n: float3 = sampleGGXVNDF(v_tangent.xzy, alpha, random_h_1.value, random_h_2.value).xzy;
-    // Transform half vector back to world space
-    return tangentToWorld(ggx_n, n_i);
+    // Stretch Ve to alpha = 1, sample the isotropic VNDF, unstretch
+    let Ve: float3 = anisotropicLocal(v, tangent, n_i);
+    let Nh: float3 = sampleGGXVNDF(float3(alphas.x * Ve.x, alphas.y * Ve.y, Ve.z), 1.0f, random_h_1.value,
+        random_h_2.value);
+    let h: float3 = normalize(float3(alphas.x * Nh.x, alphas.y * Nh.y, Nh.z));
+    return h.x * tangent + h.y * cross(n_i, tangent) + h.z * n_i;
 }
 
 #ifdef FK_TOON
@@ -957,12 +962,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // G1_l, the masking toward l on side of n_i, 1 above and -1 below: the reflection's and the refraction's
 [CudaDeviceExport] public func maskingG1(l: float3, n_i: float3, side: float, alpha: float, frame: AnisotropicFrame)
     -> float {
-    var G1_l: float = smithG1(alpha, max(side * dot(n_i, l), 0.0f));
     // Anisotropic masking toward l in its frame
     if (frame.alphas.x > 0.0f) {
-        G1_l = anisotropicG1(anisotropicLocal(l, frame.tangent, n_i * side), frame.alphas);
+        return anisotropicG1(anisotropicLocal(l, frame.tangent, n_i * side), frame.alphas);
     }
-    return G1_l;
+    return smithG1(alpha, max(side * dot(n_i, l), 0.0f));
 }
 
 // Each lobe by three functions under each other: XBSDF, its throughput toward l, XSample, sampleBSDF's case drawing
@@ -972,18 +976,17 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [CudaDeviceExport] public func vndfPDF(v: float3, h: float3, n_i: float3, n_i_dot_v: float, alpha: float,
     frame: AnisotropicFrame, v_dot_h: float) -> float {
     let n_dot_h: float = dot(n_i, h);
-    // PDF_VNDF = G1_v * v_dot_h * D / n_dot_v
-    var pdf_h: float = select(0.0f, smithG1(alpha, n_i_dot_v) * v_dot_h * trowbridgeReitz(alpha, n_dot_h) / n_i_dot_v,
-        alpha > 0.0f && v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
     // visible = G1_v * D
     // => PDF_VNDF = visible * v_dot_h / n_dot_v
     if (frame.alphas.x > 0.0f) {
         // Anisotropic G1_v * D, the VNDF's numerator
         let visible: float = anisotropicG1(anisotropicLocal(v, frame.tangent, n_i), frame.alphas)
             * anisotropicD(anisotropicLocal(h, frame.tangent, n_i), frame.alphas);
-        pdf_h = select(0.0f, visible * v_dot_h / n_i_dot_v, v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
+        return select(0.0f, visible * v_dot_h / n_i_dot_v, v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
     }
-    return pdf_h;
+    // PDF_VNDF = G1_v * v_dot_h * D / n_dot_v
+    return select(0.0f, smithG1(alpha, n_i_dot_v) * v_dot_h * trowbridgeReitz(alpha, n_dot_h) / n_i_dot_v,
+        alpha > 0.0f && v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
 }
 
 [CudaDeviceExport] public func diffuseBSDF(l: float3, n_i: float3, material: Material, w: Weights) -> float3 {
@@ -1083,15 +1086,17 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let n_dot_h: float = dot(n_i, h);
     let n_dot_l: float = max(dot(n_i, l), 0.0f);
     let n_dot_v: float = max(dot(n_i, v), 0.0f);
-    let inv_r: float = 1.0f / max(material.sheen_roughness, SHEEN_LEAST);
-    var f: float = (2.0f + inv_r) * pow(max(1.0f - n_dot_h * n_dot_h, 0.0f), 0.5f * inv_r) * 0.5f * INV_PI
-        / max(4.0f * (n_dot_l + n_dot_v - n_dot_l * n_dot_v), BIAS);
+    var f: float = 0.0f;
     if (isVelvet(material)) {
         let s2: float = max(material.sheen_roughness, 0.01f) * max(material.sheen_roughness, 0.01f);
         let sin2: float = max(1.0f - n_dot_h * n_dot_h, BIAS);
         f = exp(- n_dot_h * n_dot_h / (sin2 * s2)) / (PI * s2 * sin2 * sin2)
             * min(1.0f, 2.0f * n_dot_h * min(n_dot_l, n_dot_v) / max(abs(dot(h, v)), BIAS))
             / max(4.0f * n_dot_l * n_dot_v, BIAS);
+    } else {
+        let inv_r: float = 1.0f / max(material.sheen_roughness, SHEEN_LEAST);
+        f = (2.0f + inv_r) * pow(max(1.0f - n_dot_h * n_dot_h, 0.0f), 0.5f * inv_r) * 0.5f * INV_PI
+            / max(4.0f * (n_dot_l + n_dot_v - n_dot_l * n_dot_v), BIAS);
     }
     return w.sheen * (f * n_dot_l * 2.0f * PI / w.p_sheen_velvet);
 }
