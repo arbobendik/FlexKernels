@@ -212,6 +212,7 @@ Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay ray, V* glow) {
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
     return *glow = fog_glow, camera_fog;
 }
+void HookScene_scattered_0(V, V) {}
 
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
