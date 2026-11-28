@@ -467,9 +467,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // G1 = 2 * n_dot_x / (n_dot_x + sqrt(alpha^2 + (1 - alpha^2) * n_dot_x^2))
 // alpha = 0 => G1 = 1
 [CudaDeviceExport] public func smithG1(alpha: float, n_dot_x: float) -> float {
+    // A smooth surface masks nothing
+    if (!(alpha > 0.0f)) {
+        return 1.0f;
+    }
     let alpha_sq: float = alpha * alpha;
-    let g1: float = 2.0f * n_dot_x / (n_dot_x + sqrt(alpha_sq + (1.0f - alpha_sq) * n_dot_x * n_dot_x));
-    return select(1.0f, g1, alpha > 0.0f);
+    return 2.0f * n_dot_x / (n_dot_x + sqrt(alpha_sq + (1.0f - alpha_sq) * n_dot_x * n_dot_x));
 }
 
 [CudaDeviceExport] public func fresnel(cos_theta: float, eta_i: float, eta_o: float) -> float {
@@ -546,7 +549,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // t projected off n, any perpendicular where t lies along n
 [ForceInline] func perpendicular(t: float3, n: float3) -> float3 {
     let projected: float3 = t - n * dot(n, t);
-    return normalize(select(tangentToWorld(float3(1.0f, 0.0f, 0.0f), n), projected, dot(projected, projected) > 0.0f));
+    if (dot(projected, projected) > 0.0f) {
+        return normalize(projected);
+    }
+    return normalize(tangentToWorld(float3(1.0f, 0.0f, 0.0f), n));
 }
 
 // Tangent frame of the normal map from the triangle's edges and UV deltas
@@ -711,7 +717,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let b: float = min(a + s, PI / 2.0f);
     // view = P(theta_v)
     let view: float = toonP(acos(min(dot(n_i, v), 1.0f)), a, s);
-    let axis: float3 = select(n_i, normalize(2.0f * dot(n_i, v) * n_i - v), glossy);
+    var axis: float3 = n_i;
+    if (glossy) {
+        axis = normalize(2.0f * dot(n_i, v) * n_i - v);
+    }
     return ToonProfile(glossy, a, s, b, 2.0f * PI * toonIntegral(b, a, s, glossy), view, axis);
 }
 // A toon of mark w != 0
@@ -742,7 +751,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var frame: CoatFrame = CoatFrame(float3(0.0f), 0.0f, 0.0f);
     if (material.coat > 0.0f) {
         let given: bool = dot(material.coat_normal, material.coat_normal) > 0.0f;
-        let n_c: float3 = select(n, normalize(material.coat_normal), given);
+        var n_c: float3 = n;
+        if (given) {
+            n_c = normalize(material.coat_normal);
+        }
         frame = CoatFrame(n_c * sign(dot(n_c, n)), material.coat_roughness * material.coat_roughness,
             max(material.coat_ior, 1.01f));
     }
@@ -1146,8 +1158,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // t = t - (G(t) - target) / (P(t) * sin(t) * cos(t)), P(t) * sin(t) glossy, 8 steps from (a + b) / 2
     let a: float = profile.a;
     let target: float = random_t_1.value * profile.norm / (2.0f * PI);
-    let core: float = select(asin(min(sqrt(2.0f * target), 1.0f)), acos(clamp(1.0f - target, -1.0f, 1.0f)),
-        profile.glossy);
+    var core: float = 0.0f;
+    if (profile.glossy) {
+        core = acos(clamp(1.0f - target, -1.0f, 1.0f));
+    } else {
+        core = asin(min(sqrt(2.0f * target), 1.0f));
+    }
     var t: float = select((a + profile.b) / 2.0f, core, core < a);
     for (var k: int = 0; k < 8; k++) {
         let slope: float = toonP(t, a, profile.s) * sin(t) * select(cos(t), 1.0f, profile.glossy);
@@ -1239,9 +1255,13 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // => PDF_COAT = G1_c_v * D_c / (4 * n_dot_v)
     // => PDF = p_coat * PDF_COAT
     let alpha_c: float = coat_frame.alpha;
+    // A smooth coat's mirror: a delta lobe
+    if (!(alpha_c > 0.0f)) {
+        return 0.0f;
+    }
     let n_dot_v: float = dot(coat_frame.normal, v);
-    return w.p_coat * select(0.0f, smithG1(alpha_c, n_dot_v) * trowbridgeReitz(alpha_c, dot(coat_frame.normal, coat_h))
-        / (4.0f * n_dot_v), alpha_c > 0.0f);
+    return w.p_coat * (smithG1(alpha_c, n_dot_v) * trowbridgeReitz(alpha_c, dot(coat_frame.normal, coat_h))
+        / (4.0f * n_dot_v));
 }
 
 [CudaDeviceExport] public func refractBSDF(G1_l: float, material: Material, w: Weights) -> float3 {
