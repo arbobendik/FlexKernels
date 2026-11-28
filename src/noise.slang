@@ -196,11 +196,14 @@ func noiseSweepBlock(tensor: RWStructuredBuffer<uint>, sweep: uint, colour: uint
         let q: uint3 = uint3((corner.x + (h >> 9u & 7u)) & wrap.x, (corner.y + (h >> 12u & 7u)) & wrap.y, p.z);
         let i: uint = (p.z * size + p.y) * size + p.x;
         let j: uint = (q.z * size + q.y) * size + q.x;
+        if (i == j) {
+            continue;
+        }
         let a: uint = tensor[i];
         let b: uint = tensor[j];
         let at_p: uint2 = noiseEnergy(tensor, p, a, b, q, size);
         let at_q: uint2 = noiseEnergy(tensor, q, b, a, p, size);
-        if (i != j && at_p.y + at_q.y < at_p.x + at_q.x) {
+        if (at_p.y + at_q.y < at_p.x + at_q.x) {
             tensor[i] = b;
             tensor[j] = a;
         }
