@@ -83,6 +83,7 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 toon;
     __extern_cpp public float3 coat;
     __extern_cpp public float p_coat;
+    __extern_cpp public float translucent_share;
 }
 
 // A vertex's facets, drawn once from its random_state for sampleBSDF and every BSDF toward its lights: the VNDF's
@@ -841,7 +842,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse, p_reflect,
         p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv);
+        coat_component * base_component_inv, 0.0f);
 }
 
 // The weights and shares of the lobes at a vertex, each by the facets reaching out_dir through it
@@ -928,7 +929,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
-        sheen, toon, coated.coat, coated.p_coat);
+        sheen, toon, coated.coat, coated.p_coat, translucentShare(material));
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
@@ -1014,7 +1015,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     //
     // Translucent: BSDF = diffuse_weight * translucent / PI behind, PDF = share * |cosine_hemisphere.y| / PI
     // => throughput = diffuse_weight * translucent / share behind, diffuse_weight * albedo / (1 - share) in front
-    let share: float = translucentShare(material);
+    let share: float = w.translucent_share;
     let through: bool = dot(n_i, l) < 0.0f;
     let color: float3 = select(material.albedo, select(material.albedo, material.translucent, through)
         / select(1.0f - share, share, through), share > 0.0f);
@@ -1029,7 +1030,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Sample cosine weighted hemisphere
     let cosine_hemisphere: float3 = sampleCosWeightedHemisphere(random_d_1.value, random_d_2.value);
     // Behind the surface with probability translucent_share: cosine sample mirrored across the tangent plane
-    let through: bool = u < w.p_diffuse * translucentShare(material);
+    let through: bool = u < w.p_diffuse * w.translucent_share;
     let toward: float = select(cosine_hemisphere.y, - cosine_hemisphere.y, through);
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
     return SampleBSDF(dir, diffuseBSDF(dir, n_i, material, w), random_d_2.state, through, LOBE_DIFFUSE,
@@ -1041,7 +1042,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // PDF_COSINE_HEMISPHERE = cosine_hemisphere.y / PI
     // => PDF = cosine_hemisphere.y / PI
     // Translucent: PDF = share * |cosine_hemisphere.y| / PI behind, (1 - share) * cosine_hemisphere.y / PI in front
-    let share: float = translucentShare(material);
+    let share: float = w.translucent_share;
     return select(0.0f, select(w.p_diffuse * n_i_dot_l * INV_PI, w.p_diffuse * abs(n_i_dot_l) * INV_PI
         * select(1.0f - share, share, n_i_dot_l < 0.0f), share > 0.0f), n_i_dot_v > 0.0f);
 }
