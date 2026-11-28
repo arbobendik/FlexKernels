@@ -1242,18 +1242,17 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
     var pdfs: float[6];
     BSDF(in_dir, light.dir, smooth_n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
     let weigh: bool = competing && light.density != 0.0f;
+    // Mixture MIS (probe): f and its summed density p_mix, w_power = p_L^2 / (p_L^2 + p_mix^2)
     var f: float3 = float3(0.0f);
+    var mix: float = 0.0f;
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
-            if (weigh) {
-                let ratio: float = pdfs[i] / light.density;
-                f += throughputs[i] * pdfs[i] / (light.density * (1.0f + ratio * ratio));
-            } else {
-                f += throughputs[i] * pdfs[i];
-            }
+            f += throughputs[i] * pdfs[i];
+            mix += pdfs[i];
         }
     }
-    return select(f * light.radiance, f * light.radiance * light.density, weigh);
+    let ratio: float = mix / light.density;
+    return select(f * light.radiance, f * light.radiance / (1.0f + ratio * ratio), weigh);
 }
 
 // Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met
@@ -1385,10 +1384,17 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
     facets: Facets, pdf: float, out terms: float3[6], out pdfs: float[6]) -> float3 {
     let refracted: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
     BSDF(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets, terms, pdfs);
+    // Mixture MIS (probe): each lobe's term over the summed density p_mix + pdf
+    var mix: float = 0.0f;
+    for (var i: uint = 0u; i < 6u; i++) {
+        if (pdfs[i] > 0.0f) {
+            mix += pdfs[i];
+        }
+    }
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
-            terms[i] = terms[i] * pdfs[i] / (pdfs[i] + pdf);
+            terms[i] = terms[i] * pdfs[i] / (mix + pdf);
             f += terms[i];
         }
     }
@@ -2142,6 +2148,20 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             let roughness: float = select(material.roughness, material.coat_roughness, lobe_index == LOBE_COAT);
             let delta: bool = AT_HAIR(false, !spread_out && (roughness == 0.0f
                 || (lobe_index == LOBE_REFRACT && eta.x == eta.y)));
+            // Mixture MIS (probe): BSDF's summed density toward dir, against light and sky sampling
+            var mix_pdf: float = lobe.pdf;
+            if (AT_HAIR(false, lobe.pdf > 0.0f)) {
+                var throughputs: float3[6];
+                var pdfs: float[6];
+                BSDF(ray.unit_direction, dir, surface.smooth_n, material, eta.x, eta.y,
+                    wrongSide(is_inside, false, dir, surface.geometry_n), facets, throughputs, pdfs);
+                mix_pdf = 0.0f;
+                for (var i: uint = 0u; i < 6u; i++) {
+                    if (pdfs[i] > 0.0f) {
+                        mix_pdf += pdfs[i];
+                    }
+                }
+            }
 #ifdef FK_FCPT_WALK
             straight = !hair && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
             // Camera status kept by a refraction at equal indices, which bends no ray
@@ -2152,7 +2172,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // Translucent surfaces are thin, as in the path tracer
             let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
             if (nee && !delta && !wrong_side) {
-                nee_vertex = NEEVertex(false, lobe.pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided), ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, through));
+                nee_vertex = NEEVertex(false, mix_pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided), ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, through));
             } else if (AT_HAIR(true, lobe_index != LOBE_REFRACT || eta.x != eta.y)) {
                 nee_vertex.none = true;
             }
@@ -2167,7 +2187,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 }
                 if (end_type != END_EMIT && end_type != END_POINT) {
                     // An escape right after x_k is weighted against next event estimation with its new incoming direction
-                    let weight: float = select(1.0f, escapeWeight(scene, select(0.0f, lobe.pdf, nee), r.dir), k == end && end_type == END_ENV);
+                    let weight: float = select(1.0f, escapeWeight(scene, select(0.0f, mix_pdf, nee), r.dir), k == end && end_type == END_ENV);
                     return Shift(throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight / r.jac, density * lobe.pdf / r.jac);
                 }
                 // The weight of emission depends on the reconnected BSDF, the suffix replays instead of its radiance
@@ -2201,7 +2221,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
             // Straight transmission keeps the preceding vertex's density against the sky
-            sky_pdf = select(lobe.pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
+            sky_pdf = select(mix_pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
 #ifdef FK_FCPT_WALK
             sky_pdf = select(sky_pdf, 0.0f, hair);  // Hair's sky is unsampled
 #endif
