@@ -681,6 +681,7 @@ public interface IScene {
     public bool dispersionUsed();
     public bool shadowFirst();
     public bool worldReadsPath();
+    public bool flagsEscapes();
     public Medium outsideMedium(Hit hit);
     public Medium cameraMedium(float3 direction, float distance, out uint filling);
     public float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, inout float g, uint depth, uint lobe, bool camera);
@@ -822,6 +823,10 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "false")
     __target_intrinsic(cuda, "fcptWorldReadsPath()")
     public bool worldReadsPath();
+    // Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; constant where it compiles
+    __target_intrinsic(wgsl, "false")
+    __target_intrinsic(cuda, "fcptFlagsEscapes()")
+    public bool flagsEscapes();
     // Medium a ray enters leaving the volume of hit's face, none by default
     __target_intrinsic(wgsl, "Medium()")
     __target_intrinsic(cuda, "fcptOutsideMedium($0)")
@@ -1597,7 +1602,7 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, !nee_vertex.none), ray.unit_direction);
     let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
-        AT_FCPT(, b, prev.lobe)
+        AT_FCPT(, b, prev.lobe | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u))
         ), spectral_weight, wavelength);
     if (replay) {
         if (b == stop && rc == RC_ENV) {
