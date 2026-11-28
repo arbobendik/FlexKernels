@@ -648,6 +648,9 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
     XB(bool, dispersionUsed, (), true, "fcptDispersionUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
     XB(bool, worldReadsPath, (), false, "fcptWorldReadsPath()") \
+    /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
+    /* constant where it compiles */ \
+    XB(bool, flagsEscapes, (), false, "fcptFlagsEscapes()") \
     X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
     /* Medium the camera is in, its varying material key or UINT_MAX */ \
     X(Medium, cameraMedium, (float3 direction, float distance, out uint filling), "Medium()", \
@@ -1322,7 +1325,7 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, !nee_vertex.none), ray.unit_direction);
     let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
-        , b, prev.lobe
+        , b, prev.lobe | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)
         ), spectral_weight, wavelength);
     if (replay) {
         if (b == stop && rc == RC_ENV) {
