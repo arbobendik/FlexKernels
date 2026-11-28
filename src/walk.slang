@@ -685,6 +685,7 @@ public interface IScene {
     public Medium outsideMedium(Hit hit);
     public Medium cameraMedium(float3 direction, float distance, out uint filling);
     public float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, inout float g, uint depth, uint lobe, bool camera);
+    public void scattered(float3 scatter, float3 extinction);
     public float3 hitPosition(Hit hit);
     public float3x3 worldTriangle(uint instance_index, uint triangle_index);
     public LightBounds lightBounds(uint n);
@@ -838,6 +839,9 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "0.0f")
     __target_intrinsic(cuda, "fcptTrackMedium($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)")
     public float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, inout float g, uint depth, uint lobe, bool camera);
+    __target_intrinsic(wgsl, "")
+    __target_intrinsic(cuda, "fcptScattered($0, $1)")
+    public void scattered(float3 scatter, float3 extinction);
     __target_intrinsic(wgsl, "hitPosition($0)")
     __target_intrinsic(cuda, "fcptHitPosition($0)")
     public float3 hitPosition(Hit hit);
@@ -1488,6 +1492,7 @@ uint extractBits(uint e, uint offset, uint count) {
         if (!(along < hit.distance)) {
             break;
         }
+        scene.scattered(scatter_in, extinction_in);
         if (varying && !replay && b + 1u <= scene.maxBounces()) {
             addGlow(sel, pathColor(throughput * glowed, spectral_weight, wavelength) / density);
         }

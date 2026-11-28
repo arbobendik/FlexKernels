@@ -58,6 +58,7 @@ struct TestScene : IScene {
         extinction = float3(float(filling));
         return distance * 0.5f;
     }
+    void scattered(float3 scatter, float3 extinction) {}
     float3 hitPosition(Hit hit) { return float3(hit.uv, hit.distance); }
     float3x3 worldTriangle(uint instance_index, uint triangle_index) {
         return float3x3(float3(float(instance_index)), float3(1.0f, 0.0f, 0.0f), float3(0.0f, float(triangle_index), 1.0f));
