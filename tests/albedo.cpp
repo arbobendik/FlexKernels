@@ -9,7 +9,7 @@ int main() {
         {ONE, ZERO, 1, 0, 0, 1.5f, ZERO, ONE, 1}, {Vector<float, 3>(0.5f, 0.5f, 0.5f), ZERO, 0.2f, 1, 1, 1.5f, ZERO, ONE, 1}};
     // White metal at r 0.5: GGX's single scattering (0.9158, 0.8551, 0.8315) by its rebounces, 1 / Ebar = 1.1369,
     // limited to 1 / E_up at normal view
-    const float ALBEDOS[][3] = {{0.9945f, 0.9722f, 0.9453f}, {0.9998f, 0.9990f, 0.9877f}, {0.9209f, 0.9420f, 0.9478f},
+    const float ALBEDOS[][3] = {{0.9945f, 0.9722f, 0.9453f}, {1, 1, 1}, {1, 1, 1},
         {0.4992f, 0.4978f, 0.4875f}};
     int failed = 0;
     for (int m = 0; m < 4; m++) for (int k = 0; k < 3; k++) {
