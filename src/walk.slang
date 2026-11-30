@@ -1782,7 +1782,6 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
                     let sheen_profile: SheenProfile = sheenProfile(v, n_i, material);
                     let coat_frame: CoatFrame = coatFrame(material, n_i);
-                    let coat_series: float3 = coatSeries(coat_frame, material);
                     let reflected: float3 = reflectedHalf(in_dir, dir);
                     var ggx_n: float3 = reflected;
                     if (lobe_index == LOBE_REFRACT) {
@@ -1790,7 +1789,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     }
                     let coat_n: float3 = select(float3(0.0f), reflected, dot(facets.coat_h, facets.coat_h) > 0.0f);
                     let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, ggx_n, coat_n, frame,
-                        sheen_profile, coat_frame, coat_series, material, eta.x, eta.y);
+                        sheen_profile, coat_frame, material, eta.x, eta.y);
                     var pdf: float = 0.0f;
                     var lobe_throughput: float3 = float3(0.0f);
                     switch (lobe_index) {
