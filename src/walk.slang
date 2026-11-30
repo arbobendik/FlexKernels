@@ -1,5 +1,12 @@
 implementing pathtracer;
 
+// Its arguments only in the FK_FCPT_WALK build, else nothing
+#ifdef FK_FCPT_WALK
+#define AT_FCPT(...) __VA_ARGS__
+#else
+#define AT_FCPT(...)
+#endif
+
 #ifdef FK_RESTIR
 // ReSTIR PT Enhanced (Lin, Kettunen and Wyman 2026)
 
@@ -246,9 +253,7 @@ __extern_cpp public struct ShiftJob {
 #endif
 
 [ForceInline] func addGlow(inout sel: Selection, glow: float3) {
-#ifdef FK_FCPT_WALK
-    sel.glow += glow;
-#endif
+    AT_FCPT(sel.glow += glow;)
 }
 [ForceInline] public Selection emptySelection() {
     __target_switch {
@@ -1050,9 +1055,7 @@ public struct HookScene : IScene {
 #ifdef FK_RESTIR
 // Shadow test toward a light sample, short of its end
 func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_offset: float, light_dir: float3
-#ifdef FK_FCPT_WALK
-    , context: ShadowContext, random_state: uint, light: Hit
-#endif
+    AT_FCPT(, context: ShadowContext, random_state: uint, light: Hit)
     ) -> float3 {
     let unit_light_dir: float3 = normalize(light_dir);
     // Compute quick exit criterion to potentially skip expensive shadow test
@@ -1076,9 +1079,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
 // Sphere: uniform in its cone, PDF = P(light) * sphereDensity
 // radiance = L * T / PDF; sided: light all around, origin lifted to the light's side of the face
 [noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
-#ifdef FK_FCPT_WALK
-    , context: ShadowContext
-#endif
+    AT_FCPT(, context: ShadowContext)
     ) -> TreeSample {
     let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
     // The point's draws, a sphere's or a triangle's, past the descent
@@ -1104,10 +1105,8 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     let leaf: uint4 = scene.lightNode(n);
     // Vector from start to the end of the shadow ray
     var shadow: float3;
-#ifdef FK_FCPT_WALK
-    var emitter: Hit = noHit();
-    var emitter_point: float3 = float3(0.0f);
-#endif
+    AT_FCPT(var emitter: Hit = noHit();)
+    AT_FCPT(var emitter_point: float3 = float3(0.0f);)
     if (leaf.x == 2u) {
         let light: Light = scene.light(leaf.y);
         if (sided) {
@@ -1164,9 +1163,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
 #endif
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow
-#ifdef FK_FCPT_WALK
-        , context, init_random_state, emitter
-#endif
+        AT_FCPT(, context, init_random_state, emitter)
         );
 #ifdef FK_FCPT_WALK
     // Emitter shaded after its shadow test passes
@@ -1312,9 +1309,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 
 // Radiance the path tracer's ray from a vertex along dir receives from the environment map if it hits nothing on the way.
 [noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3
-#ifdef FK_FCPT_WALK
-    , context: ShadowContext, random_state: uint
-#endif
+    AT_FCPT(, context: ShadowContext, random_state: uint)
     ) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
@@ -1335,9 +1330,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 // Next event estimation toward the environment map, drawing a direction by its luminance
 func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: float, eta: float2, is_inside: bool,
     init_random_state: uint, facets: Facets
-#ifdef FK_FCPT_WALK
-    , context: ShadowContext
-#endif
+    AT_FCPT(, context: ShadowContext)
     ) -> SkySample {
     let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
     let random_cell: float2 = drawPair(init_random_state, NOISE_SKY_ROW);
@@ -1368,9 +1361,7 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     }
 #endif
     let radiance: float3 = skyRadiance(scene, ray.origin, surface, is_inside, dir
-#ifdef FK_FCPT_WALK
-        , context, init_random_state
-#endif
+        AT_FCPT(, context, init_random_state)
         );
 #ifdef FK_FCPT_WALK
     // radiance is the transmittance where the world reads Light Path
@@ -1439,9 +1430,7 @@ func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
 
 // Environment toward dir, from the depth and lobe of the vertex the ray left
 [noinline] func environment<S: IScene>(scene: S, dir: float3
-#ifdef FK_FCPT_WALK
-    , depth: uint, lobe: uint
-#endif
+    AT_FCPT(, depth: uint, lobe: uint)
     ) -> float3 {
     if (all(scene.environmentMapSize() > 1u)) {
 #ifdef FK_FCPT_WALK
@@ -1617,9 +1606,7 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, !nee_vertex.none), ray.unit_direction);
     let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
-#ifdef FK_FCPT_WALK
-        , b, prev.lobe
-#endif
+        AT_FCPT(, b, prev.lobe)
         ), spectral_weight, wavelength);
     if (replay) {
         if (b == stop && rc == RC_ENV) {
@@ -1690,10 +1677,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     var wavelength: float = 0.0f;
     // Colour weight w_c(λ) / p(λ) of a spectral path, which its colour takes at accumulation
     var spectral_weight: float3 = float3(1.0f);
-#ifdef FK_FCPT_WALK
     // Seen straight from the camera: past refractions at equal indices only, no scattering
-    var viewed: bool = true;
-#endif
+    AT_FCPT(var viewed: bool = true;)
     // Light sampling at the vertex the ray left, none at the camera
     var nee_vertex: NEEVertex = NEEVertex(true, 0.0f, float3(0.0f), float3(0.0f), float3(0.0f));
     var threshold: float = 0.0f;
@@ -1708,10 +1693,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     let strata: uint = insertBits(0u, extractBits(r.path, PATH_STRATIFIED, 8u), PATH_STRATIFIED, 8u);
     chain.path = strata;
     var chain_throughput: float3 = float3(0.0f);
-#ifdef FK_FCPT_WALK
     // Last vertex of the camera's segment
-    var camera_b: uint = UINT_MAX;
-#endif
+    AT_FCPT(var camera_b: uint = UINT_MAX;)
     if (mediaUsed()) {
         // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
         var b: uint = UINT_MAX;
@@ -1726,17 +1709,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             width = coneOf(dom).x;
         }
         var ended: Shift = {};
-#ifdef FK_FCPT_WALK
-        let unscattered: uint = b;
-#endif
+        AT_FCPT(let unscattered: uint = b;)
         if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
             throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev, nee_vertex,
             sky_pdf, sel, wavelength, spectral_weight, ended)) {
             return ended;
         }
-#ifdef FK_FCPT_WALK
-        viewed = viewed && b == unscattered;  // A scattering vertex counts in b
-#endif
+        AT_FCPT(viewed = viewed && b == unscattered;)  // A scattering vertex counts in b
         // Escape ends the walk
         if (hit.instance_index == UINT_MAX) {
             return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
@@ -1744,9 +1723,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density, spectral_weight,
             wavelength, ray, throughput, width, sel);
-#ifdef FK_FCPT_WALK
-        camera_b = b;
-#endif
+        AT_FCPT(camera_b = b;)
     }
 #ifdef FK_FCPT_WALK
     for (var b: uint = camera_b + 1u; ; b++) {
@@ -1888,9 +1865,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #endif
         if (samples_light) {
             light = sampleLightTree(scene, ray.origin, AT_HAIR(float3(0.0f), surface.smooth_n), surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
-#ifdef FK_FCPT_WALK
-                , context
-#endif
+                AT_FCPT(, context)
                 );
             // BSDF only for samples bringing light
             if (any(light.radiance != float3(0.0f))) {
@@ -1953,9 +1928,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #endif
                 // Forced reconnection to the environment direction, drawn independently of the vertex (unit Jacobian)
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
-#ifdef FK_FCPT_WALK
-                    , context
-#endif
+                    AT_FCPT(, context)
                     );
                 return Shift(pathColor(throughput * sky.color, spectral_weight, wavelength), 1.0f);
             }
@@ -2012,9 +1985,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // No sky sample at hair
             if (nee && AT_HAIR(false, environmentMapped(scene)) && b < scene.maxBounces()) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
-#ifdef FK_FCPT_WALK
-                    , context
-#endif
+                    AT_FCPT(, context)
                     );
                 let f: float3 = pathColor(throughput * sky.color, spectral_weight, wavelength);
                 var candidate: Reservoir = chain;
@@ -2225,9 +2196,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
             // Straight transmission keeps the preceding vertex's density against the sky
             sky_pdf = select(lobe.pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
-#ifdef FK_FCPT_WALK
-            sky_pdf = select(sky_pdf, 0.0f, hair);  // Hair's sky is unsampled
-#endif
+            AT_FCPT(sky_pdf = select(sky_pdf, 0.0f, hair);)  // Hair's sky is unsampled
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
                 // => spread += 2 * theta = 2 * sqrt(1 / (PI * PDF)), at most PI; delta lobes keep it
@@ -2317,17 +2286,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         if (mediaUsed()) {
             var ended: Shift = {};
-#ifdef FK_FCPT_WALK
-            let unscattered: uint = b;
-#endif
+            AT_FCPT(let unscattered: uint = b;)
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sky_pdf, sel, wavelength, spectral_weight, ended)) {
                 return ended;
             }
-#ifdef FK_FCPT_WALK
-            viewed = viewed && b == unscattered;
-#endif
+            AT_FCPT(viewed = viewed && b == unscattered;)
         }
         if (hit.instance_index == UINT_MAX) {
             // The sky is sampled before the last vertex alone, so it is not met past it either, but straight through
@@ -2511,9 +2476,7 @@ func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
 
 // Spatial round job t of p: its sample into the domain of partner t
 public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob
-#ifdef FK_FCPT_WALK
-    , target: bool
-#endif
+    AT_FCPT(, target: bool)
     ) -> bool {
     if (t > 2u || any(p >= int2(scene.renderSize()))) {
         return false;
