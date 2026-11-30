@@ -580,13 +580,30 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
     return POW32;
 }
 
+// A soft lamp's disk facing p, Cycles' soft falloff: of its radius r at its centre c, its front -(a x b) toward p,
+// a = r t, b = r (w x t) for w = normalize(c - p) and t perpendicular to it => a x b = r^2 w
+[CudaDeviceExport] public func softDisk(c: float3, r: float, p: float3) -> float3x3 {
+    let w: float3 = normalize(c - p);
+    return float3x3(c, c + r * tangentToWorld(float3(1.0f, 0.0f, 0.0f), w),
+        c + r * tangentToWorld(float3(0.0f, 0.0f, 1.0f), w));
+}
+
 // Distance along the ray to a light of half axes a, b, POW32 if missed: an area light's front within its rectangle,
-// (u, v) in [-1, 1]^2, or its ellipse, u^2 + v^2 <= 1; else its sphere
-[CudaDeviceExport] public func rayLight(light: Light, a: float4, b: float4, ray: Ray, max_len: float) -> float {
-    if (!(dot(a.xyz, a.xyz) > 0.0f)) {
+// (u, v) in [-1, 1]^2, or its ellipse, u^2 + v^2 <= 1; a soft lamp's (a 0, a.w > 0) its disk facing the point gone
+// before the ray's origin, where it was last bent, an ellipse; else its sphere
+[CudaDeviceExport] public func rayLight(light: Light, a_row: float4, b_row: float4, ray: Ray, max_len: float,
+    gone: float = 0.0f) -> float {
+    var a: float3 = a_row.xyz;
+    var b: float3 = b_row.xyz;
+    if (!(dot(a, a) > 0.0f) && a_row.w > 0.0f) {
+        let disk: float3x3 = softDisk(light.position, light.variance, ray.origin - gone * ray.unit_direction);
+        a = disk[1] - disk[0];
+        b = disk[2] - disk[0];
+    }
+    if (!(dot(a, a) > 0.0f)) {
         return raySphere(light.position, light.variance, ray, max_len);
     }
-    let n: float3 = cross(a.xyz, b.xyz);
+    let n: float3 = cross(a, b);
     let facing: float = dot(ray.unit_direction, n);
     if (!(facing > 0.0f)) {
         return POW32;
@@ -596,8 +613,8 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
         return POW32;
     }
     let p: float3 = ray.origin + t * ray.unit_direction - light.position;
-    let uv: float2 = float2(dot(p, a.xyz) / dot(a.xyz, a.xyz), dot(p, b.xyz) / dot(b.xyz, b.xyz));
-    return select(POW32, t, select(max(uv.x * uv.x, uv.y * uv.y), dot(uv, uv), a.w > 0.0f) <= 1.0f);
+    let uv: float2 = float2(dot(p, a) / dot(a, a), dot(p, b) / dot(b, b));
+    return select(POW32, t, select(max(uv.x * uv.x, uv.y * uv.y), dot(uv, uv), a_row.w > 0.0f) <= 1.0f);
 }
 
 // Whether the material is a thin surface transmitting diffusely
@@ -653,10 +670,11 @@ SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
 #define SCENE_DECL_CUDA(T, N, P, C) public T N P;
 #define SCENE_LIST_1(X, XB) \
-    /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
+    /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice; */ \
+    /* gone, its way so far since it was last bent (rayLight) */ \
     X(Hit, traverseInstanceBVH, \
-        (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed), \
-        "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5)") \
+        (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed, \
+        float gone), "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5, $6)") \
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
@@ -900,8 +918,20 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     return scene.shadowTransmittanceIn(light_ray, length(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, context.fiber ? context.own : noHit(), light);
 }
 
+// A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
+// its disk facing p, sampled and weighed as an ellipse: emitting its radiance toward p, the pdf alone carrying the
+// disk's cosine, as Cycles' (Ng = -D)
+func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: uint, p: float3) -> float3x3 {
+    if (shape == 3u) {
+        let light: Light = scene.light(leaf.y);
+        return softDisk(light.position, light.variance, p);
+    }
+    return scene.worldTriangle(leaf.y, triangle_index);
+}
+
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
-// Triangle, a lamp's rectangle or ellipse (leaf.w 1, 2) about t[0]: uniform point, PDF = solidAngle(P(light))
+// Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
+// PDF = solidAngle(P(light))
 // Sphere: uniform in its cone, PDF = P(light) * sphereDensity
 // radiance = L * T / PDF; sided: light all around, origin lifted to the light's side of the face
 [noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
@@ -962,7 +992,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         if (!lamp) {
             triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
         }
-        let t: float3x3 = scene.worldTriangle(leaf.y, triangle_index);
+        let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v); about t[0] on a rectangle at
         // (2 * u - 1, 2 * v - 1), on an ellipse at sqrt(u) (cos, sin)(2 * PI * v)
         let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
@@ -970,7 +1000,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         var uv: float2 = float2(side * (1.0f - random_uv.y), side * random_uv.y);
         if (shape == 1u) {
             uv = 2.0f * random_uv - float2(1.0f);
-        } else if (shape == 2u) {
+        } else if (shape >= 2u) {
             uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
         }
         let point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
@@ -1040,7 +1070,7 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
     if (!lamp) {
         triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
     }
-    let t: float3x3 = scene.worldTriangle(leaf.y, triangle_index);
+    let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
@@ -1353,7 +1383,7 @@ uint extractBits(uint e, uint offset, uint count) {
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         sky_pdf = prev.pdf;
-        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false);
+        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false, 0.0f);
     }
     return false;
 }
@@ -2007,7 +2037,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         // Past a lamp from no margin, as a wall may stand right behind it
         hit = scene.traverseInstanceBVH(ray, true, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
-            !(hair || point_light_lighting), straight || hair || point_light_lighting ? hit : noHit(), viewed  // Its fiber or lamp passed skipped
+            !(hair || point_light_lighting), straight || hair || point_light_lighting ? hit : noHit(),
+                viewed // Its fiber or lamp passed skipped, select(0.0f,
+                distance(nee_vertex.origin + nee_vertex.offset * nee_vertex.smooth_n, ray.origin), scene.lampsUsed())
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
