@@ -375,12 +375,6 @@ func samplePhase(g: float, dir: float3, random_state: uint, out pdf: float) -> f
 func arrivesBehind(dir: float3, n: float3) -> bool {
     return dot(dir, n) > 0.0f;
 }
-
-func emitting(surface: Surface, top: bool) -> Surface {
-    var lower: Surface = surface;
-    lower.material.emissive = select(surface.material.emissive, float3(0.0f), !top);
-    return lower;
-}
 #endif
 
 [CudaDeviceExport] public func safeDivide(a: float3, b: float3) -> float3 {
@@ -1621,7 +1615,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 surface = scene.surfaceAt(hit, ray.origin, noiseAddress(r.seed, b));
             }
             if (layersUsed()) {
-                surface = emitting(surface, !passed);
+                surface.material.emissive = select(surface.material.emissive, float3(0.0f), passed);
             }
             if (coverageUsed()) {
                 surface = uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
