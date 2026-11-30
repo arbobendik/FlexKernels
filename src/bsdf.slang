@@ -86,6 +86,15 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 coat;
     __extern_cpp public float p_coat;
     __extern_cpp public float translucent_share;
+    // A metal's rebounces: their albedo, and what metalToward takes of them toward l: a round metal's width and share, and
+    // a stretched one's polynomial
+    __extern_cpp public float3 rebound;
+    __extern_cpp public float2 round;
+    __extern_cpp public float3 loss;
+    // diffuse_weight of the light leaving behind, which crosses a coat once
+    __extern_cpp public float3 translucent_weight;
+    // sqrt(F0) of the gloss over the diffuse, 0 without, -1 seen from inside
+    __extern_cpp public float gloss;
 }
 
 // A vertex's facets, drawn once from its random_state for sampleBSDF and every BSDF toward its lights: the VNDF's
@@ -102,13 +111,18 @@ struct HalfTerms {
     float3 refracted;
     float3 F_dielectric;
     float G1_l;
+    // What the layers above pass of the reflection, 1 without
+    float3 over;
 }
 
-// The coat at one microfacet coat_h: its own weight, and up and through on the base lobes under it
+// The coat at one microfacet coat_h: its own weight, and what it leaves each lobe under it
 struct CoatLayer {
     float3 coat;
-    float3 up;
+    float3 gloss;
+    float3 metal;
+    float3 diffuse;
     float3 through;
+    float3 down;
 }
 
 // Tangent and roughness along tangent and bitangent, 0 when isotropic
@@ -123,6 +137,8 @@ __extern_cpp public struct CoatFrame {
     __extern_cpp public float3 normal;
     __extern_cpp public float alpha;
     __extern_cpp public float ior;
+    // What its inner face returns of a diffuse base's light
+    __extern_cpp public float inner;
 }
 
 // The sheen's values at a vertex: on, and its albedo by the view, exp(bilinear SHEEN_ALBEDO), bilinear VELVET_ALBEDO
@@ -130,6 +146,8 @@ __extern_cpp public struct CoatFrame {
 __extern_cpp public struct SheenProfile {
     __extern_cpp public bool on;
     __extern_cpp public float albedo;
+    // The lobe's scale, by which no light finds more than 1 of it returned: its albedo, the largest at grazing, is at most 1
+    __extern_cpp public float most;
 }
 
 #ifdef FK_TOON
@@ -638,7 +656,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let sheen_profile: SheenProfile = sheenProfile(v, n_i, material);
     let coat_frame: CoatFrame = coatFrame(material, n_i);
-    let coat_series: float3 = coatSeries(coat_frame, material);
     let translucent: bool = translucencyUsed() && rgb_to_greyscale(material.translucent) > 0.0f;
     let through: bool = dot(n, out_dir) * n_dot_v < 0.0f;
 #ifdef FK_TOON
@@ -663,7 +680,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Coat: its own microfacet out_dir's reflective one, over the vertex's half vector
     let coat_n: float3 = select(float3(0.0f), ggx_n, coat_on);
     let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, ggx_n, coat_n, frame, sheen_profile,
-        coat_frame, coat_series, material, eta_i, eta_o);
+        coat_frame, material, eta_i, eta_o);
     // Directions a lobe can't sample carry no throughput
     throughputs = {};
     pdfs = {};
@@ -775,22 +792,30 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 #endif
 
 [CudaDeviceExport] public func coatFrame(material: Material, n: float3) -> CoatFrame {
-    var frame: CoatFrame = CoatFrame(float3(0.0f), 0.0f, 0.0f);
+    var frame: CoatFrame = CoatFrame(float3(0.0f), 0.0f, 0.0f, 0.0f);
     if (material.coat > 0.0f) {
         let given: bool = dot(material.coat_normal, material.coat_normal) > 0.0f;
         var n_c: float3 = n;
         if (given) {
             n_c = normalize(material.coat_normal);
         }
-        frame = CoatFrame(n_c * sign(dot(n_c, n)), material.coat_roughness * material.coat_roughness,
-            max(material.coat_ior, 1.01f));
+        let ior: float = max(material.coat_ior, 1.01f);
+        frame = CoatFrame(n_c * sign(dot(n_c, n)), material.coat_roughness * material.coat_roughness, ior, coatInner(ior));
     }
     return frame;
 }
 
+[ForceInline] func coatNone() -> CoatFrame { return CoatFrame(float3(0.0f), 0.0f, 0.0f, 0.0f); }
+
+// A layer returns r of the light on it, of which what lies above passes o and sends the rest back to it:
+// out = r * o * A, below = (1 - r) * A, A = sum_k (r * (1 - o))^k = 1 / (1 - r * (1 - o)), out + below = 1
+[ForceInline] func layerAgain(r: float3, o: float3) -> float3 {
+    return 1.0f / max(1.0f - r * (1.0f - o), float3(BIAS));
+}
+
 // One half vector ggx_n's dielectric terms
 [ForceInline] func halfTerms(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, frame: AnisotropicFrame,
-    material: Material, eta_i: float, eta_o: float, f0: float, eta_level: float) -> HalfTerms {
+    material: Material, eta_i: float, eta_o: float, f0: float, eta_level: float, coat_frame: CoatFrame, layered: bool) -> HalfTerms {
     // Calculate shared half vector dot products
     let v_dot_h: float = dot(ggx_n, v);
     // F_dielectric = specular_tint * F0 + (1 - specular_tint * F0) * (F(eta_level) - F0) / (1 - F0)
@@ -810,50 +835,117 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         let eta: float = eta_i / eta_o;
         refracted = normalize(refract(in_dir, ggx_n, eta));
     }
-    // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n): the diffuse's alone
+    // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n): the diffuse's and the layers'
     var G1_l: float = 0.0f;
-    if ((1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f) {
+    if (layered || (1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f) {
         G1_l = maskingG1(reflect(in_dir, ggx_n), n_i, 1.0f, material.roughness * material.roughness, frame);
     }
-    return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l);
+    var over: float3 = float3(1.0f);
+    if (layered && !(eta_i > eta_o)) over = layersOver(reflect(in_dir, ggx_n), n_i, material, coat_frame);
+    return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l, over);
 }
 
 // The coat at one microfacet coat_h
-[ForceInline] func coatLayer(in_dir: float3, v: float3, coat_h: float3, coat_frame: CoatFrame, coat_series: float3,
+[ForceInline] func coatLayer(in_dir: float3, v: float3, n_i: float3, coat_h: float3, coat_frame: CoatFrame,
     material: Material, eta_i: float, eta_o: float) -> CoatLayer {
     // Coat: under the sheen, over the base lobes at coat_h
-    // f_c: coatFresnel's, series: coatSeries', 1 behind
+    // f_c: coatFresnel's, behind the coat its other face's
     // => coat = material.coat * f_c, behind * coat_tint^2 crossing the coat in and out
-    // => up = mix(1, (1 - f_c) * series, material.coat) on the lobes leaving upward
-    // => through = mix(1, (1 - f_c) * coat_tint, material.coat) on the refracted lobe crossing the coat once
-    var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f));
+    // Each lobe under it: mix(1, (1 - f_c) * its way, material.coat)
+    // gloss: its mirrored light crosses twice: coat_tint^2, less what layersOver takes
+    // metal, diffuse: returned by the coat's inner face again and again: coatSeries of the metal's albedo, the diffuse's
+    // through: refracted, crossing once: coat_tint
+    // down, the diffuse leaving behind, translucent: coat_tint / (1 - coat_tint^2 * albedo * R_i)
+    // White of albedo b, translucent 1 - b: b * (1 - R_i) / (1 - b * R_i) + (1 - b) / (1 - b * R_i) = 1
+    var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f), float3(1.0f), float3(1.0f), float3(1.0f));
     if (dot(coat_h, coat_h) > 0.0f) {
         let behind: bool = eta_i > eta_o;
         let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, eta_i, behind);
-        layer = CoatLayer(material.coat * f_c * select(float3(1.0f), material.coat_tint * material.coat_tint, behind),
-            mix(float3(1.0f), (1.0f - f_c) * select(float3(1.0f), coat_series, !behind), material.coat),
-            mix(float3(1.0f), (1.0f - f_c) * material.coat_tint, material.coat));
+        let tint2: float3 = material.coat_tint * material.coat_tint;
+        // Under a sheen: out and below of layerAgain
+        var over: float3 = float3(1.0f);
+        if (sheenUsed() && !behind) over = sheenPass(dot(n_i, reflect(in_dir, coat_h)), n_i, material);
+        let again: float3 = layerAgain(float3(material.coat * f_c), over);
+        let under: float3 = (1.0f - material.coat) * again;
+        let crossed: float3 = material.coat * (1.0f - f_c) * again;
+        layer.coat = material.coat * f_c * over * again * select(float3(1.0f), tint2, behind);
+        layer.gloss = under + crossed * select(tint2, float3(1.0f), behind);
+        layer.metal = under + crossed;
+        layer.diffuse = layer.metal;
+        layer.down = layer.metal;
+        layer.through = under + crossed * material.coat_tint;
+        if (!behind) {
+            if (material.metallic > 0.0f) layer.metal = under + crossed * coatSeries(coat_frame, material, metalMean(material));
+            layer.diffuse = under + crossed * coatSeries(coat_frame, material, coatDiffuse(material));
+            layer.down = under + crossed * material.coat_tint / (1.0f - tint2 * coatDiffuse(material) * coat_frame.inner);
+        }
     }
     return layer;
 }
 
 // The lobes' weights and shares of one half vector's terms under one coat layer, over lobeWeights' terms free of both
-[ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, material: Material, scale: float3,
-    sheen_component: float, toon_component: float, rebounce: float3, sheen: float3, toon: float3) -> Weights {
+[ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, layered: bool, material: Material, scale: float3,
+    sheen_component: float, toon_component: float, rebound: float3, sheen: float3, toon: float3)
+    -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
-    var F: float3 = mix(half.F_dielectric, material.albedo * rebounce, material.metallic) * scale * layer.up;
+    // Schlick's rise toward grazing with Hoffman's F82 edge tint, as Blender's Principled metal: mu_82 = 1 / 7, the
+    // cosine of about 82 degrees where mu * (1 - mu)^6 peaks, so the tint sets F there exactly
+    // F_s(mu) = albedo + (1 - albedo) * (1 - mu)^5, mu = |v.h|
+    // g(mu) = mu * (1 - mu)^6 / (mu_82 * (1 - mu_82)^6), 1 at mu_82
+    // F_metal(mu) = F_s(mu) - (1 - specular_tint) * F_s(mu_82) * g(mu)
+    // => F_metal(mu_82) = specular_tint * edge, edge = F_s(mu_82) = albedo + (1 - albedo) * 6^5 / 7^5
+    // Clamped: the dip takes a dark metal of a low tint below 0 past mu_82, a tint above 1 above 1
+    // => F_metal = clamp(albedo + (1 - albedo) * (1 - mu)^5 - (1 - specular_tint) * edge * 7^7 / 6^6 * mu * (1 - mu)^6,
+    //    0, 1)
+    // Only a metal evaluates it: mix() weighs it by metallic, 0 elsewhere
+    var F_metal: float3 = float3(0.0f);
+    if (material.metallic > 0.0f) {
+        let mu_h: float = min(abs(half.v_dot_h), 1.0f);
+        let grazing: float = (1.0f - mu_h) * (1.0f - mu_h);
+        let edge: float3 = material.albedo + (1.0f - material.albedo) * (7776.0f / 16807.0f);
+        F_metal = clamp(material.albedo + (1.0f - material.albedo) * grazing * grazing * (1.0f - mu_h)
+            - (1.0f - material.specular_tint) * edge * mu_h * grazing * grazing * grazing * (823543.0f / 46656.0f),
+            float3(0.0f), float3(1.0f));
+    }
+    // A dielectric's under what lies above it: out and below of layerAgain, r = F_dielectric * G1_l, glass's own r
+    // F_dielectric, as what its facets stop bounces on (bounceOn), times coat_tint^2 of a coat, which what comes back
+    // crosses twice
+    var again: float3 = float3(1.0f);
+    var clear: float3 = float3(1.0f);
+    var F_gloss: float3 = half.F_dielectric;
+    var F_clear: float3 = half.F_dielectric;
+    if (layered) {
+        let crossed: float3 = select(float3(1.0f), material.coat_tint * material.coat_tint, coatUsed() && material.coat > 0.0f);
+        again = layerAgain(half.F_dielectric * half.G1_l * crossed, half.over);
+        if (material.transmission > 0.0f) clear = layerAgain(half.F_dielectric * crossed, half.over);
+        F_clear *= half.over * layer.gloss * clear;
+        F_gloss = mix(F_gloss * half.over * layer.gloss * again, F_clear, material.transmission);
+    }
+    var F: float3 = mix(F_gloss, F_metal * layer.metal, material.metallic) * scale;
     let F_greyscale: float = rgb_to_greyscale(F);
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
     // => diffuse_weight = 1 - F_dielectric * G1_l, the rest of what it receives
-    let diffuse_weight: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
-        * (1.0f - half.F_dielectric * half.G1_l) * scale * layer.up;
-    let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * scale
-        * layer.through;
+    let received: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
+        * (1.0f - half.F_dielectric * half.G1_l) * again * scale;
+    let diffuse_weight: float3 = received * layer.diffuse;
+    var translucent_weight: float3 = float3(0.0f);
+    let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * clear
+        * scale * layer.through;
+    let rebound_weight: float3 = rebound * scale * layer.metal;
     // Add fresnel term for improved sampling performance
     let reflect_component: float = max(reflect_weight * F_greyscale, 0.0f);
-    let diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f);
+    var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
+    var share: float = translucentShare(material);
+    if (share > 0.0f) {
+        translucent_weight = received * layer.down;
+        // Its two sides' weights by translucentShare, a round metal's rebounces in front alone
+        let back: float = max(rgb_to_greyscale(translucent_weight), 0.0f) * share;
+        diffuse_component = max(rgb_to_greyscale(diffuse_weight), 0.0f) * (1.0f - share) + rgb_to_greyscale(rebound_weight)
+            + back;
+        share = select(1.0f, back / diffuse_component, diffuse_component > 0.0f);
+    }
     let refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
     // p_sheen_velvet = min(sheen_component, 1), 1 without base lobes
     // p_lobe = lobe_component / base_component * (1 - p_sheen_velvet)
@@ -871,7 +963,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, 0.0f);
+        coat_component * base_component_inv, share, rebound_weight, float2(0.0f), float3(0.0f), translucent_weight, 0.0f);
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -884,7 +976,142 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let coat_frame: CoatFrame = coatFrame(material, n_i);
     let coat_h: float3 = select(float3(0.0f), coat_frame.normal, material.coat > 0.0f);
     return lobeWeights(in_dir, v, n_i, n_i, coat_h, n_i, coat_h, anisotropicFrame(material, n_i),
-        sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material), material, eta_i, eta_o);
+        sheenProfile(v, n_i, material), coat_frame, material, eta_i, eta_o);
+}
+
+// What a gloss or a coat of sqrt(F0) r and alpha a returns of the light at cosine mu, from either side as its lobe is
+// reciprocal, F * G1 averaged over the visible normals, and the cosine c its facets meet that light at, at which a layer
+// above it sees what it returns: E = F(c) * G
+// x = mu / a
+// c^2 = mu^2 + a^2 (1 + (0.3297 + 3.7907 a) mu) / (0.1896 + 2.1265 a + 1.5245 a^2) - a mu^2 (1.6685 - 0.9795 mu) / (1 - 0.5452 a)
+// G = 1 - (0.1053 + 0.2322 a + 0.0545 a^2 + (0.0294 - 0.0554 a + 0.4664 a^2) x)
+//       / (1 + (-0.3404 + 0.1926 a + 0.1521 a^2) x + (0.5999 - 0.1771 a)^2 x^2)
+// A fit of the integral, within 0.008 for indices of 1.2 to 2.4 at cosines from 0.035, 0.05 at 1.02
+[ForceInline] func glossReturn(r: float, alpha: float, mu: float) -> float2 {
+    let a: float = max(alpha, 1e-4f);
+    let m: float = min(mu, 1.0f);
+    let x: float = m / a;
+    let c: float = sqrt(clamp(m * m + a * a * (1.0f + (0.32970f + 3.79067f * a) * m) / (0.18957f + a * (2.12650f + 1.52453f * a))
+        - a * m * m * (1.66846f - 0.97955f * m) / (1.0f - 0.54520f * a), 0.0f, 1.0f));
+    let masked: float = (0.10527f + a * (0.23215f + 0.05449f * a) + (0.02944f + a * (0.46638f * a - 0.05540f)) * x)
+        / (1.0f + (a * (0.19257f + 0.15214f * a) - 0.34041f) * x + (0.59986f - 0.17709f * a) * (0.59986f - 0.17709f * a) * x * x);
+    return float2(fresnel(c, 1.0f - r, 1.0f + r) * clamp(1.0f - masked, 0.0f, 1.0f), c);
+}
+// Its cosine mean, 2 * integral_0^1 mu * E(mu) dmu, of the fit, not of the integral it stands for: only then is an even
+// sky returned whole. Within 0.0012 for r from 0.07 to 0.43
+[ForceInline] func glossMean(r: float, a: float) -> float {
+    return clamp((0.00839f + r * (0.38094f - 0.34247f * r) + a * (- 0.08315f + r * (0.00065f + 2.64851f * r)
+        + a * (0.08274f - r * (0.33346f + 0.58610f * r)))) / (1.0f - 1.18564f * r + a * (1.18445f + 2.18221f * a + 1.83207f * r)),
+        0.0f, 1.0f);
+}
+// The alpha of the round gloss that returns of light at cosine mu and an azimuth, cos2 the square of its cosine from the
+// first axis, what a stretched one does: G1's there, a = sqrt(alpha_x^2 * cos2 + alpha_y^2 * (1 - cos2)), toward the
+// mean m of both axes the more the rougher the gloss and the steeper the light, as its facets then turn it off that
+// azimuth: a + (m - a) * s / (1 + s), s = min(m * sqrt(alpha_x * alpha_y), 1) * (0.3 + 4 mu + 12 mu^2), a fit
+[ForceInline] func stretchedAlpha(alphas: float2, cos2: float, mu: float) -> float {
+    let a: float = sqrt(alphas.x * alphas.x * cos2 + alphas.y * alphas.y * (1.0f - cos2));
+    let m: float = 0.5f * (alphas.x + alphas.y);
+    let s: float = min(m * sqrt(alphas.x * alphas.y), 1.0f) * (0.3f + mu * (4.0f + 12.0f * mu));
+    return a + (m - a) * s / (1.0f + s);
+}
+// sqrt(F0) of a coat
+[ForceInline] func coatR(coat_frame: CoatFrame) -> float {
+    return (coat_frame.ior - 1.0f) / (coat_frame.ior + 1.0f);
+}
+
+// The light at cosine mu that a sheen or a velvet passes
+[ForceInline] func sheenPass(mu: float, n_i: float3, material: Material) -> float3 {
+    return 1.0f - material.sheen * sheenProfile(max(mu, 0.0f) * n_i, n_i, material).albedo;
+}
+
+// What a coat returns of the light at cosine mu, mu_l to its own normal n_c, tilted from n_i: by the area it shows the
+// light over the surface's, mu_l / mu, at most all of it
+[ForceInline] func coatReturn(mu_l: float, mu: float, material: Material, coat_frame: CoatFrame) -> float2 {
+    let mu_c: float = max(mu_l, 0.0f);
+    let seen: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, mu_c);
+    return float2(material.coat * min(seen.x * mu_c / max(mu, BIAS), 1.0f), seen.y);
+}
+
+// What the layers above a gloss, a sheen and a coat, pass of its reflection toward l
+[ForceInline] func layersOver(l: float3, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
+    let mu: float = max(dot(n_i, l), 0.0f);
+    var pass: float3 = float3(1.0f);
+    if (sheenUsed()) pass = sheenPass(mu, n_i, material);
+    if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame).x;
+    return pass;
+}
+
+// What all layers leave the diffuse of the light at cosine mu, coat what a coat returns of it and the cosine it does at:
+// what the sheen passes, below of layerAgain for the coat and below for the gloss
+[ForceInline] func layersLeave(mu: float, coat: float2, r: float, alpha: float, n_i: float3, material: Material,
+    coat_frame: CoatFrame) -> float3 {
+    let gloss: float2 = glossReturn(r, alpha, mu);
+    var above: float3 = float3(1.0f);
+    var under: float3 = float3(1.0f);
+    var over: float3 = float3(1.0f);
+    if (sheenUsed()) {
+        above = sheenPass(mu, n_i, material);
+        under = sheenPass(coat.y, n_i, material);
+        over = sheenPass(gloss.y, n_i, material);
+    }
+    if (coat_frame.ior > 0.0f) over *= 1.0f - material.coat * glossReturn(coatR(coat_frame), coat_frame.alpha, gloss.y).x;
+    return above * (1.0f - coat.x) * layerAgain(float3(coat.x), under) * (1.0f - gloss.x) * layerAgain(float3(gloss.x), over);
+}
+
+// A white diffuse under a gloss takes what it leaves of the light coming in, a(l) = 1 - E(l), as of that going out, a(v), which
+// lobeWeights draws: BSDF = a(v) * a(l) / (PI * A), A = 2 * integral_0^1 mu * a(mu) dmu
+// => toward v integral BSDF * n_dot_l dl = a(v), and of one light from l a(l) leaves: with what the gloss returns, 1 each
+// layersLight = a(l) / A, A the mean of the very a(l) above, not of what it fits
+// Under a coat: Gauss' four points in t, mu = t^(3/2), for A: 2 mu dmu = 3 t^2 dt
+// Under a sheen or a velvet, whose tables bend at every node, four of their own: as near to A as can be for all roughnesses
+// and never below it, as a return below its table and a mean above its integral send back at most what arrives
+// Under a coat tilted by theta, n_c.n_i = cos(theta): what it returns at each, the mean of four azimuths about n_i,
+// mu_l = mu * cos(theta) + sqrt(1 - mu^2) * sin(theta) * cos(phi), phi = (j + 1/2) * PI / 4
+static const float LAYER_NODES[8] = {0.018295f, 0.189579f, 0.548407f, 0.897682f, 0.065009f, 0.225064f, 0.511959f, 0.864545f};
+static const float LAYER_WEIGHTS[8] = {0.002515f, 0.106534f, 0.439110f, 0.451841f, 0.013621f, 0.100178f, 0.349875f, 0.536326f};
+static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.9238795f};
+static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
+[noinline] func layersLight(r: float, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
+    let gloss: float = max(r, 0.0f);
+    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
+    let alpha: float = material.roughness * material.roughness;
+    var toward: float = alpha;
+    var even: float2 = float2(alpha);
+    if (frame.alphas.x > 0.0f) {
+        // Stretched: its alpha toward l, and the mean over the azimuth by the two of Gauss and Chebyshev,
+        // cos^2 = (1 +- sqrt(1/2)) / 2, at a cosine of 0.5
+        let w: float3 = anisotropicLocal(l, frame.tangent, n_i);
+        let x2: float = w.x * w.x;
+        toward = stretchedAlpha(frame.alphas, x2 / max(x2 + w.y * w.y, LEAST_NORMAL), mu);
+        even = float2(stretchedAlpha(frame.alphas, 0.8535534f, 0.5f), stretchedAlpha(frame.alphas, 0.1464466f, 0.5f));
+    }
+    if (sheenUsed() || coatUsed()) {
+        var coat_frame: CoatFrame = coatFrame(material, n_i);
+        if (r < 0.0f) coat_frame.ior = 0.0f;
+        let coated: bool = coat_frame.ior > 0.0f;
+        if (coated || rgb_to_greyscale(material.sheen) > 0.0f) {
+            var mean: float3 = float3(0.0f);
+            var coat: float2 = float2(0.0f);
+            let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
+            let first: uint = select(0u, 4u, rgb_to_greyscale(material.sheen) > 0.0f);
+            for (var i: uint = first; i < first + 4u; i++) {
+                let node: float = LAYER_NODES[i];
+                if (coated && upright < UPRIGHT) {
+                    let lean: float = sqrt((1.0f - node * node) * (1.0f - upright * upright));
+                    coat = float2(0.0f);
+                    for (var j: uint = 0u; j < 4u; j++)
+                        coat += 0.25f * coatReturn(node * upright + lean * LEAN_COSINES[j], node, material, coat_frame);
+                } else if (coated) coat = coatReturn(node, node, material, coat_frame);
+                mean += LAYER_WEIGHTS[i] * layersLeave(node, coat, gloss, select(even.x, even.y, (i & 1u) != 0u),
+                    n_i, material, coat_frame);
+            }
+            if (coated) coat = coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame);
+            return layersLeave(mu, coat, gloss, toward, n_i, material, coat_frame) / max(mean, float3(BIAS));
+        }
+    }
+    if (!(gloss > 0.0f)) return float3(1.0f);
+    return float3((1.0f - glossReturn(gloss, toward, mu).x)
+        / (1.0f - 0.5f * (glossMean(gloss, even.x) + glossMean(gloss, even.y))));
 }
 
 // The weights and shares of the lobes at a vertex, each by the facets reaching out_dir through it
@@ -894,7 +1121,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // sampleBSDF, before its lobe: ggx_n = h, coat_n = coat_h
 [CudaDeviceExport] public func lobeWeights(in_dir: float3, v: float3, n_i: float3, h: float3, coat_h: float3,
     ggx_n: float3, coat_n: float3, frame: AnisotropicFrame, sheen_profile: SheenProfile, coat_frame: CoatFrame,
-    coat_series: float3, material: Material, eta_i: float, eta_o: float) -> Weights {
+    material: Material, eta_i: float, eta_o: float) -> Weights {
     // r = sqrt(specular_level) * |eta_i - eta_o| / (eta_i + eta_o)
     // F0 = r^2
     // F0 = ((eta_level - 1) / (eta_level + 1))^2
@@ -903,19 +1130,16 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let f0: float = r * r;
     let eta_level: float = (1.0f + r) / (1.0f - r);
     // Sheen: albedo, sheen_profile's
-    // BSDF = sheen * f
-    // sheen = material.sheen / max(albedo, 1)
-    // => integral BSDF * n_dot_l dl = material.sheen * min(albedo, 1)
-    // scale = 1 - material.sheen * min(albedo, 1)
-    // sheen_component = greyscale(material.sheen) * min(albedo, 1)
+    // BSDF = sheen * f, sheen = material.sheen * most
+    // => integral BSDF * n_dot_l dl = material.sheen * albedo, from either side
+    // scale = 1 - material.sheen * albedo
     var scale: float3 = float3(1.0f);
     var sheen_component: float = 0.0f;
     var sheen: float3 = float3(0.0f);
     if (sheen_profile.on) {
-        let albedo: float = sheen_profile.albedo;
-        scale = 1.0f - material.sheen * min(albedo, 1.0f);
-        sheen_component = rgb_to_greyscale(material.sheen) * min(albedo, 1.0f);
-        sheen = material.sheen / max(albedo, 1.0f);
+        scale = 1.0f - material.sheen * sheen_profile.albedo;
+        sheen_component = rgb_to_greyscale(material.sheen) * sheen_profile.albedo;
+        sheen = material.sheen * sheen_profile.most;
     }
     var toon_component: float = 0.0f;
     var toon: float3 = float3(0.0f);
@@ -928,50 +1152,62 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         toon = mark * material.albedo;
     }
 #endif
-    // Metal: on-surface rebounces of the metallic lobe, summed as a series: a ray single scattering loses meets
-    // the microsurface again and leaves with Ebar, else bounces on, each meeting weighted by F = albedo
-    // albedo = F * E + F^2 * Ebar * (1 - E) / (1 - F * (1 - Ebar)), E(mu) taken as Ebar
-    // => albedo = F * Ebar * m, m = 1 / (1 - F * (1 - Ebar))
-    // Limited per view so that no view returns more than it receives: m <= 1 / E_up(mu, r) with E_up >= E
-    // 1 - Ebar(alpha) = alpha^1.81585 * (2.15372 - 0.73285 alpha) / (1 + 1.28095 alpha), alpha = r^2: a fit of the
-    // white GGX lobe's average single-bounce return, measured by sampleBSDF, off by at most 0.0005
-    // E_up(mu, r) = 1.000645 - sum c_ij r^i mu^j (i >= 1, i + j <= 4): a fit of the single-bounce return from above,
-    // at or above it at every measured (mu, r), at most 0.118 (low r, grazing) and on average 0.014 above it
-    // r = roughness; anisotropic metal takes r of its smoother axis, whose single bounce returns the most, so its E_up
-    // stays above
-    var rebounce: float3 = float3(1.0f);
+    // Metal: what one bounce loses to other facets toward v, loss(v), meets them again and leaves as a term of its own,
+    // drawn with the diffuse and alike from both sides (Kulla and Conty 2017):
+    // BSDF = color * loss(v) * loss(l) / (PI * mean), mean = 2 * integral_0^1 mu * loss(mu) dmu
+    // => white returns (1 - loss(v)) + loss(v) = 1 from either side
+    // color = F * (0.03 + 0.97 * F * q / (1 - F * (1 - q))): F = metalMean at the bounce lost and at each after it, which
+    // leaves with the chance q = 1.26 - 1.09 * mean, a fit of light walked between Smith's microfacets, q > 1 for the
+    // first met flatter than F's mean. 0.03 leaves at once: of what G1_v * G1_l calls lost, Smith's G2 = 1 / (1 + L_v
+    // + L_l) lets out 0.015 to 0.052 for roughness 0.25 to 1; one number, between those that coloured balls allow
+    // loss = metalLoss of a round metal. Of a stretched one, a = min(alpha_x, alpha_y):
+    // z = 1 - 1 / sqrt((1 + alpha_x^2) * (1 + alpha_y^2)), p = z / (0.04 + z)
+    // loss(mu) = z * (0.8276 - 0.2227 a + mu * (1.6401 p + z * (0.3554 a - 1.0135)) - mu^2 * 0.47 p): a fit of 1 - E
+    // from below, whatever the azimuth, up to 0.22 below it: too dark still
+    // fade: from the one to the other over the first fifth of difference between the axes, a transition, not physics
+    var rebound: float3 = float3(0.0f);
+    var round: float2 = float2(0.0f);
+    var loss: float3 = float3(0.0f);
     if (material.metallic > 0.0f) {
-        let smoother: float = select(material.roughness, sqrt(min(frame.alphas.x, frame.alphas.y)),
-            frame.alphas.x > 0.0f);
-        let alpha: float = smoother * smoother;
-        let lost: float = select(0.0f, pow(alpha, 1.81585f) * (2.15372f - 0.73285f * alpha)
-            / (1.0f + 1.28095f * alpha), alpha > 0.0f);
-        let mu: float = clamp(dot(n_i, v), 0.0f, 1.0f);
-        let return_up: float = min(1.000645f - smoother * (0.003755f + mu * (-0.041334f + mu * (-0.909385f
-            + mu * 0.352754f))) - smoother * smoother * (0.276028f + mu * (1.270234f + mu * 0.0474f))
-            - smoother * smoother * smoother * (0.314529f - mu * 0.348307f)
-            + smoother * smoother * smoother * smoother * 0.272297f, 1.0f);
-        rebounce = min(1.0f / (1.0f - material.albedo * lost), float3(1.0f / max(return_up, BIAS)));
+        round = float2(material.roughness * material.roughness, 1.0f);
+        if (frame.alphas.x > 0.0f) {
+            let a: float = min(frame.alphas.x, frame.alphas.y);
+            let z: float = 1.0f - 1.0f / sqrt((1.0f + frame.alphas.x * frame.alphas.x)
+                * (1.0f + frame.alphas.y * frame.alphas.y));
+            let p: float = z / (0.04f + z);
+            let fade: float = min(5.0f - 5.0f * a / max(frame.alphas.x, frame.alphas.y), 1.0f);
+            loss = fade * z * float3(0.8276f - 0.2227f * a, 1.6401f * p + z * (0.3554f * a - 1.0135f), - 0.47f * p);
+            round.y = 1.0f - fade;
+        }
+        let mean: float = max(round.y * metalLossMean(material.roughness) + loss.x + loss.y * (2.0f / 3.0f) + loss.z * 0.5f, LEAST_NORMAL);
+        round.y /= mean;
+        loss /= mean;
+        let F: float3 = metalMean(material);
+        let q: float = 1.26f - 1.09f * mean;
+        rebound = material.metallic * mean * metalToward(round, loss, dot(n_i, v)) * F
+            * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
-    let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level);
-    let drawn_layer: CoatLayer = coatLayer(in_dir, v, coat_h, coat_frame, coat_series, material, eta_i, eta_o);
-    let drawn: Weights = facetWeights(drawn_half, drawn_layer, material, scale, sheen_component, toon_component,
-        rebounce, sheen, toon);
+    let layered: bool = coat_frame.ior > 0.0f || sheen_profile.on;
+    let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level, coat_frame, layered);
+    let drawn_layer: CoatLayer = coatLayer(in_dir, v, n_i, coat_h, coat_frame, material, eta_i, eta_o);
+    let drawn: Weights = facetWeights(drawn_half, drawn_layer, layered, material, scale, sheen_component, toon_component,
+        rebound, sheen, toon);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
     var leaving: Weights = drawn;
     if (any(ggx_n != h)) {
-        leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level),
-            drawn_layer, material, scale, sheen_component, toon_component, rebounce, sheen, toon);
+        leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level, coat_frame,
+            layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, sheen, toon);
     }
     var coated: Weights = drawn;
     if (any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
-        coated = facetWeights(drawn_half, coatLayer(in_dir, v, coat_n, coat_frame, coat_series, material, eta_i,
-            eta_o), material, scale, sheen_component, toon_component, rebounce, sheen, toon);
+        coated = facetWeights(drawn_half, coatLayer(in_dir, v, n_i, coat_n, coat_frame, material, eta_i,
+            eta_o), layered, material, scale, sheen_component, toon_component, rebound, sheen, toon);
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
-        sheen, toon, coated.coat, coated.p_coat, translucentShare(material));
+        sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, round, loss,
+        drawn.translucent_weight, select(r, -1.0f, eta_i > eta_o));
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
@@ -1055,13 +1291,20 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Since cosine_hemisphere.y is n_dot_l over the unit hemisphere, we can simplify the throughput to:
     // => throughput = albedo * diffuse_weight
     //
-    // Translucent: BSDF = diffuse_weight * translucent / PI behind, PDF = share * |cosine_hemisphere.y| / PI
-    // => throughput = diffuse_weight * translucent / share behind, diffuse_weight * albedo / (1 - share) in front
+    // Translucent: BSDF = translucent_weight * translucent / PI behind, PDF = share * |cosine_hemisphere.y| / PI
+    // => throughput = translucent_weight * translucent / share behind, diffuse_weight * albedo / (1 - share) in front
     let share: float = w.translucent_share;
     let through: bool = dot(n_i, l) < 0.0f;
-    let color: float3 = select(material.albedo, select(material.albedo, material.translucent, through)
-        / select(1.0f - share, share, through), share > 0.0f);
-    return w.diffuse_weight * color / w.p_diffuse;
+    let side: float = select(1.0f, select(1.0f - share, share, through), share > 0.0f);
+    let behind: bool = through && share > 0.0f;
+    var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind)
+        * (select(material.albedo, material.translucent, behind) / side);
+    if (!behind) f *= layersLight(w.gloss, l, n_i, max(dot(n_i, l), 0.0f), material);
+    // A metal's rebounces in front: + rebound * loss(l) / mean
+    if (!through && material.metallic > 0.0f) {
+        f += w.rebound * (metalToward(w.round, w.loss, dot(n_i, l)) / side);
+    }
+    return f / w.p_diffuse;
 }
 
 // Diffuse case of sampleBSDF, u its draw over the base lobes
@@ -1094,7 +1337,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 
 [CudaDeviceExport] public func sheenProfile(v: float3, n_i: float3, material: Material) -> SheenProfile {
-    var profile: SheenProfile = SheenProfile(false, 0.0f);
+    var profile: SheenProfile = SheenProfile(false, 0.0f, 0.0f);
     if (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f) {
         let x: float = clamp(sqrt(max(dot(n_i, v), 0.0f)), 0.0f, 1.0f) * float(SHEEN_NODES - 1u);
         let i: uint = min(uint(x), SHEEN_NODES - 2u);
@@ -1108,11 +1351,13 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         if (isVelvet(material)) {
             let a: float = VELVET_ALBEDO[k] + (VELVET_ALBEDO[k + SHEEN_NODES] - VELVET_ALBEDO[k]) * u;
             let b: float = VELVET_ALBEDO[k + 1u] + (VELVET_ALBEDO[k + SHEEN_NODES + 1u] - VELVET_ALBEDO[k + 1u]) * u;
-            profile = SheenProfile(true, a + (b - a) * t);
+            let most: float = 1.0f / max(VELVET_ALBEDO[j] + (VELVET_ALBEDO[j + 1u] - VELVET_ALBEDO[j]) * t, 1.0f);
+            profile = SheenProfile(true, (a + (b - a) * t) * most, most);
         } else {
             let a: float = SHEEN_ALBEDO[k] + (SHEEN_ALBEDO[k + SHEEN_NODES] - SHEEN_ALBEDO[k]) * u;
             let b: float = SHEEN_ALBEDO[k + 1u] + (SHEEN_ALBEDO[k + SHEEN_NODES + 1u] - SHEEN_ALBEDO[k + 1u]) * u;
-            profile = SheenProfile(true, exp(a + (b - a) * t));
+            let most: float = exp(- max(SHEEN_ALBEDO[j] + (SHEEN_ALBEDO[j + 1u] - SHEEN_ALBEDO[j]) * t, 0.0f));
+            profile = SheenProfile(true, exp(a + (b - a) * t) * most, most);
         }
     }
     return profile;
@@ -1244,28 +1489,64 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         * smithG1(coat_frame.alpha, n_dot_l_c), n_dot_l_c > 0.0f);
 }
 
-// The base's light between it and the coat, summed over its bounces, 0 without coat
+// A metal's F averaged over the cosine-weighted hemisphere, F_metal as facetWeights reflects it
+// F = 2 * integral_0^1 mu * F_metal(mu) dmu, 2 * integral_0^1 mu * (1 - mu)^5 dmu = 2 * B(2, 6) = 1 / 21
+// 2 * integral_0^1 mu * g(mu) dmu = 2 * B(3, 7) * 7^7 / 6^6 = 823543 / 5878656
+// F_metal unclamped: F = albedo + (1 - albedo) / 21 - (1 - specular_tint) * edge * 823543 / 5878656
+// clamp(F, 0, 1) within 0.0164 of F_metal's own mean for specular_tint in [0, 1], at near black zero-tint metal
+// => F = clamp(albedo + (1 - albedo) / 21 - (1 - specular_tint) * edge * 823543 / 5878656, 0, 1)
+[ForceInline] func metalMean(material: Material) -> float3 {
+    return clamp(material.albedo + (1.0f - material.albedo) / 21.0f - (1.0f - material.specular_tint)
+        * (material.albedo + (1.0f - material.albedo) * (7776.0f / 16807.0f)) * (823543.0f / 5878656.0f),
+        float3(0.0f), float3(1.0f));
+}
+
+// What one bounce off round white metal of alpha a loses of light at cosine mu, to facets below the face or behind
+// others: the mean of 1 - G1_l over the visible normals, a fit from below, so that with its mean white returns 0.983 to
+// 1.0002 of what it receives
+[ForceInline] func metalLoss(a: float, mu_n: float) -> float {
+    let mu: float = clamp(mu_n, 0.0f, 1.0f);
+    let lost: float = a * a * (0.06759f + 0.00554f * mu + a * (0.40434f * mu + 0.28094f * a - 0.02045f));
+    let of: float = mu * mu * (0.28983f - 0.07627f * mu)
+        + a * (-0.68562f * mu + a * (1.0f + 1.09728f * mu + a * (0.79754f * a - 0.9452f - 0.41292f * mu)));
+    return lost / max(of, LEAST_NORMAL);
+}
+// 2 * integral_0^1 mu * metalLoss(r^2, mu) dmu of roughness r, a fit from above, which goes as r^4 * ln(1 / r) toward 0
+[ForceInline] func metalLossMean(r: float) -> float {
+    return r * r * r * (0.00478f + 5.03504f * r)
+        / (1.0f + r * (8.68042f + r * (-22.79719f + r * (29.08713f - 7.88275f * r))));
+}
+// lobeWeights' loss(mu) / mean of its metal
+[ForceInline] func metalToward(round: float2, loss: float3, mu: float) -> float {
+    return round.y * metalLoss(round.x, mu) + loss.x + mu * (loss.y + mu * loss.z);
+}
+
+// What the coat's inner face of IOR n returns of the base's diffuse light
 // R_e = 2 * integral_0^1 F(x, 1, n) * x dx
 //     = 1/2 + (n - 1)(3n + 1) / (6 (n + 1)^2) + n^2 (n^2 - 1)^2 / (n^2 + 1)^3 * ln((n - 1) / (n + 1))
 //       - 2 n^3 (n^2 + 2n - 1) / ((n^2 + 1)(n^4 - 1)) + 8 n^4 (n^4 + 1) / ((n^2 + 1)(n^4 - 1)^2) * ln(n)
 // R_i = 1 - (1 - R_e) / n^2
-// series = coat_tint * sum_k (albedo * R_i)^k * (1 - R_i) * coat_tint, k = 0 -> inf, 1 behind
-// => series = coat_tint^2 * (1 - R_i) / (1 - albedo * R_i)
-[CudaDeviceExport] public func coatSeries(coat_frame: CoatFrame, material: Material) -> float3 {
-    var series: float3 = float3(0.0f);
-    if (coat_frame.ior > 0.0f) {
-        let n: float = coat_frame.ior;
-        let n2: float = n * n;
-        let n4: float = n2 * n2;
-        let r_e: float = 0.5f + (n - 1.0f) * (3.0f * n + 1.0f) / (6.0f * (n + 1.0f) * (n + 1.0f))
-            + n2 * (n2 - 1.0f) * (n2 - 1.0f) / ((n2 + 1.0f) * (n2 + 1.0f) * (n2 + 1.0f))
-            * log((n - 1.0f) / (n + 1.0f))
-            - 2.0f * n2 * n * (n2 + 2.0f * n - 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f))
-            + 8.0f * n4 * (n4 + 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f) * (n4 - 1.0f)) * log(n);
-        let r_i: float = 1.0f - (1.0f - r_e) / n2;
-        series = material.coat_tint * material.coat_tint * (1.0f - r_i) / (1.0f - material.albedo * r_i);
-    }
-    return series;
+[ForceInline] func coatInner(n: float) -> float {
+    let n2: float = n * n;
+    let n4: float = n2 * n2;
+    let r_e: float = 0.5f + (n - 1.0f) * (3.0f * n + 1.0f) / (6.0f * (n + 1.0f) * (n + 1.0f))
+        + n2 * (n2 - 1.0f) * (n2 - 1.0f) / ((n2 + 1.0f) * (n2 + 1.0f) * (n2 + 1.0f))
+        * log((n - 1.0f) / (n + 1.0f))
+        - 2.0f * n2 * n * (n2 + 2.0f * n - 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f))
+        + 8.0f * n4 * (n4 + 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f) * (n4 - 1.0f)) * log(n);
+    return 1.0f - (1.0f - r_e) / n2;
+}
+
+// What a diffuse under a coat returns of even light
+[ForceInline] func coatDiffuse(material: Material) -> float3 { return material.albedo; }
+
+// A base's light between it and the coat, summed over its bounces: it crosses the coat in, is returned by base, R_i of that by
+// the coat's inner face, across the coat and back each time, and leaves across it
+// series = coat_tint * sum_k (base * R_i * coat_tint^2)^k * (1 - R_i) * coat_tint, k = 0 -> inf
+// => series = coat_tint^2 * (1 - R_i) / (1 - coat_tint^2 * base * R_i)
+[ForceInline] func coatSeries(coat_frame: CoatFrame, material: Material, base: float3) -> float3 {
+    let tint2: float3 = material.coat_tint * material.coat_tint;
+    return tint2 * (1.0f - coat_frame.inner) / (1.0f - tint2 * base * coat_frame.inner);
 }
 
 [CudaDeviceExport] public func coatBSDF(w: Weights) -> float3 {
@@ -1356,8 +1637,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     //            = reflect_weight * G * F / G1_v
 
     // G = G1_v * G1_l
-    // => throughput = reflect_weight * G1_l * F
-    return w.reflect_weight * G1_l * w.F / w.p_reflect;
+    // => throughput = reflect_weight * G1_l * F, 0 where p_reflect = 0 (a black metal's F 0 there): the select
+    // guards the 0 / 0 NaN
+    return select(float3(0.0f), w.reflect_weight * G1_l * w.F / w.p_reflect, w.p_reflect > 0.0f);
 }
 
 // Reflective case of sampleBSDF, off its half vector ggx_n
@@ -1395,13 +1677,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let sheen_profile: SheenProfile = sheenProfile(v, n_i, material);
     let coat_frame: CoatFrame = coatFrame(material, n_i);
-    let coat_series: float3 = coatSeries(coat_frame, material);
     let ggx_n: float3 = facets.h;
     // Coat: its microfacet over the base lobes
     let coat_h: float3 = facets.coat_h;
     // The lobes' weights of ggx_n
     let w: Weights = lobeWeights(in_dir, v, n_i, ggx_n, coat_h, ggx_n, coat_h, frame, sheen_profile, coat_frame,
-        coat_series, material, eta_i, eta_o);
+        material, eta_i, eta_o);
 
     let random_p: Random = draw(random_state, NOISE_LOBE);
     random_state = random_p.state;
@@ -1640,7 +1921,7 @@ TABLED() [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float)
         let v: float3 = negate(toward);
         let sheen_profile: SheenProfile = sheenProfile(v, n * sign(dot(n, v)), material);
         if (sheen_profile.on) {
-            through *= 1.0f - material.sheen * min(sheen_profile.albedo, 1.0f);
+            through *= 1.0f - material.sheen * sheen_profile.albedo;
         }
 #ifdef FK_TOON
         if (isToon(material)) {
@@ -1650,8 +1931,10 @@ TABLED() [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float)
     }
     let coat_frame: CoatFrame = coatFrame(material, n);
     if (coat_frame.ior > 0.0f) {
-        let F_c: float = fresnel(abs(dot(coat_frame.normal, toward)), 1.0f, coat_frame.ior);
-        through *= mix(float3(1.0f), (1.0f - F_c) * material.coat_tint, material.coat);
+        // As coatLayer's through, over the coat's facets
+        let coat: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, abs(dot(coat_frame.normal, toward)));
+        through *= mix(float3(1.0f), (1.0f - coat.x) * material.coat_tint, material.coat);
+        if (sheenUsed()) through *= layerAgain(float3(material.coat * coat.x), sheenPass(coat.y, n, material));
     }
     return through * coverage + (1.0f - coverage);
 }
