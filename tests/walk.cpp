@@ -64,7 +64,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 static V handed_direction;
 static int shaded_misfits = 0;
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t depth, uint32_t,
-    V dir) {
+    V dir, Vector<float, 2>) {
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[layer].ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
         && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
@@ -78,7 +78,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     return surface;
 }
 Surface HookScene_surfaceAt_0(Hit hit, V origin, uint32_t state) {
-    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 1, 0, ZERO);
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 1, 0, ZERO, Vector<float, 2>(-1, -1));
 }
 // Hair as an isotropic fiber: f = albedo * tint / (4 * PI), PDF = 1 / (4 * PI)
 static int hair_connects = 0, light_connects = 0;
