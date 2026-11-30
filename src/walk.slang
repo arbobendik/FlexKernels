@@ -47,8 +47,6 @@ public static const uint STREAM_SELECT = 193u;
 public static const uint STREAM_MEDIUM = 320u;
 // Tracking from the camera
 public static const uint STREAM_CAMERA = 384u;
-// Wavelength at the first dispersive hit
-public static const uint STREAM_WAVELENGTH = 512u;
 
 // No lobe: camera rays
 public static const uint LOBE_NONE = 3u;
@@ -2633,10 +2631,8 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
         scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
         return;
     }
-    let pixel_seed: uint = stream(hash(scene.frame()), global_invocation_id.x + scene.renderSize().x * global_invocation_id.y);
-    // Wavelength strata of the pixel's samples over all frames: k * 2^32 / golden ratio from a fixed offset per pixel
-    let offset: uint = stream(global_invocation_id.x + scene.renderSize().x * global_invocation_id.y,
-        STREAM_WAVELENGTH);
+    let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
+    let pixel_seed: uint = stream(hash(scene.frame()), pixel);
     var initial: Selection = emptySelection();
     initial.random_state = stream(pixel_seed, STREAM_SELECT);
     initial.sums = !scene.restirUsed();
@@ -2651,7 +2647,7 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
         var r: Reservoir = emptyReservoir();
         let k: uint = scene.frame() * scene.samples() + i;
         r.seed = noiseOrigin(global_invocation_id.xy, k);
-        r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), (offset + k * 2654435769u) >> 25u,
+        r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(pixel, k),
             PATH_STRATUM, 7u);
         var path: Domain = dom;
         if (!seedDomain(scene, p, r.seed, path)) {
