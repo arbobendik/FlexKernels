@@ -191,6 +191,7 @@ Medium HookScene_cameraMedium_0(V direction, float distance, uint32_t* filling) 
 static int majorants_of_none = 0;
 bool fcptVaryingUsed() { return true; }
 bool fcptHairUsed() { return true; }
+bool fcptLampsUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 static Medium world = {ZERO, ZERO};
