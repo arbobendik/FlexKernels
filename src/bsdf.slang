@@ -1495,6 +1495,20 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         mass / WAVELENGTH_STEP);
 }
 
+// Wavelength at the first dispersive hit
+public static const uint STREAM_WAVELENGTH = 512u;
+
+// Wavelength stratum of a pixel's sample n of 128 over all frames: n * 2^32 / golden ratio from a fixed offset per
+// pixel, its top 7 bits
+[CudaDeviceExport] public func wavelengthStratum(pixel: uint, n: uint) -> uint {
+    return (stream(pixel, STREAM_WAVELENGTH) + n * 2654435769u) >> 25u;
+}
+
+// u within that stratum: (stratum + u) / 128
+[CudaDeviceExport] public func stratifiedWavelengthU(pixel: uint, n: uint, u: float) -> float {
+    return (float(wavelengthStratum(pixel, n)) + u) / 128.0f;
+}
+
 // integral w_c(λ) r(λ) dλ = rgb_c, 0 <= r(λ) <= max(rgb) for rgb >= 0
 // r(λ) = dot(rgb, S_i + (S_i+1 - S_i) * (x - i)), x = (λ - 0.38) / 0.005
 [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float) -> float {
