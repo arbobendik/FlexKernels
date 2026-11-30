@@ -1803,11 +1803,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #else
         let sided: bool = isTranslucent(material);
 #endif
-        // The vertex's eta and facets, drawn once for its light, its sky and its bounce; hair's facets for its sky
-        // alone
+        // The vertex's eta; its facets drawn at each use, not kept live across it, hair's for a sky replay alone
         let eta: float2 = wavelengthEta(material, n_dot_v, wavelength);
-        var facets: Facets = AT_HAIR(Facets(float3(0.0f), float3(0.0f)),
-            drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state));
         var nee: bool = scatter && b <= scene.maxBounces() && neeDecision(material, n_dot_v, eta.x, eta.y);
         // Light is sampled at the top layer alone
         if (layersUsed() && (passed || layer != 0u)) {
@@ -1861,7 +1858,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 );
             // BSDF only for samples bringing light
             if (any(light.radiance != float3(0.0f))) {
-                lit = AT_HAIR(hairLight(scene, surface, ray.unit_direction, light, b < scene.maxBounces()), lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y, b < scene.maxBounces(), facets));
+                lit = AT_HAIR(hairLight(scene, surface, ray.unit_direction, light, b < scene.maxBounces()), lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y, b < scene.maxBounces(), drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state)));
             }
         }
         if (arrived) {
@@ -1890,8 +1887,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     return fail;
                 }
                 // Hair's facets, undrawn for its own lobes, for the surface lobes of a sky sample replayed onto it
-                facets = AT_HAIR(drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state),
-                    facets);
+                let facets: Facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
 #ifdef FK_FCPT_WALK
                 if (scene.worldReadsPath()) {
                     let pdf: float = environmentPdf(scene, r.dir);
@@ -1919,6 +1915,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 }
 #endif
                 // Forced reconnection to the environment direction, drawn independently of the vertex (unit Jacobian)
+                let facets: Facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
                     AT_FCPT(, context)
                     );
@@ -1976,6 +1973,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             // No sky sample at hair
             if (nee && AT_HAIR(false, environmentMapped(scene)) && b < scene.maxBounces()) {
+                let facets: Facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
                     AT_FCPT(, context)
                     );
@@ -2022,7 +2020,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 }
             } else if (!arrived) {
                 var bsdf_sampled: SampleBSDF = AT_HAIR(scene.sampleHair(surface.hair, material.albedo, material.specular_tint, ray.unit_direction, surface.random_state),
-                    sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets, surface.random_state, float2(0.0f)));
+                    sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state), surface.random_state, float2(0.0f)));
 #ifdef FK_FCPT_WALK
                 if (hair && !(bsdf_sampled.pdf > 0.0f)) {
                     // Hair's row past a pole: no direction
@@ -2059,6 +2057,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #endif
                 {
                     // The stored lobe toward dir by the vertex's facets and dir's half vector
+                    let facets: Facets = drawFacets(ray.unit_direction, surface.smooth_n, material,
+                        surface.random_state);
                     let in_dir: float3 = ray.unit_direction;
                     let v: float3 = negate(in_dir);
                     let n_i: float3 = surface.smooth_n * sign(n_dot_v);
