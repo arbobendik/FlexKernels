@@ -44,6 +44,7 @@ struct TestScene : IScene {
     float majorant(uint filling) { return float(filling) * 0.5f; }
     bool varyingUsed() { return true; }
     bool hairUsed() { return true; }
+    bool lampsUsed() { return true; }
     bool dispersionUsed() { return true; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
