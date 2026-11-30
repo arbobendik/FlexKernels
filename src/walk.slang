@@ -1483,11 +1483,14 @@ uint extractBits(uint e, uint offset, uint count) {
         if (!(along < hit.distance)) {
             break;
         }
-        if (varying && !replay) {
+        if (varying && !replay && b + 1u <= scene.maxBounces()) {
             addGlow(sel, pathColor(throughput * glowed, spectral_weight, wavelength) / density);
         }
         glowed = float3(0.0f);
         b++;
+        if (b > scene.maxBounces()) {
+            return true;
+        }
         ray.origin += along * ray.unit_direction;
         if (!varying) {
             throughput *= flightWeight(scatter_in, extinction_in, along, true);
@@ -1528,6 +1531,10 @@ uint extractBits(uint e, uint offset, uint count) {
                 ended = Shift(f, 1.0f);
                 return true;
             }
+            return true;
+        }
+        // Generating ends at a scattering vertex at the last bounce
+        if (replay && b >= scene.maxBounces()) {
             return true;
         }
         if (!replay) {
@@ -1623,8 +1630,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     let k: uint = extractBits(r.path, PATH_K, 5u);
     let rc: uint = extractBits(r.path, PATH_RC, 2u);
     let end_type: uint = extractBits(r.path, PATH_TYPE, 3u);
-    // The environment is only reached after a further bounce
-    if (replay && end + select(0u, 1u, end_type >= END_ENV) > scene.maxBounces()) {
+    // The sky is sampled before the last bounce, emission met past it, by its BSDF ray where it samples no light
+    if (replay && end + select(0u, 1u, end_type == END_SKY)
+        > scene.maxBounces() + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT)) {
         return fail;
     }
     // Replaying stops sampling at x_k-1 for reconnections and at the path end otherwise
@@ -1800,7 +1808,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         let eta: float2 = wavelengthEta(material, n_dot_v, wavelength);
         var facets: Facets = AT_HAIR(Facets(float3(0.0f), float3(0.0f)),
             drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state));
-        var nee: bool = scatter && (b >= scene.maxBounces() || neeDecision(material, n_dot_v, eta.x, eta.y));
+        var nee: bool = scatter && b <= scene.maxBounces() && neeDecision(material, n_dot_v, eta.x, eta.y);
         // Light is sampled at the top layer alone
         if (layersUsed() && (passed || layer != 0u)) {
             nee = false;
@@ -1987,7 +1995,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 offer(sel, withEnd(candidate, END_SKY, b, f), f * scale / density);
             }
         }
-        if (scatter) {
+        if (scatter && b <= scene.maxBounces()) {
             // Replaying, x_k-1 connects to the reconnection vertex and x_k leaves along the stored direction with the stored lobes
             let connect: bool = replay && b == stop;
             var lobe_index: uint = select(extractBits(r.path, PATH_LOBE_PREV, 3u), extractBits(r.path, PATH_LOBE, 3u), arrived);
@@ -2215,6 +2223,12 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             prev.pdf = 0.0f;
             sky_pdf = 0.0f;
         }
+        // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
+        // a vertex or medium collision ends it
+        let last: bool = b >= scene.maxBounces() && (nee || !scatter || b > scene.maxBounces());
+        if (replay && last) {
+            return fail;
+        }
         if (!replay) {
             if (point_light_lighting) {
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
@@ -2228,7 +2242,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             if (point_light_lighting || scatter) {
                 survival_probability = survivalProbability(abs(throughput), density);
             }
-            if (b >= scene.maxBounces() || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
+            if (last || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
                 break;
             }
             density *= survival_probability;
@@ -2273,11 +2287,17 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             AT_FCPT(viewed = viewed && b == unscattered;)
         }
         if (hit.instance_index == UINT_MAX) {
+            // The sky is sampled before the last vertex alone, so it is not met past it either, but straight through
+            if (b >= scene.maxBounces() && !straight) {
+                return fail;
+            }
             return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
                 throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
         }
-        toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density, spectral_weight,
-            wavelength, ray, throughput, width, sel);
+        // No glow past the last vertex, as none before the vertex a light sampling one ends at
+        toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight,
+            select(glowed, float3(0.0f), b >= scene.maxBounces()), spread, density, spectral_weight, wavelength, ray,
+            throughput, width, sel);
     }
     return fail;
 }

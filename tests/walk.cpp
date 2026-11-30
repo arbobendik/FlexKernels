@@ -104,7 +104,8 @@ uint32_t HookScene_layers_0(Hit hit) { return scene[hit.instance_index].layers; 
 // Sun: irradiance 1 along -x, a delta light 1e4 along +x of intensity 1e8
 static bool sun = false;
 static const V SUN(1e4f, 0, 0);
-Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return Vector<uint32_t, 4>(sun ? 2 : 1, 0, 0, 0); }
+static int light_reads = 0;
+Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return light_reads++, Vector<uint32_t, 4>(sun ? 2 : 1, 0, 0, 0); }
 uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
     return sun ? LightBounds{SUN, SUN, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
@@ -294,6 +295,48 @@ int main() {
     failed += cdf_reads > 0;
     printf("sky unsampled: %d reads of its distribution%s\n", cdf_reads, cdf_reads > 0 ? "  FAILED" : "");
     cdf = true;
+    // A mirror at the last bounce samples no light, its BSDF ray brings an inward emitting shell's 1
+    const Material mirror = {ONE, ZERO, 0, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    bounces = 0, sky = 0, cdf_reads = light_reads = 0;
+    scene = {{center, 1, false, {mirror}, 1, 1, false, none}, {center, 4, true, {lambert(0, 1)}, 1, 1, false, none}};
+    furnace("mirror at the last bounce", camera, center, 0.3f, 1, failed);
+    failed += cdf_reads + light_reads > 0;
+    printf("mirror at the last bounce: %d sky, %d light samples%s\n", cdf_reads, light_reads,
+        cdf_reads + light_reads > 0 ? "  FAILED" : "");
+    {
+        // Emission met past the last vertex, replayed onto its own domain by its reconnection: the same f, behind a
+        // mirror at the last bounce, and reconnected at a rough bounce's next vertex (RC_SURFACE): a pane nearly all
+        // clear, too little diffuse to sample light, at the last bounce
+        const Shape shell = {center, 4, true, {lambert(0, 1)}, 1, 1, false, none};
+        int past[4] = {}, bad = 0;
+        for (const uint32_t n : {0u, 1u}) {
+            std::vector<std::pair<Domain, Reservoir>> paths;
+            keeping = &paths, bounces = n;
+            if (n == 0) scene = {{center, 1, false, {mirror}, 1, 1, false, none}, shell};
+            else scene = {{center, 1, false, {lambert(0.5f, 0)}, 1, 1, false, none},
+                {V(1.2f, 0, 1.2f), 0.5f, false, {Material{ONE, ZERO, 0, 0, 0.97f, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f,
+                0, 0, ZERO}}, 1, 1, false, none}, shell};
+            furnace(n == 0 ? "  emission past a mirror" : "  emission past a pane, rough before", camera, center,
+                0.3f, NAN, failed);
+            keeping = nullptr;
+            for (const auto& [dom, r] : paths) {
+                // Its type END_EMIT (1) at bit 12, its end past the last bounce
+                if ((r.path >> 12 & 7) != 1 || (r.path & 31) != n + 1 || !(r.f[0] > 0)) continue;
+                Selection sel = {};
+                const Shift shift = walk_hook(dom, r, true, 1, &sel);
+                past[r.path >> 10 & 3]++, bad += !(fabsf(shift.f[0] - r.f[0]) <= 1e-4f * r.f[0]);
+            }
+        }
+        failed += past[0] == 0 || past[1] == 0 || bad > 0;
+        printf("emission past the last bounce, replayed: %d unreconnected, %d at a surface, %d differ%s\n", past[0],
+            past[1], bad, past[0] == 0 || past[1] == 0 || bad > 0 ? "  FAILED" : "");
+    }
+    // The sky, sampled before the last vertex alone, is met past it by no material but straight through
+    bounces = 0, sky = 1, scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
+    furnace("white sphere at the last bounce", camera, center, 0.3f, 0, failed);
+    scene[0].layer[0] = mirror;
+    furnace("mirror at the last bounce, sky", camera, center, 0.3f, 0, failed);
+    bounces = 64, scene[0].layer[0] = lambert(1, 0);
     {
         // A world reading the ray's kind lights a glossy sphere alike through its sky samples and its escapes
         lobe_world = true;
@@ -492,11 +535,11 @@ int main() {
     checking = true;
     furnace("sun in fog by its face", V(1 - 0.5e-4f, 0, 0), V(1 - 0.5e-4f, 0, -1), 0, 0.00757074921909657, failed);
     checking = false;
-    // Black shell covered at 0.5 around an emitter of 1: 0 without a bounce, 0.5 with one
+    // Black shell covered at 0.5 around an emitter of 1: 0.5 without a bounce too, its pass the last vertex's BSDF ray
     bounces = 0, sky = 0, sun = false, camera_fog = none;
     scene = {{center, 2, false, {lambert(0, 0)}, 1, 0.5f, false, none}, {center, 1, false, {lambert(0, 1)}, 1, 1, false,
         none}};
-    furnace("emitter through a cutout, no bounce", V(0, 0, 5), center, 0.1f, 0, failed);
+    furnace("emitter through a cutout, no bounce", V(0, 0, 5), center, 0.1f, 0.5, failed);
     bounces = 1, skips = 0;
     furnace("emitter through a cutout", V(0, 0, 5), center, 0.1f, 0.5, failed);
     failed += skips == 0 || skip_misfits > 0;
