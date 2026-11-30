@@ -2908,13 +2908,7 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
     default:
         let corner: int2 = int2(global_invocation_id.xy - local_invocation_id.xy) - 8;
         for (var i: uint = local_invocation_index; i < 576u; i += 64u) {
-            let q: int2 = corner + int2(int(i % 24u), int(i / 24u));
-            var seed: uint = 0u;
-            if (all(q >= int2(0)) && all(q < int2(scene.renderSize()))) {
-                let l0: uint4 = scene.reservoirPrevious(q, 0u);
-                seed = select(0u, l0.x, asfloat(l0.z) > 0.0f);
-            }
-            duplication_seeds[i] = seed;
+            duplication_seeds[i] = previousSeed(scene, corner + int2(int(i % 24u), int(i / 24u)));
         }
         GroupMemoryBarrierWithGroupSync();
         let own: uint = duplication_seeds[(local_invocation_id.y + 8u) * 24u + local_invocation_id.x + 8u];
