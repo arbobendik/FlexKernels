@@ -32,7 +32,7 @@ static Hit last_shaded = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static int skips = 0, skip_misfits = 0, own_skips = 0;
 static V last_point;
 static float last_ior = 1;
-Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool viewed) {
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool viewed, float = 0) {
     if (left.instance_index != 0xFFFFFFFFu)
         skips++, skip_misfits += left.instance_index != last_shaded.instance_index
             || left.distance != last_shaded.distance
