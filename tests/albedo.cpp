@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <math.h>
+#include <initializer_list>
 #include "pathtracer.cpp"
 #include "terms.h"
 
@@ -8,9 +10,10 @@ int main() {
     const Material MATERIALS[] = {{ONE, ZERO, 0.5f, 1, 0, 1.5f, ZERO, ONE, 1}, {ONE, ZERO, 0.2f, 0, 0, 1.5f, ZERO, ONE, 1},
         {ONE, ZERO, 1, 0, 0, 1.5f, ZERO, ONE, 1}, {Vector<float, 3>(0.5f, 0.5f, 0.5f), ZERO, 0.2f, 1, 1, 1.5f, ZERO, ONE, 1}};
     // White metal at r 0.5: GGX's single scattering (0.9158, 0.8551, 0.8315) by its rebounces, 1 / Ebar = 1.1369,
-    // limited to 1 / E_up at normal view
+    // limited to 1 / E_up at normal view; grey metal at r 0.2: the mean of F_s(v.h) * G1(l) over GGX's visible
+    // normals by its rebounces, rising toward grazing
     const float ALBEDOS[][3] = {{0.9945f, 0.9722f, 0.9453f}, {1, 1, 1}, {1, 1, 1},
-        {0.4992f, 0.4978f, 0.4875f}};
+        {0.4992f, 0.5139f, 0.6379f}};
     int failed = 0;
     for (int m = 0; m < 4; m++) for (int k = 0; k < 3; k++) {
         double sum = 0;
@@ -19,6 +22,31 @@ int main() {
             sum += sampleBSDF(in_dir, n, MATERIALS[m], 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x;
         printf("albedo of material %d at cosine %g: %.4f, exact %.4f\n", m, COSINES[k], sum / (1 << 18), ALBEDOS[m][k]);
         failed |= fabs(sum / (1 << 18) - ALBEDOS[m][k]) > 0.01;
+    }
+    {
+        // Smooth metal's mirror reflectance clamp(F_s(mu) - (1 - specular_tint) * F_s(1 / 7) * 7^7 / 6^6 * mu
+        // * (1 - mu)^6, 0, 1), F_s(mu) = albedo + (1 - albedo) * (1 - mu)^5: white 1 at every view, tinted copper, and
+        // a dark chromatic metal of no tint, its dip below 0 at mu 0.25 clamped, none of its channels negative or NaN
+        const Vector<float, 3> TINTED(0.9f, 0.5f, 0.1f), COPPER(0.95f, 0.64f, 0.54f), DARK(0.05f, 0.02f, 0);
+        const Vector<float, 3> METALS[] = {ONE, COPPER, DARK}, TINTS[] = {ONE, TINTED, ZERO}, up(0, 0, 1);
+        int off = 0, negative = 0;
+        for (const float mu : {1.0f, 0.7f, 0.4f, 0.25f, 1.0f / 7, 0.05f}) for (int kind = 0; kind < 3; kind++) {
+            const Material metal = {METALS[kind], ZERO, 0, 1, 0, 1, ZERO, TINTS[kind], 1};
+            const Vector<float, 3> t = sampleBSDF(Vector<float, 3>(sqrtf(1 - mu * mu), 0, -mu), up, metal, 1, 1, 7u,
+                Vector<float, 2>(0, 0)).throughput;
+            const float seen[] = {t.x, t.y, t.z}, a[] = {metal.albedo.x, metal.albedo.y, metal.albedo.z},
+                k[] = {metal.specular_tint.x, metal.specular_tint.y, metal.specular_tint.z};
+            for (int c = 0; c < 3; c++) {
+                const double edge = a[c] + (1 - a[c]) * pow(6.0 / 7, 5);
+                const double g = pow(7, 7) / pow(6, 6) * mu * pow(1 - mu, 6);
+                const double want = fmin(fmax(a[c] + (1 - a[c]) * pow(1 - mu, 5) - (1 - k[c]) * edge * g, 0), 1);
+                off += fabs(seen[c] - want) > 1e-4;
+                negative += !(seen[c] >= 0);  // NaN too
+            }
+        }
+        failed |= off > 0 || negative > 0;
+        printf("smooth metal, white, tinted and dark, at 6 views: %d channels off F82-tinted Schlick, %d negative%s\n",
+            off, negative, off || negative ? "  FAILED" : "");
     }
     const Vector<float, 3> TINT(1, 0.5f, 0.25f), RED(1, 0, 0), normal(0, 0, -1), grazing(0.98f, 0, -0.2f), n(0, 0, 1);
     const Material SPECULAR[] = {{ZERO, ZERO, 0.001f, 0, 0, 1.5f, ZERO, ONE, 2}, {ZERO, ZERO, 0.001f, 0, 0, 1.5f, ZERO, ONE, 0},
@@ -318,11 +346,16 @@ int main() {
         const auto D = [&](Vector<float, 3> h) { const float x = dot(h, T) / ax, y = dot(h, B) / ay; return 1 / (PI * ax * ay * powf(x * x + y * y + h.z * h.z, 2)); };
         const auto G1 = [&](Vector<float, 3> w) { return 2 * w.z / (w.z + sqrtf(powf(ax * dot(w, T), 2) + powf(ay * dot(w, B), 2) + w.z * w.z)); };
         const Vector<float, 3> in_dir(k % 2 ? 0 : sine, k % 2 ? sine : 0, -COSINES[k / 2]), v(-in_dir.x, -in_dir.y, -in_dir.z);
-        double albedo = 0, sum = 0, squares = 0, colored[2][3] = {}, worst = 0;
+        double albedo = 0, sum = 0, squares = 0, colored[2][3] = {}, worst = 0, integrated[2][3] = {};
         for (int i = 0; i < 1024; i++) for (int j = 0; j < 1024; j++) {
             const float t = (i + 0.5f) / 1024 * PI, phi = (j + 0.5f) / 1024 * 2 * PI;
             const Vector<float, 3> l(sinf(t) * cosf(phi), sinf(t) * sinf(phi), cosf(t));
             albedo += faceBSDF(in_dir, l, n, n, M, 1, 1.5f, 0u).x * sinf(t) * (PI / 1024) * (2 * PI / 1024);
+            for (int r = 0; m < 2 && r < 2; r++) {
+                const Vector<float, 3> f = faceBSDF(in_dir, l, n, n, stretched(m, COLORS[r]), 1, 1.5f, 0u);
+                const double w = sinf(t) * (PI / 1024) * (2 * PI / 1024);
+                integrated[r][0] += f.x * w, integrated[r][1] += f.y * w, integrated[r][2] += f.z * w;
+            }
         }
         for (unsigned i = 0; i < 1u << 18; i++) {
             const SampleBSDF s = sampleBSDF(in_dir, n, M, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
@@ -344,11 +377,8 @@ int main() {
         const double error = 3 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18));
         // At most 1 at every view, metal's rebounces included
         bool bad = albedo > 1 + error || fabs(sum - albedo) > error || worst > 1e-4;
-        for (int r = 0; m < 2 && r < 2; r++) {
-            const double color[3] = {COLORS[r].x, COLORS[r].y, COLORS[r].z};
-            for (int ch = 0; ch < 3; ch++)
-                bad |= fabs(colored[r][ch] - albedo * color[ch] * factor(color[ch]) / factor(1)) > error;
-        }
+        for (int r = 0; m < 2 && r < 2; r++) for (int ch = 0; ch < 3; ch++)  // Each color's sampled, its integrated
+            bad |= fabs(colored[r][ch] - integrated[r][ch]) > error;
         printf("anisotropic %s %g along %c at cosine %g: albedo %.4f, sampled %.4f +- %.4f", m < 2 ? "metal" : "glass",
             ANISOTROPIES[m], k % 2 ? 'y' : 'x', COSINES[k / 2], albedo, sum, error);
         if (m < 2) printf(", red %.4f, blue %.4f", colored[0][0], colored[1][2]);
