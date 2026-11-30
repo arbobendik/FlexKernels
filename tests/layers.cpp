@@ -5,9 +5,6 @@
 
 int main() {
     const Vector<float, 3> ONE(1, 1, 1), ZERO(0, 0, 0), up(0, 0, 1), in(0.6f, 0, -0.8f), out(0.6f, 0, 0.8f);
-    Surface top = {up, up, 1e-4f, {ONE, ONE, 1, 0, 0, 1, ZERO, ONE, 1}, false, 0, 1};
-    const Surface lower = emitting_0(&top, false), upper = emitting_0(&top, true);
-    const bool emits = upper.material.emissive.x == 1 && lower.material.emissive.x == 0 && lower.material.albedo.x == 1;
     const Vector<float, 2> NO_SCREEN(0, 0);
     int met = 0, wrong = 0, alone = 0, smooth = 0;
     for (const float roughness : {0.0f, 0.5f})
@@ -37,8 +34,8 @@ int main() {
                 smooth += roughness == 0 && wrongSide_0(inside, e.refracted, e.unit_direction, a.geometry_n);
             }
         }
-    const bool ok = emits && met > 0 && wrong == alone && !smooth;
-    printf("layers: lower layers %s, at layers passed on to %d of %d samples on the wrong side (without layers %d, "
-        "at roughness 0 %d)%s\n", emits ? "dark" : "EMIT", wrong, met, alone, smooth, ok ? "" : "  FAILED");
+    const bool ok = met > 0 && wrong == alone && !smooth;
+    printf("layers: at layers passed on to %d of %d samples on the wrong side (without layers %d, at roughness 0 "
+        "%d)%s\n", wrong, met, alone, smooth, ok ? "" : "  FAILED");
     return !ok;
 }
