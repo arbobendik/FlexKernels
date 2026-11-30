@@ -569,6 +569,11 @@ int main() {
         furnace(restir ? "light shell from inside" : "light shell from inside, ReSTIR off", center, V(0, 0, 1), 0, 0.5,
             failed);
     }
+    // Only the top layer emits: a glowing layer under a clear one dark from outside, where alone it glows 0.5
+    Material glow = dielectric(1);
+    glow.emissive = scaled(ONE, 0.5f);
+    scene = {{center, 1, false, {dielectric(1), glow}, 2, 1, false, none}};
+    furnace("glowing lower layer under a clear top", V(0, 0, 5), center, 0, 0, failed);
     summing = seen = false;
     // Light from below a face never reaches it: 0
     for (const float degrees : {0.0f, 15.0f, 30.0f, 50.0f, 60.0f, 75.0f}) {
