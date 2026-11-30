@@ -1319,8 +1319,12 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 [noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3
     AT_FCPT(, context: ShadowContext, random_state: uint)
     ) -> float3 {
-    let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
-    let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
+    let crossing: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
+    let inside: bool = is_inside != crossing;
+    // A ray crossing a surface that lets light through leaves from the hit; one staying on its side is lifted
+    let lift: float = select(surface.geometry_offset, 0.0f,
+        crossing && passesLight(surface.material.transmission, surface.material.translucent));
+    let ray: Ray = Ray(origin + lift * select(surface.smooth_n, - surface.smooth_n, inside), dir);
 #ifdef FK_FCPT_WALK
     // Medium on the side of dir
     let front: bool = dot(context.side, dir) > 0.0f;
@@ -1818,6 +1822,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         // The material's colours at the path's wavelength past its first dispersive hit
         let material: Material = pathMaterial(surface.material, wavelength);
+        // Light through it: light samples and reconnections start at the hit, so a thin shell's far side is not jumped
+        let lets_through: bool = passesLight(surface.material.transmission, surface.material.translucent);
 #ifdef FK_FCPT_WALK
         let hair: bool = scene.hairUsed() && dot(surface.hair, surface.hair) > 0.0f;  // A strand's fiber: no side of it wrong, none opaque
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces of one layer
@@ -1878,7 +1884,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
 #endif
         if (samples_light) {
-            light = sampleLightTree(scene, ray.origin, AT_HAIR(float3(0.0f), surface.smooth_n), surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
+            light = sampleLightTree(scene, ray.origin, AT_HAIR(float3(0.0f), surface.smooth_n), surface.geometry_n, select(surface.geometry_offset, 0.0f, lets_through), sided, noiseAddress(r.seed, b)
                 AT_FCPT(, context)
                 );
             // BSDF only for samples bringing light
@@ -2036,7 +2042,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 // A translucent material's diffuse lobe connects through to the other side of its smooth normal too
                 refracted = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(surface.smooth_n, select(r.dir, reconnection - ray.origin, rc == RC_SURFACE)) * n_dot_v < 0.0f);
                 if (rc == RC_SURFACE) {
-                    dir = normalize(reconnection - (ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != refracted)));
+                    dir = normalize(reconnection - (ray.origin + select(surface.geometry_offset, 0.0f, lets_through) * select(surface.smooth_n, - surface.smooth_n, is_inside != refracted)));
                 }
                 // The path tracer samples again or mirrors directions sampled to the wrong side of the face, which no density reaches
                 if (AT_HAIR(false, wrongSide(is_inside, refracted, dir, surface.geometry_n))) {
@@ -2157,7 +2163,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // Translucent surfaces are thin, as in the path tracer
             let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
             if (nee && !delta && !wrong_side) {
-                nee_vertex = NEEVertex(false, lobe.pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided), ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, through));
+                nee_vertex = NEEVertex(false, lobe.pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided), ray.origin + select(surface.geometry_offset, 0.0f, lets_through) * select(surface.smooth_n, - surface.smooth_n, through));
             } else if (AT_HAIR(true, lobe_index != LOBE_REFRACT || eta.x != eta.y)) {
                 nee_vertex.none = true;
             }
@@ -2236,8 +2242,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             ray.unit_direction = dir;
             if (!(layersUsed() && passes)) {
-                // Straight passes leave from the hit itself, fibers from their vertex
-                ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
+                // Straight passes leave from the hit itself, fibers from their vertex, and so do rays crossing a surface
+                // that lets light through, not lifted past a thin shell's far side; rays it reflects are lifted, so a
+                // grazing one meets none of its own facets again
+                ray.origin += select(surface.geometry_offset, 0.0f, straight || lets_through && (refracted || through))
+                    * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
             }
         } else {
             prev.rough = false;

@@ -600,6 +600,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return clamp(dot(diffs * angle_tan, uvw), 0.0f, min_edge_length * 0.125f);
 }
 
+// Lets light through: rays leave from the hit, not lifted
+[CudaDeviceExport] public func passesLight(transmission: float, translucent: float3) -> bool {
+    return transmission > 0.0f || rgb_to_greyscale(translucent) > 0.0f;
+}
+
 // Each lobe toward out_dir: its throughput and PDF_lobe in the diffuse, refraction, reflection, sheen, toon and coat
 // slots, PDF_lobe = 0 where it doesn't reach out_dir
 // out_dir across the face (refracted): the refraction, and the diffuse where translucent through the shading normal
