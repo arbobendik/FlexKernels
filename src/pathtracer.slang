@@ -819,7 +819,26 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     sheen_component: float, toon_component: float, rebounce: float3, sheen: float3, toon: float3) -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
-    var F: float3 = mix(half.F_dielectric, material.albedo * rebounce, material.metallic) * scale * layer.up;
+    // Schlick's rise toward grazing with Hoffman's F82 edge tint, as Blender's Principled metal: mu_82 = 1 / 7, the
+    // cosine of about 82 degrees where mu * (1 - mu)^6 peaks, so the tint sets F there exactly
+    // F_s(mu) = albedo + (1 - albedo) * (1 - mu)^5, mu = |v.h|
+    // g(mu) = mu * (1 - mu)^6 / (mu_82 * (1 - mu_82)^6), 1 at mu_82
+    // F_metal(mu) = F_s(mu) - (1 - specular_tint) * F_s(mu_82) * g(mu)
+    // => F_metal(mu_82) = specular_tint * edge, edge = F_s(mu_82) = albedo + (1 - albedo) * 6^5 / 7^5
+    // Clamped: the dip takes a dark metal of a low tint below 0 past mu_82, a tint above 1 above 1
+    // => F_metal = clamp(albedo + (1 - albedo) * (1 - mu)^5 - (1 - specular_tint) * edge * 7^7 / 6^6 * mu * (1 - mu)^6,
+    //    0, 1)
+    // Only a metal evaluates it: mix() weighs it by metallic, 0 elsewhere
+    var F_metal: float3 = float3(0.0f);
+    if (material.metallic > 0.0f) {
+        let mu_h: float = min(abs(half.v_dot_h), 1.0f);
+        let grazing: float = (1.0f - mu_h) * (1.0f - mu_h);
+        let edge: float3 = material.albedo + (1.0f - material.albedo) * (7776.0f / 16807.0f);
+        F_metal = clamp(material.albedo + (1.0f - material.albedo) * grazing * grazing * (1.0f - mu_h)
+            - (1.0f - material.specular_tint) * edge * mu_h * grazing * grazing * grazing * (823543.0f / 46656.0f),
+            float3(0.0f), float3(1.0f));
+    }
+    var F: float3 = mix(half.F_dielectric, F_metal * rebounce, material.metallic) * scale * layer.up;
     let F_greyscale: float = rgb_to_greyscale(F);
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
@@ -906,7 +925,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
 #endif
     // Metal: on-surface rebounces of the metallic lobe, summed as a series: a ray single scattering loses meets
-    // the microsurface again and leaves with Ebar, else bounces on, each meeting weighted by F = albedo
+    // the microsurface again and leaves with Ebar, else bounces on, each meeting weighted by F = metalMean
     // albedo = F * E + F^2 * Ebar * (1 - E) / (1 - F * (1 - Ebar)), E(mu) taken as Ebar
     // => albedo = F * Ebar * m, m = 1 / (1 - F * (1 - Ebar))
     // Limited per view so that no view returns more than it receives: m <= 1 / E_up(mu, r) with E_up >= E
@@ -928,7 +947,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             + mu * 0.352754f))) - smoother * smoother * (0.276028f + mu * (1.270234f + mu * 0.0474f))
             - smoother * smoother * smoother * (0.314529f - mu * 0.348307f)
             + smoother * smoother * smoother * smoother * 0.272297f, 1.0f);
-        rebounce = min(1.0f / (1.0f - material.albedo * lost), float3(1.0f / max(return_up, BIAS)));
+        rebounce = min(1.0f / (1.0f - metalMean(material) * lost), float3(1.0f / max(return_up, BIAS)));
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level);
@@ -1221,13 +1240,26 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         * smithG1(coat_frame.alpha, n_dot_l_c), n_dot_l_c > 0.0f);
 }
 
+// A metal's F averaged over the cosine-weighted hemisphere, F_metal as facetWeights reflects it
+// F = 2 * integral_0^1 mu * F_metal(mu) dmu, 2 * integral_0^1 mu * (1 - mu)^5 dmu = 2 * B(2, 6) = 1 / 21
+// 2 * integral_0^1 mu * g(mu) dmu = 2 * B(3, 7) * 7^7 / 6^6 = 823543 / 5878656
+// F_metal unclamped: F = albedo + (1 - albedo) / 21 - (1 - specular_tint) * edge * 823543 / 5878656
+// clamp(F, 0, 1) within 0.0164 of F_metal's own mean for specular_tint in [0, 1], at near black zero-tint metal
+// => F = clamp(albedo + (1 - albedo) / 21 - (1 - specular_tint) * edge * 823543 / 5878656, 0, 1)
+[ForceInline] func metalMean(material: Material) -> float3 {
+    return clamp(material.albedo + (1.0f - material.albedo) / 21.0f - (1.0f - material.specular_tint)
+        * (material.albedo + (1.0f - material.albedo) * (7776.0f / 16807.0f)) * (823543.0f / 5878656.0f),
+        float3(0.0f), float3(1.0f));
+}
+
 // The base's light between it and the coat, summed over its bounces, 0 without coat
 // R_e = 2 * integral_0^1 F(x, 1, n) * x dx
 //     = 1/2 + (n - 1)(3n + 1) / (6 (n + 1)^2) + n^2 (n^2 - 1)^2 / (n^2 + 1)^3 * ln((n - 1) / (n + 1))
 //       - 2 n^3 (n^2 + 2n - 1) / ((n^2 + 1)(n^4 - 1)) + 8 n^4 (n^4 + 1) / ((n^2 + 1)(n^4 - 1)^2) * ln(n)
 // R_i = 1 - (1 - R_e) / n^2
-// series = coat_tint * sum_k (albedo * R_i)^k * (1 - R_i) * coat_tint, k = 0 -> inf, 1 behind
-// => series = coat_tint^2 * (1 - R_i) / (1 - albedo * R_i)
+// base = mix(albedo, metalMean, metallic), what the base returns at each meeting
+// series = coat_tint * sum_k (base * R_i)^k * (1 - R_i) * coat_tint, k = 0 -> inf, 1 behind
+// => series = coat_tint^2 * (1 - R_i) / (1 - base * R_i)
 [CudaDeviceExport] public func coatSeries(coat_frame: CoatFrame, material: Material) -> float3 {
     var series: float3 = float3(0.0f);
     if (coat_frame.ior > 0.0f) {
@@ -1240,7 +1272,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             - 2.0f * n2 * n * (n2 + 2.0f * n - 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f))
             + 8.0f * n4 * (n4 + 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f) * (n4 - 1.0f)) * log(n);
         let r_i: float = 1.0f - (1.0f - r_e) / n2;
-        series = material.coat_tint * material.coat_tint * (1.0f - r_i) / (1.0f - material.albedo * r_i);
+        let base: float3 = mix(material.albedo, metalMean(material), material.metallic);
+        series = material.coat_tint * material.coat_tint * (1.0f - r_i) / (1.0f - base * r_i);
     }
     return series;
 }
@@ -1332,8 +1365,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     //            = reflect_weight * G * F / G1_v
 
     // G = G1_v * G1_l
-    // => throughput = reflect_weight * G1_l * F
-    return w.reflect_weight * G1_l * w.F / w.p_reflect;
+    // => throughput = reflect_weight * G1_l * F, 0 where p_reflect = 0 (a black metal's F 0 there): the select
+    // guards the 0 / 0 NaN
+    return select(float3(0.0f), w.reflect_weight * G1_l * w.F / w.p_reflect, w.p_reflect > 0.0f);
 }
 
 // Reflective case of sampleBSDF, off its half vector ggx_n
