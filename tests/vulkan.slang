@@ -33,7 +33,11 @@ struct TestScene : IScene {
         return surfaceAt(hit, point + dir * length, init_random_state + depth);
     }
     Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe,
+#ifdef FK_FCPT_WALK
+        float3 dir, float2 raster) {
+#else
         float3 dir) {
+#endif
         return surfaceAt(hit, origin + width + dir, init_random_state + layer + depth * 4u + lobe);
     }
     uint layers(Hit hit) { return hit.triangle_index % 3u; }

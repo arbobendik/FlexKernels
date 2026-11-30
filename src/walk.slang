@@ -140,6 +140,8 @@ __extern_cpp public struct Domain {
     // Pixel cone: width at x0 and spread angle
     __extern_cpp public float width;
     __extern_cpp public float spread;
+    // The camera's raster point of the sample, (-1, -1) for none
+    __extern_cpp public float2 raster;
 #endif
 }
 
@@ -673,7 +675,8 @@ public interface IScene {
     public SampleBSDF connectHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir);
     public SampleBSDF sampleHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state);
     public Surface lightSurfaceAt(Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length);
-    public Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe, float3 dir);
+    public Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe, float3 dir
+        AT_FCPT(, float2 raster));
     public uint layers(Hit hit);
     public float majorant(uint filling);
     public bool varyingUsed();
@@ -799,8 +802,13 @@ public struct HookScene : IScene {
     __target_intrinsic(cuda, "fcptLightSurfaceAt($0, $1, $2, $3, $4, $5)")
     public Surface lightSurfaceAt(Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length);
     __target_intrinsic(wgsl, "surfaceAt($0, $1, $2)")
+#ifdef FK_FCPT_WALK
+    __target_intrinsic(cuda, "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6, $7, $8)")
+#else
     __target_intrinsic(cuda, "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6, $7)")
-    public Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe, float3 dir);
+#endif
+    public Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe, float3 dir
+        AT_FCPT(, float2 raster));
     __target_intrinsic(wgsl, "1u")
     __target_intrinsic(cuda, "fcptLayers($0)")
     public uint layers(Hit hit);
@@ -1726,11 +1734,14 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             wavelength, ray, throughput, width, sel);
         AT_FCPT(camera_b = b;)
     }
+    // The sample's raster point at the first hit, (-1, -1) past it
+    AT_FCPT(var raster: float2 = dom.raster;)
 #ifdef FK_FCPT_WALK
     for (var b: uint = camera_b + 1u; ; b++) {
 #else
     for (var b: uint = 0u; ; b++) {
 #endif
+        AT_FCPT(let at_raster: float2 = raster; raster = float2(-1.0f);)
         let point_light_lighting: bool = hit.is_point_light == 1u;
         // A reconnection ray meeting another surface first is not in the image of the shift
         if (replay && rc == RC_SURFACE && b == k
@@ -1746,7 +1757,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         var geometry_density: float = 0.0f;
         if (!point_light_lighting) {
             if (coneUsed() || layersUsed()) {
-                surface = scene.surfaceAtPath(hit, ray.origin, noiseAddress(r.seed, b), width, layer, b, arrivalLobe(b, prev.lobe), ray.unit_direction);
+                surface = scene.surfaceAtPath(hit, ray.origin, noiseAddress(r.seed, b), width, layer, b, arrivalLobe(b, prev.lobe), ray.unit_direction
+                    AT_FCPT(, at_raster));
             } else {
                 surface = scene.surfaceAt(hit, ray.origin, noiseAddress(r.seed, b));
             }
