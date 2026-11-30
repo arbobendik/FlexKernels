@@ -191,6 +191,7 @@ Medium HookScene_cameraMedium_0(V direction, float distance, uint32_t* filling) 
 static int majorants_of_none = 0;
 bool HookScene_varyingUsed_0() { return true; }
 bool HookScene_hairUsed_0() { return true; }
+bool HookScene_lampsUsed_0() { return true; }
 bool HookScene_dispersionUsed_0() { return true; }
 bool HookScene_shadowFirst_0() { return true; }
 static Medium world = {ZERO, ZERO};
