@@ -32,6 +32,7 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
 static bool shadow_first = true, blocked = false;
 bool fcptShadowFirst() { return shadow_first; }
 bool fcptWorldReadsPath() { return false; }
+bool fcptLampsUsed() { return true; }
 V HookScene_shadowTransmittanceIn_0(Ray, float, V, uint32_t filling, uint32_t, uint32_t, uint32_t, bool, float, float,
     Hit, Hit) {
     hook_filling = filling;
