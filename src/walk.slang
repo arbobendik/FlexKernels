@@ -672,6 +672,7 @@ public interface IScene {
     public bool varyingUsed();
     public bool hairUsed();
     public bool dispersionUsed();
+    public bool lampsUsed();
     public bool shadowFirst();
     public bool worldReadsPath();
     public bool flagsEscapes();
@@ -793,6 +794,9 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "(true)")
     __target_intrinsic(cuda, "fcptDispersionUsed()")
     public bool dispersionUsed();
+    __target_intrinsic(wgsl, "(true)")
+    __target_intrinsic(cuda, "fcptLampsUsed()")
+    public bool lampsUsed();
     __target_intrinsic(wgsl, "(false)")
     __target_intrinsic(cuda, "fcptShadowFirst()")
     public bool shadowFirst();
@@ -1068,10 +1072,12 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         return sample;
     }
     let leaf: uint4 = scene.lightNode(n);
+    let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
+    let shape: uint = select(0u, leaf.w, scene.lampsUsed());
     var shadow: float3;
     var emitter: Hit = noHit();
     var emitter_point: float3 = float3(0.0f);
-    if (leaf.x == 2u && leaf.w == 0u) {
+    if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
         if (sided) {
             lift_n = smooth_n * sign(dot(geometry_n, light.position - origin));
@@ -1093,7 +1099,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         }
     } else {
         var triangle_index: uint = UINT_MAX;
-        if (leaf.x != 2u) {
+        if (!lamp) {
             triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
         }
         let t: float3x3 = scene.worldTriangle(leaf.y, triangle_index);
@@ -1102,14 +1108,14 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
         let side: float = sqrt(random_uv.x);
         var uv: float2 = float2(side * (1.0f - random_uv.y), side * random_uv.y);
-        if (leaf.w == 1u) {
+        if (shape == 1u) {
             uv = 2.0f * random_uv - float2(1.0f);
-        } else if (leaf.w == 2u) {
+        } else if (shape == 2u) {
             uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
         }
-        let point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, leaf.w == 0u), uv), t);
+        let point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
-        if (leaf.x == 2u && !(dot(normal, point - origin) > 0.0f)) {
+        if (lamp && !(dot(normal, point - origin) > 0.0f)) {
             return sample;
         }
         if (sided) {
@@ -1118,10 +1124,10 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
         }
-        emitter = Hit(uv, leaf.y, triangle_index, leaf.x / 2u, 0.0f);
+        emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
         emitter_point = point;
         sample.dir = normalize(point - start);
-        sample.density = solidAngle(probability, normal * areaOver(leaf.w), point - start);
+        sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
         shadow = point - start;
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow
@@ -1161,16 +1167,18 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
         return 0.0f;
     }
     let leaf: uint4 = scene.lightNode(n);
-    if (leaf.x == 2u && leaf.w == 0u) {
+    let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
+    let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+    if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
         return probability * sphereDensity(light.position, light.variance, start);
     }
     var triangle_index: uint = UINT_MAX;
-    if (leaf.x != 2u) {
+    if (!lamp) {
         triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
     }
     let t: float3x3 = scene.worldTriangle(leaf.y, triangle_index);
-    return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(leaf.w), light_point - start);
+    return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
 #define AT_HAIR(at_hair, elsewhere) (hair ? (at_hair) : (elsewhere))
@@ -1640,7 +1648,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     var raster: float2 = dom.raster;
     for (var b: uint = camera_b + 1u; ; b++) {
         let at_raster: float2 = raster; raster = float2(-1.0f);
-        let point_light_lighting: bool = hit.is_point_light == 1u;
+        let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
         // A reconnection ray meeting another surface first is not in the image of the shift
         if (replay && rc == RC_SURFACE && b == k
             && (hit.instance_index != rc_hit.instance_index || hit.triangle_index != rc_hit.triangle_index)) {
