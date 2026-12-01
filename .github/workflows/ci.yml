@@ -74,5 +74,6 @@ jobs:
       - run: ci/deploy.sh consumer ${{ matrix.targets }}
         env:  # libcuda comes with the GPU driver, which runners lack
           CUDA_PATH: /usr/local/cuda-13.4
+          GH_TOKEN: ${{ secrets.CONSUMER_PR_TOKEN }}  # Opens the consumers' pull requests
           NVCC: /usr/local/cuda-13.4/bin/nvcc
           LDLIBS: -L/usr/local/cuda-13.4/lib64/stubs

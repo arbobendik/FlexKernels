@@ -38,4 +38,12 @@ for sha in $(git rev-list --reverse "$(cat "$consumer/${1#*:}/VERSION")..HEAD" -
         --author="$(git log -1 --format='%an <%ae>' "$sha")" --date="$(git log -1 --format=%aI "$sha")"
 done
 git worktree remove --force "$tree"
-git -C "$consumer" push origin HEAD:main || { git -C "$consumer" pull --rebase origin main && git -C "$consumer" push origin HEAD:main; }
+# The vendor commits go to a branch of the consumer and a pull request for review, never to its main
+git -C "$consumer" diff --quiet origin/main HEAD -- . && exit 0  # Nothing vendored
+branch=deploy/$(git rev-parse --short=9 HEAD)
+git -C "$consumer" push -f origin "HEAD:refs/heads/$branch"
+# A token of the consumer's (GH_TOKEN) opens the pull request; without it the branch waits for one
+[ -z "${GH_TOKEN:-}" ] || (cd "$consumer" && gh pr create --base main --head "$branch" \
+    --title "chore(flexkernels): vendor FlexKernels ${branch#deploy/}" \
+    --body "Vendored by FlexKernels CI; review before merge." \
+    || echo "a pull request for $branch exists")
