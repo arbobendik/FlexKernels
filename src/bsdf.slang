@@ -93,6 +93,9 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 loss;
     // diffuse_weight of the light leaving behind, which crosses a coat once
     __extern_cpp public float3 translucent_weight;
+    // What of F meets the facets again where they stop it, glass's part: metal's comes back by rebounce and rebound, that
+    // of a gloss by the diffuse under it
+    __extern_cpp public float3 onward;
     // sqrt(F0) of the gloss over the diffuse, 0 without, -1 seen from inside
     __extern_cpp public float gloss;
 }
@@ -425,6 +428,15 @@ public float inverseSqrt(float x) {
 [ForceInline] public bool translucencyUsed() {
     __target_switch {
     case glsl: __intrinsic_asm "(TRANSLUCENT)";
+    default: return true;
+    }
+}
+// Whether any surface is both rough and clear
+[ForceInline] public bool roughClearUsed() {
+    __target_switch {
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(ROUGH_GLASS)";
+#endif
     default: return true;
     }
 }
@@ -933,7 +945,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, share, rebound_weight, float2(0.0f), float3(0.0f), translucent_weight, 0.0f);
+        coat_component * base_component_inv, share, rebound_weight, float2(0.0f), float3(0.0f), translucent_weight,
+        half.F_dielectric * (material.transmission * (1.0f - material.metallic)) * scale * layer.up, 0.0f);
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -949,6 +962,22 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material), material, eta_i, eta_o);
 }
 
+// A ray of sampleBSDF's that the facets stop, reflected or refracted: the chance that it meets them again, of a reflection
+// onward's share of F, and its throughput then, unmasked, (throughput, chance), else the factor rest of its own
+[noinline] public func meetAgain(in_dir: float3, n: float3, material: Material, eta: float2, facets: Facets,
+    refracted: bool, out rest: float3) -> float4 {
+    let v: float3 = negate(in_dir);
+    let n_i: float3 = n * sign(dot(n, v));
+    let coat_frame: CoatFrame = coatFrame(material, n_i);
+    let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
+        anisotropicFrame(material, n_i), sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material),
+        material, eta.x, eta.y);
+    rest = float3(0.0f);
+    if (refracted) return float4(refractBSDF(1.0f, material, w), 1.0f);
+    let chance: float = min(rgb_to_greyscale(w.onward) / max(rgb_to_greyscale(w.F), LEAST_NORMAL), 1.0f);
+    rest = select(1.0f - w.onward / w.F, float3(1.0f), w.F == float3(0.0f)) / max(1.0f - chance, LEAST_NORMAL);
+    return float4(select(float3(0.0f), w.onward / (w.p_reflect * chance), w.p_reflect * chance > 0.0f), chance);
+}
 // What a gloss or a coat of sqrt(F0) r and alpha a returns of the light at cosine mu, from either side as its lobe is
 // reciprocal, F * G1 averaged over the visible normals, and the cosine c its facets meet that light at, at which a layer
 // above it sees what it returns: E = F(c) * G
@@ -984,6 +1013,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let s: float = min(m * sqrt(alphas.x * alphas.y), 1.0f) * (0.3f + mu * (4.0f + 12.0f * mu));
     return a + (m - a) * s / (1.0f + s);
 }
+
 // A white diffuse under a gloss takes what it leaves of the light coming in, a(l) = 1 - E(l), as of that going out, a(v), which
 // lobeWeights draws: BSDF = a(v) * a(l) / (PI * A), A = 2 * integral_0^1 mu * a(mu) dmu
 // => toward v integral BSDF * n_dot_l dl = a(v), and of one light from l a(l) leaves: with what the gloss returns, 1 each
@@ -1102,7 +1132,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
         sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, round, loss,
-        drawn.translucent_weight, select(r, -1.0f, eta_i > eta_o));
+        drawn.translucent_weight, leaving.onward, select(r, -1.0f, eta_i > eta_o));
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
