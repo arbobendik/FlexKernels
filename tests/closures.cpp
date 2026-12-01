@@ -1,0 +1,144 @@
+// Closures as Cycles keeps them: one closure is sampleBSDF bit for bit; closuresBSDF is the weighted sum of each
+// closure's BSDF; sampleClosures' throughputs average to the weighted closures' albedo within three standard errors,
+// for gold, silver and blue and for a rough white dielectric and white metal, mixed by weights not summing to one; and
+// Lambert's directions follow closuresBSDF's density. Mixes of lobes sampleBSDF picks by its drawn half vector aren't
+// histogrammed: their density is MIS's approximation, the throughput not dividing by it
+#include <stdio.h>
+#include <math.h>
+#include "pathtracer.cpp"
+
+static const Vector<float, 3> ZERO(0, 0, 0), ONE(1, 1, 1);
+static Material MIX[3];
+static float WEIGHTS[3];
+static Material mixed(uint32_t offset, uint32_t k) { return MIX[offset + k]; }
+static float weight(uint32_t offset, uint32_t k) { return WEIGHTS[offset + k]; }
+static Material material(Vector<float, 3> albedo, float roughness, float metallic, float transmission) {
+    return Material{albedo, ZERO, roughness, metallic, transmission, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+}
+static Vector<float, 3> dir(float a, float b) {
+    return Vector<float, 3>(sinf(a) * cosf(b), sinf(a) * sinf(b), cosf(a));
+}
+
+// The directions sampleClosures draws against closuresBSDF's density: 512 bins of equal solid angle, 32 in z by 16
+// in phi, each's expected count N times its density's mean over 16 points times 4 pi / 512, every bin expecting over
+// 400 within five standard deviations of its count
+static bool histogram(const char* name, unsigned count) {
+    const Vector<float, 3> n(0, 0, 1), in_dir = negate_0(dir(acosf(0.5f), 0));
+    const int N = 4000000, Z = 32, P = 16;
+    static double seen[Z * P];
+    for (int b = 0; b < Z * P; b++) seen[b] = 0;
+    for (int s = 0; s < N; s++) {
+        const SampleBSDF m = sampleClosures(in_dir, n, 0, count, 0, 1, 1.5f, unsigned(s) * 2654435769u);
+        const Vector<float, 3> l = m.unit_direction;
+        const int z = fmin(Z - 1, (l.z + 1) / 2 * Z), p = fmin(P - 1, (atan2f(l.y, l.x) + M_PI) / (2 * M_PI) * P);
+        seen[z * P + p]++;
+    }
+    double worst = 0;
+    for (int z = 0; z < Z; z++) for (int p = 0; p < P; p++) {
+        double mean = 0;
+        for (int i = 0; i < 256; i++) {
+            const float c = -1 + 2 * (z + (i % 16 + 0.5f) / 16) / Z, a = -M_PI + 2 * M_PI * (p + (i / 16 + 0.5f) / 16) / P;
+            const Vector<float, 3> l(sqrtf(1 - c * c) * cosf(a), sqrtf(1 - c * c) * sinf(a), c);
+            float density;
+            closuresBSDF(in_dir, l, n, 0, count, 0, 1, 1.5f, c < 0, unsigned(z * P + p), &density);
+            mean += density / 256;
+        }
+        const double expected = N * mean * 4 * M_PI / (Z * P);
+        if (expected > 400) worst = fmax(worst, fabs(seen[z * P + p] - expected) / sqrt(expected));
+    }
+    printf("%s: sampled directions off closuresBSDF's density by at most %.1f standard deviations per bin%s\n", name,
+        worst, worst < 5 ? "" : "  FAILED");
+    return worst < 5;
+}
+
+// One closure of weight 1: sampleBSDF's sample, every field bit for bit, over 4096 in-directions
+static int single() {
+    int differ = 0;
+    const Vector<float, 3> n(0, 0, 1);
+    for (unsigned s = 0; s < 4096; s++) {
+        const Vector<float, 3> in_dir = negate_0(dir(1.4f * (s % 64) / 64, 0.1f * s));
+        const SampleBSDF a = sampleClosures(in_dir, n, 0, 1, 0, 1, 1.5f, s);
+        const SampleBSDF b = sampleBSDF(in_dir, n, MIX[0], 1, 1.5f, drawFacets(in_dir, n, MIX[0], s), s,
+            Vector<float, 2>(0, 0));
+        differ += a.throughput.x != b.throughput.x || a.throughput.y != b.throughput.y
+            || a.throughput.z != b.throughput.z || a.unit_direction.x != b.unit_direction.x
+            || a.unit_direction.y != b.unit_direction.y || a.unit_direction.z != b.unit_direction.z || a.pdf != b.pdf
+            || a.lobe != b.lobe || a.refracted != b.refracted || a.random_state != b.random_state;
+    }
+    return differ;
+}
+
+// Albedo at a cosine of 0.5: the mix's sampled throughputs against each closure sampled alone, weighted, every
+// channel within three standard errors
+static bool albedo(const char* name, unsigned count) {
+    const Vector<float, 3> n(0, 0, 1), in_dir = negate_0(dir(acosf(0.5f), 0));
+    const int N = 400000;
+    double mix[3] = {}, mix2[3] = {}, ref[3] = {}, ref2[3] = {};
+    for (int s = 0; s < N; s++) {
+        const SampleBSDF m = sampleClosures(in_dir, n, 0, count, 0, 1, 1.5f, unsigned(s) * 2654435769u);
+        Vector<float, 3> r = ZERO;
+        for (unsigned k = 0; k < count; k++) {
+            const unsigned state = unsigned(s) * 2246822519u + k;
+            const SampleBSDF o = sampleBSDF(in_dir, n, MIX[k], 1, 1.5f, drawFacets(in_dir, n, MIX[k], state), state,
+                Vector<float, 2>(0, 0));
+            r = r + o.throughput * Vector<float, 3>(WEIGHTS[k]);
+        }
+        const double c[3] = {m.throughput.x, m.throughput.y, m.throughput.z}, rr[3] = {r.x, r.y, r.z};
+        for (int j = 0; j < 3; j++) mix[j] += c[j], mix2[j] += c[j] * c[j], ref[j] += rr[j], ref2[j] += rr[j] * rr[j];
+    }
+    bool ok = true;
+    double worst = 0;
+    printf("%s albedo:", name);
+    for (int j = 0; j < 3; j++) {
+        const double a = mix[j] / N, b = ref[j] / N;
+        const double e = sqrt((mix2[j] / N - a * a) / N + (ref2[j] / N - b * b) / N);
+        printf(" %.4f vs %.4f +- %.4f,", a, b, e);
+        worst = fmax(worst, fabs(a - b) / e);
+        ok = ok && fabs(a - b) < 3 * e;
+    }
+    printf(" mix off the weighted closures by at most %.1f standard errors%s\n", worst, ok ? "" : "  FAILED");
+    return ok;
+}
+
+int main() {
+    fkClosureMaterial = mixed, fkClosureWeight = weight;
+    const Vector<float, 3> n(0, 0, 1);
+    MIX[0] = material(Vector<float, 3>(1, 0.78f, 0.34f), 0.3f, 1, 0);
+    MIX[1] = material(Vector<float, 3>(0.97f, 0.96f, 0.91f), 0.2f, 1, 0);
+    MIX[2] = material(Vector<float, 3>(0.1f, 0.2f, 0.8f), 0.5f, 0, 0);
+    WEIGHTS[1] = 0.3f, WEIGHTS[2] = 0.1f;
+    // One closure, gold and the rough white dielectric, each of weight 1
+    WEIGHTS[0] = 1;
+    int differ = single();
+    MIX[0] = material(ONE, 0.6f, 0, 0);
+    differ += single();
+    printf("closures: one closure differs from sampleBSDF in %d of 8192%s\n", differ, differ == 0 ? "" : "  FAILED");
+    bool ok = differ == 0;
+    // Control: Lambert alone (IOR 1, specular level 0, no reflection), whose density sampleBSDF draws exactly
+    MIX[0] = Material{ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    ok = histogram("Lambert alone", 1) && ok;
+    MIX[0] = material(Vector<float, 3>(1, 0.78f, 0.34f), 0.3f, 1, 0), WEIGHTS[0] = 0.5f;
+    double worst = 0;
+    for (unsigned s = 0; s < 4096; s++) {
+        const Vector<float, 3> in_dir = negate_0(dir(1.4f * (s % 64) / 64, 0.1f * s));
+        const Vector<float, 3> out = dir(1.5f * (s / 64) / 64, 2.3f * s);
+        float density;
+        const Vector<float, 3> f = closuresBSDF(in_dir, out, n, 0, 3, 0, 1, 1.5f, false, s, &density);
+        Vector<float, 3> sum = ZERO;
+        for (unsigned k = 0; k < 3; k++) {
+            FixedArray<Vector<float, 3>, 6> t;
+            FixedArray<float, 6> p;
+            // Each closure at out's own half vector, its coat's where the coat is met
+            const Vector<float, 3> h = reflectedHalf(in_dir, out), coat = drawFacets(in_dir, n, MIX[k], s).coat_h;
+            BSDF(in_dir, out, n, MIX[k], 1, 1.5f, false, Facets{h, dot_0(coat, coat) > 0 ? h : ZERO}, &t, &p);
+            for (unsigned i = 0; i < 6; i++) sum = sum + t[i] * Vector<float, 3>(WEIGHTS[k] * p[i]);
+        }
+        worst = fmax(worst, fabs(f.x - sum.x) + fabs(f.y - sum.y) + fabs(f.z - sum.z));
+    }
+    printf("closures: three's BSDF off the weighted sum by %.1e%s\n", worst, worst < 1e-5 ? "" : "  FAILED");
+    ok = worst < 1e-5 && ok;
+    ok = albedo("gold, silver, blue", 3) && ok;
+    MIX[0] = material(ONE, 0.6f, 0, 0), MIX[1] = material(ONE, 0.2f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.3f;
+    ok = albedo("rough dielectric and metal", 2) && ok;
+    return !ok;
+}
