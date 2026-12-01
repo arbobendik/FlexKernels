@@ -2851,8 +2851,13 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         if (!unchanged && queued) {
             to_current = asfloat(scene.temporalShift(p, 0u));
         } else if (!unchanged && !queued) {
-            let shifted: Shift = temporalShiftAt(scene, p, q, 0u);
-            to_current = float4(shifted.f, shifted.jac);
+            // WGSL always queues temporal shifts; leaving the dead call out keeps walk out of restir_temporal's pipeline
+            __target_switch {
+            case wgsl: break;
+            default:
+                let shifted: Shift = temporalShiftAt(scene, p, q, 0u);
+                to_current = float4(shifted.f, shifted.jac);
+            }
         }
         var own: Domain = {};
         let previous_identity: bool = unchanged || (!scene.previousScenes() && r.w > 0.0f
@@ -2861,8 +2866,12 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         if (!previous_identity && queued) {
             to_previous = asfloat(scene.temporalShift(p, 1u));
         } else if (!previous_identity && !queued) {
-            let shifted: Shift = temporalShiftAt(scene, p, q, 1u);
-            to_previous = float4(shifted.f, shifted.jac);
+            __target_switch {
+            case wgsl: break;
+            default:
+                let shifted: Shift = temporalShiftAt(scene, p, q, 1u);
+                to_previous = float4(shifted.f, shifted.jac);
+            }
         }
         let p_c: float = resamplingTarget(r.f);
         let p_t: float = resamplingTarget(temporal.f);
