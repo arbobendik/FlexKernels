@@ -748,8 +748,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [CudaDeviceExport] public func toonIntegral(t: float, a: float, s: float, glossy: bool) -> float {
     var integral: float = select(sin(min(t, a)) * sin(min(t, a)) / 2.0f, 1.0f - cos(min(t, a)), glossy);
     if (t > a && s > 0.0f) {
-        integral += glossy ? (1.0f + a / s) * (cos(a) - cos(t)) - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s
-            : (1.0f + a / s) * (cos(2.0f * a) - cos(2.0f * t)) / 4.0f
+        if (glossy) integral += (1.0f + a / s) * (cos(a) - cos(t)) - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s;
+        else integral += (1.0f + a / s) * (cos(2.0f * a) - cos(2.0f * t)) / 4.0f
             - ((sin(2.0f * t) / 8.0f - t * cos(2.0f * t) / 4.0f) - (sin(2.0f * a) / 8.0f - a * cos(2.0f * a) / 4.0f))
             / s;
     }
@@ -1592,7 +1592,9 @@ public static const uint STREAM_WAVELENGTH = 512u;
 
 // The material's colours at the path's wavelength past its first dispersive hit, its own before (wavelength 0)
 [CudaDeviceExport] public func pathMaterial(material: Material, wavelength: float) -> Material {
-    return wavelength > 0.0f ? atWavelength(material, wavelength) : material;
+    var at: Material;
+    if (wavelength > 0.0f) at = atWavelength(material, wavelength); else at = material;
+    return at;
 }
 
 // Indices at the path's wavelength past its first dispersive hit, at the material's IOR before (wavelength 0)
@@ -1659,7 +1661,8 @@ public static const uint STREAM_WAVELENGTH = 512u;
 // A coat crossed once: through *= mix(1, (1 - F(|n_c . toward|, 1, n)) * coat_tint, coat), n = max(coat_ior, 1.01),
 // the smooth coat's Fresnel in place of the refracted lobe's E_VNDF[f_c]
 [CudaDeviceExport] public func occluderTransmittance(toward: float3, n: float3, material: Material, coverage: float) -> float3 {
-    var through: float3 = material.ior == 1.0f ? straightThrough(material) : float3(0.0f);
+    var through: float3 = float3(0.0f);
+    if (material.ior == 1.0f) through = straightThrough(material);
     let coat_frame: CoatFrame = coatFrame(material, n);
     if (coat_frame.ior > 0.0f) {
         let F_c: float = fresnel(abs(dot(coat_frame.normal, toward)), 1.0f, coat_frame.ior);
