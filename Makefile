@@ -61,7 +61,7 @@ build/wgsl/pathtracer.wgsl build/wgsl-restir/pathtracer.wgsl: $(SOURCE) $(SLANGC
 # GLSL ES 3.00 without the version and layout lines and the entry point
 build/glsl/pathtracer.glsl: src/glsl.slang $(SOURCE) $(SLANGC)
 	mkdir -p build/glsl
-	$(SLANGC) $(SLANGFLAGS) $< -entry main -stage fragment -target glsl -o $@
+	$(SLANGC) $(SLANGFLAGS) -DFK_NO_CLOSURES=1 $< -entry main -stage fragment -target glsl -o $@
 	sed -i -e '/^#version/d' -e '/^layout(row_major)/d' -e '/^layout(location = 0)$$/,/^}$$/d' $@
 
 # The blue-noise tensor's generation, its own compute shaders: noise.cuh and noise.cpp beside the CUDA kernels, the
