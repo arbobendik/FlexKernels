@@ -1683,6 +1683,7 @@ public static const uint STREAM_WAVELENGTH = 512u;
 // A surface's closures as Cycles keeps them, its Mix and Add Shaders flattened: count materials and their weights,
 // closure k the consumer's fkClosureMaterial(offset, k) and fkClosureWeight(offset, k). Producers give count >= 2
 // closures, each of weight > 0, all sharing the vertex's indices of refraction
+#ifndef FK_NO_CLOSURES
 #ifdef FK_NOISE_LINKED
 // On SPIR-V the consumer's, linked in from the module importing this one's module build, as its blue-noise tensor
 extern public Material fkClosureMaterial(uint offset, uint k);
@@ -1792,5 +1793,6 @@ public func closureWeight(offset: uint, k: uint) -> float {
     }
     return sample;
 }
+#endif
 
 __include walk;
