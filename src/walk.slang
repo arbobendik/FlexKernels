@@ -2484,6 +2484,16 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
+func roundShift<S: IScene>(scene: S, p: int2, q: int2, t: uint, queued: bool) -> float4 {
+    __target_switch {
+    case wgsl: return asfloat(scene.temporalShift(p, t));
+    default:
+        if (queued) return asfloat(scene.temporalShift(p, t));
+        let shifted: Shift = temporalShiftAt(scene, p, q, t);
+        return float4(shifted.f, shifted.jac);
+    }
+}
+
 public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
     var dom: Domain = {};
@@ -2507,22 +2517,12 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         // Unchanged view: both samples keep their domains; else the round's shifts, zero where none ran
         let unchanged: bool = scene.sceneUnchanged();
         var to_current: float4 = float4(temporal.f, 1.0f);
-        if (!unchanged && queued) {
-            to_current = asfloat(scene.temporalShift(p, 0u));
-        } else if (!unchanged && !queued) {
-            let shifted: Shift = temporalShiftAt(scene, p, q, 0u);
-            to_current = float4(shifted.f, shifted.jac);
-        }
+        if (!unchanged) to_current = roundShift(scene, p, q, 0u, queued);
         var own: Domain = {};
         let previous_identity: bool = unchanged || (!scene.previousScenes() && r.w > 0.0f
             && scene.storedDomainInitial(p, r.seed, own) && sameDomain(scene.previousDomain(q, r.seed), own));
         var to_previous: float4 = float4(r.f, 1.0f);
-        if (!previous_identity && queued) {
-            to_previous = asfloat(scene.temporalShift(p, 1u));
-        } else if (!previous_identity && !queued) {
-            let shifted: Shift = temporalShiftAt(scene, p, q, 1u);
-            to_previous = float4(shifted.f, shifted.jac);
-        }
+        if (!previous_identity) to_previous = roundShift(scene, p, q, 1u, queued);
         let p_c: float = resamplingTarget(r.f);
         let p_t: float = resamplingTarget(temporal.f);
         var sel: Selection = emptySelection();
