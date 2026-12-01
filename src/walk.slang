@@ -1109,7 +1109,9 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     let light_ray: Ray = Ray(offset_target, unit_light_dir);
     // Medium on the side of the light
     let front: bool = dot(context.side, light_dir + geometry_offset * smooth_n) > 0.0f;
-    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, context.fiber ? context.own : noHit(), light);
+    var left: Hit;
+    if (context.fiber) left = context.own; else left = noHit();
+    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, left, light);
 }
 
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
@@ -1275,8 +1277,6 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
-#define AT_HAIR(at_hair, elsewhere) (hair ? (at_hair) : (elsewhere))
-
 // throughput * PDF_hair = f * cos, radiance = L / PDF_light
 // w_light = PDF_light^2 / (PDF_light^2 + PDF_hair^2) = 1 / (1 + PDF_hair^2 / PDF_light^2)
 // Delta lights or no competing sample: w_light = 1
@@ -1382,7 +1382,8 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     // Medium on the side of dir
     let front: bool = dot(context.side, dir) > 0.0f;
     // The transmittance alone where the world reads Light Path, its world then taken per lobe by skyColor
-    let world: float3 = scene.worldReadsPath() ? float3(1.0f) : scene.env_map_sample(dir, 0u, LOBE_NONE);
+    var world: float3;
+    if (scene.worldReadsPath()) world = float3(1.0f); else world = scene.env_map_sample(dir, 0u, LOBE_NONE);
     return world * scene.shadowTransmittanceIn(ray, POW32,
         select(context.extinction_behind, context.extinction_front, front),
         select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe,
@@ -1515,7 +1516,8 @@ uint extractBits(uint e, uint offset, uint count) {
     // Free flight by a channel's scattering coefficient, drawn uniformly, or tracking under a varying medium's majorant
     let varying: bool = scene.varyingUsed() && filling != UINT_MAX;
     // Collisions: under a varying medium's majorant, else of any channel's scattering
-    let collides: bool = varying ? scene.majorant(filling) > 0.0f : any(scatter_in > 0.0f);
+    var collides: bool;
+    if (varying) collides = scene.majorant(filling) > 0.0f; else collides = any(scatter_in > 0.0f);
     if (replay && b == stop && rc == RC_SURFACE && collides) {
         return true;
     }
@@ -1854,8 +1856,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         // The vertex's eta and facets, drawn once for its light, its sky and its bounce; hair's facets for its sky
         // alone
         let eta: float2 = wavelengthEta(material, n_dot_v, wavelength);
-        var facets: Facets = AT_HAIR(Facets(float3(0.0f), float3(0.0f)),
-            drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state));
+        var facets: Facets;
+        if (hair) facets = Facets(float3(0.0f), float3(0.0f)); else
+        facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
         let mixed: bool = surfaceClosureCount(surface) >= 2u;  // Of closures: theirs in place of the material's BSDF
         var nee: bool = scatter && b <= scene.maxBounces();
         if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, n_dot_v, eta.x,
@@ -1907,17 +1910,18 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair, scene.outsideMedium(hit));
         }
         if (samples_light) {
-            light = sampleLightTree(scene, ray.origin, AT_HAIR(float3(0.0f), surface.smooth_n), surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
+            var light_n: float3 = surface.smooth_n;
+            light_n = select(light_n, float3(0.0f), hair);
+            light = sampleLightTree(scene, ray.origin, light_n, surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
                 , context
                 );
             // BSDF only for samples bringing light
             if (any(light.radiance != float3(0.0f))) {
                 let competing: bool = b < scene.maxBounces();
-                if (mixed) lit = AT_HAIR(hairLight(scene, surface, ray.unit_direction, light, competing),
-                    closuresLight(ray.unit_direction, light, surface, wavelength, eta, competing));
-                else lit = AT_HAIR(hairLight(scene, surface, ray.unit_direction, light, competing),
-                    lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y,
-                    competing, facets));
+                if (hair) lit = hairLight(scene, surface, ray.unit_direction, light, competing); else
+                if (mixed) lit = closuresLight(ray.unit_direction, light, surface, wavelength, eta, competing);
+                else lit = lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y,
+                    competing, facets);
             }
         }
         if (arrived) {
@@ -1946,8 +1950,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     return fail;
                 }
                 // Hair's facets, undrawn for its own lobes, for the surface lobes of a sky sample replayed onto it
-                facets = AT_HAIR(drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state),
-                    facets);
+                if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
                 if (scene.worldReadsPath()) {
                     let pdf: float = environmentPdf(scene, r.dir);
                     var terms: float3[6];
@@ -2026,7 +2029,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             // No sky sample at hair
             // No sky sample through closures: their escapes take the full weight (sky_pdf 0)
-            if (nee && AT_HAIR(false, environmentMapped(scene)) && b < scene.maxBounces() && !mixed) {
+            if (nee && !hair && environmentMapped(scene) && b < scene.maxBounces() && !mixed) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
                     , context
                     );
@@ -2068,19 +2071,17 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     dir = normalize(reconnection - (ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != refracted)));
                 }
                 // The path tracer samples again or mirrors directions sampled to the wrong side of the face, which no density reaches
-                if (AT_HAIR(false, wrongSide(is_inside, refracted, dir, surface.geometry_n))) {
+                if (!hair && wrongSide(is_inside, refracted, dir, surface.geometry_n)) {
                     return fail;
                 }
             } else if (!arrived) {
                 var bsdf_sampled: SampleBSDF;
-                if (mixed) bsdf_sampled = AT_HAIR(scene.sampleHair(surfaceHair(surface), material.albedo,
-                    material.specular_tint, ray.unit_direction, surface.random_state),
-                    sampleClosures(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
-                    wavelength, eta.x, eta.y, surface.random_state));
-                else bsdf_sampled = AT_HAIR(scene.sampleHair(surfaceHair(surface), material.albedo,
-                    material.specular_tint, ray.unit_direction, surface.random_state),
-                    sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
-                    surface.random_state, float2(0.0f)));
+                if (hair) bsdf_sampled = scene.sampleHair(surfaceHair(surface), material.albedo,
+                    material.specular_tint, ray.unit_direction, surface.random_state); else
+                if (mixed) bsdf_sampled = sampleClosures(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
+                    surfaceClosureCount(surface), wavelength, eta.x, eta.y, surface.random_state);
+                else bsdf_sampled = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
+                    surface.random_state, float2(0.0f));
                 if (hair && !(bsdf_sampled.pdf > 0.0f)) {
                     // Hair's row past a pole: no direction
                     if (replay) {
@@ -2089,7 +2090,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     break;
                 }
                 // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
-                wrong_side = AT_HAIR(false, wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n));
+                wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
                 if (wrong_side && material.transmission > 0.0f) {
                     let geometry_bsdf_sampled: SampleBSDF = sampleBSDF(bsdf_sampled.unit_direction, surface.geometry_n, material, eta.x, eta.y, drawFacets(bsdf_sampled.unit_direction, surface.geometry_n, material, bsdf_sampled.random_state), bsdf_sampled.random_state, float2(0.0f));
                     bsdf_sampled.unit_direction = geometry_bsdf_sampled.unit_direction;
@@ -2177,8 +2178,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 || lobe_index == LOBE_TOON;
             // The coat lobe's roughness is the coat's
             let roughness: float = select(material.roughness, material.coat_roughness, lobe_index == LOBE_COAT);
-            let delta: bool = AT_HAIR(false, !spread_out && (roughness == 0.0f
-                || (lobe_index == LOBE_REFRACT && eta.x == eta.y)));
+            let delta: bool = !hair && !spread_out && (roughness == 0.0f
+                || (lobe_index == LOBE_REFRACT && eta.x == eta.y));
             straight = !hair && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
             // Camera status kept by a refraction at equal indices, which bends no ray
             viewed = viewed && !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
@@ -2186,7 +2187,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
             if (nee && !delta && !wrong_side) {
                 nee_vertex = NEEVertex(false, lobe.pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided), ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, through));
-            } else if (AT_HAIR(true, lobe_index != LOBE_REFRACT || eta.x != eta.y)) {
+            } else if (hair || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
                 nee_vertex.none = true;
             }
             // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
@@ -2312,9 +2313,10 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 continue;
             }
         }
+        if (!(straight || hair || point_light_lighting)) hit = noHit();  // Its fiber or lamp passed skipped
         // Only occluders in front of the reconnection vertex matter
         hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
-            !hair, straight || hair || point_light_lighting ? hit : noHit(), viewed  // Its fiber or lamp passed skipped
+            !hair, hit, viewed
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
@@ -2365,8 +2367,8 @@ func project<S: IScene>(scene: S, view: float3x3, camera: float3, position: floa
 // Pixel coordinates of position seen by the previous or the current frame's camera, on wgsl through its view matrix
 func pixelOf<S: IScene>(scene: S, position: float3, previous: bool) -> float2 {
     __target_switch {
-    case wgsl: return project(scene, previous ? scene.prevViewMatrix() : scene.viewMatrix(),
-        select(scene.cameraPosition(), scene.prevCameraPosition(), previous), position);
+    case wgsl: if (previous) return project(scene, scene.prevViewMatrix(), scene.prevCameraPosition(), position);
+        return project(scene, scene.viewMatrix(), scene.cameraPosition(), position);
     default: return scene.pixelOf(position, previous);
     }
 }
@@ -2511,7 +2513,8 @@ func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
     // On wgsl job 1 too in this frame's scene, the one it keeps
     __target_switch {
     case wgsl: return passShift(scene, job.dom, job.r);
-    default: return t == 1u ? scene.shiftPrevious(job.dom, job.r) : passShift(scene, job.dom, job.r);
+    default: if (t == 1u) return scene.shiftPrevious(job.dom, job.r);
+        return passShift(scene, job.dom, job.r);
     }
 }
 
@@ -2738,7 +2741,9 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
     var r: Reservoir = scene.loadReservoirInitial(p);
     // Neighbour of r's sample: its own pixel in an unchanged view, the count pass's on a queued round, else found here
     let queued: bool = scene.temporalQueued();
-    let q: int2 = scene.sceneUnchanged() || !queued ? sampleNeighbor(scene, p, r.seed) : storedNeighbor(scene, p);
+    var q: int2;
+    if (scene.sceneUnchanged() || !queued) q = sampleNeighbor(scene, p, r.seed);
+    else q = storedNeighbor(scene, p);
     if (q.x >= 0) {
         let temporal: Reservoir = scene.loadReservoirPrevious(q);
         // Temporal confidence cap (Sec. 5), optionally lowered where the previous frame duplicated samples, biased
