@@ -388,6 +388,9 @@ public float inverseSqrt(float x) {
 [ForceInline] public bool sheenUsed() {
     __target_switch {
     case glsl: __intrinsic_asm "(SHEEN)";
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(SHEEN)";
+#endif
     default: return true;
     }
 }
@@ -400,12 +403,18 @@ public float inverseSqrt(float x) {
 [ForceInline] public bool anisotropyUsed() {
     __target_switch {
     case glsl: __intrinsic_asm "(ANISOTROPY)";
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(ANISOTROPY)";
+#endif
     default: return true;
     }
 }
 [ForceInline] public bool translucencyUsed() {
     __target_switch {
     case glsl: __intrinsic_asm "(TRANSLUCENT)";
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(TRANSLUCENT)";
+#endif
     default: return true;
     }
 }
