@@ -779,8 +779,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let half: float = sin(min(t, a) / 2.0f);
     var integral: float = select(sin(min(t, a)) * sin(min(t, a)) / 2.0f, 2.0f * half * half, glossy);
     if (t > a && s > 0.0f) {
-        integral += glossy ? (1.0f + a / s) * (cos(a) - cos(t)) - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s
-            : (1.0f + a / s) * (cos(2.0f * a) - cos(2.0f * t)) / 4.0f
+        if (glossy) integral += (1.0f + a / s) * (cos(a) - cos(t)) - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s;
+        else integral += (1.0f + a / s) * (cos(2.0f * a) - cos(2.0f * t)) / 4.0f
             - ((sin(2.0f * t) / 8.0f - t * cos(2.0f * t) / 4.0f) - (sin(2.0f * a) / 8.0f - a * cos(2.0f * a) / 4.0f))
             / s;
     }
@@ -1763,7 +1763,9 @@ TABLED() [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float)
 
 // The material's colours at the path's wavelength past its first dispersive hit, its own before (wavelength 0)
 [CudaDeviceExport] public func pathMaterial(material: Material, wavelength: float) -> Material {
-    return wavelength > 0.0f ? atWavelength(material, wavelength) : material;
+    var at: Material;
+    if (wavelength > 0.0f) at = atWavelength(material, wavelength); else at = material;
+    return at;
 }
 
 // Indices at the path's wavelength past its first dispersive hit, at the material's IOR before (wavelength 0)
