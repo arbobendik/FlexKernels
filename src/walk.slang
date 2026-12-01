@@ -661,6 +661,14 @@ func isTranslucent(material: Material) -> bool {
     default: return true;
     }
 }
+
+// WGSL and GLSL mix no closures; folding mixed to false drops the closure path from their walk
+[ForceInline] func closuresActive(active: bool) -> bool {
+    __target_switch {
+    case wgsl: case glsl: return false;
+    default: return active;
+    }
+}
 [ForceInline] func coverageOf(surface: Surface) -> float {
 #ifdef FK_FCPT_WALK
     return surface.coverage;
@@ -1923,7 +1931,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         var facets: Facets;
         AT_FCPT(if (hair) facets = Facets(float3(0.0f), float3(0.0f)); else)
         facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
-        let mixed: bool = surface.closure_count >= 2u;  // Of closures: theirs in place of the material's BSDF
+        let mixed: bool = closuresActive(surface.closure_count >= 2u);  // Of closures: theirs in place of the material's BSDF
         var nee: bool = scatter && b <= scene.maxBounces();
         if (nee && mixed) nee = closuresNEE(surface.closure_offset, surface.closure_count, wavelength, n_dot_v, eta.x,
             eta.y);
