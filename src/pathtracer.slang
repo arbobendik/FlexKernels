@@ -1705,6 +1705,18 @@ public func closureWeight(offset: uint, k: uint) -> float {
     }
 }
 
+__target_intrinsic(cuda, "ClosurePair")
+__extern_cpp public struct ClosurePair { __extern_cpp public Material a, b; __extern_cpp public float wa, wb; }
+
+[ForceInline] func closureEval(in_dir: float3, out_dir: float3, n: float3, material: Material, weight: float, total: float,
+    eta_i: float, eta_o: float, refracted: bool, h: float3, random_state: uint, inout f: float3, inout density: float) {
+    let drawn: Facets = drawFacets(in_dir, n, material, random_state);
+    let coat_h: float3 = select(float3(0.0f), reflectedHalf(in_dir, out_dir), dot(drawn.coat_h, drawn.coat_h) > 0.0f);
+    float3 throughputs[6]; float pdfs[6];
+    BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, Facets(h, coat_h), throughputs, pdfs);
+    for (var i: uint = 0u; i < 6u; i++) { f += weight * throughputs[i] * pdfs[i]; density += weight / total * pdfs[i]; }
+}
+
 // Every closure's BSDF toward out_dir, weighted, as Cycles evaluates its closures at a light sample, and the density
 // MIS weighs sampleClosures' directions by, the same toward a light and toward a sampled direction: each closure's
 // lobe probabilities at out_dir's own half vector. Lobes whose share sampleBSDF picks by its drawn half vector (the
@@ -1713,28 +1725,24 @@ public func closureWeight(offset: uint, k: uint) -> float {
 [CudaDeviceExport] public func closuresBSDF(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
     wavelength: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint, out density: float) -> float3 {
     var total: float = 0.0f;
-    for (var k: uint = 0u; k < count; k++) {
-        total += closureWeight(offset, k);
-    }
+    for (var k: uint = 0u; k < count; k++) total += closureWeight(offset, k);
     let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(in_dir, out_dir, n, eta_i, eta_o), refracted);
     var f: float3 = float3(0.0f);
     density = 0.0f;
-    for (var k: uint = 0u; k < count; k++) {
-        let material: Material = pathMaterial(closureMaterial(offset, k), wavelength);
-        let drawn: Facets = drawFacets(in_dir, n, material, random_state);
-        // The coat's microfacet out_dir's reflective one where the coat is met
-        let coated: bool = dot(drawn.coat_h, drawn.coat_h) > 0.0f;
-        let coat_h: float3 = select(float3(0.0f), reflectedHalf(in_dir, out_dir), coated);
-        let facets: Facets = Facets(h, coat_h);
-        float3 throughputs[6];
-        float pdfs[6];
-        BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
-        let weight: float = closureWeight(offset, k);
-        for (var i: uint = 0u; i < 6u; i++) {
-            f += weight * throughputs[i] * pdfs[i];
-            density += weight / total * pdfs[i];
-        }
-    }
+    for (var k: uint = 0u; k < count; k++)
+        closureEval(in_dir, out_dir, n, pathMaterial(closureMaterial(offset, k), wavelength), closureWeight(offset, k),
+            total, eta_i, eta_o, refracted, h, random_state, f, density);
+    return f;
+}
+
+[ForceInline] public func closuresBSDF2(in_dir: float3, out_dir: float3, n: float3, pair: ClosurePair, eta_i: float,
+    eta_o: float, refracted: bool, random_state: uint, out density: float) -> float3 {
+    let total: float = pair.wa + pair.wb;
+    let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(in_dir, out_dir, n, eta_i, eta_o), refracted);
+    var f: float3 = float3(0.0f);
+    density = 0.0f;
+    closureEval(in_dir, out_dir, n, pair.a, pair.wa, total, eta_i, eta_o, refracted, h, random_state, f, density);
+    closureEval(in_dir, out_dir, n, pair.b, pair.wb, total, eta_i, eta_o, refracted, h, random_state, f, density);
     return f;
 }
 
@@ -1776,6 +1784,18 @@ public func closureWeight(offset: uint, k: uint) -> float {
             random_init, density);
         sample.pdf = density;
     }
+    return sample;
+}
+
+[ForceInline] public func sampleClosures2(in_dir: float3, n: float3, pair: ClosurePair, eta_i: float, eta_o: float,
+    random_init: uint) -> SampleBSDF {
+    let total: float = pair.wa + pair.wb;
+    var material: Material = pair.a;
+    if (draw(random_init, NOISE_LOBE | NOISE_SECOND).value * total >= pair.wa) material = pair.b;
+    var sample: SampleBSDF = sampleBSDF(in_dir, n, material, eta_i, eta_o, drawFacets(in_dir, n, material, random_init),
+        random_init, float2(0.0f));
+    sample.throughput *= total;
+    if (sample.pdf > 0.0f) closuresBSDF2(in_dir, sample.unit_direction, n, pair, eta_i, eta_o, sample.refracted, random_init, sample.pdf);
     return sample;
 }
 

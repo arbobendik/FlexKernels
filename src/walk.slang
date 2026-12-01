@@ -1335,6 +1335,22 @@ func closuresLight(in_dir: float3, light: TreeSample, smooth_n: float3, geometry
         + density * density), weigh);
 }
 
+func closuresLight2(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: float3, pair: ClosurePair, random_state: uint, eta: float2, competing: bool) -> float3 {
+    var density: float;
+    let f: float3 = closuresBSDF2(in_dir, light.dir, smooth_n, pair, eta.x, eta.y, dot(geometry_n, - in_dir) * dot(geometry_n, light.dir) <= 0.0f, random_state, density);
+    return f * light.radiance * select(1.0f, light.density * light.density / (light.density * light.density + density * density), competing && light.density != 0.0f);
+}
+
+#ifdef FK_FCPT_WALK
+[ForceInline] func closuresUsed() -> bool {
+    __target_switch { case cuda: __intrinsic_asm "fcptClosuresUsed()"; default: return true; }
+}
+[ForceInline] func closurePair(hit: Hit, width: float, depth: uint, lobe: uint, dir: float3, raster: float2, offset: uint) -> ClosurePair {
+    __target_switch { case cuda: __intrinsic_asm "fcptClosurePair($0, $1, $2, $3, $4, $5)";
+        default: return ClosurePair(closureMaterial(offset, 0u), closureMaterial(offset, 1u), closureWeight(offset, 0u), closureWeight(offset, 1u)); }
+}
+#endif
+
 func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: float3, material: Material, eta_i: float, eta_o: float, competing: bool, facets: Facets) -> float3 {
     let refracted: bool = dot(geometry_n, - in_dir) * dot(geometry_n, light.dir) <= 0.0f;
     var throughputs: float3[6];
@@ -1928,10 +1944,20 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         let eta: float2 = wavelengthEta(material, n_dot_v, wavelength);
         var facets: Facets = AT_HAIR(Facets(float3(0.0f), float3(0.0f)),
             drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state));
-        let mixed: bool = surface.closure_count >= 2u;  // Of closures: theirs in place of the material's BSDF
+        let mixed: bool = AT_FCPT(closuresUsed() &&) surface.closure_count >= 2u;  // Of closures: theirs in place of the material's BSDF
+        let pair2: bool = scatter && mixed && surface.closure_count == 2u;
+        var pair: ClosurePair = ClosurePair(Material(), Material(), 0.0f, 0.0f);
+        if (pair2) {
+#ifdef FK_FCPT_WALK
+            pair = closurePair(hit, width, b, arrivalLobe(b, prev.lobe), ray.unit_direction, at_raster, surface.closure_offset);
+#else
+            pair = ClosurePair(closureMaterial(surface.closure_offset, 0u), closureMaterial(surface.closure_offset, 1u), closureWeight(surface.closure_offset, 0u), closureWeight(surface.closure_offset, 1u));
+#endif
+            pair.a = pathMaterial(pair.a, wavelength); pair.b = pathMaterial(pair.b, wavelength);
+        }
         var nee: bool = scatter && b <= scene.maxBounces();
-        if (nee && mixed) nee = closuresNEE(surface.closure_offset, surface.closure_count, wavelength, n_dot_v, eta.x,
-            eta.y);
+        if (nee && pair2) nee = neeDecision(pair.a, n_dot_v, eta.x, eta.y) || neeDecision(pair.b, n_dot_v, eta.x, eta.y);
+        else if (nee && mixed) nee = closuresNEE(surface.closure_offset, surface.closure_count, wavelength, n_dot_v, eta.x, eta.y);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         // Light is sampled at the top layer alone
         if (layersUsed() && (passed || layer != 0u)) {
@@ -1987,7 +2013,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // BSDF only for samples bringing light
             if (any(light.radiance != float3(0.0f))) {
                 let competing: bool = b < scene.maxBounces();
-                if (mixed) lit = AT_HAIR(hairLight(scene, surface.hair, surface.material.albedo, surface.material.specular_tint, ray.unit_direction, light, competing),
+                if (pair2) lit = AT_HAIR(hairLight(scene, surface.hair, surface.material.albedo, surface.material.specular_tint, ray.unit_direction, light, competing),
+                    closuresLight2(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, pair, surface.random_state, eta, competing));
+                else if (mixed) lit = AT_HAIR(hairLight(scene, surface.hair, surface.material.albedo, surface.material.specular_tint, ray.unit_direction, light, competing),
                     closuresLight(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, surface.closure_offset, surface.closure_count, surface.random_state, wavelength, eta, competing));
                 else lit = AT_HAIR(hairLight(scene, surface.hair, surface.material.albedo, surface.material.specular_tint, ray.unit_direction, light, competing),
                     lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y,
@@ -2151,7 +2179,10 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 }
             } else if (!arrived) {
                 var bsdf_sampled: SampleBSDF;
-                if (mixed) bsdf_sampled = AT_HAIR(scene.sampleHair(surface.hair, material.albedo,
+                if (pair2) bsdf_sampled = AT_HAIR(scene.sampleHair(surface.hair, material.albedo,
+                    material.specular_tint, ray.unit_direction, surface.random_state),
+                    sampleClosures2(ray.unit_direction, surface.smooth_n, pair, eta.x, eta.y, surface.random_state));
+                else if (mixed) bsdf_sampled = AT_HAIR(scene.sampleHair(surface.hair, material.albedo,
                     material.specular_tint, ray.unit_direction, surface.random_state),
                     sampleClosures(ray.unit_direction, surface.smooth_n, surface.closure_offset, surface.closure_count,
                     wavelength, eta.x, eta.y, surface.random_state));
