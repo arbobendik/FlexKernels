@@ -2053,6 +2053,11 @@ TABLED() [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float)
 // A surface's closures as Cycles keeps them, its Mix and Add Shaders flattened: count materials and their weights,
 // closure k the consumer's fkClosureMaterial(offset, k) and fkClosureWeight(offset, k). Producers give count >= 2
 // closures, each of weight > 0, all sharing the vertex's indices of refraction
+#ifdef FK_NOISE_LINKED
+// On SPIR-V the consumer's, linked in from the module importing this one's module build, as its blue-noise tensor
+extern public Material fkClosureMaterial(uint offset, uint k);
+extern public float fkClosureWeight(uint offset, uint k);
+#endif
 public func closureMaterial(offset: uint, k: uint) -> Material {
     __target_switch {
     case cpp:
@@ -2061,18 +2066,24 @@ public func closureMaterial(offset: uint, k: uint) -> Material {
             "static float (*fkClosureWeight)(uint32_t, uint32_t);\n");
         __intrinsic_asm "fkClosureMaterial($0, $1)";
     case cuda:
-    case wgsl:
     case glsl:
         __intrinsic_asm "fkClosureMaterial($0, $1)";
+    case wgsl: __intrinsic_asm "Material()";
+#ifdef FK_NOISE_LINKED
+    case spirv: return fkClosureMaterial(offset, k);
+#endif
     }
 }
 public func closureWeight(offset: uint, k: uint) -> float {
     __target_switch {
     case cpp:
     case cuda:
-    case wgsl:
     case glsl:
         __intrinsic_asm "fkClosureWeight($0, $1)";
+    case wgsl: return 0.0f;
+#ifdef FK_NOISE_LINKED
+    case spirv: return fkClosureWeight(offset, k);
+#endif
     }
 }
 
