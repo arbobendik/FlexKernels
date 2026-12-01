@@ -44,6 +44,7 @@ struct TestScene : IScene {
     bool varyingUsed() { return true; }
     bool hairUsed() { return true; }
     bool lampsUsed() { return true; }
+    bool roughGlassUsed() { return true; }
     bool dispersionUsed() { return true; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
