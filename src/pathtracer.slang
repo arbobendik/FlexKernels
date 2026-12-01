@@ -1668,4 +1668,104 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return through * coverage + (1.0f - coverage);
 }
 
+// A surface's closures as Cycles keeps them, its Mix and Add Shaders flattened: count materials and their weights,
+// closure k the consumer's fkClosureMaterial(offset, k) and fkClosureWeight(offset, k). Producers give count >= 2
+// closures, each of weight > 0, all sharing the vertex's indices of refraction
+public func closureMaterial(offset: uint, k: uint) -> Material {
+    __target_switch {
+    case cpp:
+        // The tests' hooks, set where a test mixes closures
+        __requirePrelude("struct Material;\nstatic Material (*fkClosureMaterial)(uint32_t, uint32_t);\n"
+            "static float (*fkClosureWeight)(uint32_t, uint32_t);\n");
+        __intrinsic_asm "fkClosureMaterial($0, $1)";
+    case cuda:
+    case wgsl:
+    case glsl:
+        __intrinsic_asm "fkClosureMaterial($0, $1)";
+    }
+}
+public func closureWeight(offset: uint, k: uint) -> float {
+    __target_switch {
+    case cpp:
+    case cuda:
+    case wgsl:
+    case glsl:
+        __intrinsic_asm "fkClosureWeight($0, $1)";
+    }
+}
+
+// Every closure's BSDF toward out_dir, weighted, as Cycles evaluates its closures at a light sample, and the density
+// MIS weighs sampleClosures' directions by, the same toward a light and toward a sampled direction: each closure's
+// lobe probabilities at out_dir's own half vector. Lobes whose share sampleBSDF picks by its drawn half vector (the
+// diffuse, the sheen) make it approximate, costing MIS noise but no bias, sampleClosures' throughput not dividing by it
+// => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
+[CudaDeviceExport] public func closuresBSDF(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
+    wavelength: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint, out density: float) -> float3 {
+    var total: float = 0.0f;
+    for (var k: uint = 0u; k < count; k++) {
+        total += closureWeight(offset, k);
+    }
+    let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(in_dir, out_dir, n, eta_i, eta_o), refracted);
+    var f: float3 = float3(0.0f);
+    density = 0.0f;
+    for (var k: uint = 0u; k < count; k++) {
+        let material: Material = pathMaterial(closureMaterial(offset, k), wavelength);
+        let drawn: Facets = drawFacets(in_dir, n, material, random_state);
+        // The coat's microfacet out_dir's reflective one where the coat is met
+        let coated: bool = dot(drawn.coat_h, drawn.coat_h) > 0.0f;
+        let coat_h: float3 = select(float3(0.0f), reflectedHalf(in_dir, out_dir), coated);
+        let facets: Facets = Facets(h, coat_h);
+        float3 throughputs[6];
+        float pdfs[6];
+        BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
+        let weight: float = closureWeight(offset, k);
+        for (var i: uint = 0u; i < 6u; i++) {
+            f += weight * throughputs[i] * pdfs[i];
+            density += weight / total * pdfs[i];
+        }
+    }
+    return f;
+}
+
+// Light sampling where any closure takes it: a rough closure's lobe is too wide for BSDF sampling alone to find small
+// lights, whatever the others
+[CudaDeviceExport] public func closuresNEE(offset: uint, count: uint, wavelength: float, n_dot_v: float, eta_i: float,
+    eta_o: float) -> bool {
+    var nee: bool = false;
+    for (var k: uint = 0u; k < count; k++) {
+        nee = nee || neeDecision(pathMaterial(closureMaterial(offset, k), wavelength), n_dot_v, eta_i, eta_o);
+    }
+    return nee;
+}
+
+// One closure picked by its share of the weights, its sampleBSDF's direction and throughput, the one-sample estimate
+// of the weighted closures, exact for the way it samples: closure k picked with w_k / W, then its lobe and direction
+// as sampleBSDF picks them. The pdf closuresBSDF's density for MIS where a mix's direction isn't a delta lobe's; a
+// single closure exactly sampleBSDF's sample, its throughput times W
+// => throughput = W * f_k / PDF_k, sampleBSDF's f_k / PDF_k
+[CudaDeviceExport] public func sampleClosures(in_dir: float3, n: float3, offset: uint, count: uint, wavelength: float,
+    eta_i: float, eta_o: float, random_init: uint) -> SampleBSDF {
+    var total: float = 0.0f;
+    for (var k: uint = 0u; k < count; k++) {
+        total += closureWeight(offset, k);
+    }
+    var u: float = draw(random_init, NOISE_LOBE | NOISE_SECOND).value * total;
+    var pick: uint = 0u;
+    while (pick + 1u < count && u >= closureWeight(offset, pick)) {
+        u -= closureWeight(offset, pick);
+        pick++;
+    }
+    let material: Material = pathMaterial(closureMaterial(offset, pick), wavelength);
+    var sample: SampleBSDF = sampleBSDF(in_dir, n, material, eta_i, eta_o, drawFacets(in_dir, n, material, random_init),
+        random_init, float2(0.0f));
+    sample.throughput *= total;
+    if (count > 1u && sample.pdf > 0.0f) {
+        var density: float;
+        closuresBSDF(in_dir, sample.unit_direction, n, offset, count, wavelength, eta_i, eta_o, sample.refracted,
+            random_init, density);
+        sample.pdf = density;
+    }
+    return sample;
+}
+
 __include walk;
