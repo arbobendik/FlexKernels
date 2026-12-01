@@ -90,7 +90,8 @@ __extern_cpp public struct Random {
             r = next;
         }
         let index: uint = l + r * size;
-        ranks[i] = size * size >= 65536u ? index / (size * size / 65536u) : index * (65536u / (size * size));
+        if (size * size >= 65536u) ranks[i] = index / (size * size / 65536u);
+        else ranks[i] = index * (65536u / (size * size));
     }
     let unbound: bool = ranks[0] == 0xFFFFu && ranks[1] == 0xFFFFu;
     let across_unbound: bool = ranks[2] == 0xFFFFu && ranks[3] == 0xFFFFu;
