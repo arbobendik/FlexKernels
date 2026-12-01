@@ -1734,8 +1734,10 @@ public func closureWeight(offset: uint, k: uint) -> float {
         BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
         let weight: float = closureWeight(offset, k);
         for (var i: uint = 0u; i < 6u; i++) {
-            f += weight * throughputs[i] * pdfs[i];
-            density += weight / total * pdfs[i];
+            if (pdfs[i] > 0.0f) {
+                f += weight * throughputs[i] * pdfs[i];
+                density += weight / total * pdfs[i];
+            }
         }
     }
     return f;

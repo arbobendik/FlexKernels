@@ -140,5 +140,23 @@ int main() {
     ok = albedo("gold, silver, blue", 3) && ok;
     MIX[0] = material(ONE, 0.6f, 0, 0), MIX[1] = material(ONE, 0.2f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.3f;
     ok = albedo("rough dielectric and metal", 2) && ok;
-    return !ok;
+    // Diffuse + Translucent lit from the front and from behind, including grazing directions across the shading normal
+    MIX[0] = Material{ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    MIX[1] = Material{ZERO, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ONE, ZERO, 0.5f, 0, 0, ZERO};
+    WEIGHTS[0] = 0.5f, WEIGHTS[1] = 0.5f;
+    bool finite = true;
+    double mix_err = 0;
+    const Vector<float, 3> down(0, 0, -1);
+    for (int side = 0; side < 2; side++) for (int k = 0; k < 2; k++) {
+        const Vector<float, 3> out = dir(k ? 2.5f : 0.5f, 0.3f);
+        float density;
+        const Vector<float, 3> f = closuresBSDF(down, out, n, 0, 2, 0, 1, 1, side == 1, 1u, &density);
+        const float due = side == k ? 0.5f * fabsf(out.z) / float(M_PI) : 0.0f;
+        finite = finite && isfinite(f.x) && isfinite(f.y) && isfinite(f.z) && isfinite(density);
+        mix_err = fmax(mix_err, fabs(f.x - due) + fabs(f.y - due) + fabs(f.z - due) + fabs(density - due));
+    }
+    const bool mix_ok = finite && mix_err < 1e-5;
+    printf("diffuse and translucent: finite %d, off weighted sum by %.1e%s\n", finite, mix_err,
+        mix_ok ? "" : "  FAILED");
+    return !(ok && mix_ok);
 }
