@@ -51,9 +51,9 @@ public static const uint STREAM_CAMERA = 384u;
 // No lobe: camera rays
 public static const uint LOBE_NONE = 3u;
 
-// Stream compaction of the temporal and paired spatial shifts (Sec. 6.2.2), sorted into bins of equal reconnection type and replay depth
+// Stream compaction of the temporal and paired spatial shifts (Sec. 6.2.2), sorted into bins of equal replay surface depth
 public static const uint SHIFT_DEPTHS = 8u;
-public static const uint SHIFT_BINS = 40u;
+public static const uint SHIFT_BINS = 8u;
 
 public static const float POW32 = 4294967296.0;
 #endif
@@ -2623,12 +2623,15 @@ public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJo
 #endif
 }
 
-// Compaction bin of shifting r: reconnection type, with environment next event estimation apart from light sampling, and replay depth
+// Compaction bin of shifting r: replay surface vertices visited, clamped to SHIFT_BINS
 public func shiftBin(r: Reservoir) -> uint {
     let rc: uint = extractBits(r.path, PATH_RC, 2u);
-    let kind: uint = select(rc, 4u, rc == RC_LIGHT && extractBits(r.path, PATH_TYPE, 3u) == END_SKY);
-    let depth: uint = select(extractBits(r.path, PATH_K, 5u), extractBits(r.path, PATH_END, 5u) + 1u, rc == RC_NONE);
-    return kind * SHIFT_DEPTHS + clamp(depth, 1u, SHIFT_DEPTHS) - 1u;
+    let end_type: uint = extractBits(r.path, PATH_TYPE, 3u);
+    let k: uint = extractBits(r.path, PATH_K, 5u);
+    let end: uint = extractBits(r.path, PATH_END, 5u);
+    let suffix: bool = rc == RC_SURFACE && (end_type == END_EMIT || end_type == END_POINT);
+    let depth: uint = select(select(k, k + 1u, rc == RC_SURFACE), end + 1u, rc == RC_NONE || suffix);
+    return clamp(depth, 1u, SHIFT_BINS) - 1u;
 }
 
 // Bins of the jobs of p, SHIFT_BINS for shifts without work

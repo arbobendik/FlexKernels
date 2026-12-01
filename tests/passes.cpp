@@ -4,7 +4,7 @@
 #include <vector>
 #include "pathtracer.cpp"
 
-static const int W = 16, H = 8, BINS = 40;
+static const int W = 16, H = 8, BINS = 8;
 static Reservoir temporal[W * H];
 // Dispatch size, counts and cursors per bin, then the jobs
 static uint32_t queue[3 + 2 * BINS + 3 * W * H];
