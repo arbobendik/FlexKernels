@@ -781,7 +781,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 
 // One half vector ggx_n's dielectric terms
-[ForceInline] func halfTerms(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, frame: AnisotropicFrame,
+#ifndef FK_GLSL
+[ForceInline]
+#endif
+func halfTerms(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, frame: AnisotropicFrame,
     material: Material, eta_i: float, eta_o: float, f0: float, eta_level: float) -> HalfTerms {
     // Calculate shared half vector dot products
     let v_dot_h: float = dot(ggx_n, v);
@@ -827,7 +830,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 
 // The lobes' weights and shares of one half vector's terms under one coat layer, over lobeWeights' terms free of both
-[ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, material: Material, scale: float3,
+#ifndef FK_GLSL
+[ForceInline]
+#endif
+func facetWeights(half: HalfTerms, layer: CoatLayer, material: Material, scale: float3,
     sheen_component: float, toon_component: float, rebounce: float3, sheen: float3, toon: float3) -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
