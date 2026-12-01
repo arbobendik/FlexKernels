@@ -2165,7 +2165,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #endif
                 // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
                 wrong_side = AT_FCPT(!hair &&) wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
-                if (wrong_side && material.transmission > 0.0f) {
+                if (wrong_side && material.transmission > 0.0f && material.roughness > 0.0f) {
                     let geometry_bsdf_sampled: SampleBSDF = sampleBSDF(bsdf_sampled.unit_direction, surface.geometry_n, material, eta.x, eta.y, drawFacets(bsdf_sampled.unit_direction, surface.geometry_n, material, bsdf_sampled.random_state), bsdf_sampled.random_state, float2(0.0f));
                     bsdf_sampled.unit_direction = geometry_bsdf_sampled.unit_direction;
                     bsdf_sampled.refracted = geometry_bsdf_sampled.refracted;
