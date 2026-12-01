@@ -189,6 +189,10 @@ __extern_cpp public struct Surface {
     // Fiber tangent, its length the table level + 1, 0 off hair
     __extern_cpp public float3 hair = float3(0.0f);
 #endif
+    // Its closures, Mix and Add Shaders flattened: the consumer's range (offset, count) of fkClosureMaterial and
+    // fkClosureWeight, read for count >= 2; else its material alone
+    __extern_cpp public uint closure_offset = 0u;
+    __extern_cpp public uint closure_count = 0u;
 }
 
 #ifdef FK_FCPT_WALK
@@ -1319,6 +1323,19 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 // Per lobe: w_power = PDF_light^2 / (PDF_light^2 + PDF_lobe^2)
 // => throughput * PDF_lobe / PDF_light * w_power = throughput * PDF_lobe / (PDF_light * (1 + (PDF_lobe / PDF_light)^2))
 // Delta lights or no competing BSDF sample: w_power = 1
+// A light sample through a surface's closures, weighed against sampleClosures' one density as lightBSDF weighs each
+// lobe's: f = sum_k w_k sum_i throughput_ki PDF_ki, times light.density^2 / (light.density^2 + density^2) competing
+func closuresLight(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2,
+    competing: bool) -> float3 {
+    let refracted: bool = dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, light.dir) <= 0.0f;
+    var density: float;
+    let f: float3 = closuresBSDF(in_dir, light.dir, surface.smooth_n, surface.closure_offset, surface.closure_count,
+        wavelength, eta.x, eta.y, refracted, surface.random_state, density);
+    let weigh: bool = competing && light.density != 0.0f;
+    return f * light.radiance * select(1.0f, light.density * light.density / (light.density * light.density
+        + density * density), weigh);
+}
+
 func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: float3, material: Material, eta_i: float, eta_o: float, competing: bool, facets: Facets) -> float3 {
     let refracted: bool = dot(geometry_n, - in_dir) * dot(geometry_n, light.dir) <= 0.0f;
     var throughputs: float3[6];
@@ -1907,7 +1924,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         let eta: float2 = wavelengthEta(material, n_dot_v, wavelength);
         var facets: Facets = AT_HAIR(Facets(float3(0.0f), float3(0.0f)),
             drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state));
-        var nee: bool = scatter && b <= scene.maxBounces() && neeDecision(material, n_dot_v, eta.x, eta.y);
+        let mixed: bool = surface.closure_count >= 2u;  // Of closures: theirs in place of the material's BSDF
+        var nee: bool = scatter && b <= scene.maxBounces();
+        if (nee && mixed) nee = closuresNEE(surface.closure_offset, surface.closure_count, wavelength, n_dot_v, eta.x,
+            eta.y);
+        else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         // Light is sampled at the top layer alone
         if (layersUsed() && (passed || layer != 0u)) {
             nee = false;
@@ -1961,7 +1982,12 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 );
             // BSDF only for samples bringing light
             if (any(light.radiance != float3(0.0f))) {
-                lit = AT_HAIR(hairLight(scene, surface, ray.unit_direction, light, b < scene.maxBounces()), lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y, b < scene.maxBounces(), facets));
+                let competing: bool = b < scene.maxBounces();
+                if (mixed) lit = AT_HAIR(hairLight(scene, surface, ray.unit_direction, light, competing),
+                    closuresLight(ray.unit_direction, light, surface, wavelength, eta, competing));
+                else lit = AT_HAIR(hairLight(scene, surface, ray.unit_direction, light, competing),
+                    lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y,
+                    competing, facets));
             }
         }
         if (arrived) {
@@ -2075,7 +2101,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
             }
             // No sky sample at hair
-            if (nee && AT_HAIR(false, environmentMapped(scene)) && b < scene.maxBounces()) {
+            // No sky sample through closures: their escapes take the full weight (sky_pdf 0)
+            if (nee && AT_HAIR(false, environmentMapped(scene)) && b < scene.maxBounces() && !mixed) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
                     AT_FCPT(, context)
                     );
@@ -2121,8 +2148,15 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     return fail;
                 }
             } else if (!arrived) {
-                var bsdf_sampled: SampleBSDF = AT_HAIR(scene.sampleHair(surface.hair, material.albedo, material.specular_tint, ray.unit_direction, surface.random_state),
-                    sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets, surface.random_state, float2(0.0f)));
+                var bsdf_sampled: SampleBSDF;
+                if (mixed) bsdf_sampled = AT_HAIR(scene.sampleHair(surface.hair, material.albedo,
+                    material.specular_tint, ray.unit_direction, surface.random_state),
+                    sampleClosures(ray.unit_direction, surface.smooth_n, surface.closure_offset, surface.closure_count,
+                    wavelength, eta.x, eta.y, surface.random_state));
+                else bsdf_sampled = AT_HAIR(scene.sampleHair(surface.hair, material.albedo,
+                    material.specular_tint, ray.unit_direction, surface.random_state),
+                    sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
+                    surface.random_state, float2(0.0f)));
 #ifdef FK_FCPT_WALK
                 if (hair && !(bsdf_sampled.pdf > 0.0f)) {
                     // Hair's row past a pole: no direction
@@ -2241,9 +2275,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
             // Eq. 5 from this vertex along the sampled lobe
-            let inverse_footprint: bool = lobe.pdf > 0.0f && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
+            // Never reconnected through closures, whose lobes one index cannot name: random replay passes them
+            let inverse_footprint: bool = !mixed && lobe.pdf > 0.0f
+                && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
             // Whether a sampled lobe is rough enough to reconnect through (Sec. 4.2)
-            let rough: bool = lobe.pdf > 0.0f && (spread_out || roughness >= RESTIR_ROUGHNESS);
+            let rough: bool = !mixed && lobe.pdf > 0.0f && (spread_out || roughness >= RESTIR_ROUGHNESS);
             if (arrived) {
                 if (!inverse_footprint) {
                     return fail;
@@ -2288,6 +2324,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
             // Straight transmission keeps the preceding vertex's density against the sky
             sky_pdf = select(lobe.pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
+            sky_pdf = select(sky_pdf, 0.0f, mixed);  // Unsampled sky through closures
             AT_FCPT(sky_pdf = select(sky_pdf, 0.0f, hair);)  // Hair's sky is unsampled
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
