@@ -311,6 +311,96 @@ static bool skyTests() {
     printf("mixed sky zero weights: finite zero %d%s\n", zero_ok, tag[!zero_ok]);
     return ok && zero_ok;
 }
+static bool restirTests() {
+    bool ok = true;
+    const char* tag[2] = {"", "  FAILED"};
+    const Material lam = Material{ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    // Two mixed spheres: RC_SURFACE and RC_ENV reconnections, identity replay, and cross-domain shift
+    MIX[0] = Material{V(0.8f, 0.3f, 0.2f), ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    MIX[1] = material(V(0.2f, 0.5f, 0.9f), 0.3f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.4f;
+    SPHERES[0] = {ZERO, 1, material(V(0.5f, 0.5f, 0.5f), 0.5f, 0, 0), 0, 2, 0};
+    SPHERES[1] = {V(0, 0, 2.5f), 1, material(V(0.5f, 0.5f, 0.5f), 0.5f, 0, 0), 0, 2, 0};
+    SPHERE_COUNT = 2, MAX_BOUNCES = 3, USE_CDF = true, LOBE_WORLD = false;
+    int rc_surf = 0, rc_env = 0, cross_ok = 0;
+    double f_err = 0, jac_err = 0;
+    for (int i = 0; i < 4096; i++) {
+        const Domain dom = cameraDomain(V(2.5f, 0, 0), ZERO, 0.35f, i);
+        Reservoir path = {};
+        path.seed = hash(3 * i + 2);
+        Selection sel = {};
+        sel.random_state = hash(3 * i + 3);
+        walk_hook(dom, path, false, 1, &sel);
+        const Reservoir kept = finalize(sel, 1);
+        const uint32_t rc = (kept.path >> 10) & 3u;
+        if (!(kept.w > 0) || (rc != 1u && rc != 3u)) continue;
+        if (rc == 1u) rc_surf++;
+        if (rc == 3u) rc_env++;
+        Selection dummy = {};
+        const Shift sh = walk_hook(dom, kept, true, 0, &dummy);
+        f_err = fmax(f_err, fabs(sh.f.x / sh.jac - kept.f.x) + fabs(sh.f.y / sh.jac - kept.f.y)
+            + fabs(sh.f.z / sh.jac - kept.f.z));
+        jac_err = fmax(jac_err, fabs(sh.jac - 1.0f));
+        const Domain dom2 = cameraDomain(V(2.5f, 0.05f, 0.02f), ZERO, 0.35f, i);
+        const Shift cs = walk_hook(dom2, kept, true, 0, &dummy);
+        if (cs.jac > 0 && isfinite(cs.f.x) && isfinite(cs.jac)) cross_ok++;
+    }
+    const bool rc_pass = rc_surf > 0 && rc_env > 0 && cross_ok > 0 && f_err < 1e-5 && jac_err < 5e-4;
+    printf("mixed ReSTIR: RC_SURFACE %d, RC_ENV %d, cross %d, f err %.1e, jac err %.1e%s\n", rc_surf, rc_env,
+        cross_ok, f_err, jac_err, tag[!rc_pass]);
+    ok = ok && rc_pass;
+    // Mirror (roughness=0) + diffuse (roughness=1) with averaged material roughness=0.5
+    MIX[0] = material(ONE, 0.0f, 1, 0), MIX[1] = lam, WEIGHTS[0] = 0.5f, WEIGHTS[1] = 0.5f;
+    SPHERES[0] = {ZERO, 1, material(ONE, 0.5f, 0.5f, 0), 0, 2, 0};
+    SPHERE_COUNT = 1, MAX_BOUNCES = 2, USE_CDF = true;
+    int delta_env = 0, rough_env = 0;
+    double mirror_err = 0;
+    for (int i = 0; i < 4096; i++) {
+        const Domain dom = cameraDomain(V(0, 0, 3), ZERO, 0.3f, i);
+        Reservoir path = {};
+        path.seed = hash(3 * i + 2);
+        Selection sel = {};
+        sel.random_state = hash(3 * i + 3);
+        walk_hook(dom, path, false, 1, &sel);
+        const Reservoir kept = finalize(sel, 1);
+        const uint32_t rc = (kept.path >> 10) & 3u, type = (kept.path >> 12) & 7u;
+        if (!(kept.w > 0) || type != 3u) continue;
+        if (rc == 0u) delta_env++;
+        if (rc == 3u) rough_env++;
+        Selection dummy = {};
+        const Shift sh = walk_hook(dom, kept, true, 0, &dummy);
+        mirror_err = fmax(mirror_err, fabs(sh.f.x - kept.f.x) + fabs(sh.jac - 1.0f));
+    }
+    const bool mir_pass = delta_env > 0 && rough_env > 0 && mirror_err < 1e-4;
+    printf("mixed mirror+diffuse: delta %d, rough %d, replay err %.1e%s\n", delta_env, rough_env, mirror_err,
+        tag[!mir_pass]);
+    ok = ok && mir_pass;
+    // Translucent + diffuse with opaque averaged surface.material: per-closure isTranslucent replay
+    MIX[0] = lam;
+    MIX[1] = Material{ZERO, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ONE, ZERO, 0.5f, 0, 0, ZERO};
+    WEIGHTS[0] = 0.5f, WEIGHTS[1] = 0.5f;
+    SPHERES[0] = {ZERO, 1, lam, 0, 2, 0};
+    SPHERE_COUNT = 1, MAX_BOUNCES = 2, USE_CDF = true;
+    int tr_rc = 0;
+    double tr_err = 0;
+    for (int i = 0; i < 4096; i++) {
+        const Domain dom = cameraDomain(V(0, 0, 3), ZERO, 0.3f, i);
+        Reservoir path = {};
+        path.seed = hash(3 * i + 2);
+        Selection sel = {};
+        sel.random_state = hash(3 * i + 3);
+        walk_hook(dom, path, false, 1, &sel);
+        const Reservoir kept = finalize(sel, 1);
+        const uint32_t rc = (kept.path >> 10) & 3u;
+        if (!(kept.w > 0) || rc != 3u) continue;
+        tr_rc++;
+        Selection dummy = {};
+        const Shift sh = walk_hook(dom, kept, true, 0, &dummy);
+        tr_err = fmax(tr_err, fabs(sh.f.x - kept.f.x) + fabs(sh.jac - 1.0f));
+    }
+    const bool tr_pass = tr_rc > 0 && tr_err < 1e-4;
+    printf("mixed translucent+diffuse: RC_ENV %d, replay err %.1e%s\n", tr_rc, tr_err, tag[!tr_pass]);
+    return ok && tr_pass;
+}
 
 int main() {
     fkClosureMaterial = mixed, fkClosureWeight = weight;
@@ -369,5 +459,5 @@ int main() {
     const bool mix_ok = finite && mix_err < 1e-5;
     printf("diffuse and translucent: finite %d, off weighted sum by %.1e%s\n", finite, mix_err,
         mix_ok ? "" : "  FAILED");
-    return !(ok && mix_ok && skyTests());
+    return !(ok && mix_ok && skyTests() && restirTests());
 }
