@@ -191,6 +191,101 @@ static bool albedo(const char* name, unsigned count) {
     return ok;
 }
 
+static Domain cameraDomain(V cam, V aim, float angle, int i) {
+    const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
+    const float z = 1 - u.value * (1 - cosf(angle)), r = sqrtf(fmaxf(0, 1 - z * z)), phi = 6.2831853f * v.value;
+    const V w = scaled(aim - cam, 1 / sqrtf(dotv(aim - cam, aim - cam)));
+    V t(0, 1, 0);
+    if (fabsf(w.x) < 0.9f) t = V(1, 0, 0);
+    const V a = scaled(t - scaled(w, dotv(t, w)), 1 / sqrtf(1 - dotv(t, w) * dotv(t, w)));
+    const V b(w.y * a.z - w.z * a.y, w.z * a.x - w.x * a.z, w.x * a.y - w.y * a.x);
+    const V d = scaled(a, r * cosf(phi)) + scaled(b, r * sinf(phi)) + scaled(w, z);
+    const Hit hit = HookScene_traverseInstanceBVH_0(Ray{cam, d}, true, 1e30f, true, NO_HIT, true);
+    return Domain{cam, cam + scaled(d, hit.distance), hit};
+}
+static void furnaceWalk(int n, V cam, V aim, float angle, double& mean, double& se) {
+    double sum = 0, sum2 = 0;
+    for (int i = 0; i < n; i++) {
+        const Domain dom = cameraDomain(cam, aim, angle, i);
+        Reservoir path = {};
+        path.seed = hash(3 * i + 2);
+        Selection sel = {};
+        sel.random_state = hash(3 * i + 3);
+        walk_hook(dom, path, false, 1, &sel);
+        const double y = sel.color.x;
+        sum += y, sum2 += y * y;
+    }
+    mean = sum / n, se = sqrt(fmax(sum2 / n - mean * mean, 0) / n);
+}
+static bool skyTests() {
+    bool ok = true;
+    const Material lam = Material{ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    MIX[0] = lam, MIX[1] = material(ONE, 0.3f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.4f;
+    SPHERES[0] = {ZERO, 1, material(V(0.1f, 0.1f, 0.1f), 0.5f, 0, 0), 0, 2, 0};
+    SPHERE_COUNT = 1, MAX_BOUNCES = 2;
+    const char* tag[2] = {"", "  FAILED"};
+    for (int lp = 0; lp < 2; lp++) {
+        LOBE_WORLD = lp == 1;
+        USE_CDF = true, SKY_SHADOWS = 0;
+        double m_sky = 0, se_sky = 0, m_ref = 0, se_ref = 0;
+        furnaceWalk(1 << 15, V(0, 0, 3), ZERO, 0.3f, m_sky, se_sky);
+        const int shadows = SKY_SHADOWS;
+        USE_CDF = false;
+        furnaceWalk(1 << 15, V(0, 0, 3), ZERO, 0.3f, m_ref, se_ref);
+        const double se = sqrt(se_sky * se_sky + se_ref * se_ref);
+        const bool pass = shadows > 0 && fabs(m_sky - m_ref) < fmax(4 * se, 1e-4);
+        printf("mixed sky (worldReadsPath=%d): %.5f vs %.5f +- %.5f, shadows %d%s\n", lp, m_sky, m_ref, se, shadows,
+            tag[!pass]);
+        ok = ok && pass;
+    }
+    MIX[0] = Material{V(0.8f, 0.2f, 0.1f), ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    MIX[1] = material(V(0.1f, 0.3f, 0.9f), 0.3f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.4f;
+    SPHERES[0] = {ZERO, 1, lam, 0, 0, 0};
+    SPHERES[1] = {V(0, 0, 2.5f), 1, material(V(0, 0.9f, 0), 0.5f, 0, 0), 0, 2, 0};
+    SPHERE_COUNT = 2, MAX_BOUNCES = 2, USE_CDF = true;
+    for (int lp = 0; lp < 2; lp++) {
+        LOBE_WORLD = lp == 1;
+        int seen = 0;
+        double worst = 0;
+        for (int i = 0; i < 4096; i++) {
+            const Domain dom = cameraDomain(V(2.5f, 0, 0), ZERO, 0.35f, i);
+            Reservoir path = {};
+            path.seed = hash(3 * i + 2);
+            Selection sel = {};
+            sel.random_state = hash(3 * i + 3);
+            walk_hook(dom, path, false, 1, &sel);
+            const Reservoir kept = finalize(sel, 1);
+            const uint32_t end = kept.path & 31u, k = (kept.path >> 5) & 31u, rc = (kept.path >> 10) & 3u;
+            const uint32_t type = (kept.path >> 12) & 7u;
+            if (!(kept.w > 0) || rc != 1u || k != 1u || end != 1u || type != 4u) continue;
+            seen++;
+            Selection dummy = {};
+            const Shift sh = walk_hook(dom, kept, true, 0, &dummy);
+            worst = fmax(worst, fabs(sh.f.x - kept.f.x) + fabs(sh.f.y - kept.f.y) + fabs(sh.f.z - kept.f.z)
+                + fabs(sh.jac - 1.0f));
+        }
+        const bool pass = seen > 0 && worst < 1e-4;
+        printf("mixed END_SKY replay (worldReadsPath=%d): %d paths, max err %.1e%s\n", lp, seen, worst, tag[!pass]);
+        ok = ok && pass;
+    }
+    WEIGHTS[0] = 0, WEIGHTS[1] = 0, SPHERE_COUNT = 1;
+    SPHERES[0] = {ZERO, 1, lam, 0, 2, 0};
+    bool zero_ok = true;
+    for (int lp = 0; lp < 2; lp++) {
+        LOBE_WORLD = lp == 1;
+        const Domain dom = cameraDomain(V(0, 0, 3), ZERO, 0.2f, 7);
+        Reservoir path = {};
+        path.seed = 42;
+        Selection sel = {};
+        sel.random_state = 99;
+        walk_hook(dom, path, false, 1, &sel);
+        zero_ok = zero_ok && isfinite(sel.color.x) && isfinite(sel.color.y) && isfinite(sel.color.z)
+            && sel.color.x == 0 && sel.color.y == 0 && sel.color.z == 0;
+    }
+    printf("mixed sky zero weights: finite zero %d%s\n", zero_ok, tag[!zero_ok]);
+    return ok && zero_ok;
+}
+
 int main() {
     fkClosureMaterial = mixed, fkClosureWeight = weight;
     const Vector<float, 3> n(0, 0, 1);
@@ -248,5 +343,5 @@ int main() {
     const bool mix_ok = finite && mix_err < 1e-5;
     printf("diffuse and translucent: finite %d, off weighted sum by %.1e%s\n", finite, mix_err,
         mix_ok ? "" : "  FAILED");
-    return !(ok && mix_ok);
+    return !(ok && mix_ok && skyTests());
 }
