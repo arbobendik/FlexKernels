@@ -7,11 +7,102 @@
 #include <math.h>
 #include "pathtracer.cpp"
 
-static const Vector<float, 3> ZERO(0, 0, 0), ONE(1, 1, 1);
-static Material MIX[3];
-static float WEIGHTS[3];
+using V = Vector<float, 3>; using F2 = Vector<float, 2>; using U2 = Vector<uint32_t, 2>;
+using U4 = Vector<uint32_t, 4>; using F4 = Vector<float, 4>;
+static const V ZERO(0, 0, 0), ONE(1, 1, 1);
+static const Hit NO_HIT = {F2(0, 0), 0xFFFFFFFFu, 0, 0, 0};
+static Material MIX[4]; static float WEIGHTS[4];
 static Material mixed(uint32_t offset, uint32_t k) { return MIX[offset + k]; }
 static float weight(uint32_t offset, uint32_t k) { return WEIGHTS[offset + k]; }
+struct Sphere { V center; float radius; Material mat; uint32_t offset, count; float tilt; };
+static Sphere SPHERES[4]; static uint32_t SPHERE_COUNT = 0, MAX_BOUNCES = 2;
+static bool USE_CDF = true, LOBE_WORLD = false; static int SKY_SHADOWS = 0;
+static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
+    Hit hit = {F2(0, 0), 0xFFFFFFFFu, 0, 0, max_len};
+    float near = 0.0f;
+    if (surface) near = 1e-4f;
+    for (uint32_t i = 0; i < SPHERE_COUNT; i++) {
+        const double ox = double(ray.origin.x) - SPHERES[i].center.x, oy = double(ray.origin.y) - SPHERES[i].center.y,
+            oz = double(ray.origin.z) - SPHERES[i].center.z, r = SPHERES[i].radius;
+        const double b = ox * ray.unit_direction.x + oy * ray.unit_direction.y + oz * ray.unit_direction.z;
+        const double disc = b * b - (ox * ox + oy * oy + oz * oz - r * r);
+        if (disc < 0) continue;
+        const double s = sqrt(disc);
+        const float roots[2] = {float(-b - s), float(-b + s)};
+        for (int k = 0; k < 2; k++) {
+            const float t = roots[k];
+            if (!(t > near) || (left.instance_index == i && !(t > 1e-4f * SPHERES[i].radius))) continue;
+            if (t < hit.distance) {
+                const V on = ray.origin + scaled(ray.unit_direction, t) - SPHERES[i].center;
+                hit.instance_index = i, hit.distance = t;
+                hit.uv = F2(acosf(fmaxf(-1, fminf(1, on.z / SPHERES[i].radius))), atan2f(on.y, on.x));
+            }
+            break;
+        }
+    }
+    return hit;
+}
+Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, uint32_t, uint32_t, V, F2) {
+    const Sphere& s = SPHERES[hit.instance_index];
+    const V n = scaled(o - s.center, 1.0f / s.radius);
+    V smooth = n;
+    if (s.tilt != 0.0f) {
+        const V x = V(1, 0, 0) - scaled(n, n.x);
+        smooth = scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
+    }
+    Surface sf = {smooth, n, 1e-4f, s.mat, false, st, 1.0f, false, {ZERO, ZERO}, 0xFFFFFFFFu};
+    sf.closure_offset = s.offset, sf.closure_count = s.count;
+    return sf;
+}
+Surface HookScene_surfaceAt_0(Hit h, V o, uint32_t s) {
+    return HookScene_surfaceAtPath_0(h, o, s, 0, 0, 1, 0, ZERO, F2(0, 0));
+}
+Surface HookScene_lightSurfaceAt_0(Hit h, V p, uint32_t s, V, uint32_t, float) {
+    return HookScene_surfaceAt_0(h, p, s);
+}
+SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return {}; }
+SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return {}; }
+uint32_t HookScene_layers_0(Hit) { return 1; }            uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
+uint32_t HookScene_lightSlot_0(Hit) { return 0; }         uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
+U4 HookScene_lightNode_0(uint32_t) { return U4(1, 0, 0, 0); }
+U4 HookScene_lightTrail_0(uint32_t) { return U4(0, 0, 0, 0); }
+LightBounds HookScene_lightBounds_0(uint32_t) { return LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1}; }
+bool HookScene_slotLeaf_0(uint32_t, uint32_t, U4) { return false; }  Light HookScene_light_0(uint32_t) { return {}; }
+Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
+V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return ZERO; }
+V HookScene_hitPosition_0(Hit hit) {
+    const Sphere& s = SPHERES[hit.instance_index];
+    return s.center + scaled(V(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x)),
+        s.radius);
+}
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V, uint32_t, uint32_t, uint32_t, uint32_t, bool sf, float, float,
+    Hit left, Hit) {
+    if (!(l < 4294967296.0f)) SKY_SHADOWS++;
+    if (HookScene_traverseInstanceBVH_0(ray, false, l, sf, left, false).instance_index != 0xFFFFFFFFu) return ZERO;
+    return ONE;
+}
+uint32_t HookScene_maxBounces_0() { return MAX_BOUNCES; } bool HookScene_worldReadsPath_0() { return LOBE_WORLD; }
+bool HookScene_flagsEscapes_0() { return true; }          V HookScene_ambient_0() { return ONE; }
+V HookScene_env_map_sample_0(V, uint32_t, uint32_t lobe) {
+    if (LOBE_WORLD && (lobe & ~8u) != 0u) return scaled(ONE, 0.5f);
+    return ONE;
+}
+U2 HookScene_environmentMapSize_0() { return U2(4, 2); }  void HookScene_scattered_0(V, V) {}
+U2 HookScene_environmentCdfSize_0() { if (USE_CDF) return U2(5, 2); return U2(1, 1); }
+F4 HookScene_environmentCdf_0(U2 c) {
+    if (c.x == 4) return F4((c.y + 1) / 2.0f, 0.5f, 0, 0);
+    return F4((c.x + 1) / 4.0f, 0.25f, 0, 0);
+}
+Medium HookScene_cameraMedium_0(V, float, uint32_t* f) { *f = 0xFFFFFFFFu; return Medium{ZERO, ZERO}; }
+bool HookScene_varyingUsed_0() { return false; }          bool HookScene_hairUsed_0() { return false; }
+bool HookScene_lampsUsed_0() { return false; }            bool HookScene_dispersionUsed_0() { return false; }
+bool HookScene_shadowFirst_0() { return true; }           float HookScene_majorant_0(uint32_t) { return 0.0f; }
+Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
+float HookScene_trackMedium_0(uint32_t, V, V, float d, uint32_t*, V*, V*, V*, V*, float*, uint32_t, uint32_t, bool) {
+    return 2 * d;
+}
 static Material material(Vector<float, 3> albedo, float roughness, float metallic, float transmission) {
     return Material{albedo, ZERO, roughness, metallic, transmission, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
