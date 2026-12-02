@@ -1768,6 +1768,50 @@ public func closureWeight(offset: uint, k: uint) -> float {
     return f;
 }
 
+// Mixture density of a surface's closures toward out_dir for MIS, out of line for walk_0
+[noinline] func closuresDensity(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
+    wavelength: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint) -> float {
+    var terms: float3[6];
+    var pdfs: float[6];
+    var density: float;
+    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, eta_i, eta_o, refracted, random_state, terms, pdfs,
+        density);
+    return density;
+}
+
+struct ClosurePick {
+    Material material;
+    Facets facets;
+    float total;
+}
+
+// Deterministically pick one closure by weight (one closureWeight load per step) and draw its facets
+[noinline] func closuresPick(in_dir: float3, smooth_n: float3, offset: uint, count: uint, wavelength: float,
+    random_state: uint) -> ClosurePick {
+    var total: float = 0.0f;
+    for (var k: uint = 0u; k < count; k++) {
+        total += closureWeight(offset, k);
+    }
+    var picked: ClosurePick = {};
+    picked.total = total;
+    if (!(total > 0.0f)) {
+        return picked;
+    }
+    var u: float = draw(random_state, NOISE_LOBE | NOISE_SECOND).value * total;
+    var pick: uint = 0u;
+    while (pick + 1u < count) {
+        let w: float = closureWeight(offset, pick);
+        if (!(u >= w)) {
+            break;
+        }
+        u -= w;
+        pick++;
+    }
+    picked.material = pathMaterial(closureMaterial(offset, pick), wavelength);
+    picked.facets = drawFacets(in_dir, smooth_n, picked.material, random_state);
+    return picked;
+}
+
 // Light sampling where any closure takes it: a rough closure's lobe is too wide for BSDF sampling alone to find small
 // lights, whatever the others
 [CudaDeviceExport] public func closuresNEE(offset: uint, count: uint, wavelength: float, n_dot_v: float, eta_i: float,
@@ -1786,20 +1830,13 @@ public func closureWeight(offset: uint, k: uint) -> float {
 // => throughput = W * f_k / PDF_k, sampleBSDF's f_k / PDF_k
 [CudaDeviceExport] public func sampleClosures(in_dir: float3, n: float3, offset: uint, count: uint, wavelength: float,
     eta_i: float, eta_o: float, random_init: uint) -> SampleBSDF {
-    var total: float = 0.0f;
-    for (var k: uint = 0u; k < count; k++) {
-        total += closureWeight(offset, k);
+    let picked: ClosurePick = closuresPick(in_dir, n, offset, count, wavelength, random_init);
+    var sample: SampleBSDF = {};
+    if (!(picked.total > 0.0f)) {
+        return sample;
     }
-    var u: float = draw(random_init, NOISE_LOBE | NOISE_SECOND).value * total;
-    var pick: uint = 0u;
-    while (pick + 1u < count && u >= closureWeight(offset, pick)) {
-        u -= closureWeight(offset, pick);
-        pick++;
-    }
-    let material: Material = pathMaterial(closureMaterial(offset, pick), wavelength);
-    var sample: SampleBSDF = sampleBSDF(in_dir, n, material, eta_i, eta_o, drawFacets(in_dir, n, material, random_init),
-        random_init, float2(0.0f));
-    sample.throughput *= total;
+    sample = sampleBSDF(in_dir, n, picked.material, eta_i, eta_o, picked.facets, random_init, float2(0.0f));
+    sample.throughput *= picked.total;
     if (count > 1u && sample.pdf > 0.0f) {
         var density: float;
         closuresBSDF(in_dir, sample.unit_direction, n, offset, count, wavelength, eta_i, eta_o, sample.refracted,
