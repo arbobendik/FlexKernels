@@ -48,7 +48,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (SampleBSDF [a-zA-Z]+Sample|float [a-zA-Z]+PDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  sampleHalfVector)\(/__device__ __forceinline__ \1(/' $@
-	sed -i '/ skyColor_0(/!s/^static __device__ __noinline__ /static __device__ /' $@
+	sed -i -E '/ (skyColor|closures[A-Za-z]+)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightBSDF_0|float3  skyLobes_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
 	case $@ in *-restir/*) sed -i 's/^__device__ float childShare(/__device__ __forceinline__ float childShare(/' $@;; esac
