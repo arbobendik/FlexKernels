@@ -1885,7 +1885,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             extinction_in = float3(upsample(extinction_in, wavelength));
         }
         // The material's colours at the path's wavelength past its first dispersive hit
-        let material: Material = pathMaterial(surface.material, wavelength);
+        var material: Material = pathMaterial(surface.material, wavelength);
         let hair: bool = scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;  // A strand's fiber: no side of it wrong, none opaque
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces of one layer
         let sided: bool = hair || isTranslucent(material) || (material.transmission > 0.0f && scene.layers(hit) == 1u);
@@ -2100,6 +2100,16 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             var wrong_side: bool = false;
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
+            var closure_total: float = 1.0f;
+            if (mixed && !hair) {
+                let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
+                    surfaceClosureCount(surface), wavelength, surface.random_state);
+                closure_total = picked.total;
+                if (closure_total > 0.0f) {
+                    material = picked.material;
+                    facets = picked.facets;
+                }
+            }
             if (connect) {
                 if (is_inside != (extractBits(r.path, PATH_INSIDE, 1u) == 1u)) {
                     return fail;
@@ -2117,12 +2127,16 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     return fail;
                 }
             } else if (!arrived) {
+                if (mixed && !hair && !(closure_total > 0.0f)) {
+                    if (replay) {
+                        return fail;
+                    }
+                    break;
+                }
                 var bsdf_sampled: SampleBSDF;
                 if (hair) bsdf_sampled = scene.sampleHair(surfaceHair(surface), material.albedo,
                     material.specular_tint, ray.unit_direction, surface.random_state); else
-                if (mixed) bsdf_sampled = sampleClosures(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, eta.x, eta.y, surface.random_state);
-                else bsdf_sampled = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
+                bsdf_sampled = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
                     surface.random_state, float2(0.0f));
                 if (hair && !(bsdf_sampled.pdf > 0.0f)) {
                     // Hair's row past a pole: no direction
@@ -2142,6 +2156,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 } else if (wrong_side) {
                     bsdf_sampled.unit_direction -= 2.0f * dot(bsdf_sampled.unit_direction, surface.geometry_n) * surface.geometry_n;
                 }
+                if (mixed && !hair) {
+                    bsdf_sampled.throughput *= closure_total;
+                }
                 lobe_index = bsdf_sampled.lobe;
                 dir = bsdf_sampled.unit_direction;
                 refracted = bsdf_sampled.refracted;
@@ -2154,7 +2171,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     lobe = scene.connectHair(surfaceHair(surface), material.albedo, material.specular_tint, ray.unit_direction,
                         dir);
                 } else
-                {
+                if (!mixed || closure_total > 0.0f) {
                     // The stored lobe toward dir by the vertex's facets and dir's half vector
                     let in_dir: float3 = ray.unit_direction;
                     let v: float3 = negate(in_dir);
@@ -2209,6 +2226,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     }
                     // Directions the lobe can't sample carry no throughput
                     if (pdf > 0.0f) {
+                        if (mixed) {
+                            lobe_throughput *= closure_total;
+                        }
                         lobe = SampleBSDF(dir, lobe_throughput, surface.random_state, lobe_index == LOBE_REFRACT,
                             lobe_index, pdf);
                     }
@@ -2227,18 +2247,31 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             viewed = viewed && !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             // Translucent surfaces are thin, as in the path tracer
             let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
+            // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
+            let inverse_footprint: bool = lobe.pdf > 0.0f
+                && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
+            // Whether a sampled lobe is rough enough to reconnect through (Sec. 4.2)
+            let rough: bool = lobe.pdf > 0.0f && (spread_out || roughness >= RESTIR_ROUGHNESS);
+            let emit_end: bool = end_type == END_EMIT || end_type == END_POINT;
+            let mapped: bool = environmentMapped(scene);
+            let mis_live: bool = nee && !delta && !wrong_side && lobe.pdf > 0.0f && (
+                (arrived && inverse_footprint && (emit_end || (k == end && end_type == END_ENV && mapped)))
+                || (!arrived && b < scene.maxBounces()
+                    && (!connect || (rough && (emit_end || (rc == RC_ENV && mapped))))));
+            var mis_pdf: float = lobe.pdf;
+            if (mixed && !hair && mis_live) {
+                let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
+                    && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
+                mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
+                    surfaceClosureCount(surface), wavelength, eta.x, eta.y, mis_refracted, surface.random_state);
+            }
             if (nee && !delta && !wrong_side) {
-                nee_vertex = NEEVertex(false, lobe.pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided), ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, through));
+                let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, through);
+                nee_vertex = NEEVertex(false, mis_pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided),
+                    ray.origin + surface.geometry_offset * offset_n);
             } else if (hair || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
                 nee_vertex.none = true;
             }
-            // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
-            // Eq. 5 from this vertex along the sampled lobe
-            // Never reconnected through closures, whose lobes one index cannot name: random replay passes them
-            let inverse_footprint: bool = !mixed && lobe.pdf > 0.0f
-                && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
-            // Whether a sampled lobe is rough enough to reconnect through (Sec. 4.2)
-            let rough: bool = !mixed && lobe.pdf > 0.0f && (spread_out || roughness >= RESTIR_ROUGHNESS);
             if (arrived) {
                 if (!inverse_footprint) {
                     return fail;
@@ -2247,7 +2280,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     // An escape right after x_k is weighted against next event estimation with its new incoming direction
                     var weight: float = 1.0f;
                     if (k == end && end_type == END_ENV) {
-                        weight = escapeWeight(scene, select(0.0f, lobe.pdf, nee), r.dir);
+                        weight = escapeWeight(scene, select(0.0f, mis_pdf, nee), r.dir);
                     }
                     return Shift(throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight / r.jac, density * lobe.pdf / r.jac);
                 }
@@ -2282,7 +2315,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
             // Straight transmission keeps the preceding vertex's density against the sky
-            sky_pdf = select(lobe.pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
+            sky_pdf = select(mis_pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
             sky_pdf = select(sky_pdf, 0.0f, hair);  // Hair's sky is unsampled
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
