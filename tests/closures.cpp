@@ -271,6 +271,62 @@ static bool skyTests() {
     printf("mixed sky zero weights: finite zero %d%s\n", zero_ok, tag[!zero_ok]);
     return ok && zero_ok;
 }
+// The kept paths of 4096 camera samples, each replayed onto itself (f within 1e-5 of the kept times the jacobian, that
+// within 5e-4 of 1) and shifted to a camera moved aside; counted by kind, failing on no path of a kind need asks for
+enum : uint32_t { RC_SURFACE = 1, RC_ENV = 2, END_SKY = 4, DELTA = 8, CROSS = 16 };
+static const char* KINDS[5] = {"RC_SURFACE", "RC_ENV", "END_SKY", "delta", "cross"};
+static bool replayed(const char* name, V cam, float angle, uint32_t need) {
+    int count[5] = {};
+    double f_err = 0, jac_err = 0;
+    for (int i = 0; i < 4096; i++) {
+        const Domain dom = cameraDomain(cam, ZERO, angle, i);
+        const Reservoir kept = finalize(walked(dom, i), 1);
+        if (!(kept.w > 0)) continue;
+        const uint32_t end = kept.path & 31u, k = (kept.path >> 5) & 31u, rc = (kept.path >> 10) & 3u;
+        const uint32_t type = (kept.path >> 12) & 7u;
+        Selection dummy = {};
+        const Shift sh = walk_hook(dom, kept, true, 0, &dummy);
+        const Shift cs = walk_hook(cameraDomain(cam + V(0, 0.05f, 0.02f), ZERO, angle, i), kept, true, 0, &dummy);
+        const bool kinds[5] = {rc == 1u, rc == 3u, rc == 1u && k == 1u && end == 1u && type == 4u,
+            rc == 0u && type == 3u, cs.jac > 0 && isfinite(cs.f.x) && isfinite(cs.jac)};
+        for (int b = 0; b < 5; b++) count[b] += kinds[b];
+        f_err = fmax(f_err, fabs(sh.f.x / sh.jac - kept.f.x) + fabs(sh.f.y / sh.jac - kept.f.y)
+            + fabs(sh.f.z / sh.jac - kept.f.z));
+        jac_err = fmax(jac_err, fabs(sh.jac - 1.0f));
+    }
+    bool ok = f_err < 1e-5 && jac_err < 5e-4;
+    printf("%s (worldReadsPath=%d):", name, LOBE_WORLD);
+    for (int b = 0; b < 5; b++) if (need >> b & 1) printf(" %s %d,", KINDS[b], count[b]), ok = ok && count[b] > 0;
+    printf(" f err %.1e, jac err %.1e%s\n", f_err, jac_err, ok ? "" : "  FAILED");
+    return ok;
+}
+static bool restirTests() {
+    bool ok = true;
+    const Material lam = diffuse(ONE);
+    // Two mixed spheres: RC_SURFACE and RC_ENV reconnections, END_SKY's among them, identity replay, and cross-domain
+    // shift, by either world
+    MIX[0] = diffuse(V(0.8f, 0.3f, 0.2f));
+    MIX[1] = material(V(0.2f, 0.5f, 0.9f), 0.3f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.4f;
+    SPHERES[0] = {ZERO, 1, material(V(0.5f, 0.5f, 0.5f), 0.5f, 0, 0), 0, 2};
+    SPHERES[1] = {V(0, 0, 2.5f), 1, material(V(0.5f, 0.5f, 0.5f), 0.5f, 0, 0), 0, 2};
+    SPHERE_COUNT = 2, MAX_BOUNCES = 3, USE_CDF = true;
+    for (int lp = 0; lp < 2; lp++) {
+        LOBE_WORLD = lp == 1;
+        ok = replayed("mixed ReSTIR", V(2.5f, 0, 0), 0.35f, RC_SURFACE | RC_ENV | END_SKY | CROSS) && ok;
+    }
+    // Mirror (roughness=0) + diffuse (roughness=1) with averaged material roughness=0.5
+    MIX[0] = material(ONE, 0.0f, 1, 0), MIX[1] = lam, WEIGHTS[0] = 0.5f, WEIGHTS[1] = 0.5f;
+    SPHERES[0] = {ZERO, 1, material(ONE, 0.5f, 0.5f, 0), 0, 2};
+    SPHERE_COUNT = 1, MAX_BOUNCES = 2, USE_CDF = true, LOBE_WORLD = false;
+    ok = replayed("mixed mirror+diffuse", V(0, 0, 3), 0.3f, DELTA | RC_ENV) && ok;
+    // Translucent + diffuse with opaque averaged surface.material: per-closure isTranslucent replay
+    MIX[0] = lam;
+    MIX[1] = diffuse(ZERO, ONE);
+    WEIGHTS[0] = 0.5f, WEIGHTS[1] = 0.5f;
+    SPHERES[0] = {ZERO, 1, lam, 0, 2};
+    SPHERE_COUNT = 1, MAX_BOUNCES = 2, USE_CDF = true;
+    return replayed("mixed translucent+diffuse", V(0, 0, 3), 0.3f, RC_ENV) && ok;
+}
 
 int main() {
     fkClosureMaterial = mixed, fkClosureWeight = weight;
@@ -329,5 +385,5 @@ int main() {
     const bool mix_ok = finite && mix_err < 1e-5;
     printf("diffuse and translucent: finite %d, off weighted sum by %.1e%s\n", finite, mix_err,
         mix_ok ? "" : "  FAILED");
-    return !(ok & mix_ok & skyTests());  // Every row run, whichever fails
+    return !(ok & mix_ok & skyTests() & restirTests());  // Every row run, whichever fails
 }
