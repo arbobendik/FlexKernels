@@ -128,9 +128,8 @@ int main() {
         for (unsigned k = 0; k < 3; k++) {
             FixedArray<Vector<float, 3>, 6> t;
             FixedArray<float, 6> p;
-            // Each closure at out's own half vector, its coat's where the coat is met
-            const Vector<float, 3> h = reflectedHalf(in_dir, out), coat = drawFacets(in_dir, n, MIX[k], s).coat_h;
-            BSDF(in_dir, out, n, MIX[k], 1, 1.5f, false, Facets{h, dot_0(coat, coat) > 0 ? h : ZERO}, &t, &p);
+            // Each closure by the microfacets sampleBSDF draws for it
+            BSDF(in_dir, out, n, MIX[k], 1, 1.5f, false, drawFacets(in_dir, n, MIX[k], s), &t, &p);
             for (unsigned i = 0; i < 6; i++) sum = sum + t[i] * Vector<float, 3>(WEIGHTS[k] * p[i]);
         }
         worst = fmax(worst, fabs(f.x - sum.x) + fabs(f.y - sum.y) + fabs(f.z - sum.z));
