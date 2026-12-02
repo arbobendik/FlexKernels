@@ -1631,7 +1631,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             scatter_in = float3(upsample(scatter_in, wavelength));
             extinction_in = float3(upsample(extinction_in, wavelength));
         }
-        let material: Material = pathMaterial(surface.material, wavelength);
+        var material: Material = pathMaterial(surface.material, wavelength);
         let hair: bool = scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces of one layer
         let sided: bool = hair || isTranslucent(material) || (material.transmission > 0.0f && scene.layers(hit) == 1u);
@@ -1839,6 +1839,16 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             var wrong_side: bool = false;
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
+            var closure_total: float = 1.0f;
+            if (mixed && !hair) {
+                let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
+                    surfaceClosureCount(surface), wavelength, surface.random_state);
+                closure_total = picked.total;
+                if (closure_total > 0.0f) {
+                    material = picked.material;
+                    facets = picked.facets;
+                }
+            }
             if (connect) {
                 if (is_inside != (extractBits(r.path, PATH_INSIDE, 1u) == 1u)) {
                     return fail;
@@ -1856,12 +1866,16 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     return fail;
                 }
             } else if (!arrived) {
+                if (mixed && !hair && !(closure_total > 0.0f)) {
+                    if (replay) {
+                        return fail;
+                    }
+                    break;
+                }
                 var bsdf_sampled: SampleBSDF;
                 if (hair) bsdf_sampled = scene.sampleHair(surfaceHair(surface), material.albedo,
                     material.specular_tint, ray.unit_direction, surface.random_state); else
-                if (mixed) bsdf_sampled = sampleClosures(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, eta.x, eta.y, surface.random_state);
-                else bsdf_sampled = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
+                bsdf_sampled = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
                     surface.random_state, float2(0.0f));
                 if (hair && !(bsdf_sampled.pdf > 0.0f)) {
                     if (replay) {
@@ -1880,6 +1894,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 } else if (wrong_side) {
                     bsdf_sampled.unit_direction -= 2.0f * dot(bsdf_sampled.unit_direction, surface.geometry_n) * surface.geometry_n;
                 }
+                if (mixed && !hair) {
+                    bsdf_sampled.throughput *= closure_total;
+                }
                 lobe_index = bsdf_sampled.lobe;
                 dir = bsdf_sampled.unit_direction;
                 refracted = bsdf_sampled.refracted;
@@ -1892,61 +1909,19 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     lobe = scene.connectHair(surfaceHair(surface), material.albedo, material.specular_tint, ray.unit_direction,
                         dir);
                 } else
-                {
-                    let in_dir: float3 = ray.unit_direction;
-                    let v: float3 = negate(in_dir);
-                    let n_i: float3 = surface.smooth_n * sign(n_dot_v);
-                    let n_i_dot_l: float = dot(n_i, dir);
-                    let alpha: float = material.roughness * material.roughness;
-                    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
-                    let sheen_profile: SheenProfile = sheenProfile(v, n_i, material);
-                    let coat_frame: CoatFrame = coatFrame(material, n_i);
-                    let coat_series: float3 = coatSeries(coat_frame, material);
-                    let reflected: float3 = reflectedHalf(in_dir, dir);
-                    var ggx_n: float3 = reflected;
-                    if (lobe_index == LOBE_REFRACT) {
-                        ggx_n = refractedHalf(in_dir, dir, surface.smooth_n, eta.x, eta.y);
-                    }
-                    let coat_n: float3 = select(float3(0.0f), reflected, dot(facets.coat_h, facets.coat_h) > 0.0f);
-                    let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, ggx_n, coat_n, frame,
-                        sheen_profile, coat_frame, coat_series, material, eta.x, eta.y);
-                    var pdf: float = 0.0f;
-                    var lobe_throughput: float3 = float3(0.0f);
-                    switch (lobe_index) {
-                    case LOBE_DIFFUSE:
-                        pdf = diffusePDF(n_i_dot_l, abs(n_dot_v), material, w);
-                        lobe_throughput = diffuseBSDF(dir, n_i, material, w);
-                        break;
-                    case LOBE_REFRACT:
-                        pdf = refractPDF(dot(dir, ggx_n), vndfPDF(v, ggx_n, n_i, abs(n_dot_v), alpha, frame,
-                            w.v_dot_h), w, eta.x, eta.y);
-                        lobe_throughput = refractBSDF(maskingG1(dir, n_i, -1.0f, alpha, frame), material, w);
-                        break;
-                    case LOBE_SHEEN_VELVET:
-                        pdf = sheenVelvetPDF(n_i_dot_l, abs(n_dot_v), w);
-                        lobe_throughput = sheenVelvetBSDF(dir, v, reflected, n_i, material, w);
-                        break;
-                    case LOBE_COAT:
-                        pdf = coatPDF(v, coat_n, coat_frame, w);
-                        lobe_throughput = coatBSDF(w);
-                        break;
-#ifdef FK_TOON
-                    case LOBE_TOON: {
-                        let profile: ToonProfile = toonProfile(v, n_i, material);
-                        pdf = toonPDF(dir, n_i, profile, w);
-                        lobe_throughput = toonBSDF(dir, n_i, profile, w);
-                        break;
-                    }
-#endif
-                    default:
-                        pdf = reflectPDF(vndfPDF(v, ggx_n, n_i, abs(n_dot_v), alpha, frame, w.v_dot_h), w);
-                        lobe_throughput = reflectBSDF(maskingG1(dir, n_i, 1.0f, alpha, frame), w);
-                        break;
-                    }
+                if (!mixed || closure_total > 0.0f) {
+                    var throughputs: float3[6];
+                    var pdfs: float[6];
+                    let crossing: bool = lobe_index == LOBE_REFRACT || (lobe_index == LOBE_DIFFUSE
+                        && isTranslucent(material) && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
+                    BSDF(ray.unit_direction, dir, surface.smooth_n, material, eta.x, eta.y, crossing, facets,
+                        throughputs, pdfs);
+                    let slot: uint = lobe_index - select(0u, 1u, lobe_index == LOBE_SHEEN_VELVET)
+                        - select(0u, 2u, lobe_index == LOBE_TOON);
                     // Directions the lobe can't sample carry no throughput
-                    if (pdf > 0.0f) {
-                        lobe = SampleBSDF(dir, lobe_throughput, surface.random_state, lobe_index == LOBE_REFRACT,
-                            lobe_index, pdf);
+                    if (pdfs[slot] > 0.0f) {
+                        lobe = SampleBSDF(dir, throughputs[slot] * closure_total, surface.random_state,
+                            lobe_index == LOBE_REFRACT, lobe_index, pdfs[slot]);
                     }
                 }
             }
@@ -1961,18 +1936,31 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             viewed = viewed && !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             // Translucent surfaces are thin, as in the path tracer
             let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
+            // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
+            let inverse_footprint: bool = lobe.pdf > 0.0f
+                && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
+            // Whether a sampled lobe is rough enough to reconnect through (Sec. 4.2)
+            let rough: bool = lobe.pdf > 0.0f && (spread_out || roughness >= RESTIR_ROUGHNESS);
+            let emit_end: bool = end_type == END_EMIT || end_type == END_POINT;
+            let mapped: bool = environmentMapped(scene);
+            let mis_live: bool = nee && !delta && !wrong_side && lobe.pdf > 0.0f && (
+                (arrived && inverse_footprint && (emit_end || (k == end && end_type == END_ENV && mapped)))
+                || (!arrived && b < scene.maxBounces()
+                    && (!connect || (rough && (emit_end || (rc == RC_ENV && mapped))))));
+            var mis_pdf: float = lobe.pdf;
+            if (mixed && !hair && mis_live) {
+                let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
+                    && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
+                mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
+                    surfaceClosureCount(surface), wavelength, eta.x, eta.y, mis_refracted, surface.random_state);
+            }
             if (nee && !delta && !wrong_side) {
-                nee_vertex = NEEVertex(false, lobe.pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided), ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, through));
+                let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, through);
+                nee_vertex = NEEVertex(false, mis_pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided),
+                    ray.origin + surface.geometry_offset * offset_n);
             } else if (hair || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
                 nee_vertex.none = true;
             }
-            // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
-            // Eq. 5 from this vertex along the sampled lobe
-            // Never reconnected through closures, whose lobes one index cannot name: random replay passes them
-            let inverse_footprint: bool = !mixed && lobe.pdf > 0.0f
-                && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
-            // Whether a sampled lobe is rough enough to reconnect through (Sec. 4.2)
-            let rough: bool = !mixed && lobe.pdf > 0.0f && (spread_out || roughness >= RESTIR_ROUGHNESS);
             if (arrived) {
                 if (!inverse_footprint) {
                     return fail;
@@ -1981,7 +1969,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     // An escape right after x_k is weighted against next event estimation with its new incoming direction
                     var weight: float = 1.0f;
                     if (k == end && end_type == END_ENV) {
-                        weight = escapeWeight(scene, select(0.0f, lobe.pdf, nee), r.dir);
+                        weight = escapeWeight(scene, select(0.0f, mis_pdf, nee), r.dir);
                     }
                     return Shift(throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight / r.jac, density * lobe.pdf / r.jac);
                 }
@@ -2014,7 +2002,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 chain_throughput = throughput;
             }
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
-            sky_pdf = select(lobe.pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
+            sky_pdf = select(mis_pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
             sky_pdf = select(sky_pdf, 0.0f, hair);
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
