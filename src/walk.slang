@@ -1218,19 +1218,24 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     if (!(pdf > 0.0f)) {
         return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
     }
-    // The material at the path's wavelength, before the shadow ray
-    let material: Material = pathMaterial(surface.material, wavelength);
-    var terms: float3[6];
-    var pdfs: float[6];
-    let f: float3 = skyLobes(ray.unit_direction, dir, surface, material, eta, is_inside, facets, pdf, terms, pdfs);
-    if (all(f == float3(0.0f))) {
-        return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
+    var seen: float3;
+    if (closuresActive(true) && surfaceClosureCount(surface) >= 2u) {
+        seen = closuresSky(scene, ray.unit_direction, dir, surface.smooth_n, surface.geometry_n,
+            surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, eta.x, eta.y, is_inside, surface.random_state,
+            pdf , context.depth);
+    } else {
+        // The material at the path's wavelength, before the shadow ray
+        let material: Material = pathMaterial(surface.material, wavelength);
+        var terms: float3[6];
+        var pdfs: float[6];
+        seen = skyLobes(ray.unit_direction, dir, surface, material, eta, is_inside, facets, pdf, terms, pdfs);
+        // Where the world reads Light Path, the world as each lobe's ray sees it, before the shadow ray
+        if (scene.worldReadsPath() && !all(seen == float3(0.0f))) {
+            seen = skyColor(scene, dir, terms, pdfs, context.depth);
+        }
     }
-    // Where the world reads Light Path, the world as each lobe's ray sees it, the ray toward the sky being the path's
-    // next; taken before the shadow ray, so nothing of the surface stays live across its trace
-    var seen: float3 = f;
-    if (scene.worldReadsPath()) {
-        seen = skyColor(scene, dir, terms, pdfs, context.depth);
+    if (all(seen == float3(0.0f))) {
+        return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
     }
     let radiance: float3 = skyRadiance(scene, ray.origin, surface, is_inside, dir
         , context, init_random_state
@@ -1251,6 +1256,28 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
             terms[i] = terms[i] * pdfs[i] / (pdfs[i] + pdf);
             f += terms[i];
         }
+    }
+    return f;
+}
+
+// Sky NEE through a surface's closures: weighted BSDF / (mixture density + pdf), matching escapeWeight & skyColor
+[noinline] func closuresSky<S: IScene>(scene: S, in_dir: float3, dir: float3, smooth_n: float3, geometry_n: float3,
+    offset: uint, count: uint, wavelength: float, eta_i: float, eta_o: float, is_inside: bool, random_state: uint,
+    pdf: float , depth: uint) -> float3 {
+    var terms: float3[6];
+    var pdfs: float[6];
+    var density: float;
+    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, eta_i, eta_o,
+        wrongSide(is_inside, false, dir, geometry_n), random_state, terms, pdfs, density);
+    var f: float3 = float3(0.0f);
+    for (var i: uint = 0u; i < 6u; i++) {
+        if (pdfs[i] > 0.0f) {
+            terms[i] /= density + pdf;
+            f += terms[i];
+        }
+    }
+    if (scene.worldReadsPath() && !all(f == float3(0.0f))) {
+        return skyColor(scene, dir, terms, pdfs, depth);
     }
     return f;
 }
@@ -1738,6 +1765,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     return fail;
                 }
                 if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
+                if (mixed) {
+                    let sky_f: float3 = closuresSky(scene, ray.unit_direction, r.dir, surface.smooth_n,
+                        surface.geometry_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, eta.x, eta.y,
+                        is_inside, surface.random_state, environmentPdf(scene, r.dir) , b);
+                    return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
+                        density / r.jac);
+                }
                 if (scene.worldReadsPath()) {
                     let pdf: float = environmentPdf(scene, r.dir);
                     var terms: float3[6];
@@ -1812,8 +1846,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 }
                 offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
             }
-            // No sky sample through closures: their escapes take the full weight (sky_pdf 0)
-            if (nee && !hair && environmentMapped(scene) && b < scene.maxBounces() && !mixed) {
+            if (nee && !hair && environmentMapped(scene) && b < scene.maxBounces()) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
                     , context
                     );
@@ -2015,7 +2048,6 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // Past a straight pass the ray stays of the kind it arrived as
             prev = Vertex(rough, select(lobe_index, prev.lobe, straight), lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
             sky_pdf = select(lobe.pdf, sky_pdf, !wrong_side && lobe_index == LOBE_REFRACT && eta.x == eta.y);
-            sky_pdf = select(sky_pdf, 0.0f, mixed);  // Unsampled sky through closures
             sky_pdf = select(sky_pdf, 0.0f, hair);
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
