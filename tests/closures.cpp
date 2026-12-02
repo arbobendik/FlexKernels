@@ -238,6 +238,27 @@ static bool skyTests() {
             tag[!pass]);
         ok = ok && pass;
     }
+    // A mix of one closure, a dielectric whose diffuse and glossy shares follow its drawn microfacet, lit by the
+    // CDF-sampled sky as that closure alone is, paired seed by seed within four standard errors: the light sample
+    // weighs the closure's lobes as sampling it does
+    const Material glossy = material(V(0.8f, 0.6f, 0.4f), 0.1f, 0, 0);
+    MIX[0] = glossy, MIX[1] = lam, WEIGHTS[0] = 1, WEIGHTS[1] = 0;
+    LOBE_WORLD = false, USE_CDF = true;
+    double sum = 0, sum2 = 0;
+    const int n = 1 << 16;
+    for (int i = 0; i < n; i++) {
+        const Domain dom = cameraDomain(V(0, 0, 3), ZERO, 0.3f, i);
+        double y[2];
+        for (int c = 0; c < 2; c++) {
+            SPHERES[0] = {ZERO, 1, glossy, 0, c == 0 ? 2u : 0u};
+            y[c] = walked(dom, i).color.x;
+        }
+        sum += y[0] - y[1], sum2 += (y[0] - y[1]) * (y[0] - y[1]);
+    }
+    const double d = sum / n, d_se = sqrt(fmax(sum2 / n - d * d, 0) / n);
+    const bool alone = fabs(d) <= 4 * d_se;
+    printf("mixed sky lobes: one-closure mix minus the closure alone %.5f +- %.5f%s\n", d, d_se, tag[!alone]);
+    ok = ok && alone;
     WEIGHTS[0] = 0, WEIGHTS[1] = 0, SPHERE_COUNT = 1;
     SPHERES[0] = {ZERO, 1, lam, 0, 2};
     bool zero_ok = true;
