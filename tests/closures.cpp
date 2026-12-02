@@ -101,6 +101,9 @@ float HookScene_trackMedium_0(uint32_t, V, V, float d, uint32_t*, V*, V*, V*, V*
 static Material material(Vector<float, 3> albedo, float roughness, float metallic, float transmission) {
     return Material{albedo, ZERO, roughness, metallic, transmission, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
+static Material diffuse(V albedo, V translucency = ZERO) {  // Lambert: IOR 1, specular level 0
+    return Material{albedo, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, translucency, ZERO, 0.5f, 0, 0, ZERO};
+}
 static Vector<float, 3> dir(float a, float b) {
     return Vector<float, 3>(sinf(a) * cosf(b), sinf(a) * sinf(b), cosf(a));
 }
@@ -186,6 +189,68 @@ static bool albedo(const char* name, unsigned count) {
     return ok;
 }
 
+static Domain cameraDomain(V cam, V aim, float angle, int i) {
+    const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
+    const float z = 1 - u.value * (1 - cosf(angle)), r = sqrtf(fmaxf(0, 1 - z * z)), phi = 6.2831853f * v.value;
+    const V w = scaled(aim - cam, 1 / sqrtf(dotv(aim - cam, aim - cam)));
+    V t(0, 1, 0);
+    if (fabsf(w.x) < 0.9f) t = V(1, 0, 0);
+    const V a = scaled(t - scaled(w, dotv(t, w)), 1 / sqrtf(1 - dotv(t, w) * dotv(t, w)));
+    const V b(w.y * a.z - w.z * a.y, w.z * a.x - w.x * a.z, w.x * a.y - w.y * a.x);
+    const V d = scaled(a, r * cosf(phi)) + scaled(b, r * sinf(phi)) + scaled(w, z);
+    const Hit hit = HookScene_traverseInstanceBVH_0(Ray{cam, d}, true, 1e30f, true, NO_HIT, true);
+    return Domain{cam, cam + scaled(d, hit.distance), hit};
+}
+static Selection walked(const Domain& dom, int i) {  // Camera sample i's path, seeded by i
+    Reservoir path = {};
+    path.seed = hash(3 * i + 2);
+    Selection sel = {};
+    sel.random_state = hash(3 * i + 3);
+    walk_hook(dom, path, false, 1, &sel);
+    return sel;
+}
+static void furnaceWalk(int n, V cam, V aim, float angle, double& mean, double& se) {
+    double sum = 0, sum2 = 0;
+    for (int i = 0; i < n; i++) {
+        const double y = walked(cameraDomain(cam, aim, angle, i), i).color.x;
+        sum += y, sum2 += y * y;
+    }
+    mean = sum / n, se = sqrt(fmax(sum2 / n - mean * mean, 0) / n);
+}
+static bool skyTests() {
+    bool ok = true;
+    const Material lam = diffuse(ONE);
+    MIX[0] = lam, MIX[1] = material(ONE, 0.3f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.4f;
+    SPHERES[0] = {ZERO, 1, material(V(0.1f, 0.1f, 0.1f), 0.5f, 0, 0), 0, 2};
+    SPHERE_COUNT = 1, MAX_BOUNCES = 2;
+    const char* tag[2] = {"", "  FAILED"};
+    for (int lp = 0; lp < 2; lp++) {
+        LOBE_WORLD = lp == 1;
+        USE_CDF = true, SKY_SHADOWS = 0;
+        double m_sky = 0, se_sky = 0, m_ref = 0, se_ref = 0;
+        furnaceWalk(1 << 15, V(0, 0, 3), ZERO, 0.3f, m_sky, se_sky);
+        const int shadows = SKY_SHADOWS;
+        USE_CDF = false;
+        furnaceWalk(1 << 15, V(0, 0, 3), ZERO, 0.3f, m_ref, se_ref);
+        const double se = sqrt(se_sky * se_sky + se_ref * se_ref);
+        const bool pass = shadows > 0 && fabs(m_sky - m_ref) < fmax(4 * se, 1e-4);
+        printf("mixed sky (worldReadsPath=%d): %.5f vs %.5f +- %.5f, shadows %d%s\n", lp, m_sky, m_ref, se, shadows,
+            tag[!pass]);
+        ok = ok && pass;
+    }
+    WEIGHTS[0] = 0, WEIGHTS[1] = 0, SPHERE_COUNT = 1;
+    SPHERES[0] = {ZERO, 1, lam, 0, 2};
+    bool zero_ok = true;
+    for (int lp = 0; lp < 2; lp++) {
+        LOBE_WORLD = lp == 1;
+        const Selection sel = walked(cameraDomain(V(0, 0, 3), ZERO, 0.2f, 7), 7);
+        zero_ok = zero_ok && isfinite(sel.color.x) && isfinite(sel.color.y) && isfinite(sel.color.z)
+            && sel.color.x == 0 && sel.color.y == 0 && sel.color.z == 0;
+    }
+    printf("mixed sky zero weights: finite zero %d%s\n", zero_ok, tag[!zero_ok]);
+    return ok && zero_ok;
+}
+
 int main() {
     fkClosureMaterial = mixed, fkClosureWeight = weight;
     const Vector<float, 3> n(0, 0, 1);
@@ -243,5 +308,5 @@ int main() {
     const bool mix_ok = finite && mix_err < 1e-5;
     printf("diffuse and translucent: finite %d, off weighted sum by %.1e%s\n", finite, mix_err,
         mix_ok ? "" : "  FAILED");
-    return !(ok && mix_ok);
+    return !(ok & mix_ok & skyTests());  // Every row run, whichever fails
 }
