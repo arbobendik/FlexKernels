@@ -1720,35 +1720,50 @@ public func closureWeight(offset: uint, k: uint) -> float {
 
 // Every closure's BSDF toward out_dir, weighted, as Cycles evaluates its closures at a light sample, and the density
 // MIS weighs sampleClosures' directions by, the same toward a light and toward a sampled direction: each closure's
-// lobe probabilities at out_dir's own half vector. Lobes whose share sampleBSDF picks by its drawn half vector (the
-// diffuse, the sheen) make it approximate, costing MIS noise but no bias, sampleClosures' throughput not dividing by it
+// lobes as BSDF weighs them by the microfacets sampleBSDF draws for it from random_state, as a material's light sample
+// weighs its own, so a light sample's terms match what sampling the closure reaches
 // => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
-[CudaDeviceExport] public func closuresBSDF(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
-    wavelength: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint, out density: float) -> float3 {
+[ForceInline] func closuresLobes(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
+    wavelength: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint, out terms: float3[6],
+    out pdfs: float[6], out density: float) {
+    terms = {};
+    pdfs = {};
+    density = 0.0f;
     var total: float = 0.0f;
     for (var k: uint = 0u; k < count; k++) {
         total += closureWeight(offset, k);
     }
-    let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(in_dir, out_dir, n, eta_i, eta_o), refracted);
-    var f: float3 = float3(0.0f);
-    density = 0.0f;
+    if (!(total > 0.0f)) {
+        return;
+    }
     for (var k: uint = 0u; k < count; k++) {
         let material: Material = pathMaterial(closureMaterial(offset, k), wavelength);
-        let drawn: Facets = drawFacets(in_dir, n, material, random_state);
-        // The coat's microfacet out_dir's reflective one where the coat is met
-        let coated: bool = dot(drawn.coat_h, drawn.coat_h) > 0.0f;
-        let coat_h: float3 = select(float3(0.0f), reflectedHalf(in_dir, out_dir), coated);
-        let facets: Facets = Facets(h, coat_h);
         float3 throughputs[6];
-        float pdfs[6];
-        BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
+        float lp[6];
+        BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, drawFacets(in_dir, n, material, random_state),
+            throughputs, lp);
         let weight: float = closureWeight(offset, k);
         for (var i: uint = 0u; i < 6u; i++) {
-            if (pdfs[i] > 0.0f) {
-                f += weight * throughputs[i] * pdfs[i];
-                density += weight / total * pdfs[i];
+            if (lp[i] > 0.0f) {
+                terms[i] += weight * throughputs[i] * lp[i];
+                let p: float = weight / total * lp[i];
+                pdfs[i] += p;
+                density += p;
             }
         }
+    }
+}
+
+[noinline] [CudaDeviceExport] public func closuresBSDF(in_dir: float3, out_dir: float3, n: float3, offset: uint,
+    count: uint, wavelength: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint,
+    out density: float) -> float3 {
+    var terms: float3[6];
+    var pdfs: float[6];
+    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, eta_i, eta_o, refracted, random_state, terms, pdfs,
+        density);
+    var f: float3 = float3(0.0f);
+    for (var i: uint = 0u; i < 6u; i++) {
+        f += terms[i];
     }
     return f;
 }

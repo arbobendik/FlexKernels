@@ -1451,31 +1451,33 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     if (!(pdf > 0.0f)) {
         return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
     }
-    // The material at the path's wavelength, before the shadow ray
-    let material: Material = pathMaterial(surface.material, wavelength);
-    var terms: float3[6];
-    var pdfs: float[6];
-    let f: float3 = skyLobes(ray.unit_direction, dir, surface, material, eta, is_inside, facets, pdf, terms, pdfs);
-    if (all(f == float3(0.0f))) {
+    var seen: float3;
+    if (closuresActive(true) && surface.closure_count >= 2u) {
+        seen = closuresSky(scene, ray.unit_direction, dir, surface.smooth_n, surface.geometry_n,
+            surface.closure_offset, surface.closure_count, wavelength, eta.x, eta.y, is_inside, surface.random_state,
+            pdf AT_FCPT(, context.depth + 1u));
+    } else {
+        // The material at the path's wavelength, before the shadow ray
+        let material: Material = pathMaterial(surface.material, wavelength);
+        var terms: float3[6];
+        var pdfs: float[6];
+        seen = skyLobes(ray.unit_direction, dir, surface, material, eta, is_inside, facets, pdf, terms, pdfs);
+#ifdef FK_FCPT_WALK
+        // Where the world reads Light Path, the world as each lobe's ray sees it, the ray toward the sky being the
+        // path's next; taken before the shadow ray, so nothing of the surface stays live across its trace
+        if (scene.worldReadsPath() && !all(seen == float3(0.0f))) {
+            seen = skyColor(scene, dir, terms, pdfs, context.depth + 1u);
+        }
+#endif
+    }
+    if (all(seen == float3(0.0f))) {
         return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
     }
-#ifdef FK_FCPT_WALK
-    // Where the world reads Light Path, the world as each lobe's ray sees it, the ray toward the sky being the path's
-    // next; taken before the shadow ray, so nothing of the surface stays live across its trace
-    var seen: float3 = f;
-    if (scene.worldReadsPath()) {
-        seen = skyColor(scene, dir, terms, pdfs, context.depth + 1u);
-    }
-#endif
     let radiance: float3 = skyRadiance(scene, ray.origin, surface, is_inside, dir
         AT_FCPT(, context, init_random_state)
         );
-#ifdef FK_FCPT_WALK
     // radiance is the transmittance where the world reads Light Path
     return SkySample(dir, radiance, seen * radiance, init_random_state);
-#else
-    return SkySample(dir, radiance, f * radiance, init_random_state);
-#endif
 }
 
 // Per lobe against the BSDF sampled escape of PDF pdf: w_balance = pdf / (pdf + PDF_lobe)
@@ -1492,6 +1494,30 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
             f += terms[i];
         }
     }
+    return f;
+}
+
+// Sky NEE through a surface's closures: weighted BSDF / (mixture density + pdf), matching escapeWeight & skyColor
+[noinline] func closuresSky<S: IScene>(scene: S, in_dir: float3, dir: float3, smooth_n: float3, geometry_n: float3,
+    offset: uint, count: uint, wavelength: float, eta_i: float, eta_o: float, is_inside: bool, random_state: uint,
+    pdf: float AT_FCPT(, depth: uint)) -> float3 {
+    var terms: float3[6];
+    var pdfs: float[6];
+    var density: float;
+    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, eta_i, eta_o,
+        wrongSide(is_inside, false, dir, geometry_n), random_state, terms, pdfs, density);
+    var f: float3 = float3(0.0f);
+    for (var i: uint = 0u; i < 6u; i++) {
+        if (pdfs[i] > 0.0f) {
+            terms[i] /= density + pdf;
+            f += terms[i];
+        }
+    }
+#ifdef FK_FCPT_WALK
+    if (scene.worldReadsPath() && !all(f == float3(0.0f))) {
+        return skyColor(scene, dir, terms, pdfs, depth);
+    }
+#endif
     return f;
 }
 
@@ -2025,6 +2051,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 }
                 // Hair's facets, undrawn for its own lobes, for the surface lobes of a sky sample replayed onto it
                 AT_FCPT(if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);)
+                if (mixed) {
+                    let sky_f: float3 = closuresSky(scene, ray.unit_direction, r.dir, surface.smooth_n,
+                        surface.geometry_n, surface.closure_offset, surface.closure_count, wavelength, eta.x, eta.y,
+                        is_inside, surface.random_state, environmentPdf(scene, r.dir) AT_FCPT(, b + 1u));
+                    return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
+                        density / r.jac);
+                }
 #ifdef FK_FCPT_WALK
                 if (scene.worldReadsPath()) {
                     let pdf: float = environmentPdf(scene, r.dir);
@@ -2108,8 +2141,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
             }
             // No sky sample at hair
-            // No sky sample through closures: their escapes take the full weight (sky_pdf 0)
-            if (nee AT_FCPT(&& !hair) && environmentMapped(scene) && b < scene.maxBounces() && !mixed) {
+            if (nee AT_FCPT(&& !hair) && environmentMapped(scene) && b < scene.maxBounces()) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
                     AT_FCPT(, context)
                     );
@@ -2329,7 +2361,6 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
             // Straight transmission keeps the preceding vertex's density against the sky
             sky_pdf = select(lobe.pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
-            sky_pdf = select(sky_pdf, 0.0f, mixed);  // Unsampled sky through closures
             AT_FCPT(sky_pdf = select(sky_pdf, 0.0f, hair);)  // Hair's sky is unsampled
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
