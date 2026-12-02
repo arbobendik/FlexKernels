@@ -116,7 +116,7 @@ static bool histogram(const char* name, unsigned count) {
     static double seen[Z * P];
     for (int b = 0; b < Z * P; b++) seen[b] = 0;
     for (int s = 0; s < N; s++) {
-        const SampleBSDF m = sampleClosures(in_dir, n, 0, count, 0, 1, 1.5f, unsigned(s) * 2654435769u);
+        const SampleBSDF m = sampleClosures(in_dir, n, 0, count, 0, unsigned(s) * 2654435769u);
         const Vector<float, 3> l = m.unit_direction;
         const int z = fmin(Z - 1, (l.z + 1) / 2 * Z), p = fmin(P - 1, (atan2f(l.y, l.x) + M_PI) / (2 * M_PI) * P);
         seen[z * P + p]++;
@@ -128,7 +128,7 @@ static bool histogram(const char* name, unsigned count) {
             const float c = -1 + 2 * (z + (i % 16 + 0.5f) / 16) / Z, a = -M_PI + 2 * M_PI * (p + (i / 16 + 0.5f) / 16) / P;
             const Vector<float, 3> l(sqrtf(1 - c * c) * cosf(a), sqrtf(1 - c * c) * sinf(a), c);
             float density;
-            closuresBSDF(in_dir, l, n, 0, count, 0, 1, 1.5f, c < 0, unsigned(z * P + p), &density);
+            closuresBSDF(in_dir, l, n, 0, count, 0, c < 0, unsigned(z * P + p), &density);
             mean += density / 256;
         }
         const double expected = N * mean * 4 * M_PI / (Z * P);
@@ -145,7 +145,7 @@ static int single() {
     const Vector<float, 3> n(0, 0, 1);
     for (unsigned s = 0; s < 4096; s++) {
         const Vector<float, 3> in_dir = negate_0(dir(1.4f * (s % 64) / 64, 0.1f * s));
-        const SampleBSDF a = sampleClosures(in_dir, n, 0, 1, 0, 1, 1.5f, s);
+        const SampleBSDF a = sampleClosures(in_dir, n, 0, 1, 0, s);
         const SampleBSDF b = sampleBSDF(in_dir, n, MIX[0], 1, 1.5f, drawFacets(in_dir, n, MIX[0], s), s,
             Vector<float, 2>(0, 0));
         differ += a.throughput.x != b.throughput.x || a.throughput.y != b.throughput.y
@@ -163,7 +163,7 @@ static bool albedo(const char* name, unsigned count) {
     const int N = 400000;
     double mix[3] = {}, mix2[3] = {}, ref[3] = {}, ref2[3] = {};
     for (int s = 0; s < N; s++) {
-        const SampleBSDF m = sampleClosures(in_dir, n, 0, count, 0, 1, 1.5f, unsigned(s) * 2654435769u);
+        const SampleBSDF m = sampleClosures(in_dir, n, 0, count, 0, unsigned(s) * 2654435769u);
         Vector<float, 3> r = ZERO;
         for (unsigned k = 0; k < count; k++) {
             const unsigned state = unsigned(s) * 2246822519u + k;
@@ -216,6 +216,35 @@ static void furnaceWalk(int n, V cam, V aim, float angle, double& mean, double& 
     }
     mean = sum / n, se = sqrt(fmax(sum2 / n - mean * mean, 0) / n);
 }
+// Glass (IOR 1.45) of weight 0.2 mixed with Transparent (IOR 1) of weight 0.8, lit at 45 degrees: each closure by its
+// own IOR, not one shared: the glass reflects its share times its Fresnel at 1.45 and bends the rest by Snell at 1.45,
+// the transparent share passes straight, each share within three standard errors
+static bool glassTransparent() {
+    MIX[0] = Material{ONE, ZERO, 0, 0, 1, 1.45f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    MIX[1] = Material{ONE, ZERO, 0, 0, 1, 1, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    WEIGHTS[0] = 0.2f, WEIGHTS[1] = 0.8f;
+    const V n(0, 0, 1), in_dir = negate_0(dir(float(M_PI / 4), 0));
+    const double c = sqrt(0.5), t = sqrt(1 - 0.5 / (1.45 * 1.45)), rs = (c - 1.45 * t) / (c + 1.45 * t),
+        rp = (1.45 * c - t) / (1.45 * c + t), fresnel = (rs * rs + rp * rp) / 2;
+    const double due[3] = {0.2 * fresnel, 0.2 * (1 - fresnel), 0.8};  // Reflected, bent, straight
+    const int N = 400000;
+    double seen[3] = {}, other = 0;
+    for (int s = 0; s < N; s++) {
+        const SampleBSDF m = sampleClosures(in_dir, n, 0, 2, 0, unsigned(s) * 2654435769u);
+        const V d = m.unit_direction;
+        const bool straight = fabsf(d.x - in_dir.x) + fabsf(d.y - in_dir.y) + fabsf(d.z - in_dir.z) < 1e-5f;
+        const bool bent = d.z < 0 && fabs(sqrt(d.x * d.x + d.y * d.y) - sqrt(0.5) / 1.45) < 1e-5;
+        const int k = d.z > 0 ? 0 : bent ? 1 : straight ? 2 : -1;
+        if (k < 0) other += m.throughput.x; else seen[k] += m.throughput.x;
+    }
+    bool ok = other == 0;
+    for (int k = 0; k < 3; k++) ok = fabs(seen[k] / N - due[k]) < 3 * sqrt(due[k] * (1 - due[k]) / N) && ok;
+    printf("glass and transparent: reflected %.4f (due %.4f), bent %.4f (due %.4f), straight %.4f (due %.4f), "
+        "other %.4f%s\n", seen[0] / N, due[0], seen[1] / N, due[1], seen[2] / N, due[2], other / N,
+        ok ? "" : "  FAILED");
+    return ok;
+}
+
 static bool skyTests() {
     bool ok = true;
     const Material lam = diffuse(ONE);
@@ -294,7 +323,7 @@ int main() {
         const Vector<float, 3> in_dir = negate_0(dir(1.4f * (s % 64) / 64, 0.1f * s));
         const Vector<float, 3> out = dir(1.5f * (s / 64) / 64, 2.3f * s);
         float density;
-        const Vector<float, 3> f = closuresBSDF(in_dir, out, n, 0, 3, 0, 1, 1.5f, false, s, &density);
+        const Vector<float, 3> f = closuresBSDF(in_dir, out, n, 0, 3, 0, false, s, &density);
         Vector<float, 3> sum = ZERO;
         for (unsigned k = 0; k < 3; k++) {
             FixedArray<Vector<float, 3>, 6> t;
@@ -320,7 +349,7 @@ int main() {
     for (int side = 0; side < 2; side++) for (int k = 0; k < 2; k++) {
         const Vector<float, 3> out = dir(k ? 2.5f : 0.5f, 0.3f);
         float density;
-        const Vector<float, 3> f = closuresBSDF(down, out, n, 0, 2, 0, 1, 1, side == 1, 1u, &density);
+        const Vector<float, 3> f = closuresBSDF(down, out, n, 0, 2, 0, side == 1, 1u, &density);
         const float due = side == k ? 0.5f * fabsf(out.z) / float(M_PI) : 0.0f;
         finite = finite && isfinite(f.x) && isfinite(f.y) && isfinite(f.z) && isfinite(density);
         mix_err = fmax(mix_err, fabs(f.x - due) + fabs(f.y - due) + fabs(f.z - due) + fabs(density - due));
@@ -328,5 +357,5 @@ int main() {
     const bool mix_ok = finite && mix_err < 1e-5;
     printf("diffuse and translucent: finite %d, off weighted sum by %.1e%s\n", finite, mix_err,
         mix_ok ? "" : "  FAILED");
-    return !(ok & mix_ok & skyTests());  // Every row run, whichever fails
+    return !(ok & mix_ok & glassTransparent() & skyTests());  // Every row run, whichever fails
 }
