@@ -416,6 +416,28 @@ int main() {
     furnace("mirror at the last bounce, sky", camera, center, 0.3f, 0, failed);
     bounces = 64, scene[0].layer[0] = lambert(1, 0);
     {
+        // A clear shell is a transparent pass, which counts no bounce: one bounce lights the sphere behind it, and
+        // each kept path replays onto its own domain to its own f
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        bounces = 1;
+        scene.push_back({center, 2, false, {dielectric(1)}, 1, 1, false, none});
+        furnace("white sphere behind a clear shell", camera, center, 0.3f, 1, failed);
+        keeping = nullptr;
+        int bad = 0;
+        for (const auto& [dom, r] : paths) {
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            float f = 0;
+            if (shift.jac > 0) f = shift.f[0] / shift.jac;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += bad > 0;
+        printf("clear shell, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
+        scene.pop_back();
+        bounces = 64;
+    }
+    {
         // A world reading the ray's kind lights a glossy sphere alike through its sky samples and its escapes
         lobe_world = true;
         scene[0].layer[0] = Material{ONE, ZERO, 0.4f, 0, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
