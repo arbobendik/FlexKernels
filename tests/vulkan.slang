@@ -90,6 +90,7 @@ struct TestScene : IScene {
     uint2 environmentMapSize() { return uint2(4u, 4u); }
     float3 ambient() { return float3(0.1f); }
     uint maxBounces() { return 4u; }
+    uint bounceLimits() { return 0x1F7DF7C2u; }
     uint2 renderSize() { return uint2(64u, 48u); }
     uint frame() { return 7u; }
     float3x3 viewMatrix() { return float3x3(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), float3(0.0f, 0.0f, 1.0f)); }
