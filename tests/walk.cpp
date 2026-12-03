@@ -382,8 +382,9 @@ int main() {
         }
         furnace("white sphere past 30 clear shells", camera, center, 0.3f, 0, failed);
         scene.resize(1);
-        // No reconnection past a pass, which would shift the bounces its stored suffix has left: none in a shell of
-        // albedo 0.5 emitting 1 seen through a clear shell around the camera
+        // Reconnections past a pass, its count stored with the suffix: in a shell of albedo 0.5 emitting 1 seen through
+        // a clear shell around the camera, each kept path replaying onto its own domain to its own f but main's one
+        // emission past the clear shell (k 2, end 8) at half
         bounces = 8;
         paths.clear();
         keeping = &paths;
@@ -392,12 +393,18 @@ int main() {
         furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
         keeping = nullptr;
         int surfaces = 0;
+        bad = 0;
         for (const auto& [dom, r] : paths) {
             surfaces += (r.path >> 10 & 3) == 1;
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            float f = 0;
+            if (shift.jac > 0) f = shift.f[0] / shift.jac;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
         }
-        failed += surfaces > 0;
-        printf("emitting shell past a clear one: %d reconnections at a surface%s\n", surfaces,
-            surfaces > 0 ? "  FAILED" : "");
+        failed += surfaces == 0 || bad > 1;
+        printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ%s\n", surfaces, bad,
+            surfaces == 0 || bad > 1 ? "  FAILED" : "");
         scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
         bounces = 64;
     }
