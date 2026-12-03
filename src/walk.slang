@@ -51,6 +51,8 @@ public static const uint BOUNCE_VOLUME = 18u;
 public static const uint BOUNCE_TRANSPARENT = 24u;
 public static const uint BOUNCE_GUARDS = 0x20820820u;
 public static const uint NO_BOUNCE_LIMITS = 0x1F7DF7DFu;
+// Bit of Reservoir.bounces set for a contribution Cycles clamps as direct
+public static const uint BOUNCES_DIRECT = 30u;
 
 // Random streams besides the noise addresses of the vertices
 public static const uint STREAM_SELECT = 193u;
@@ -114,6 +116,8 @@ __extern_cpp public struct Selection {
     __extern_cpp public float3 glow = float3(0.0f);
     // Contributions summed, not resampled
     __extern_cpp public bool sums = false;
+    // Cycles' clamps of direct and indirect contributions times their scale, 0 for none
+    __extern_cpp public float2 clamps = float2(0.0f);
 #endif
 }
 
@@ -447,15 +451,21 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
     if (!(w > 0.0f && w < 3.0e38f)) {
         return;
     }
+    var clamped: float3 = weight;
+#ifdef FK_RESTIR
+    // Clamped as Cycles clamps each contribution
+    let direct: bool = extractBits(candidate.bounces, BOUNCES_DIRECT, 1u) == 1u;
+    clamped = clampContribution(weight, select(sel.clamps.y, sel.clamps.x, direct));
+#endif
 #ifdef FK_FCPT_WALK
     // ReSTIR off: contributions summed
     if (sel.sums) {
-        sel.color += weight;
+        sel.color += clamped;
         return;
     }
 #endif
     sel.w_sum += w;
-    sel.color += weight;
+    sel.color += clamped;
     let random_value: Random = pcg(sel.random_state);
     sel.random_state = random_value.state;
     if (random_value.value * sel.w_sum <= w) {
@@ -469,7 +479,15 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
     var candidate: Reservoir = r;
     candidate.f = shifted.f / shifted.jac;
     candidate.jac = r.jac * shifted.jac;
+#ifdef FK_RESTIR
+    // Clamped before its MIS weight, as Cycles clamps a sample: clamp(mis x, mis c) = mis clamp(x, c)
+    let clamps: float2 = sel.clamps;
+    sel.clamps = clamps * mis;
+#endif
     offer(sel, candidate, mis * shifted.f * r.w);
+#ifdef FK_RESTIR
+    sel.clamps = clamps;
+#endif
 }
 
 [CudaDeviceExport] public func finalize(sel: Selection, c: float) -> Reservoir {
@@ -480,11 +498,25 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
     return r;
 }
 
-[CudaDeviceExport] public func withEnd(r: Reservoir, end_type: uint, end: uint, f: float3) -> Reservoir {
+// Direct as Cycles clamps it: light sampled at the first vertex, and emission met by its bounce, past counts by kind
+[CudaDeviceExport] public func withEnd(r: Reservoir, end_type: uint, end: uint, f: float3, counts: uint) -> Reservoir {
     var candidate: Reservoir = r;
     candidate.path = insertBits(insertBits(r.path, end, PATH_END, 5u), end_type, PATH_TYPE, 3u);
     candidate.f = f;
+#ifdef FK_RESTIR
+    let bounces: uint = counts & (NO_BOUNCE_LIMITS & ~(31u << BOUNCE_TRANSPARENT));
+    let met: bool = end_type == END_EMIT || end_type == END_POINT || end_type == END_ENV;
+    let direct: bool = bounces == 0u || (met && (bounces & ~0x41041u) == 0u && (bounces & (bounces - 1u)) == 0u);
+    candidate.bounces = insertBits(r.bounces, select(0u, 1u, direct), BOUNCES_DIRECT, 1u);
+#endif
     return candidate;
+}
+
+// A contribution scaled to Cycles' clamp c, sum(|rgb|) <= 3 c, none for c = 0, its components not finite 0 first
+[CudaDeviceExport] public func clampContribution(color: float3, clamp: float) -> float3 {
+    let finite: float3 = select(float3(0.0f), color, isfinite(color));
+    let sum: float = abs(finite.x) + abs(finite.y) + abs(finite.z);
+    return finite * select(1.0f, 3.0f * clamp / sum, clamp > 0.0f && sum > 3.0f * clamp);
 }
 
 
@@ -771,6 +803,8 @@ public interface IScene {
     public float3 ambient();
     public uint maxBounces();
     public uint bounceLimits();
+    public float clampDirect();
+    public float clampIndirect();
 #ifdef FK_RESTIR_PASSES
     public uint2 renderSize();
     public uint frame();
@@ -995,6 +1029,25 @@ public struct HookScene : IScene {
             __requirePrelude("static uint32_t fkBounceLimits = 0x1F7DF7DFu;\n");
             __intrinsic_asm "(fkBounceLimits)";
         default: return NO_BOUNCE_LIMITS;
+        }
+    }
+    // Cycles' clamps of direct and indirect contributions, none on WGSL and GLSL, the tests' on the CPU
+    public float clampDirect() {
+        __target_switch {
+        case cuda: __intrinsic_asm "fcptClampDirect()";
+        case cpp:
+            __requirePrelude("static float fkClampDirect = 0.0f;\n");
+            __intrinsic_asm "(fkClampDirect)";
+        default: return 0.0f;
+        }
+    }
+    public float clampIndirect() {
+        __target_switch {
+        case cuda: __intrinsic_asm "fcptClampIndirect()";
+        case cpp:
+            __requirePrelude("static float fkClampIndirect = 0.0f;\n");
+            __intrinsic_asm "(fkClampIndirect)";
+        default: return 0.0f;
         }
     }
 #ifdef FK_RESTIR_PASSES
@@ -1793,7 +1846,7 @@ uint extractBits(uint e, uint offset, uint count) {
             } else {
                 candidate.path = insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
             }
-            offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
+            offer(sel, withEnd(candidate, END_NEE, b, f, counts), f * scale / density);
             let survival_probability: float = survivalProbability(abs(throughput), density);
             if (b >= last_b || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
                 return true;
@@ -1867,7 +1920,7 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
         candidate.jac = prev.pdf;
         candidate.dir = ray.unit_direction;
     }
-    offer(sel, withEnd(candidate, END_ENV, b, f * weight), f * weight * scale / density);
+    offer(sel, withEnd(candidate, END_ENV, b, f * weight, counts), f * weight * scale / density);
     return fail;
 }
 
@@ -2382,12 +2435,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     candidate = here;
                 }
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
-                offer(sel, withEnd(candidate, END_EMIT, b, f), f * scale / density);
+                offer(sel, withEnd(candidate, END_EMIT, b, f, counts), f * scale / density);
             }
 #ifdef FK_FCPT_WALK
             else {
                 // Seen from the camera through its medium
-                addGlow(sel, pathColor(throughput * emission, spectral_weight, wavelength));
+                addGlow(sel, clampContribution(pathColor(throughput * emission, spectral_weight, wavelength),
+                    sel.clamps.x / scale));
             }
 #endif
             if (nee) {
@@ -2405,7 +2459,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     // Forced reconnection to the light vertex (Sec. 6.2.3)
                     candidate.path = insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
                 }
-                offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
+                offer(sel, withEnd(candidate, END_NEE, b, f, counts), f * scale / density);
             }
             // No sky sample at hair
             if (nee AT_FCPT(&& !hair) && environmentMapped(scene) && b < last_b) {
@@ -2426,7 +2480,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     // Forced reconnection to the environment direction
                     candidate.path = insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
                 }
-                offer(sel, withEnd(candidate, END_SKY, b, f), f * scale / density);
+                offer(sel, withEnd(candidate, END_SKY, b, f, counts), f * scale / density);
             }
         }
         if (scatter && (live || passing)) {
@@ -2759,7 +2813,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
                     candidate.radiance = safeDivide(f, chain_throughput);
                 }
-                offer(sel, withEnd(candidate, END_POINT, b, f), f * scale / density);
+                offer(sel, withEnd(candidate, END_POINT, b, f, counts), f * scale / density);
             }
             var survival_probability: float = 1.0f;
             if (point_light_lighting || scatter) {
@@ -3306,6 +3360,7 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     var initial: Selection = emptySelection();
     initial.random_state = stream(pixel_seed, STREAM_SELECT);
     initial.sums = !scene.restirUsed();
+    initial.clamps = float2(scene.clampDirect(), scene.clampIndirect()) / float(scene.samples());
     // Seed of a selection of nothing, the first path's
     initial.r.seed = stream(pixel_seed, 0u);
     // The pixel's own hit where the selection holds no path
@@ -3353,6 +3408,7 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
     var initial: Selection = emptySelection();
     initial.random_state = pixel;
     initial.sums = true;
+    initial.clamps = float2(scene.clampDirect(), scene.clampIndirect()) / float(scene.samples());
     initial.r.seed = stream(pixel_seed, 0u);
     var hit: Hit = dom.hit;
     let scale: float = 1.0f / float(scene.samples());
@@ -3554,6 +3610,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     var canonical_mis: float = select(0.0f, 1.0f, count == 0.0f);
     var sel: Selection = emptySelection();
     sel.random_state = stream(stream(hash(scene.frame()), global_invocation_id.x + scene.renderSize().x * global_invocation_id.y), STREAM_SELECT + 2u);
+    sel.clamps = float2(scene.clampDirect(), scene.clampIndirect());
     for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
         let q: int2 = partners[t];
         if ((domains >> t & 1u) != 0u) {
