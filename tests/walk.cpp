@@ -622,6 +622,55 @@ int main() {
         failed += blur_rows > 0;
         printf("filter glossy rows: %d wrong, %d suffixes, %d and %d shifted, %d and %d light samples%s\n", blur_rows,
             suffixes, shifted_blurred[0], shifted_blurred[1], fog_reads[0], fog_reads[1], blur_rows > 0 ? "  FAILED" : "");
+        // Without reflective caustics a glossy shell emitting 1 around a white sphere reflects nothing past its
+        // diffuse bounce: exactly the shell's 1, through a clear shell too, which keeps the diffuse bounce; with them
+        // more
+        fkBounceLimits = 0x1F7DF7DFu;
+        sky = 0;
+        const Material glossy_glow = {ONE, ONE, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}, {center, 4, true, {glossy_glow}, 1, 1, false,
+            none}};
+        int caustic = 0;
+        fkCaustics = 2;
+        furnace("glossy shell, no reflective caustics", camera, center, 0.3f, 1, failed);
+        scene.push_back({center, 2, false, {dielectric(1)}, 1, 1, false, none});
+        furnace("  past a clear shell", camera, center, 0.3f, 1, failed);
+        scene.pop_back();
+        // Its reservoirs reconnected at the shell past the sphere's diffuse bounce, reflected there and on, replayed
+        // without reflective caustics, none shifted; with them as main's (4385 of 119482 off, its own fix's)
+        paths.clear();
+        keeping = &paths;
+        fkCaustics = 3;
+        caustic += !(furnace("  reflective caustics", camera, center, 0.3f, NAN, failed) > 1.01);
+        keeping = nullptr;
+        int dropped = 0, kept_lobe[2] = {};
+        for (const auto& [dom, r] : paths) {
+            if ((r.path >> 10 & 3) != 1 || (r.path >> 18 & 7) != 2 || (r.path >> 15 & 7) != 0
+                || (r.path & 31) <= (r.path >> 5 & 31)) continue;
+            for (const uint32_t c : {2u, 3u}) {
+                fkCaustics = c;
+                Selection sel = {};
+                kept_lobe[c - 2] += walk_hook(dom, r, true, 1, &sel).f[0] > 0;
+            }
+            dropped++;
+        }
+        caustic += kept_lobe[0] > 0 || kept_lobe[1] != 115097 || dropped != 119482;
+        // Without refractive caustics a glass shell around a white sphere and an emitter keeps its reflection: the
+        // refractions it drops reach the black sky alone
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none},
+            {V(0, 2, 0), 0.3f, false, {lambert(0, 5)}, 1, 1, false, none},
+            {center, 4, true, {dielectric(1.5f)}, 1, 1, false, none}};
+        fkCaustics = 3;
+        const double glass = furnace("glass shell, caustics", camera, center, 0.3f, NAN, failed);
+        fkCaustics = 1;
+        furnace("  no refractive caustics", camera, center, 0.3f, glass, failed);
+        fkCaustics = 0;
+        caustic += !(furnace("  no caustics", camera, center, 0.3f, NAN, failed) < glass);
+        fkCaustics = 3;
+        sky = 1;
+        failed += caustic > 0;
+        printf("caustics: %d and %d of %d replays shifted, %d wrong%s\n", kept_lobe[0], kept_lobe[1], dropped, caustic,
+            caustic > 0 ? "  FAILED" : "");
         // Layer passes count no transparent pass: a coated sphere under the sky alike at transparent limits 0 and 8
         scene = {{center, 1, false, {dielectric(1.5f), lambert(0.8f, 0)}, 2, 1, false, none}};
         fkBounceLimits = 0x087DF7DFu;
