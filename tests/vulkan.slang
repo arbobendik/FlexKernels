@@ -91,6 +91,8 @@ struct TestScene : IScene {
     float3 ambient() { return float3(0.1f); }
     uint maxBounces() { return 4u; }
     uint bounceLimits() { return 0x1F7DF7C2u; }
+    float clampDirect() { return 5.5f; }
+    float clampIndirect() { return 3.0f; }
     uint2 renderSize() { return uint2(64u, 48u); }
     uint frame() { return 7u; }
     float3x3 viewMatrix() { return float3x3(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), float3(0.0f, 0.0f, 1.0f)); }
@@ -207,7 +209,7 @@ void main(uint3 id: SV_DispatchThreadID, uint local: SV_GroupIndex, uint3 group:
         }
     }
     Selection sel = {};
-    offer(sel, withEnd(r, 1u, 2u, connected * smithG1(r.w, fresnel(r.c, 1.0f, 1.5f))),
+    offer(sel, withEnd(r, 1u, 2u, connected * smithG1(r.w, fresnel(r.c, 1.0f, 1.5f)), 0u),
         safeDivide(r.f, tangentToWorldNormalMap(r.radiance, float3x3(r.dir, r.f, n))));
     offerShifted(sel, r, Shift(r.f, rgb_to_greyscale(r.radiance)), r.c);
     const LightBounds bounds = LightBounds(r.dir, r.radiance, n, r.w, r.c);
