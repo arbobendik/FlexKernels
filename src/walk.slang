@@ -805,6 +805,7 @@ public interface IScene {
     public uint bounceLimits();
     public float clampDirect();
     public float clampIndirect();
+    public float filterGlossy();
 #ifdef FK_RESTIR_PASSES
     public uint2 renderSize();
     public uint frame();
@@ -1038,6 +1039,16 @@ public struct HookScene : IScene {
         case cpp:
             __requirePrelude("static float fkClampIndirect = 0.0f;\n");
             __intrinsic_asm "(fkClampIndirect)";
+        default: return 0.0f;
+        }
+    }
+    // Cycles' Filter Glossy, none on WGSL and GLSL, the tests' on the CPU
+    public float filterGlossy() {
+        __target_switch {
+        case cuda: __intrinsic_asm "fcptFilterGlossy()";
+        case cpp:
+            __requirePrelude("static float fkFilterGlossy = 0.0f;\n");
+            __intrinsic_asm "(fkFilterGlossy)";
         default: return 0.0f;
         }
     }
@@ -1680,10 +1691,23 @@ uint extractBits(uint e, uint offset, uint count) {
 
 // A stored suffix's bounces by kind from its reconnection vertex's on, up to the vertex it ends at, past an escape the
 // last bounce taken apart, and the transparent passes before it, from counts before the reconnection vertex's bounce
-[CudaDeviceExport] public func suffixBounces(counts: uint, before: uint, escaped: bool) -> uint {
+// Bit 31 set where Filter Glossy blurs a vertex of the path up to its end
+[CudaDeviceExport] public func suffixBounces(counts: uint, before: uint, escaped: bool, blurs: bool) -> uint {
     let last: uint = select(0u, (counts & BOUNCE_GUARDS) >> 5u, escaped);
     let suffix: uint = (counts & ~BOUNCE_GUARDS) - last - before;
-    return insertBits(suffix, extractBits(before, BOUNCE_TRANSPARENT, 5u), BOUNCE_TRANSPARENT, 5u);
+    let kinds: uint = insertBits(suffix, extractBits(before, BOUNCE_TRANSPARENT, 5u), BOUNCE_TRANSPARENT, 5u);
+    return insertBits(kinds, select(0u, 1u, blurs), 31u, 1u);
+}
+
+// Filter Glossy's microfacet roughness past directions of least density min_pdf: alpha = sqrt(1 - filter * min_pdf) / 2
+// below density 1 / filter, as roughness sqrt(alpha)
+[CudaDeviceExport] public func blurOf(filter: float, min_pdf: float) -> float {
+    return select(0.0f, sqrt(sqrt(1.0f - filter * min_pdf) * 0.5f), blurs(filter, min_pdf));
+}
+
+// Whether Filter Glossy blurs past min_pdf, set (filter not POW32) and above density 1 / filter
+[CudaDeviceExport] public func blurs(filter: float, min_pdf: float) -> bool {
+    return filter < POW32 && filter * min_pdf < 1.0f;
 }
 
 // A stored suffix within the limits past a prefix of counts, which passes the same transparent surfaces
@@ -1708,7 +1732,7 @@ uint extractBits(uint e, uint offset, uint count) {
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
     inout prev: Vertex, inout nee_vertex: NEEVertex, inout sky_pdf: float, inout sel: Selection, wavelength: float,
-    spectral_weight: float3, last_b: uint, limits: uint, inout counts: uint,
+    spectral_weight: float3, last_b: uint, limits: uint, inout counts: uint, filter: float, inout min_pdf: float,
     out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
     // Free flight by a channel's scattering coefficient, drawn uniformly, or tracking under a varying medium's majorant
@@ -1803,7 +1827,7 @@ uint extractBits(uint e, uint offset, uint count) {
             let strata: uint = insertBits(0u, extractBits(chain.path, PATH_STRATIFIED, 8u), PATH_STRATIFIED, 8u);
             if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
                 candidate.radiance = safeDivide(f, chain_throughput);
-                candidate.bounces = suffixBounces(counts, chain.bounces, false);
+                candidate.bounces = suffixBounces(counts, chain.bounces, false, blurs(filter, min_pdf));
             } else {
                 candidate.path = insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
             }
@@ -1817,6 +1841,7 @@ uint extractBits(uint e, uint offset, uint count) {
         var phase_pdf: float = 0.0f;
         ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
         counts = taken(counts, BOUNCE_VOLUME);
+        min_pdf = min(min_pdf, phase_pdf);
         // Emission met next is weighed against the light sampled here
         nee_vertex = NEEVertex(false, phase_pdf, ray.origin, float3(0.0f), ray.origin);
         // Scattering vertex: never reconnected, PDF 0 against the sky
@@ -1854,7 +1879,7 @@ uint extractBits(uint e, uint offset, uint count) {
 func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
     scale: float, strata: uint, chain: Reservoir, chain_throughput: float3, b: uint, ray: Ray, throughput: float3,
     density: float, prev: Vertex, nee_vertex: NEEVertex, sky_pdf: float, spectral_weight: float3, wavelength: float,
-    counts: uint, inout sel: Selection) -> Shift {
+    counts: uint, blurs: bool, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, !nee_vertex.none), ray.unit_direction);
@@ -1874,7 +1899,7 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
         // Escaping right after x_k, the shift evaluates the weight with the new incoming direction
         candidate.radiance = safeDivide(f * select(weight, 1.0f, extractBits(chain.path, PATH_K, 5u) == b), chain_throughput);
-        candidate.bounces = suffixBounces(counts, chain.bounces, true);
+        candidate.bounces = suffixBounces(counts, chain.bounces, true, blurs);
     } else if (prev.rough) {
         // Reconnection to the environment direction, guarded by the roughness threshold only (Sec. 4.2)
         candidate.path = insertBits(insertBits(insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_ENV, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
@@ -1950,6 +1975,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     // passes, T = 0 as 1
     var counts: uint = 0u;
     var layered: bool = false;
+    // Cycles' Filter Glossy: past a direction of density below 1 / filter, microfacets blurred
+    let filter: float = select(POW32, 1.0f / scene.filterGlossy(), scene.filterGlossy() > 0.0f);
+    var min_pdf: float = POW32;
     var limits: uint = scene.bounceLimits();
     if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u) {
         limits -= 1u << BOUNCE_TRANSPARENT;
@@ -1971,14 +1999,15 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         AT_FCPT(let unscattered: uint = b;)
         if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
             throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev, nee_vertex,
-            sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
+            sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, filter, min_pdf, ended)) {
             return ended;
         }
         AT_FCPT(viewed = viewed && b == unscattered;)  // A scattering vertex counts in b
         // Escape ends the walk
         if (hit.instance_index == UINT_MAX) {
             return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
-                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
+                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts,
+                blurs(filter, min_pdf), sel);
         }
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density, spectral_weight,
             wavelength, ray, throughput, width, sel);
@@ -2072,8 +2101,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             scatter_in = float3(upsample(scatter_in, wavelength));
             extinction_in = float3(upsample(extinction_in, wavelength));
         }
-        // Its microfacets' blur, none yet
-        let blur: float = 0.0f;
+        let blur: float = blurOf(filter, min_pdf);
         surface.material = blurred(surface.material, blur);
         // The material's colours at the path's wavelength past its first dispersive hit
         var material: Material = pathMaterial(surface.material, wavelength);
@@ -2269,7 +2297,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(f, chain_throughput);
-                    candidate.bounces = suffixBounces(counts, chain.bounces, false);
+                    candidate.bounces = suffixBounces(counts, chain.bounces, false, blurs(filter, min_pdf));
                 } else if (footprint) {
                     candidate = here;
                     candidate.path = insertBits(candidate.path, 1u, PATH_NEE, 1u);
@@ -2291,7 +2319,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(f, chain_throughput);
-                    candidate.bounces = suffixBounces(counts, chain.bounces, false);
+                    candidate.bounces = suffixBounces(counts, chain.bounces, false, blurs(filter, min_pdf));
                 } else if (footprint) {
                     candidate = here;
                     candidate.path = insertBits(candidate.path, 1u, PATH_NEE, 1u);
@@ -2487,7 +2515,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 || (!arrived && b < last_b
                     && (!connect || (rough && (emit_end || (rc == RC_ENV && mapped))))));
             var mis_pdf: float = lobe.pdf;
-            if (mixed AT_FCPT(&& !hair) && mis_live) {
+            if (mixed AT_FCPT(&& !hair) && (mis_live || filter < POW32)) {
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
                 mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surface.closure_offset,
@@ -2512,6 +2540,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     }
                     // The stored suffix past this prefix: within the limits, after as many transparent passes
                     if (k < end && !suffixWithin(counts, r.bounces, limits)) {
+                        return fail;
+                    }
+                    // A suffix stored past no blur and blurred by no direction of this prefix
+                    let blurred: bool = blurs(filter, min(min_pdf, mis_pdf));
+                    if (k < end && (blurred || extractBits(r.bounces, 31u, 1u) == 1u)) {
                         return fail;
                     }
                     return Shift(throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight / r.jac, density * lobe.pdf / r.jac);
@@ -2547,6 +2580,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 chain.bounces = counts & ~BOUNCE_GUARDS;
             }
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
+            if (!delta && !straight && !passes) {
+                min_pdf = min(min_pdf, mis_pdf);
+            }
             // Its bounce by Cycles' kind, a transparent pass's or a layer's apart
             if (!straight && !passes) {
                 counts = taken(counts, bounceKind(lobe_index, through));
@@ -2656,7 +2692,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             AT_FCPT(let unscattered: uint = b;)
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
-                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
+                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, filter, min_pdf,
+                ended)) {
                 return ended;
             }
             AT_FCPT(viewed = viewed && b == unscattered;)
@@ -2667,7 +2704,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 return fail;
             }
             return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
-                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
+                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts,
+                blurs(filter, min_pdf), sel);
         }
         // No glow past the last vertex, as none before the vertex a light sampling one ends at
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight,
