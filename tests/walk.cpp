@@ -490,6 +490,23 @@ int main() {
         const double coated = furnace("coated sphere, transparent limit 8", camera, center, 0.3f, NAN, failed);
         fkBounceLimits = 0x007DF7DFu;
         furnace("  transparent limit 0", camera, center, 0.3f, coated, failed);
+        // No reconnection past a layer pass, which pushes the bounces back uncounted by the transparent passes: none
+        // seen through a clear coat over a white sphere in the bowl
+        paths.clear();
+        keeping = &paths;
+        scene = {{center, 5, true, {lambert(0.5f, 0)}, 1, 1, false, none},
+            {center, 1, false, {dielectric(1), lambert(0.8f, 0)}, 2, 1, false, none}};
+        scene[0].axis = V(0, 0, -1);
+        scene[0].cap = -0.5f;
+        fkBounceLimits = 0x1F7DF7DFu;
+        furnace("clear coat in the bowl", inside, center, 0.2f, NAN, failed);
+        keeping = nullptr;
+        int coat_reconnections = 0;
+        for (const auto& [dom, r] : paths) {
+            coat_reconnections += (r.path >> 10 & 3) == 1;
+        }
+        failed += coat_reconnections > 0;
+        printf("  %d reconnections at a surface%s\n", coat_reconnections, coat_reconnections > 0 ? "  FAILED" : "");
         bounces = 64;
         scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none}};
         fkBounceLimits = 0x1F7DF01Fu;
