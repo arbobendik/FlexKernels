@@ -131,7 +131,7 @@ static bool histogram(const char* name, unsigned count) {
             const float c = -1 + 2 * (z + (i % 16 + 0.5f) / 16) / Z, a = -M_PI + 2 * M_PI * (p + (i / 16 + 0.5f) / 16) / P;
             const Vector<float, 3> l(sqrtf(1 - c * c) * cosf(a), sqrtf(1 - c * c) * sinf(a), c);
             float density;
-            closuresBSDF(in_dir, l, n, 0, count, 0, 1, 1.5f, c < 0, unsigned(z * P + p), &density);
+            closuresBSDF(in_dir, l, n, 0, count, 0, 0, 1, 1.5f, c < 0, unsigned(z * P + p), &density);
             mean += density / 256;
         }
         const double expected = N * mean * 4 * M_PI / (Z * P);
@@ -425,7 +425,7 @@ int main() {
         const Vector<float, 3> in_dir = negate_0(dir(1.4f * (s % 64) / 64, 0.1f * s));
         const Vector<float, 3> out = dir(1.5f * (s / 64) / 64, 2.3f * s);
         float density;
-        const Vector<float, 3> f = closuresBSDF(in_dir, out, n, 0, 3, 0, 1, 1.5f, false, s, &density);
+        const Vector<float, 3> f = closuresBSDF(in_dir, out, n, 0, 3, 0, 0, 1, 1.5f, false, s, &density);
         Vector<float, 3> sum = ZERO;
         for (unsigned k = 0; k < 3; k++) {
             FixedArray<Vector<float, 3>, 6> t;
@@ -451,7 +451,7 @@ int main() {
     for (int side = 0; side < 2; side++) for (int k = 0; k < 2; k++) {
         const Vector<float, 3> out = dir(k ? 2.5f : 0.5f, 0.3f);
         float density;
-        const Vector<float, 3> f = closuresBSDF(down, out, n, 0, 2, 0, 1, 1, side == 1, 1u, &density);
+        const Vector<float, 3> f = closuresBSDF(down, out, n, 0, 2, 0, 0, 1, 1, side == 1, 1u, &density);
         const float due = side == k ? 0.5f * fabsf(out.z) / float(M_PI) : 0.0f;
         finite = finite && isfinite(f.x) && isfinite(f.y) && isfinite(f.z) && isfinite(density);
         mix_err = fmax(mix_err, fabs(f.x - due) + fabs(f.y - due) + fabs(f.z - due) + fabs(density - due));
