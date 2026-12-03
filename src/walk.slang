@@ -42,6 +42,15 @@ public static const uint PATH_STRATIFIED = 24u;
 public static const uint PATH_STRATUM = 25u;
 // Last vertex transparent passes push the bounces to: K = b + 1 within PATH_K's 5 bits
 public static const uint LAST_VERTEX = 30u;
+// Bounces by kind in 6-bit fields of a count and a guard bit at these offsets, as Cycles counts them: diffuse and
+// glossy reflection, transmission, volume scattering and transparent passes; limits alike, 31 for none
+public static const uint BOUNCE_DIFFUSE = 0u;
+public static const uint BOUNCE_GLOSSY = 6u;
+public static const uint BOUNCE_TRANSMISSION = 12u;
+public static const uint BOUNCE_VOLUME = 18u;
+public static const uint BOUNCE_TRANSPARENT = 24u;
+public static const uint BOUNCE_GUARDS = 0x20820820u;
+public static const uint NO_BOUNCE_LIMITS = 0x1F7DF7DFu;
 
 // Random streams besides the noise addresses of the vertices
 public static const uint STREAM_SELECT = 193u;
@@ -759,6 +768,7 @@ public interface IScene {
     public uint2 environmentMapSize();
     public float3 ambient();
     public uint maxBounces();
+    public uint bounceLimits();
 #ifdef FK_RESTIR_PASSES
     public uint2 renderSize();
     public uint frame();
@@ -975,6 +985,16 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "uniforms_uint.max_bounces")
     __target_intrinsic(cuda, "fcptMaxBounces()")
     public uint maxBounces();
+    // Cycles' limits by bounce kind, none on WGSL and GLSL, the tests' fkBounceLimits on the CPU
+    public uint bounceLimits() {
+        __target_switch {
+        case cuda: __intrinsic_asm "fcptBounceLimits()";
+        case cpp:
+            __requirePrelude("static uint32_t fkBounceLimits = 0x1F7DF7DFu;\n");
+            __intrinsic_asm "(fkBounceLimits)";
+        default: return NO_BOUNCE_LIMITS;
+        }
+    }
 #ifdef FK_RESTIR_PASSES
     __target_intrinsic(wgsl, "uniforms_uint.render_size")
     __target_intrinsic(cuda, "fcptRenderSize()")
@@ -1627,6 +1647,23 @@ uint extractBits(uint e, uint offset, uint count) {
     }
 }
 
+// One more bounce of the kind at its offset, its count held at 31, which no limit stops
+[CudaDeviceExport] public func counted(counts: uint, kind: uint) -> uint {
+    return counts + select(0u, 1u << kind, extractBits(counts, kind, 5u) < 31u);
+}
+
+// Every kind's count within its limit: no field borrows from its guard bit
+[CudaDeviceExport] public func withinLimits(counts: uint, limits: uint) -> bool {
+    return (((limits | BOUNCE_GUARDS) - counts) & BOUNCE_GUARDS) == BOUNCE_GUARDS;
+}
+
+// Cycles' kind of a sampled lobe's bounce: diffuse and sheen reflection, transmission through the surface, else glossy
+[CudaDeviceExport] public func bounceKind(lobe: uint, through: bool) -> uint {
+    let spread_out: bool = lobe == LOBE_DIFFUSE || lobe == LOBE_SHEEN_VELVET || lobe == LOBE_TOON;
+    let kind: uint = select(BOUNCE_GLOSSY, BOUNCE_DIFFUSE, spread_out);
+    return select(kind, BOUNCE_TRANSMISSION, lobe == LOBE_REFRACT || through);
+}
+
 // Medium between ray.origin and hit: scattering vertices by free flight or tracking, with light sampling
 // True where the walk ends there, ended its result
 [ForceInline] func crossMedium<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
@@ -1634,7 +1671,7 @@ uint extractBits(uint e, uint offset, uint count) {
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
     inout prev: Vertex, inout nee_vertex: NEEVertex, inout sky_pdf: float, inout sel: Selection, wavelength: float,
-    spectral_weight: float3, last_b: uint,
+    spectral_weight: float3, last_b: uint, limits: uint, inout counts: uint,
     out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
     // Free flight by a channel's scattering coefficient, drawn uniformly, or tracking under a varying medium's majorant
@@ -1674,7 +1711,7 @@ uint extractBits(uint e, uint offset, uint count) {
         }
         glowed = float3(0.0f);
         b++;
-        if (b > last_b) {
+        if (b > last_b || !withinLimits(counts, limits)) {
             return true;
         }
         ray.origin += along * ray.unit_direction;
@@ -1741,6 +1778,7 @@ uint extractBits(uint e, uint offset, uint count) {
         }
         var phase_pdf: float = 0.0f;
         ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
+        counts = counted(counts, BOUNCE_VOLUME);
         // Emission met next is weighed against the light sampled here
         nee_vertex = NEEVertex(false, phase_pdf, ray.origin, float3(0.0f), ray.origin);
         // Scattering vertex: never reconnected, PDF 0 against the sky
@@ -1975,6 +2013,15 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     AT_FCPT(var camera_b: uint = UINT_MAX;)
     // Last vertex of the bounces, pushed back by each transparent pass, which counts as none
     var last_b: uint = scene.maxBounces();
+    // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
+    // passes, T = 0 as 1
+    var counts: uint = 0u;
+    var limits: uint = scene.bounceLimits();
+    if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u) {
+        limits -= 1u << BOUNCE_TRANSPARENT;
+    }
+    // Limits by kind but the transparent one would leave a stored suffix's bounces to its shifted prefix
+    let limited: bool = extractBits(limits, 0u, 24u) != extractBits(NO_BOUNCE_LIMITS, 0u, 24u);
     if (mediaUsed()) {
         // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
         var b: uint = UINT_MAX;
@@ -1992,7 +2039,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         AT_FCPT(let unscattered: uint = b;)
         if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
             throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev, nee_vertex,
-            sky_pdf, sel, wavelength, spectral_weight, last_b, ended)) {
+            sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
             return ended;
         }
         AT_FCPT(viewed = viewed && b == unscattered;)  // A scattering vertex counts in b
@@ -2039,6 +2086,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             AT_FCPT(raster = dom.raster;)
             b = 0u;
             last_b = scene.maxBounces();
+            counts = 0u;
             path_done = false;
 #else
             break;
@@ -2110,7 +2158,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         // Ray footprint criterion for reconnecting from the previous vertex to this one (Eq. 5), past no transparent
         // pass, which would shift the bounces the stored suffix has left
         let footprint: bool = scatter && prev.rough && prev.pdf * geometry_density * threshold <= 1.0f
-            && last_b == scene.maxBounces();
+            && last_b == scene.maxBounces() && !limited;
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
         // First dispersive hit: λ from the seed and the path's stratum, which every replay draws again
         // f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ)
@@ -2143,7 +2191,12 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         AT_FCPT(if (hair) facets = Facets(float3(0.0f), float3(0.0f)); else)
         facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
         let mixed: bool = closuresActive(surface.closure_count >= 2u);  // Of closures: theirs in place of the material's BSDF
-        var nee: bool = scatter && b <= last_b;
+        // Within the bounces: light sampled and a bounce taken, past them emission met and transparent passes alone,
+        // and past the transparent ones emission alone
+        let live: bool = b <= last_b && withinLimits(counts, limits);
+        let passing: bool = !live && b < LAST_VERTEX
+            && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u);
+        var nee: bool = scatter && live;
         if (nee && mixed) nee = closuresNEE(surface.closure_offset, surface.closure_count, wavelength, n_dot_v, eta.x,
             eta.y);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
@@ -2350,7 +2403,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 offer(sel, withEnd(candidate, END_SKY, b, f), f * scale / density);
             }
         }
-        if (scatter && b <= last_b) {
+        if (scatter && (live || passing)) {
             // Replaying, x_k-1 connects to the reconnection vertex and x_k leaves along the stored direction with the stored lobes
             let connect: bool = replay && b == stop;
             var lobe_index: uint = select(extractBits(r.path, PATH_LOBE_PREV, 3u), extractBits(r.path, PATH_LOBE, 3u), arrived);
@@ -2528,6 +2581,21 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #else
             straight = lobe_index == LOBE_REFRACT && material.ior == 1.0f;
 #endif
+            // Past the bounces a transparent pass alone goes on
+            if (!live && !straight) {
+                if (replay) {
+                    return fail;
+                }
+#ifdef FK_REGEN
+                if (!REGEN) {
+                    break;
+                }
+                path_done = true;
+                continue;
+#else
+                break;
+#endif
+            }
             // Translucent surfaces are thin, as in the path tracer
             let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
             // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
@@ -2597,6 +2665,10 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 chain_throughput = throughput;
             }
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
+            // Its bounce by Cycles' kind, a transparent pass's or a layer's apart
+            if (!straight && !passes) {
+                counts = counted(counts, bounceKind(lobe_index, through));
+            }
             // Straight transmission keeps the preceding vertex's density against the sky
             sky_pdf = select(mis_pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
             AT_FCPT(sky_pdf = select(sky_pdf, 0.0f, hair);)  // Hair's sky is unsampled
@@ -2638,9 +2710,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         if ((!scatter || straight || passes) && last_b < LAST_VERTEX) {
             last_b++;
         }
+        if (!scatter || straight) {
+            counts = counted(counts, BOUNCE_TRANSPARENT);
+        }
         // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
         // a vertex or medium collision ends it
-        let last: bool = b >= last_b && (nee || !scatter || b > last_b);
+        var last: bool = b >= last_b && (nee || !scatter);
+        if (!live) last = !passing;
         if (replay && last) {
             return fail;
         }
@@ -2705,7 +2781,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             AT_FCPT(let unscattered: uint = b;)
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
-                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, ended)) {
+                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
 #ifdef FK_REGEN
                 if (!REGEN || replay) {
                     return ended;
