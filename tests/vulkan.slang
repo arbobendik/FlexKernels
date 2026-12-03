@@ -94,6 +94,7 @@ struct TestScene : IScene {
     float clampDirect() { return 5.5f; }
     float clampIndirect() { return 3.0f; }
     float filterGlossy() { return 1.2f; }
+    uint caustics() { return 2u; }
     uint2 renderSize() { return uint2(64u, 48u); }
     uint frame() { return 7u; }
     float3x3 viewMatrix() { return float3x3(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), float3(0.0f, 0.0f, 1.0f)); }
