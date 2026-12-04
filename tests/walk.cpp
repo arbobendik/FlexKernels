@@ -63,7 +63,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 }
 static V handed_direction;
 static int shaded_misfits = 0;
-static bool unit_normals = false;
+static bool unit_normals = true;
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t depth, uint32_t,
     V dir, Vector<float, 2>) {
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[layer].ior;
@@ -71,8 +71,9 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
     const Shape& s = scene[hit.instance_index];
     V n = scaled(origin - s.center, (s.inward ? -1 : 1) / s.radius);
-    // Of unit length off the sphere too where asked: a longer one scales the directions sampled about it, which the
-    // intersections take for unit, by up to their margins; main's digests keep the radius's
+    // Of unit length off the sphere too, as FK asks of its host: a longer one scales the directions sampled about it,
+    // which the intersections take for unit, and paths drift off the spheres bounce by bounce; main's digests keep the
+    // radius's
     if (unit_normals) n = scaled(n, 1 / sqrtf(dotv(n, n)));
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
@@ -430,7 +431,6 @@ int main() {
         // Reconnections past a pass, its count stored with the suffix: in a shell of albedo 0.5 emitting 1 seen through
         // a clear shell around the camera, each kept path replaying onto its own domain to its own f
         bounces = 8;
-        unit_normals = true;
         paths.clear();
         keeping = &paths;
         scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none},
@@ -450,7 +450,6 @@ int main() {
         failed += surfaces == 0 || bad > 0;
         printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ%s\n", surfaces, bad,
             surfaces == 0 || bad > 0 ? "  FAILED" : "");
-        unit_normals = false;
         scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
         bounces = 64;
     }
@@ -868,7 +867,7 @@ int main() {
         printf("world by ray kind: sampled and escaped %s%s\n", alike ? "agree" : "differ", alike ? "" : "  FAILED");
         // A world reading no Light Path keeps main's walk bit for bit, its stored sky radiance the world times the
         // transmittance: two diffuse spheres side by side under a sky of 0.7, sampled
-        cdf = true, lobe_world = false, sky = 0.7f, digest = 1469598103934665603ull;
+        cdf = true, lobe_world = false, sky = 0.7f, digest = 1469598103934665603ull, unit_normals = false;
         scene[0].layer[0] = lambert(0.8f, 0);
         scene.push_back({V(1.5f, 0, 0), 0.6f, false, {lambert(0.8f, 0)}, 1, 1, false, none});
         furnace("two diffuse spheres, sky 0.7", camera, center, 0.3f, NAN, failed);
@@ -904,9 +903,24 @@ int main() {
         failed += !kept_main;
         printf("hair at the sky, replayed: %d paths %s main's (digest %016llx)%s\n", replayed,
             kept_main ? "equal" : "differ from", (unsigned long long)digest, kept_main ? "" : "  FAILED");
+        unit_normals = true;
     }
     summing = true;
     furnace("white sphere, ReSTIR off", camera, center, 0.3f, 1, failed);
+    {
+        // A closed furnace past 10 bounces: inside a shell of albedo 0.9 emitting 1, 30 bounces sum 0.9 + ... + 0.9^30,
+        // of which normals of other than unit length lose a share bounce by bounce, the paths drifting off the shell
+        const std::vector<Shape> kept_scene = scene;
+        const float kept_sky = sky;
+        const uint32_t kept_bounces = bounces;
+        bounces = 30, sky = 0, scene = {{center, 4, true, {lambert(0.9f, 1)}, 1, 1, false, none}};
+        const double truth = 9 * (1 - pow(0.9, 30)), closed = furnace("closed furnace, 30 bounces", center,
+            V(center.x + 1, center.y, center.z), 0.3f, NAN, failed);
+        const bool sums = fabs(closed - truth) < 4 * furnace_se;
+        failed += !sums;
+        printf("  of %.5f%s\n", truth, sums ? "" : "  FAILED");
+        scene = kept_scene, sky = kept_sky, bounces = kept_bounces;
+    }
     {
         // White and coloured metal by their rebounces, limited per view: never above what they receive (1 and 4 standard
         // errors) and not below the values measured with the limit, less 0.002 and 4 standard errors
