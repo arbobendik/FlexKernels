@@ -641,6 +641,56 @@ int main() {
         fkFilterGlossy = 0;
         failed += blurs > 0;
         printf("filter glossy: %d wrong%s\n", blurs, blurs > 0 ? "  FAILED" : "");
+        // Filter Glossy's roughness sqrt(sqrt(1 - p / f) / 2) below density f
+        int blur_rows = 0;
+        for (const float pdf : {0.1f, 0.6f, 1.1f, 1.3f}) {
+            blur_rows += fabs(blurOf(1 / 1.2f, pdf) - sqrt(sqrt(fmax(1 - pdf / 1.2, 0)) / 2)) > 1e-6;
+        }
+        // Each half of the symmetric check fails a shift alone: the bowl's stored suffixes marked blurred, and their
+        // prefixes blurred under filter 1
+        scene.resize(1);
+        paths.clear();
+        keeping = &paths;
+        furnace("bowl, no filter", inside, center, 0.5f, NAN, failed);
+        keeping = nullptr;
+        int suffixes = 0, shifted_blurred[2] = {};
+        for (const auto& [dom, r] : paths) {
+            const uint32_t type = r.path >> 12 & 7, k = r.path >> 5 & 31;
+            if ((r.path >> 10 & 3) != 1 || (r.path & 31) <= k || (type != 3 && type != 4)) continue;
+            Reservoir marked = r;
+            marked.bounces |= 1u << 31;
+            Selection sel = {};
+            shifted_blurred[0] += walk_hook(dom, marked, true, 1, &sel).f[0] > 0;
+            fkFilterGlossy = 1;
+            shifted_blurred[1] += walk_hook(dom, r, true, 1, &sel).f[0] > 0;
+            fkFilterGlossy = 0;
+            suffixes++;
+        }
+        blur_rows += suffixes == 0 || shifted_blurred[0] > 0 || shifted_blurred[1] > 0;
+        // A volume's phase density blurs a mirror shell past a collision in fog: at one bounce it samples light there
+        sun = true;
+        bounces = 1;
+        camera_fog = {scaled(ONE, 2), scaled(ONE, 2)};
+        scene = {{center, 4, true, {mirror}, 1, 1, false, none}};
+        int fog_reads[2] = {};
+        for (int filtered = 0; filtered < 2; filtered++) {
+            fkFilterGlossy = filtered;
+            light_reads = 0;
+            furnace("mirror shell in fog, filter 0 and 1", camera, center, 0.3f, NAN, failed);
+            fog_reads[filtered] = light_reads;
+        }
+        blur_rows += !(fog_reads[1] > fog_reads[0]);
+        // Filter Glossy off (filter POW32) blurs nothing past any density, 0 and below 1 / POW32 too, so neither blurs
+        // a material nor marks or fails a shift, blurs() deciding all three
+        blur_rows += blurOf(4294967296.0f, 0) != 0 || blurOf(4294967296.0f, 1e-12f) != 0;
+        blur_rows += ::blurs(4294967296.0f, 0) || ::blurs(4294967296.0f, 1e-12f) || !::blurs(1, 0);
+        fkFilterGlossy = 0;
+        camera_fog = none;
+        sun = false;
+        bounces = 64;
+        failed += blur_rows > 0;
+        printf("filter glossy rows: %d wrong, %d suffixes, %d and %d shifted, %d and %d light samples%s\n", blur_rows,
+            suffixes, shifted_blurred[0], shifted_blurred[1], fog_reads[0], fog_reads[1], blur_rows > 0 ? "  FAILED" : "");
         // Layer passes count no transparent pass: a coated sphere under the sky alike at transparent limits 0 and 8
         scene = {{center, 1, false, {dielectric(1.5f), lambert(0.8f, 0)}, 2, 1, false, none}};
         fkBounceLimits = 0x087DF7DFu;
