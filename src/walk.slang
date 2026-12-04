@@ -1985,8 +1985,10 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     var chain_throughput: float3 = float3(0.0f);
     // Last vertex of the camera's segment
     AT_FCPT(var camera_b: uint = UINT_MAX;)
-    // Last vertex of the bounces, pushed back by each transparent pass, which counts as none
+    // Last vertex of the bounces, pushed back by each transparent pass, which counts as none; resampled, vertex 30 at
+    // most, past which the reservoir's 5-bit indices hold no path
     var last_b: uint = scene.maxBounces();
+    AT_FCPT(if (!sel.sums)) last_b = min(last_b, LAST_VERTEX);
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
     var counts: uint = 0u;
