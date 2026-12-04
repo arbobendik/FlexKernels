@@ -709,7 +709,7 @@ int main() {
         furnace("  past a clear shell", camera, center, 0.3f, 1, failed);
         scene.pop_back();
         // Its reservoirs reconnected at the shell past the sphere's diffuse bounce, reflected there and on, replayed
-        // without reflective caustics, none shifted; with them as main's (4385 of 119482 off, its own fix's)
+        // without reflective caustics, none shifted; with them, all
         paths.clear();
         keeping = &paths;
         fkCaustics = 3;
@@ -726,7 +726,7 @@ int main() {
             }
             dropped++;
         }
-        caustic += kept_lobe[0] > 0 || kept_lobe[1] != 115097 || dropped != 119482;
+        caustic += kept_lobe[0] > 0 || kept_lobe[1] != dropped || dropped == 0;
         // Without refractive caustics a glass shell around a white sphere and an emitter keeps its reflection: the
         // refractions it drops reach the black sky alone
         scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none},
@@ -1026,7 +1026,9 @@ int main() {
         lobe.coat_tint = ONE, lobe.coat_roughness = 0.3f, lobe.coat_ior = 2.0f;
         scene = {{center, 1, false, {lobe}, 1, 1, false, none}};
         bounces = 1024;
+        summing = true;
         furnace("rough coat 2.0 over glass 1.5", camera, center, 0.3f, 1, failed);
+        summing = false;
         bounces = 64;
     }
     // Each wavelength's weights integrate to white: a dispersive glass in the white sky keeps 1 in red, the channel
