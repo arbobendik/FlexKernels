@@ -486,6 +486,15 @@ int main() {
             scene.push_back({camera, 0.1f + 0.01f * i, false, {dielectric(1)}, 1, 1, false, none});
         }
         furnace("white sphere past 30 clear shells", camera, center, 0.3f, 0, failed);
+        // Summed with 64 bounces as well, a path ends past 30 passes, its transparent count of 5 bits, as FCPT sends
+        // every limit at most 30: the sphere past the 30 shells is lit, past 31 dark
+        bounces = 64;
+        summing = true;
+        const double lit = furnace("  64 bounces, summed", camera, center, 0.3f, NAN, failed);
+        failed += !(lit > 0.9);
+        scene.push_back({camera, 0.4f, false, {dielectric(1)}, 1, 1, false, none});
+        furnace("  past 31 shells", camera, center, 0.3f, 0, failed);
+        summing = false;
         scene.resize(1);
         // Reconnections past a pass, its count stored with the suffix: in a shell of albedo 0.5 emitting 1 seen through
         // a clear shell around the camera, each kept path replaying onto its own domain to its own f
