@@ -740,6 +740,23 @@ int main() {
         failed += caustic > 0;
         printf("caustics: %d and %d of %d replays shifted, %d wrong%s\n", kept_lobe[0], kept_lobe[1], dropped, caustic,
             caustic > 0 ? "  FAILED" : "");
+        // Glossy past glossy is kept without caustics: a glossy shell of albedo 0.5 emitting 1 alike with and without;
+        // a volume's scattering ends a diffuse bounce's: a white sphere in fog inside it alike too
+        sky = 0;
+        scene = {{center, 2, true, {Material{scaled(ONE, 0.5f), ONE, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0,
+            ZERO}}, 1, 1, false, none}};
+        for (const float sigma : {0.0f, 6.0f}) {
+            camera_fog = {scaled(ONE, sigma), scaled(ONE, sigma)};
+            fkCaustics = 3;
+            const double kept = furnace("glossy shell, caustics", V(0, 0, 1.01f), center, 0.3f, NAN, failed);
+            fkCaustics = 0;
+            furnace("  none", V(0, 0, 1.01f), center, 0.3f, kept, failed);
+            scene.push_back({center, 1, false, {lambert(1, 0)}, 1, 1, false, none});
+        }
+        scene.pop_back();
+        camera_fog = none;
+        fkCaustics = 3;
+        sky = 1;
         // Layer passes count no transparent pass: a coated sphere under the sky alike at transparent limits 0 and 8
         scene = {{center, 1, false, {dielectric(1.5f), lambert(0.8f, 0)}, 2, 1, false, none}};
         fkBounceLimits = 0x087DF7DFu;
