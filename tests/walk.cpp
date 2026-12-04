@@ -63,13 +63,17 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 }
 static V handed_direction;
 static int shaded_misfits = 0;
+static bool unit_normals = false;
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t depth, uint32_t,
     V dir, Vector<float, 2>) {
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[layer].ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
         && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
     const Shape& s = scene[hit.instance_index];
-    const V n = scaled(origin - s.center, (s.inward ? -1 : 1) / s.radius);
+    V n = scaled(origin - s.center, (s.inward ? -1 : 1) / s.radius);
+    // Of unit length off the sphere too where asked: a longer one scales the directions sampled about it, which the
+    // intersections take for unit, by up to their margins; main's digests keep the radius's
+    if (unit_normals) n = scaled(n, 1 / sqrtf(dotv(n, n)));
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
@@ -484,16 +488,16 @@ int main() {
         furnace("white sphere past 30 clear shells", camera, center, 0.3f, 0, failed);
         scene.resize(1);
         // Reconnections past a pass, its count stored with the suffix: in a shell of albedo 0.5 emitting 1 seen through
-        // a clear shell around the camera, each kept path replaying onto its own domain to its own f but main's one
-        // emission past the clear shell (seed 875115243, k 2, end 8) at half, its own fix's
+        // a clear shell around the camera, each kept path replaying onto its own domain to its own f
         bounces = 8;
+        unit_normals = true;
         paths.clear();
         keeping = &paths;
         scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none},
             {camera, 0.5f, false, {dielectric(1)}, 1, 1, false, none}};
         furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
         keeping = nullptr;
-        int surfaces = 0, pinned = 0;
+        int surfaces = 0;
         bad = 0;
         for (const auto& [dom, r] : paths) {
             surfaces += (r.path >> 10 & 3) == 1;
@@ -501,13 +505,12 @@ int main() {
             const Shift shift = walk_hook(dom, r, true, 1, &sel);
             float f = 0;
             if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            const bool off = !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-            pinned += off && r.seed == 875115243u;
-            bad += off && r.seed != 875115243u;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
         }
-        failed += surfaces == 0 || bad > 0 || pinned != 1;
-        printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ, main's %d%s\n",
-            surfaces, bad, pinned, surfaces == 0 || bad > 0 || pinned != 1 ? "  FAILED" : "");
+        failed += surfaces == 0 || bad > 0;
+        printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ%s\n", surfaces, bad,
+            surfaces == 0 || bad > 0 ? "  FAILED" : "");
+        unit_normals = false;
         scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
         bounces = 64;
     }
