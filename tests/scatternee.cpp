@@ -6,11 +6,30 @@
 using V = Vector<float, 3>;
 static const V A(-0.5f, -0.4f, 1), B(0.7f, -0.3f, 1), C(0.1f, 0.6f, 1), DOWN(0, 0, -1);
 static uint32_t hook_filling;
-Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return Vector<uint32_t, 4>(1, 0, 0, 0); }
-uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
-LightBounds HookScene_lightBounds_0(uint32_t) {
-    return LightBounds{V(-0.5f, -0.4f, 1), V(0.7f, 0.6f, 1), DOWN, 1, 1};
+// Two leaves (mixed): the triangle (node 1, slot 0) and a sphere lamp far below of a power the tree all but always
+// picks (node 2, slot 1)
+static bool mixed = false;
+static const V LAMP(0, 0, -6);
+Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t n) {
+    return !mixed ? Vector<uint32_t, 4>(1, 0, 0, 0) : Vector<uint32_t, 4>(n == 0 ? 0 : n, 0, 0, 0);
 }
+uint32_t HookScene_lightSecond_0(uint32_t) { return mixed ? 2 : 0; }
+LightBounds HookScene_lightBounds_0(uint32_t n) {
+    const LightBounds triangle{V(-0.5f, -0.4f, 1), V(0.7f, 0.6f, 1), DOWN, 1, 1};
+    const LightBounds lamp{V(LAMP.x - 0.5f, LAMP.y - 0.5f, LAMP.z - 0.5f), V(LAMP.x + 0.5f, LAMP.y + 0.5f, LAMP.z + 0.5f),
+        DOWN, 1e6f, -1};
+    return !mixed || n == 1 ? triangle : n == 2 ? lamp
+        : LightBounds{V(-0.5f, -0.5f, LAMP.z - 0.5f), V(0.7f, 0.6f, 1), DOWN, 1e6f + 1, -1};
+}
+Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t j) { return Vector<uint32_t, 4>(j, 0, 0, 0); }
+bool HookScene_slotLeaf_0(uint32_t n, uint32_t j, Vector<uint32_t, 4>) { return n == j + 1; }
+Light HookScene_light_0(uint32_t) { return Light{LAMP, 0, V(1, 1, 1), 1, 0.25f}; }
+// Light tree off (mixed): Cycles' distribution, the triangle (slot 0) and the lamp (slot 1) at 0.5 each
+bool HookScene_lightTreeOff_0() { return mixed; }
+uint32_t HookScene_distributionCount_0() { return mixed ? 2 : 0; }
+float HookScene_distributionCdf_0(uint32_t i) { return i == 0 ? 0.5f : 1; }
+uint32_t HookScene_distributionSlot_0(uint32_t i) { return i; }
+float HookScene_distributionShare_0(uint32_t) { return 0.5f; }
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) {
     return Matrix<float, 3, 3>(A.x, A.y, A.z, B.x, B.y, B.z, C.x, C.y, C.z);
@@ -104,6 +123,32 @@ int main() {
     failed += unlike != 0;
     printf("emitter shaded after its shadow test or before: %d of 4096 samples differ%s\n", unlike,
         unlike ? "  FAILED" : "");
+    {
+        // Light tree off: the triangle the tree all but never picks (its share 1e-6) takes half the picks, Cycles'
+        // distribution's share, its estimate still its solid angle and lightPdf each sample's density
+        mixed = true;
+        double sum = 0, sum2 = 0;
+        int on_triangle = 0, none = 0, unlike_pdf = 0;
+        for (int i = 0; i < N; i++) {
+            ShadowContext context = {V(0.1f, 0.1f, 0.1f), V(0.1f, 0.1f, 0.1f), Vector<uint32_t, 2>(9, 9), DOWN, 3, 0,
+                false, 0, 0, {}, false};
+            const TreeSample s = sampleLightTree_0(V(0, 0, 0), DOWN, DOWN, 0, true, hash(i), &context);
+            const double y = s.dir.z > 0 ? s.radiance.x : 0;  // The triangle's (above), the lamp's below
+            on_triangle += s.dir.z > 0, none += s.density == 0 && s.radiance.x == 0;
+            if (s.dir.z > 0) {  // lightPdf of the point met, as an emission hit's MIS weighs it: the sample's density
+                const V at(s.dir.x / s.dir.z, s.dir.y / s.dir.z, 1);
+                const float pdf = lightPdf_0(V(0, 0, 0), V(0, 0, 0), V(0, 0, 0), 0, at);
+                unlike_pdf += !(fabsf(pdf - s.density) <= 1e-4f * s.density);
+            }
+            sum += y, sum2 += y * y;
+        }
+        mixed = false;
+        const double mean = sum / N, se = sqrt((sum2 / N - mean * mean) / N), share = double(on_triangle) / N;
+        const bool ok = fabs(mean - omega) < 4 * se && fabs(share - 0.5) < 0.01 && none == 0 && unlike_pdf == 0;
+        failed += !ok;
+        printf("light tree off: triangle picked %.4f of samples (0.5), its estimate %.5f +- %.5f of %.5f sr, %d unpicked, lightPdf"
+            " unlike the density in %d%s\n", share, mean, se, omega, none, unlike_pdf, ok ? "" : "  FAILED");
+    }
     double least = 1, split = 1;
     for (int k = 0; k < 16; k++) {
         const V dir(cosf(0.4f * k) * 0.8f, 0.6f, sinf(0.4f * k) * 0.8f);
