@@ -121,6 +121,12 @@ static bool slot_leaf = false;
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf; }
 Light HookScene_light_0(uint32_t) { return Light{SUN, 0, ONE, 1e8f, 0}; }
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
+// The light tree on: lights picked by it alone, Cycles' light distribution none
+bool HookScene_lightTreeOff_0() { return false; }
+uint32_t HookScene_distributionCount_0() { return 0; }
+float HookScene_distributionCdf_0(uint32_t) { return 1; }
+uint32_t HookScene_distributionSlot_0(uint32_t) { return 0; }
+float HookScene_distributionShare_0(uint32_t) { return 0; }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
 V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return ZERO; }
 V HookScene_hitPosition_0(Hit hit) {
