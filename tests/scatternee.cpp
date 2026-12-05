@@ -62,8 +62,8 @@ int main() {
             const TreeSample s = sampleLightTree_0(V(0, 0, 0), dir, dir, 0, true, hash(i), &context);
             sum += s.radiance.x, sum2 += double(s.radiance.x) * s.radiance.x;
         }
-        const double mean = sum / N, se = sqrt((sum2 / N - mean * mean) / N);
-        const bool ok = fabs(mean - omega) < 4 * se && hook_filling == 9 && emission_misfits == 0;
+        const double mean = sum / N, se = sqrt(fmax(sum2 / N - mean * mean, 0) / N);  // 0 where drawn by solid angle
+        const bool ok = fabs(mean - omega) <= fmax(4 * se, 1e-4 * omega) && hook_filling == 9 && emission_misfits == 0;
         failed += !ok;
         printf("ray along (%g, %g, %g): %.5f +- %.5f of %.5f sr%s\n", dir.x, dir.y, dir.z, mean, se, omega,
             ok ? "" : "  FAILED");
@@ -82,8 +82,8 @@ int main() {
             const TreeSample s = sampleLightTree_0(from, DOWN, DOWN, 0, true, hash(i), &context);
             sum += s.radiance.x, sum2 += double(s.radiance.x) * s.radiance.x;
         }
-        const double mean = sum / N, se = sqrt((sum2 / N - mean * mean) / N);
-        const bool ok = fabs(mean - behind) < 4 * se && emission_misfits == 0;
+        const double mean = sum / N, se = sqrt(fmax(sum2 / N - mean * mean, 0) / N);  // 0 where drawn by solid angle
+        const bool ok = fabs(mean - behind) <= fmax(4 * se, 1e-4 * behind) && emission_misfits == 0;
         failed += !ok;
         printf("from behind the light: %.5f +- %.5f of %.5f sr%s\n", mean, se, behind, ok ? "" : "  FAILED");
         from = V(0, 0, 0);
