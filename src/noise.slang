@@ -276,8 +276,10 @@ static const bool FCPT_NOISE = false;
 #endif
 // FCPT's walk: a path's first vertex draws its variables as Cycles does a pixel's, sample k the k-th point of an
 // Owen-scrambled Sobol sequence (Burley 2020, Cycles' sobol_burley.h) per pixel and variable, so a pixel's samples are
-// stratified in each (its light pick and point one 3-D point); past it, the blue-noise tensor
+// stratified in each (its light pick and point one 3-D point); so its second, each variable seeded by its own texel
+// (the vertex's address apart, as Cycles' dimensions per bounce); past them, the blue-noise tensor
 public static const uint NOISE_FIRST = 1u << 22u;
+static const uint SOBOL_VERTICES = 2u;
 func reversed(x: uint) -> uint {
     var v: uint = (x << 16u) | (x >> 16u);
     v = ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);
@@ -347,7 +349,7 @@ func sobolDraw(address: uint, variable: uint) -> float {
     let at: uint2 = (uint2(origin & 2047u, origin >> 11u & 2047u)
         + noiseOffset(64u + bounce * NOISE_VARIABLES, noiseSize())) & 2047u;
 #ifdef FK_FCPT_WALK
-    return at.x | at.y << 11u | origin >> 23u << 23u | select(0u, NOISE_FIRST, bounce == 0u);
+    return at.x | at.y << 11u | origin >> 23u << 23u | select(0u, NOISE_FIRST, bounce < SOBOL_VERTICES);
 #else
     return at.x | at.y << 11u | origin >> 22u << 22u;
 #endif
