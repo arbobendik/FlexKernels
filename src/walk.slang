@@ -1837,9 +1837,13 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     chain_throughput = float3(0.0f);
 }
 
-// Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1).
+// Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1), and
+// regenerating each next path walked from its own dom and r where one ends; their lets below r's, which hold no end.
 // Replaying, the hybrid shift maps r into dom (Sec. 2.3) and returns f * |J| (Eq. 2), 0 outside its image.
-public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection) -> Shift {
+public func walk<S: IScene>(scene: S, first: Domain, first_r: Reservoir, replay: bool, scale: float,
+    inout sel: Selection) -> Shift {
+    var dom: Domain = first;
+    var r: Reservoir = first_r;
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     let end: uint = extractBits(r.path, PATH_END, 5u);
     let k: uint = extractBits(r.path, PATH_K, 5u);
@@ -1922,13 +1926,39 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     AT_FCPT(var raster: float2 = dom.raster;)
     // A generated path's end, every one taken at the loop's head
     var path_done: bool = false;
+#ifdef FK_RESTIR_PASSES
+    let regen: bool = !replay && regenerating(scene, sel.sums);
+#endif
 #ifdef FK_FCPT_WALK
     for (var b: uint = camera_b + 1u; ; b++) {
 #else
     for (var b: uint = 0u; ; b++) {
 #endif
         if (path_done) {
+#ifdef FK_RESTIR_PASSES
+            if (!regen || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
+                break;
+            }
+            pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, weight, glowed, extinction_in,
+                g_in, filling, turned, throughput, density, is_inside, wavelength, spectral_weight, nee_vertex,
+                threshold, reconnection, prev, sky_pdf, chain, strata, chain_throughput);
+            AT_FCPT(viewed = true;)
+            if (mediaUsed()) {
+                // The camera's segment, in no medium where regenerating, to the hit its domain has
+                ray.origin = dom.x0;
+                hit.distance = length(dom.x1 - dom.x0);
+                if (coneUsed()) {
+                    width = coneOf(dom).x;
+                }
+                toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density,
+                    spectral_weight, wavelength, ray, throughput, width, sel);
+            }
+            AT_FCPT(raster = dom.raster;)
+            b = 0u;
+            path_done = false;
+#else
             break;
+#endif
         }
         AT_FCPT(let at_raster: float2 = raster; raster = float2(-1.0f);)
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
@@ -2974,15 +3004,56 @@ func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, 
     return false;
 }
 
+// Whether a walk takes the next path where its path ends: its paths' contributions summed, one per pixel
+func regenerating<S: IScene>(scene: S, sums: bool) -> bool {
+    return sums && scene.regenerates() && scene.samples() == 1u;
+}
+
+// sel's item's colour, seen and its glow added as restir_initial adds a pixel's, stored and sel emptied; then the next
+// item that begins a path, r and path its, and false where none is left. An item outside the image stores w 0, none
+func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: float3, out r: Reservoir,
+    out path: Domain) -> bool {
+    r = emptyReservoir();
+    path = {};
+    var color: float3 = seen;
+    var w: float = 1.0f;
+    for (;;) {
+        color += sel.glow / float(scene.samples());
+        scene.storePathColor(sel.item, float4(color + sel.color, w));
+        sel.color = float3(0.0f);
+        sel.glow = float3(0.0f);
+        color = float3(0.0f);
+        sel.item = scene.takeItem();
+        if (sel.item == UINT_MAX) {
+            return false;
+        }
+        let size: uint2 = scene.renderSize();
+        let pixel: uint = sel.item % (size.x * size.y);
+        let p: int2 = int2(int(pixel % size.x), int(pixel / size.x));
+        var dom: Domain = {};
+        w = select(0.0f, 1.0f, scene.currentDomain(p, dom));
+        // The item's sample k of the pixel, as restir_initial's of frame + sample at one path per pixel
+        if (w > 0.0f && beginPath(scene, p, pixel, scene.frame() + sel.item / (size.x * size.y), dom, scale, r, path,
+            color)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Initial candidates of p, each path from the domain of its own seed
 public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
     var dom: Domain = {};
+    let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     if (!scene.currentDomain(p, dom)) {
         scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
+        // Regenerating, its item stores none
+        if (regenerating(scene, !scene.restirUsed())) {
+            scene.storePathColor(pixel, float4(0.0f));
+        }
         return;
     }
-    let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     let pixel_seed: uint = stream(hash(scene.frame()), pixel);
     var initial: Selection = emptySelection();
     initial.random_state = stream(pixel_seed, STREAM_SELECT);
@@ -2994,6 +3065,21 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let scale: float = 1.0f / float(scene.samples());
     // The colour of the paths that miss, summed here and added with the rest once
     var seen: float3 = float3(0.0f);
+    // Regenerating, the pixel's path is item pixel's, the walk storing each path's colour and taking the next
+    if (regenerating(scene, initial.sums)) {
+        initial.item = pixel;
+        var r: Reservoir;
+        var path: Domain;
+        let begun: bool = beginPath(scene, p, pixel, scene.frame(), dom, scale, r, path, seen);
+        if (begun && initial.r.seed == r.seed) {
+            hit = path.hit;
+        }
+        if (begun || nextPath(scene, initial, scale, seen, r, path)) {
+            passWalk(scene, path, r, false, scale, initial);
+        }
+        scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
+        return;
+    }
     for (var i: uint = 0u; i < scene.samples(); i++) {
         var r: Reservoir;
         var path: Domain;
