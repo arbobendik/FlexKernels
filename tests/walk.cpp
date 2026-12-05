@@ -233,11 +233,11 @@ static double furnace_se = 0;
 // Channel the furnace reads
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7
-static const uint64_t UNMARKED_DIGEST = 0x2833ef3cd3f38642ull;  // Since the first vertex draws Sobol
+static const uint64_t UNMARKED_DIGEST = 0x1eaff0ace7c3ba11ull;  // Since the first two vertices draw Sobol, the roulette joint
 // The digest of main's replays of those paths onto hair, through glibc's acosf, asinf and atan2f, whose last bits
 // changed by 2.43: 2.44's digest, else 2.39's (CI's Ubuntu 24.04); a further change of them needs a digest of its own
 #if __GLIBC_PREREQ(2, 43)
-static const uint64_t HAIR_SKY_DIGEST = 0x31d8917f4940ce9cull;  // Since the first vertex draws Sobol
+static const uint64_t HAIR_SKY_DIGEST = 0xe3a35273ac81f6bcull;  // Since the first two vertices draw Sobol, the roulette joint
 #else
 static const uint64_t HAIR_SKY_DIGEST = 0x0ec917e8fb08ce20ull;
 #endif
