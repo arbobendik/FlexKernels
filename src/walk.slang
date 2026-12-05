@@ -496,6 +496,13 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
 #endif
     }
 }
+#ifdef FK_FCPT_WALK
+// Cycles' minimum bounce (path_state.h; integrator.cpp: min_light_bounces + 1, 1 by default, FCPT exporting none): no
+// hit of bounce 1 or less ends; its roulette at a hit is this walk's at the vertex before, on the ray there: none at b 0
+[CudaDeviceExport] public func survivalAt(throughput: float3, density: float, b: uint) -> float {
+    return select(survivalProbability(throughput, density), 1.0f, b + 1u <= 1u);
+}
+#endif
 
 float interpolate(float a, float b, float t) {
     __target_switch {
@@ -1697,7 +1704,11 @@ uint extractBits(uint e, uint offset, uint count) {
                 candidate.path = insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
             }
             offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
+#ifdef FK_FCPT_WALK
+            let survival_probability: float = survivalAt(abs(throughput), density, b);
+#else
             let survival_probability: float = survivalProbability(abs(throughput), density);
+#endif
             if (b >= scene.maxBounces() || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
                 return true;
             }
@@ -2453,6 +2464,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             var survival_probability: float = 1.0f;
             if (point_light_lighting || scatter) {
                 survival_probability = survivalProbability(abs(throughput), density);
+                AT_FCPT(survival_probability = survivalAt(abs(throughput), density, b);)
             }
             if (last || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
                 break;

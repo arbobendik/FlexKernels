@@ -233,7 +233,7 @@ static double furnace_se = 0;
 // Channel the furnace reads
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7
-static const uint64_t UNMARKED_DIGEST = 0x65b1fa19523a9d1full;  // Since the square-root roulette
+static const uint64_t UNMARKED_DIGEST = 0x15445b9ae2b05915ull;  // Since the first vertex keeps every path
 // The digest of main's replays of those paths onto hair, through glibc's acosf, asinf and atan2f, whose last bits
 // changed by 2.43: 2.44's digest, else 2.39's (CI's Ubuntu 24.04); a further change of them needs a digest of its own
 #if __GLIBC_PREREQ(2, 43)
@@ -352,6 +352,17 @@ int main() {
         const bool root = fabsf(q - 0.5f) < 1e-6f && fabsf(r - sqrtf(0.5f)) < 1e-6f;
         failed += !root;
         printf("roulette: q(0.25) %.6f, q(2 / 4) %.6f%s\n", q, r, root ? "" : "  FAILED");
+    }
+    {
+        // Cycles' minimum bounce: no roulette at the first vertex (its hit is bounce 1), the root's past it; a grey
+        // sphere's one bounce under the sky keeps its mean, its variance lower, every path continuing from its first hit
+        const float q0 = survivalAt(V(0.2f, 0.2f, 0.2f), 1, 0), q1 = survivalAt(V(0.25f, 0.1f, 0.05f), 1, 1);
+        scene[0].layer[0] = lambert(0.2f, 0);
+        furnace("grey sphere, first bounce kept", camera, center, 0.3f, 0.2, failed);
+        const bool kept = q0 == 1 && fabsf(q1 - 0.5f) < 1e-6f && furnace_se < 3e-4;  // 4.8e-4 with roulette at b 0
+        failed += !kept;
+        printf("roulette at b 0: %.6f, at b 1: %.6f, se %.6f%s\n", q0, q1, furnace_se, kept ? "" : "  FAILED");
+        scene[0].layer[0] = lambert(1, 0);
     }
     {
         // A world reading the ray's kind lights a glossy sphere alike through its sky samples and its escapes
