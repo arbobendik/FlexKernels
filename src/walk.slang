@@ -1369,6 +1369,46 @@ func oneSide(p: float3, n: float3, t: float3x3, rect: bool) -> bool {
     }
     return all(s > 0.0f) || all(s < 0.0f);
 }
+// Whether an emissive triangle is drawn by solid angle from p, as Cycles' (kernel/light/triangle.h): its longest edge
+// squared above its plane's distance in its normal's own units, else by area
+func triangleSpherical(p: float3, t: float3x3) -> bool {
+    let n: float3 = cross(t[1] - t[0], t[2] - t[0]);
+    let e: float3 = float3(dot(t[1] - t[0], t[1] - t[0]), dot(t[2] - t[0], t[2] - t[0]), dot(t[2] - t[1], t[2] - t[1]));
+    let d: float = dot(n, t[0] - p) / dot(n, n);
+    return max(e.x, max(e.y, e.z)) > d * d;
+}
+// The spherical triangle p sees t as: its solid angle; with rand, a direction uniform in it (James Arvo, "Stratified
+// Sampling of Spherical Triangles", as Cycles' triangle_light_sample) in xyz, the solid angle in w
+public func sphericalTriangle(p: float3, t: float3x3, rand: float2) -> float4 {
+    let A: float3 = normalize(t[0] - p);
+    let B: float3 = normalize(t[1] - p);
+    let C: float3 = normalize(t[2] - p);
+    let cos_a: float = dot(B, C);
+    let cos_b: float = dot(A, C);
+    let cos_c: float = dot(A, B);
+    let solid_angle: float = 2.0f * atan2(abs(dot(A, cross(B, C))), 1.0f + cos_a + cos_b + cos_c);
+    let cos_alpha: float = clamp(dot(safeNormalize(cross(A, B)), safeNormalize(cross(A, C))), -1.0f, 1.0f);
+    let sin_alpha: float = sqrt(max(1.0f - cos_alpha * cos_alpha, 0.0f));
+    let alpha: float = acos(cos_alpha);
+    let A_hat: float = rand.x * solid_angle;
+    let sin_phi: float = sin(A_hat - alpha);
+    let cos_phi: float = cos(A_hat - alpha);
+    let u: float = cos_phi - cos_alpha;
+    let v: float = sin_phi + sin_alpha * cos_c;
+    let num: float = (v * cos_phi - u * sin_phi) * cos_alpha - v;
+    let den: float = (v * sin_phi + u * cos_phi) * sin_alpha;
+    let q: float = select(num / den, 1.0f, den == 0.0f);
+    let U: float3 = safeNormalize(C - cos_b * A);
+    let C_: float3 = safeNormalize(q * A + sqrt(max(1.0f - q * q, 0.0f)) * U);
+    let z: float = 1.0f - rand.y * (1.0f - dot(C_, B));
+    let D: float3 = z * B + sqrt(max(1.0f - z * z, 0.0f)) * safeNormalize(C_ - dot(C_, B) * B);
+    return float4(D, solid_angle);
+}
+// Cycles' safe_normalize: a zero vector kept
+func safeNormalize(v: float3) -> float3 {
+    let l: float = length(v);
+    return select(v, v / l, l != 0.0f);
+}
 #endif
 
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
@@ -1505,23 +1545,40 @@ func trailLeaf<S: IScene>(scene: S, j: uint) -> uint {
         }
 #ifdef FK_FCPT_WALK
         var point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
-        // A rect lamp by solid angle from the shadow ray's start, as Cycles: a sided point lifted first toward the
-        // lamp's centre, its final start, which samples it and weighs it alike; its uv where the point lies. Of a sided
+        // A rect lamp by solid angle from the shadow ray's start, as Cycles, and an emissive triangle where Cycles takes
+        // it so: a sided point lifted first toward the lamp's centre or the triangle's centroid, its final start, which
+        // chooses, samples and weighs alike; its uv where the point lies; angle.w the density per steradian. Of a sided
         // point lifted off a surface its plane cuts, by area, each point from its own side; unlifted, each point's side
         // the shadow ray's
         let whole: bool = !sided || geometry_offset == 0.0f || oneSide(origin, smooth_n, t, lamp);
         let rect_lamp: bool = lamp && shape == 1u && whole;
-        var rect: float4 = float4(0.0f);
+        if (sided && whole && (rect_lamp || !lamp && shape == 0u)) {
+            lift_n = smooth_n * sign(dot(geometry_n, select(t[0], (t[0] + t[1] + t[2]) / 3.0f, !lamp) - origin));
+            start = origin + geometry_offset * lift_n;
+        }
+        let spherical: bool = !lamp && shape == 0u && whole && triangleSpherical(start, t);
+        var angle: float4 = float4(0.0f);
         if (rect_lamp) {
-            if (sided) {
-                lift_n = smooth_n * sign(dot(geometry_n, t[0] - origin));
-                start = origin + geometry_offset * lift_n;
-            }
             let a: float3 = t[1] - t[0];
             let b: float3 = t[2] - t[0];
-            rect = rectSolidAngle(start, t[0], a, b, random_uv, true);
-            point = rect.xyz;
+            angle = rectSolidAngle(start, t[0], a, b, random_uv, true);
+            point = angle.xyz;
             uv = float2(dot(point - t[0], a) / dot(a, a), dot(point - t[0], b) / dot(b, b));
+        } else if (spherical) {  // The direction's point on its plane: inside the triangle but for rounding, kept (Cycles
+            // drops what its intersection test misses by rounding, a bias where it grazes)
+            let drawn: float4 = sphericalTriangle(start, t, random_uv);
+            let e1: float3 = t[1] - t[0];
+            let e2: float3 = t[2] - t[0];
+            let n: float3 = cross(e1, e2);
+            point = start + drawn.xyz * (dot(n, t[0] - start) / dot(n, drawn.xyz));
+            angle.w = 1.0f / drawn.w;
+            let w: float3 = point - t[0];
+            let det: float = dot(e1, e1) * dot(e2, e2) - dot(e1, e2) * dot(e1, e2);
+            uv = float2(dot(e2, e2) * dot(w, e1) - dot(e1, e2) * dot(w, e2),
+                dot(e1, e1) * dot(w, e2) - dot(e1, e2) * dot(w, e1)) / det;
+            if (!(drawn.w > 0.0f) || !(dot(n, t[0] - start) / dot(n, drawn.xyz) > 0.0f)) {
+                return sample;
+            }
         }
 #else
         let point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
@@ -1531,7 +1588,8 @@ func trailLeaf<S: IScene>(scene: S, j: uint) -> uint {
             return sample;  // A lamp lit from its front alone
         }
         if (sided) {
-            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n, shape == 3u AT_FCPT(|| rect_lamp && geometry_offset > 0.0f));
+            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n,
+                shape == 3u AT_FCPT(|| (rect_lamp || spherical) && geometry_offset > 0.0f));
             start = origin + geometry_offset * lift_n;
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
@@ -1541,8 +1599,8 @@ func trailLeaf<S: IScene>(scene: S, j: uint) -> uint {
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
         emitter_point = point;
         sample.dir = normalize(point - start);
-        sample.density = select(solidAngle(probability, normal * areaOver(shape), point - start), probability * rect.w,
-            rect_lamp);
+        sample.density = select(solidAngle(probability, normal * areaOver(shape), point - start), probability * angle.w,
+            rect_lamp || spherical);
         shadow = point - start;
 #else
         let surface: Surface = scene.surfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, init_random_state);
@@ -1639,6 +1697,10 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
     let whole: bool = dot(smooth_n, smooth_n) > 0.0f || all(start == origin) || oneSide(origin, start - origin, t, lamp);
     if (lamp && shape == 1u && whole) {
         return probability * rectSolidAngle(start, t[0], t[1] - t[0], t[2] - t[0], float2(0.0f), false).w;
+    }
+    if (!lamp && shape == 0u && whole && triangleSpherical(start, t)) {  // An emissive triangle's likewise
+        let solid_angle: float = sphericalTriangle(start, t, float2(0.0f)).w;
+        return select(probability / solid_angle, 0.0f, !(solid_angle > 0.0f));
     }
 #endif
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
