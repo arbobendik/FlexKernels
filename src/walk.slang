@@ -799,6 +799,9 @@ public interface IScene {
     public uint4 lightNode(uint n);
     public uint lightSecond(uint n);
     public uint lightSlot(Hit hit);
+#ifdef FK_FCPT_WALK
+    public uint lightBounces(Hit hit);
+#endif
     public uint4 lightTrail(uint j);
     public bool slotLeaf(uint n, uint j, uint4 trail_texel);
     public Light light(uint index);
@@ -990,6 +993,10 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "lightSlot($0)")
     __target_intrinsic(cuda, "fcptLightSlot($0)")
     public uint lightSlot(Hit hit);
+#ifdef FK_FCPT_WALK
+    __target_intrinsic(cuda, "fcptLightBounces($0)")
+    public uint lightBounces(Hit hit);
+#endif
     __target_intrinsic(wgsl, "access_light_tree(access_light_tree(0u).y + $0)")
     __target_intrinsic(cuda, "fcptLightTrail($0)")
     public uint4 lightTrail(uint j);
@@ -1312,6 +1319,8 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     // A lamp's leaf and shape, none where the scene uses no lamp
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+    // A lamp lights vertices up to its bounces alone, as Cycles' light max bounces: none past, no shadow ray traced
+    AT_FCPT(if (lamp && context.depth > scene.lightBounces(Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f))) return sample;)
     // Vector from start to the end of the shadow ray
     var shadow: float3;
     AT_FCPT(var emitter: Hit = noHit();)
@@ -2358,6 +2367,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
+        // Nor met by the ray of a vertex past its bounces (b - 1 the vertex the ray left, the camera's not counted)
+        AT_FCPT(if (b >= 1u && b - 1u > scene.lightBounces(hit)) emission = float3(0.0f);)
         if (used && rgb_to_greyscale(emission) > 0.0f) {
 #ifdef FK_REGEN
             emission *= emissionWeight<S, REGEN>(scene, nee_vertex, hit, ray.origin);

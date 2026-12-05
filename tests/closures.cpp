@@ -61,6 +61,7 @@ SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return {}; }
 SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return {}; }
 uint32_t HookScene_layers_0(Hit) { return 1; }            uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 uint32_t HookScene_lightSlot_0(Hit) { return 0; }         uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
+uint32_t HookScene_lightBounces_0(Hit) { return 0xFFFFFFFFu; }
 U4 HookScene_lightNode_0(uint32_t) { return U4(1, 0, 0, 0); }
 U4 HookScene_lightTrail_0(uint32_t) { return U4(0, 0, 0, 0); }
 LightBounds HookScene_lightBounds_0(uint32_t) { return LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1}; }

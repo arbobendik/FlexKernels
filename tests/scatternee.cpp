@@ -33,6 +33,7 @@ static bool shadow_first = true, blocked = false;
 bool HookScene_shadowFirst_0() { return shadow_first; }
 bool HookScene_worldReadsPath_0() { return false; }
 bool HookScene_lampsUsed_0() { return true; }
+uint32_t HookScene_lightBounces_0(Hit) { return 0xFFFFFFFFu; }
 V HookScene_shadowTransmittanceIn_0(Ray, float, V, uint32_t filling, uint32_t, uint32_t, uint32_t, bool, float, float,
     Hit, Hit) {
     hook_filling = filling;
