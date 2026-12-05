@@ -148,6 +148,9 @@ build/scatternee-cpu: tests/scatternee.cpp build/cpp-restir/pathtracer.cpp
 build/flight-cpu: tests/flight.cpp build/cpp-restir/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
 
+build/facing-cpu: tests/facing.cpp build/cpp-restir/pathtracer.cpp
+	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
+
 build/shadowmedia-cpu: tests/shadowmedia.cpp build/cpp-restir/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
 
@@ -183,7 +186,7 @@ test: test-cpu test-wgsl test-vulkan
 
 test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/coverage-cpu build/noise-cpu \
 		build/layers-cpu build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
-		build/flight-cpu build/scatternee-cpu build/walk-cpu \
+		build/flight-cpu build/facing-cpu build/scatternee-cpu build/walk-cpu \
 		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu
 	$< < tests/golden-cuda.txt > build/cpu.txt
 	build/parity-untoon-cpu < tests/golden-cuda.txt | cmp - build/cpu.txt
@@ -195,6 +198,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/media-cpu
 	build/shadowmedia-cpu
 	build/flight-cpu
+	build/facing-cpu
 	build/scatternee-cpu
 	build/walk-cpu
 	build/summing-cpu
