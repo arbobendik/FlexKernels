@@ -1862,11 +1862,16 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     }
     // The sample's raster point at the first hit, (-1, -1) past it
     AT_FCPT(var raster: float2 = dom.raster;)
+    // A generated path's end, every one taken at the loop's head
+    var path_done: bool = false;
 #ifdef FK_FCPT_WALK
     for (var b: uint = camera_b + 1u; ; b++) {
 #else
     for (var b: uint = 0u; ; b++) {
 #endif
+        if (path_done) {
+            break;
+        }
         AT_FCPT(let at_raster: float2 = raster; raster = float2(-1.0f);)
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
         // A reconnection ray meeting another surface first is not in the image of the shift
@@ -2201,7 +2206,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     if (replay) {
                         return fail;
                     }
-                    break;
+                    path_done = true;
+                    continue;
                 }
                 var bsdf_sampled: SampleBSDF;
                 AT_FCPT(if (hair) bsdf_sampled = scene.sampleHair(surface.hair, material.albedo,
@@ -2214,7 +2220,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     if (replay) {
                         return fail;
                     }
-                    break;
+                    path_done = true;
+                    continue;
                 }
 #endif
                 // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
@@ -2449,7 +2456,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 survival_probability = survivalProbability(abs(throughput), density);
             }
             if (last || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
-                break;
+                path_done = true;
+                continue;
             }
             density *= survival_probability;
         }
@@ -2489,17 +2497,29 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sky_pdf, sel, wavelength, spectral_weight, ended)) {
-                return ended;
+                if (replay) {
+                    return ended;
+                }
+                path_done = true;
+                continue;
             }
             AT_FCPT(viewed = viewed && b == unscattered;)
         }
         if (hit.instance_index == UINT_MAX) {
             // The sky is sampled before the last vertex alone, so it is not met past it either, but straight through
-            if (b >= scene.maxBounces() && !straight) {
+            if (replay && b >= scene.maxBounces() && !straight) {
                 return fail;
             }
-            return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
-                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+            if (replay) {
+                return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
+                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+            }
+            if (b < scene.maxBounces() || straight) {
+                escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
+                    throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+            }
+            path_done = true;
+            continue;
         }
         // No glow past the last vertex, as none before the vertex a light sampling one ends at
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight,
