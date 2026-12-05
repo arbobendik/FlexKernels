@@ -2051,24 +2051,25 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 }
                 // Hair's facets, undrawn for its own lobes, for the surface lobes of a sky sample replayed onto it
                 AT_FCPT(if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);)
-                if (mixed) {
-                    let sky_f: float3 = closuresSky(scene, ray.unit_direction, r.dir, surface.smooth_n,
-                        surface.geometry_n, surface.closure_offset, surface.closure_count, wavelength, eta.x, eta.y,
-                        is_inside, surface.random_state, environmentPdf(scene, r.dir) AT_FCPT(, b + 1u));
+                // Through closures, or where the world reads Light Path, the world as each lobe's ray sees it
+                if (mixed AT_FCPT(|| scene.worldReadsPath())) {
+                    let pdf: float = environmentPdf(scene, r.dir);
+                    var sky_f: float3;
+                    if (mixed) sky_f = closuresSky(scene, ray.unit_direction, r.dir, surface.smooth_n, surface.geometry_n,
+                        surface.closure_offset, surface.closure_count, wavelength, eta.x, eta.y, is_inside,
+                        surface.random_state, pdf AT_FCPT(, b + 1u));
+#ifdef FK_FCPT_WALK
+                    else {
+                        var terms: float3[6];
+                        var pdfs: float[6];
+                        skyLobes(ray.unit_direction, r.dir, surface, material, eta, is_inside, facets, pdf, terms,
+                            pdfs);
+                        sky_f = skyColor(scene, r.dir, terms, pdfs, b + 1u);
+                    }
+#endif
                     return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
                         density / r.jac);
                 }
-#ifdef FK_FCPT_WALK
-                if (scene.worldReadsPath()) {
-                    let pdf: float = environmentPdf(scene, r.dir);
-                    var terms: float3[6];
-                    var pdfs: float[6];
-                    skyLobes(ray.unit_direction, r.dir, surface, material, eta, is_inside, facets, pdf, terms,
-                        pdfs);
-                    return Shift(pathColor(throughput * (skyColor(scene, r.dir, terms, pdfs, b + 1u) * r.radiance),
-                        spectral_weight, wavelength) / r.jac, density / r.jac);
-                }
-#endif
                 return Shift(pathColor(throughput * skyBSDF(ray.unit_direction, r.dir, surface, material, eta,
                     is_inside, facets, environmentPdf(scene, r.dir)) * r.radiance, spectral_weight,
                     wavelength) / r.jac, density / r.jac);
