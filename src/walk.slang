@@ -2881,6 +2881,21 @@ func seedDomain<S: IScene>(scene: S, p: int2, seed: uint, inout dom: Domain) -> 
     }
 }
 
+// The path of p's sample k: its seed and wavelength stratum in r, its domain the seed's, from p's dom; false where it
+// misses, the world it sees at the paths' share added to seen
+func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, scale: float, out r: Reservoir,
+    out path: Domain, inout seen: float3) -> bool {
+    r = emptyReservoir();
+    r.seed = noiseOrigin(uint2(p), k);
+    r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(pixel, k), PATH_STRATUM, 7u);
+    path = dom;
+    if (seedDomain(scene, p, r.seed, path)) {
+        return true;
+    }
+    seen += scene.missed(p, path, scale);
+    return false;
+}
+
 // Initial candidates of p, each path from the domain of its own seed
 public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
@@ -2902,14 +2917,9 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     // The colour of the paths that miss, summed here and added with the rest once
     var seen: float3 = float3(0.0f);
     for (var i: uint = 0u; i < scene.samples(); i++) {
-        var r: Reservoir = emptyReservoir();
-        let k: uint = scene.frame() * scene.samples() + i;
-        r.seed = noiseOrigin(global_invocation_id.xy, k);
-        r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(pixel, k),
-            PATH_STRATUM, 7u);
-        var path: Domain = dom;
-        if (!seedDomain(scene, p, r.seed, path)) {
-            seen += scene.missed(p, path, scale);
+        var r: Reservoir;
+        var path: Domain;
+        if (!beginPath(scene, p, pixel, scene.frame() * scene.samples() + i, dom, scale, r, path, seen)) {
             continue;
         }
         passWalk(scene, path, r, false, scale, initial);
