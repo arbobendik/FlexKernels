@@ -80,6 +80,7 @@ struct TestScene : IScene {
     Light light(uint index) { return Light(float3(float(index)), 0.0f, float3(1.0f), 1.0f, 0.1f); }
     uint triangleOffset(uint instance_index) { return instance_index; }
 #ifdef FK_FCPT_WALK
+    bool lightShadowless(Hit hit) { return false; }
     bool lightTreeOff() { return true; }
     uint distributionCount() { return 1u; }
     float distributionCdf(uint i) { return 1.0f; }
