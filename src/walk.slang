@@ -1494,24 +1494,32 @@ func trailLeaf<S: IScene>(scene: S, j: uint) -> uint {
         } else if (shape >= 2u) {
             uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
         }
-        var point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
 #ifdef FK_FCPT_WALK
-        // A rect lamp by solid angle from the shadow ray's start, as Cycles: its uv where the point lies
+        var point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
+        // A rect lamp by solid angle from the shadow ray's start, as Cycles: a sided point lifted first toward the
+        // lamp's centre, its final start, which samples it and weighs it alike; its uv where the point lies
+        let rect_lamp: bool = lamp && shape == 1u;
         var rect: float4 = float4(0.0f);
-        if (lamp && shape == 1u) {
+        if (rect_lamp) {
+            if (sided) {
+                lift_n = smooth_n * sign(dot(geometry_n, t[0] - origin));
+                start = origin + geometry_offset * lift_n;
+            }
             let a: float3 = t[1] - t[0];
             let b: float3 = t[2] - t[0];
             rect = rectSolidAngle(start, t[0], a, b, random_uv, true);
             point = rect.xyz;
             uv = float2(dot(point - t[0], a) / dot(a, a), dot(point - t[0], b) / dot(b, b));
         }
+#else
+        let point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
 #endif
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
         if (lamp && !(dot(normal, point - origin) > 0.0f)) {
             return sample;  // A lamp lit from its front alone
         }
         if (sided) {
-            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n, shape == 3u);
+            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n, shape == 3u AT_FCPT(|| rect_lamp));
             start = origin + geometry_offset * lift_n;
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
@@ -1522,7 +1530,7 @@ func trailLeaf<S: IScene>(scene: S, j: uint) -> uint {
         emitter_point = point;
         sample.dir = normalize(point - start);
         sample.density = select(solidAngle(probability, normal * areaOver(shape), point - start), probability * rect.w,
-            lamp && shape == 1u);
+            rect_lamp);
         shadow = point - start;
 #else
         let surface: Surface = scene.surfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, init_random_state);
