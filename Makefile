@@ -17,11 +17,14 @@ all: build/cuda/pathtracer.cuh build/cuda-restir/noise.cuh build/cuda-restir/noi
 	build/cuda-restir/noise-start.spv build/cuda-restir/noise-sweep.spv \
 	build/wgsl/pathtracer.wgsl build/glsl/pathtracer.glsl build/cuda/pathtracer.slang-module build/cuda/noise.slang-module \
 	build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl \
-	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh
+	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh
 
 # ReSTIR variants
 build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR=1
 build/cuda-restir/pathtracer.cuh: SLANGFLAGS += -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1
+# The regenerating walk and initial pass alone, a module of their own
+build/cuda-restir/regen.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1 \
+	-DFK_REGEN=1 -DFK_REGEN_ALONE=1 -DFK_HAIR=1 -DFK_TOON=1
 build/cuda-restir/passes.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_PASS_KERNELS=1
 build/cuda-restir/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_HAIR=1 \
 	-DFK_TOON=1 -DFK_RESTIR_PASSES=1
@@ -34,7 +37,8 @@ build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR_PASSES=1
 build/restir-passes/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1
 
 # Prelude included by name, Matrix renamed SlangMatrix
-build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh: $(SOURCE) $(SLANGC)
+build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh: \
+		$(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) $< -target cuda -o $@
 	sed -i 's|^#include ".*/slang-cuda-prelude.h"|#pragma once\n#define Matrix SlangMatrix\n#include "slang-cuda-prelude.h"|' $@
@@ -124,7 +128,7 @@ build/cpp-restir/pathtracer.cpp: $(SOURCE) $(SLANGC)
 
 build/cpp-passes/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-passes
-	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 $< -target cpp -o $@
+	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_REGEN=1 $< -target cpp -o $@
 
 build/passes-cpu: tests/passes.cpp build/cpp-passes/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@
