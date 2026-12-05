@@ -281,11 +281,7 @@ static const bool FCPT_NOISE = false;
 public static const uint NOISE_FIRST = 1u << 22u;
 static const uint SOBOL_VERTICES = 2u;
 func reversed(x: uint) -> uint {
-    var v: uint = (x << 16u) | (x >> 16u);
-    v = ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);
-    v = ((v & 0x0F0F0F0Fu) << 4u) | ((v >> 4u) & 0x0F0F0F0Fu);
-    v = ((v & 0x33333333u) << 2u) | ((v >> 2u) & 0x33333333u);
-    return ((v & 0x55555555u) << 1u) | ((v >> 1u) & 0x55555555u);
+    return reversebits(x);
 }
 // A nested uniform scramble of x's bits by seed: Laine and Karras's permutation of its reversed bits
 func owen(x: uint, seed: uint) -> uint {
@@ -296,37 +292,38 @@ func owen(x: uint, seed: uint) -> uint {
     v ^= v * 0x8d22f6e6u;
     return reversed(v);
 }
-// Sobol's dimension d of index i: 0 the van der Corput sequence, 1 and 2 by their direction numbers (1; 1, 3)
+// Sobol's dimension d of a 9-bit index i: 0 the van der Corput sequence, 1 and 2 by their direction numbers' (1; 1, 3)
+// first 9 columns
+static const uint SOBOL_1[9] = { 0x80000000u, 0xC0000000u, 0xA0000000u, 0xF0000000u, 0x88000000u, 0xCC000000u,
+    0xAA000000u, 0xFF000000u, 0x80800000u };
+static const uint SOBOL_2[9] = { 0x80000000u, 0xC0000000u, 0x60000000u, 0x90000000u, 0xE8000000u, 0x5C000000u,
+    0x8E000000u, 0xC5000000u, 0x68800000u };
 func sobol(i: uint, d: uint) -> uint {
     if (d == 0u) {
         return reversed(i);
     }
     var r: uint = 0u;
-    var v: uint = 1u << 31u;
-    var w: uint = 0u;  // Dimension 2's direction number before v
-    for (var j: uint = i; j != 0u; j >>= 1u) {
-        if ((j & 1u) != 0u) {
-            r ^= v;
-        }
-        let next: uint = select(v ^ (v >> 1u), select(3u << 30u, v ^ w ^ (w >> 2u), w != 0u), d == 2u);
-        w = v;
-        v = next;
+    for (var j: uint = 0u; j < 9u; j++) {
+        r ^= select(0u, select(SOBOL_1[j], SOBOL_2[j], d == 2u), ((i >> j) & 1u) != 0u);
     }
     return r;
 }
-// A first vertex's variable: its pixel's sequence (seed by the address's texel, the variable's pair), index the
-// address's time, shuffled by its own scramble within its 512-block (Cycles' shuffled_index_mask); the light's pick
-// dimension 2 of its point's pair. Past 512 paths the origin's shift reseeds it: a pixel's samples are independent
-// 512-point nets, the time field (9 bits beside the flag, the seed's 32 holding x and y in 11 each) the limit
-func sobolDraw(address: uint, variable: uint) -> float {
+// A flagged vertex's variable: its pair's seed and its dimension
+func sobolSeed(address: uint, variable: uint) -> uint2 {
     // The light's pick dimension 2 of its point's pair, the roulette's of the BSDF direction's, so a lamp met by that
     // direction and the path's survival there are stratified jointly
     let v: uint = variable & ~NOISE_SECOND;
     let third: bool = v == NOISE_LIGHT_PICK || v == NOISE_RR;
     let seed: uint = stream(address & 0x3FFFFFu, select(v, select(NOISE_DIR_1, NOISE_LIGHT_U, v == NOISE_LIGHT_PICK), third));
-    let d: uint = select(select(0u, 1u, (variable & NOISE_SECOND) != 0u), 2u, third);
-    let x: uint = owen(sobol(owen(address >> 23u, seed) & 511u, d), hash(seed + d));  // A block of 512, as Cycles masks
-    return (float(x >> 8u) + 0.5f) / 16777216.0f;
+    return uint2(seed, select(select(0u, 1u, (variable & NOISE_SECOND) != 0u), 2u, third));
+}
+// Dimension d of the point of shuffled index i (a block of 512, as Cycles masks it), its value scrambled by seed
+func sobolValue(seed: uint, i: uint, d: uint) -> float {
+    return (float(owen(sobol(i, d), hash(seed + d)) >> 8u) + 0.5f) / 16777216.0f;
+}
+func sobolDraw(address: uint, variable: uint) -> float {
+    let sd: uint2 = sobolSeed(address, variable);
+    return sobolValue(sd.x, owen(address >> 23u, sd.x) & 511u, sd.y);
 }
 
 // Origin of the k-th path of pixel p over all frames: pixel p + O(8192 + k / 1024 + 2^20 * tile), shifted every 1024
@@ -389,7 +386,9 @@ func sobolDraw(address: uint, variable: uint) -> float {
 [noinline] [CudaDeviceExport] public func drawPair(address: uint, variable: uint) -> float2 {
 #ifdef FK_FCPT_WALK
     if ((address & NOISE_FIRST) != 0u) {
-        return float2(sobolDraw(address, variable), sobolDraw(address, variable | NOISE_SECOND));
+        let seed: uint = sobolSeed(address, variable).x;  // A pair's members share its seed and shuffled index
+        let i: uint = owen(address >> 23u, seed) & 511u;
+        return float2(sobolValue(seed, i, 0u), sobolValue(seed, i, 1u));
     }
 #endif
     let texel: uint = noiseTexel(address, variable);
