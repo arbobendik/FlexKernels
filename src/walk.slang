@@ -1137,6 +1137,74 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
 #endif
 }
 
+#ifdef FK_FCPT_WALK
+// A rectangle's point by solid angle from p, as Cycles samples a rect lamp (kernel/light/area.h, after Urena et al.
+// 2013, "An Area-Preserving Parametrization for Spherical Rectangles"): the rectangle about c of half axes a and b,
+// rand in [0, 1)^2; returns the point in xyz and the density of its direction per steradian in w. Of a rectangle too
+// small or seen too grazing for single precision, the planar density, as Cycles falls back to
+public func rectSolidAngle(p: float3, c: float3, a: float3, b: float3, rand: float2, sample_point: bool) -> float4 {
+    let len_u: float = 2.0f * length(a);
+    let len_v: float = 2.0f * length(b);
+    let x: float3 = a / (0.5f * len_u);
+    let y: float3 = b / (0.5f * len_v);
+    var z: float3 = cross(x, y);
+    let dir: float3 = c - p;
+    var z0: float = dot(dir, z);
+    if (z0 > 0.0f) {
+        z = - z;
+        z0 = - z0;
+    }
+    let xc: float = dot(dir, x);
+    let yc: float = dot(dir, y);
+    let x0: float = xc - 0.5f * len_u;
+    let x1: float = xc + 0.5f * len_u;
+    let y0: float = yc - 0.5f * len_v;
+    let y1: float = yc + 0.5f * len_v;
+    var nz: float4 = float4(- y0, x1, y1, - x0);
+    nz /= sqrt(nz * nz + z0 * z0);
+    let g0: float = asin(clamp(- nz.x * nz.y, -1.0f, 1.0f));
+    let g1: float = asin(clamp(- nz.y * nz.z, -1.0f, 1.0f));
+    let g2: float = asin(clamp(- nz.z * nz.w, -1.0f, 1.0f));
+    let g3: float = asin(clamp(- nz.w * nz.x, -1.0f, 1.0f));
+    let S: float = - (g0 + g1 + g2 + g3);
+    var point: float3 = c;
+    if (sample_point) {
+        let b0: float = nz.x;
+        let b1: float = nz.z;
+        let au: float = rand.x * S + g2 + g3;
+        let sau: float = sin(au);
+        let fu: float = select((cos(au) * b0 + b1) / sau, 0.0f, sau == 0.0f);
+        var cu: float = select(-1.0f, 1.0f, fu >= 0.0f) / sqrt(fu * fu + b0 * b0);
+        cu = clamp(cu, -1.0f, 1.0f);
+        var xu: float = - (cu * z0) / max(sqrt(1.0f - cu * cu), 1e-7f);
+        xu = clamp(xu, x0, x1);
+        let d2: float = xu * xu + z0 * z0;
+        let h0: float = y0 / sqrt(d2 + y0 * y0);
+        let h1: float = y1 / sqrt(d2 + y1 * y1);
+        let hv: float = h0 + rand.y * (h1 - h0);
+        let hv2: float = hv * hv;
+        let yv: float = select(y1, hv * sqrt(d2 / (1.0f - hv2)), hv2 < 1.0f - 1e-6f);
+        point = p + xu * x + yv * y + z0 * z;
+    }
+    let nz2: float4 = nz * nz;
+    if (S < 1e-5f || min(min(nz2.x, nz2.y), min(nz2.z, nz2.w)) > 0.99999f) {
+        let t: float = length(dir);  // To the centre, as Cycles: the same density sampled and evaluated
+        let planar: float = - t * t * t / (z0 * len_u * len_v);
+        return float4(point, select(planar, 0.0f, !(planar > 0.0f) || isinf(planar)));
+    }
+    return float4(point, 1.0f / S);
+}
+// Whether the plane through p of normal n leaves t whole on one side: a triangle, or (rect) the rectangle about t[0]
+func oneSide(p: float3, n: float3, t: float3x3, rect: bool) -> bool {
+    let c: float3 = float3(dot(n, t[0] - p), dot(n, t[1] - t[0]), dot(n, t[2] - t[0]));
+    var s: float4 = float4(c.x, c.x + c.y, c.x + c.z, c.x);
+    if (rect) {
+        s = float4(c.x + c.y + c.z, c.x + c.y - c.z, c.x - c.y + c.z, c.x - c.y - c.z);
+    }
+    return all(s > 0.0f) || all(s < 0.0f);
+}
+#endif
+
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
 // its disk facing p, sampled and weighed as an ellipse: emitting its radiance toward p, the pdf alone carrying the
 // disk's cosine, as Cycles' (Ng = -D)
@@ -1227,13 +1295,35 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         } else if (shape >= 2u) {
             uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
         }
+#ifdef FK_FCPT_WALK
+        var point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
+        // A rect lamp by solid angle from the shadow ray's start, as Cycles: a sided point lifted first toward the
+        // lamp's centre, its final start, which samples it and weighs it alike; its uv where the point lies. Of a sided
+        // point lifted off a surface its plane cuts, by area, each point from its own side; unlifted, each point's side
+        // the shadow ray's
+        let whole: bool = !sided || geometry_offset == 0.0f || oneSide(origin, smooth_n, t, lamp);
+        let rect_lamp: bool = lamp && shape == 1u && whole;
+        var rect: float4 = float4(0.0f);
+        if (rect_lamp) {
+            if (sided) {
+                lift_n = smooth_n * sign(dot(geometry_n, t[0] - origin));
+                start = origin + geometry_offset * lift_n;
+            }
+            let a: float3 = t[1] - t[0];
+            let b: float3 = t[2] - t[0];
+            rect = rectSolidAngle(start, t[0], a, b, random_uv, true);
+            point = rect.xyz;
+            uv = float2(dot(point - t[0], a) / dot(a, a), dot(point - t[0], b) / dot(b, b));
+        }
+#else
         let point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
+#endif
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
         if (lamp && !(dot(normal, point - origin) > 0.0f)) {
             return sample;  // A lamp lit from its front alone
         }
         if (sided) {
-            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n, shape == 3u);
+            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n, shape == 3u AT_FCPT(|| rect_lamp && geometry_offset > 0.0f));
             start = origin + geometry_offset * lift_n;
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
@@ -1243,7 +1333,8 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
         emitter_point = point;
         sample.dir = normalize(point - start);
-        sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
+        sample.density = select(solidAngle(probability, normal * areaOver(shape), point - start), probability * rect.w,
+            rect_lamp);
         shadow = point - start;
 #else
         let surface: Surface = scene.surfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, init_random_state);
@@ -1310,6 +1401,13 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
         triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
     }
     let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
+#ifdef FK_FCPT_WALK
+    // A rect lamp's direction by solid angle, as sampleLightTree draws it: whole from a sided point's lifted start
+    let whole: bool = dot(smooth_n, smooth_n) > 0.0f || all(start == origin) || oneSide(origin, start - origin, t, lamp);
+    if (lamp && shape == 1u && whole) {
+        return probability * rectSolidAngle(start, t[0], t[1] - t[0], t[2] - t[0], float2(0.0f), false).w;
+    }
+#endif
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
