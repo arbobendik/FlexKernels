@@ -17,6 +17,7 @@ Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return true; }
 Light HookScene_light_0(uint32_t) { return Light{C, 1, ONE, 1, 0}; }
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
+bool HookScene_lightShadowless_0(Hit) { return false; }  // Casting shadows, MIS-weighed
 bool HookScene_lightTreeOff_0() { return false; }  // The light tree's picks, Cycles' distribution none
 uint32_t HookScene_distributionCount_0() { return 0; }
 float HookScene_distributionCdf_0(uint32_t) { return 1; }
