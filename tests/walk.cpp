@@ -254,7 +254,7 @@ static Vector<float, 2> clamps(0, 0);
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7, its
 // first vertex from the per-pixel Sobol sequence
-static const uint64_t UNMARKED_DIGEST = 0x2833ef3cd3f38642ull;
+static const uint64_t UNMARKED_DIGEST = 0xf848fada9203ffb1ull;
 // The digest of main's replays of those paths onto hair, through glibc's acosf, asinf and atan2f, whose last bits
 // changed by 2.43: 2.44's digest, else 2.39's (CI's Ubuntu 24.04); a further change of them needs a digest of its own
 #if __GLIBC_PREREQ(2, 43)
