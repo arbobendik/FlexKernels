@@ -480,14 +480,20 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
     return select(-1.0f, 1.0f, transmission > 0.0f || dot(face, direction) < 0.0f);
 }
 
-// Russian roulette: q = min(max(throughput) / density, 1)
+// Russian roulette: q = min(max(throughput) / density, 1); FCPT's walk takes its square root, as Cycles does
+// (path_state.h: sqrt to roughly match a view transform, ending paths a bit later), FlexLight's WGSL as it was
 [CudaDeviceExport] public func survivalProbability(throughput: float3, density: float) -> float {
     __target_switch {
     case wgsl:
     let importancy_factor: float3 = throughput / density;
     return clamp(max(importancy_factor.x, max(importancy_factor.y, importancy_factor.z)), 0.0f, 1.0f);
     default:
-    return min(max(max(throughput.x, max(throughput.y, throughput.z)) / density, 0.0f), 1.0f);
+    let q: float = min(max(max(throughput.x, max(throughput.y, throughput.z)) / density, 0.0f), 1.0f);
+#ifdef FK_FCPT_WALK
+    return sqrt(q);
+#else
+    return q;
+#endif
     }
 }
 

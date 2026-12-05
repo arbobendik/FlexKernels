@@ -233,7 +233,7 @@ static double furnace_se = 0;
 // Channel the furnace reads
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7
-static const uint64_t UNMARKED_DIGEST = 0x9ea7bfa009738b90ull;
+static const uint64_t UNMARKED_DIGEST = 0x65b1fa19523a9d1full;  // Since the square-root roulette
 // The digest of main's replays of those paths onto hair, through glibc's acosf, asinf and atan2f, whose last bits
 // changed by 2.43: 2.44's digest, else 2.39's (CI's Ubuntu 24.04); a further change of them needs a digest of its own
 #if __GLIBC_PREREQ(2, 43)
@@ -346,6 +346,13 @@ int main() {
     scene[0].layer[0] = mirror;
     furnace("mirror at the last bounce, sky", camera, center, 0.3f, 0, failed);
     bounces = 64, scene[0].layer[0] = lambert(1, 0);
+    {
+        // Russian roulette keeps a path by the square root of its weight, as Cycles does: 0.5 at 0.25
+        const float q = survivalProbability(V(0.25f, 0.1f, 0.05f), 1), r = survivalProbability(V(2, 2, 2), 4);
+        const bool root = fabsf(q - 0.5f) < 1e-6f && fabsf(r - sqrtf(0.5f)) < 1e-6f;
+        failed += !root;
+        printf("roulette: q(0.25) %.6f, q(2 / 4) %.6f%s\n", q, r, root ? "" : "  FAILED");
+    }
     {
         // A world reading the ray's kind lights a glossy sphere alike through its sky samples and its escapes
         lobe_world = true;
