@@ -94,6 +94,10 @@ Vector<float, 3> HookScene_missed_0(Vector<int32_t, 2>, Domain, float scale) {
 }
 static int add_calls = 0;
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) { add_calls++, added[p.y * W + p.x] = color; }
+bool HookScene_regenerates_0() { return false; }
+uint32_t HookScene_takeItem_0() { return 0xFFFFFFFFu; }
+void HookScene_storePathColor_0(uint32_t, Vector<float, 4>) {}
+Shift HookScene_walkRegenCallable_0(Domain, Reservoir, float, Selection*) { return Shift{}; }
 void HookScene_storeReservoirInitial_0(Vector<int32_t, 2> p, Reservoir r, Hit hit) {
     stored[p.y * W + p.x] = r, stored_hit[p.y * W + p.x] = hit;
 }
