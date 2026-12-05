@@ -1567,25 +1567,28 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
     var trail: uint2 = trail_texel.xy;
     var probability: float = 1.0f;
     var n: uint = 0u;
+#ifdef FK_FCPT_WALK
+    // Light tree off: Cycles' distribution's share of the slot, its leaf down the trail alone, as sampleLightTree picks;
+    // else the tree's descent, as before
+    let distribution: bool = distributed(scene);
+    if (distribution) {
+        n = trailLeaf(scene, j);
+        probability = scene.distributionShare(j);
+        if (!scene.slotLeaf(n, j, trail_texel) || !(probability > 0.0f) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
+            return 0.0f;
+        }
+    } else {
+#endif
     while (scene.lightNode(n).x == 0u) {
         let second: uint = scene.lightSecond(n);
         probability *= childShare(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, smooth_n, trail.x & 1u);
         n = select(n + 1u, second, (trail.x & 1u) == 1u);
         trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
     }
-#ifdef FK_FCPT_WALK
-    // As sampleLightTree picks: by Cycles' distribution with the light tree off, else the tree's descent
-    if (!scene.slotLeaf(n, j, trail_texel) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
-        return 0.0f;
-    }
-    probability = select(select(0.0f, probability, importance(scene.lightBounds(n), origin, smooth_n) > 0.0f),
-        scene.distributionShare(j), distributed(scene));
-    if (!(probability > 0.0f)) {
-        return 0.0f;
-    }
-#else
     if (!scene.slotLeaf(n, j, trail_texel) || !(importance(scene.lightBounds(n), origin, smooth_n) > 0.0f) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
         return 0.0f;
+    }
+#ifdef FK_FCPT_WALK
     }
 #endif
     let leaf: uint4 = scene.lightNode(n);
