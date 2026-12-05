@@ -161,6 +161,7 @@ static float sky = 1;
 static bool escapes_checked = false;
 static int escapes = 0, escape_misfits = 0;
 static V below(0, 0, 0);
+static bool cell_sky = false;
 // A world reading the ray's kind: half as bright to rays leaving by any lobe but the diffuse one
 static bool lobe_world = false;
 bool HookScene_worldReadsPath_0() { return lobe_world; }
@@ -168,6 +169,9 @@ bool HookScene_flagsEscapes_0() { return true; }
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     lobe &= ~8u;  // An escape's flag, pathtracer.slang's LOBE_ESCAPE
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
+    // A sky lit in its cell (1, 0) alone (s in [0.25, 0.5), z > 0), the light one_cell's draws find
+    if (cell_sky && !(atan2f(-dir.y, dir.x) / 6.2831853f + 0.5f >= 0.25f && atan2f(-dir.y, dir.x) / 6.2831853f + 0.5f < 0.5f
+        && dir.z > 0)) return ZERO;
     return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 ? 0.5f : 1));
 }
 V HookScene_ambient_0() { return ONE; }
@@ -369,6 +373,29 @@ int main() {
         printf("world reading no Light Path: walk %s main's (digest %016llx)%s\n", kept_main ? "equals" : "differs from",
             (unsigned long long)digest, kept_main ? "" : "  FAILED");
         sky = 1, scene[0].layer[0] = lambert(1, 0);
+    }
+    {
+        // A smooth metal (roughness 0.07) under a sky lit in one cell samples that light too, MIS-weighted: its mean
+        // that of its escapes alone, within noise, its variance no higher (the cell is wide against the lobe; the
+        // small lights it lowers variance for are the bench's); a mirror (roughness 0, delta) samples none
+        cell_sky = one_cell = true, sky = 4;
+        scene[0].layer[0] = Material{scaled(ONE, 0.9f), ZERO, 0.07f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        cdf_reads = 0;
+        const double sampled = furnace("smooth metal, lit cell sampled", camera, center, 0.3f, NAN, failed),
+            sampled_se = furnace_se;
+        const bool took = cdf_reads > 0;
+        cdf = false;
+        const double escaped = furnace("  lit cell unsampled", camera, center, 0.3f, NAN, failed);
+        const bool alike = fabs(sampled - escaped) < 4 * hypot(sampled_se, furnace_se), lower = sampled_se < 1.05 * furnace_se;
+        cdf = true, cdf_reads = 0;
+        scene[0].layer[0].roughness = 0;
+        furnace("  mirror, lit cell", camera, center, 0.3f, NAN, failed);
+        const bool mirror_none = cdf_reads == 0;
+        failed += !took + !alike + !lower + !mirror_none;
+        printf("smooth metal: light sampled %s, means %s, se %.5f %s %.5f, mirror samples %s%s\n", took ? "yes" : "no",
+            alike ? "agree" : "differ", sampled_se, lower ? "<= 1.05 x" : "> 1.05 x", furnace_se, mirror_none ? "none" : "the light",
+            took && alike && lower && mirror_none ? "" : "  FAILED");
+        cell_sky = one_cell = false, sky = 1, scene[0].layer[0] = lambert(1, 0);
     }
     {
         // Paths ending at the sky from a glossy sphere, replayed with it as hair under a world reading the ray's kind
