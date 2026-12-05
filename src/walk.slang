@@ -744,6 +744,9 @@ public interface IScene {
     public uint4 lightNode(uint n);
     public uint lightSecond(uint n);
     public uint lightSlot(Hit hit);
+#ifdef FK_FCPT_WALK
+    public bool lightShadowless(Hit hit);
+#endif
     public uint4 lightTrail(uint j);
     public bool slotLeaf(uint n, uint j, uint4 trail_texel);
     public Light light(uint index);
@@ -921,6 +924,10 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "lightSlot($0)")
     __target_intrinsic(cuda, "fcptLightSlot($0)")
     public uint lightSlot(Hit hit);
+#ifdef FK_FCPT_WALK
+    __target_intrinsic(cuda, "fcptLightShadowless($0)")
+    public bool lightShadowless(Hit hit);
+#endif
     __target_intrinsic(wgsl, "access_light_tree(access_light_tree(0u).y + $0)")
     __target_intrinsic(cuda, "fcptLightTrail($0)")
     public uint4 lightTrail(uint j);
@@ -1266,6 +1273,9 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
     }
 #endif
+    // A light casting no shadow lights past what lies between, where no BSDF ray reaches it: its sample takes all of
+    // its light, unweighed as a delta light's (density 0), and emissionWeight weighs its hits nothing
+    AT_FCPT(if (emitter.instance_index != UINT_MAX && scene.lightShadowless(emitter)) sample.density = 0.0f;)
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     return sample;
 }
@@ -1365,6 +1375,8 @@ func emissionWeight<S: IScene>(scene: S, vertex: NEEVertex, hit: Hit, light_poin
     if (vertex.none) {
         return 1.0f;
     }
+    // A light casting no shadow is light sampled whole, its hits after a light sample count nothing
+    AT_FCPT(if (scene.lightShadowless(hit)) return 0.0f;)
     return powerHeuristic(vertex.pdf, lightPdf(scene, vertex.origin, vertex.smooth_n, vertex.start, scene.lightSlot(hit), light_point));
 }
 #endif
