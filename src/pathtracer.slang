@@ -1638,13 +1638,15 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return f;
 }
 
-// Decide between next event estimation and emission on the next hit, as the path tracer does
+// Decide between next event estimation and emission on the next hit, as the path tracer does: every lobe but a delta
+// (roughness 0) samples lights, MIS weighing them against the BSDF's direction, so a smooth glossy lobe finds small
+// lights by light sampling too, not by its BSDF alone
 [CudaDeviceExport] public func neeDecision(material: Material, n_dot_v: float, eta_i: float, eta_o: float) -> bool {
     // Calculate fresnel term
     let F_n: float3 = mix(float3(fresnel(abs(n_dot_v), eta_i, eta_o)), material.albedo, material.metallic);
     let F_n_greyscale: float = rgb_to_greyscale(F_n);
     let diffuse_factor_estimate: float = max((1.0f - F_n_greyscale) * (1.0f - material.metallic) * (1.0f - material.transmission), 0.0f);
-    return diffuse_factor_estimate > 0.04f || material.roughness > 0.1f;
+    return diffuse_factor_estimate > 0.04f || material.roughness > 0.0f;
 }
 
 // eta_i = eta_o => F = 0, l = -v, G1_l = 1
