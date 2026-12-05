@@ -1360,6 +1360,15 @@ public func rectSolidAngle(p: float3, c: float3, a: float3, b: float3, rand: flo
     }
     return float4(point, 1.0f / S);
 }
+// Whether the plane through p of normal n leaves t whole on one side: a triangle, or (rect) the rectangle about t[0]
+func oneSide(p: float3, n: float3, t: float3x3, rect: bool) -> bool {
+    let c: float3 = float3(dot(n, t[0] - p), dot(n, t[1] - t[0]), dot(n, t[2] - t[0]));
+    var s: float4 = float4(c.x, c.x + c.y, c.x + c.z, c.x);
+    if (rect) {
+        s = float4(c.x + c.y + c.z, c.x + c.y - c.z, c.x - c.y + c.z, c.x - c.y - c.z);
+    }
+    return all(s > 0.0f) || all(s < 0.0f);
+}
 #endif
 
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
@@ -1497,8 +1506,11 @@ func trailLeaf<S: IScene>(scene: S, j: uint) -> uint {
 #ifdef FK_FCPT_WALK
         var point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
         // A rect lamp by solid angle from the shadow ray's start, as Cycles: a sided point lifted first toward the
-        // lamp's centre, its final start, which samples it and weighs it alike; its uv where the point lies
-        let rect_lamp: bool = lamp && shape == 1u;
+        // lamp's centre, its final start, which samples it and weighs it alike; its uv where the point lies. Of a sided
+        // point lifted off a surface its plane cuts, by area, each point from its own side; unlifted, each point's side
+        // the shadow ray's
+        let whole: bool = !sided || geometry_offset == 0.0f || oneSide(origin, smooth_n, t, lamp);
+        let rect_lamp: bool = lamp && shape == 1u && whole;
         var rect: float4 = float4(0.0f);
         if (rect_lamp) {
             if (sided) {
@@ -1519,7 +1531,7 @@ func trailLeaf<S: IScene>(scene: S, j: uint) -> uint {
             return sample;  // A lamp lit from its front alone
         }
         if (sided) {
-            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n, shape == 3u AT_FCPT(|| rect_lamp));
+            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n, shape == 3u AT_FCPT(|| rect_lamp && geometry_offset > 0.0f));
             start = origin + geometry_offset * lift_n;
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
@@ -1623,7 +1635,9 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
     }
     let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
 #ifdef FK_FCPT_WALK
-    if (lamp && shape == 1u) {  // A rect lamp's direction by solid angle, as sampleLightTree draws it
+    // A rect lamp's direction by solid angle, as sampleLightTree draws it: whole from a sided point's lifted start
+    let whole: bool = dot(smooth_n, smooth_n) > 0.0f || all(start == origin) || oneSide(origin, start - origin, t, lamp);
+    if (lamp && shape == 1u && whole) {
         return probability * rectSolidAngle(start, t[0], t[1] - t[0], t[2] - t[0], float2(0.0f), false).w;
     }
 #endif
