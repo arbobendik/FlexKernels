@@ -332,6 +332,9 @@ static int walk_calls = 0;
 Shift HookScene_walkCallable_0(Domain dom, Reservoir r, bool replay, float scale, Selection* sel) {
     return walk_calls++, walk_hook(dom, r, replay, scale, sel);
 }
+Shift HookScene_walkRegenCallable_0(Domain dom, Reservoir r, float scale, Selection* sel) {
+    return walk_calls++, walk_regen_hook(dom, r, scale, sel);
+}
 // Each item's colour by its own frame's launch, then by one launch's regeneration, compared bit for bit
 static int regenerated(V center, const Medium& clear) {
     scene = {{center, 1, false, {lambert(0.8f, 0)}, 1, 1, false, clear},
