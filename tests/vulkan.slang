@@ -120,6 +120,9 @@ struct TestScene : IScene {
     bool restirUsed() { return true; }
     float3 missed(int2 p, Domain dom, float scale) { return dom.x1 * scale; }
     void addColor(int2 p, float4 color) { queue[uint(p.y)] = asuint(color.x + color.w); }
+    bool regenerates() { return false; }
+    uint takeItem() { return UINT_MAX; }
+    void storePathColor(uint item, float4 color) {}
     uint queueCountAdd(uint bin, uint jobs) { uint before; InterlockedAdd(queue[bin], jobs, before); return before; }
     uint queueCountLoad(uint bin) { return queue[bin]; }
     uint queueCursorAdd(uint bin, uint jobs) { uint before; InterlockedAdd(queue[40u + bin], jobs, before); return before; }

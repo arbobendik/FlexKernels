@@ -101,6 +101,10 @@ __extern_cpp public struct Selection {
     __extern_cpp public float3 glow = float3(0.0f);
     // Contributions summed, not resampled
     __extern_cpp public bool sums = false;
+#ifdef FK_RESTIR_PASSES
+    // Regenerating, the work item of the path walked: its sample in the launch times the pixels, plus its pixel
+    __extern_cpp public uint item = 0u;
+#endif
 #endif
 }
 
@@ -796,6 +800,11 @@ public interface IScene {
     public float3 missed(int2 p, Domain dom, float scale);
     // Color added to p's accumulation, w its sample count
     public void addColor(int2 p, float4 color);
+    // Path regeneration, ReSTIR off at one path per pixel, under a camera in no medium: a walk takes the next work
+    // item where its path ends, UINT_MAX where none is left, and stores each item's colour, w its sample count
+    public bool regenerates();
+    public uint takeItem();
+    public void storePathColor(uint item, float4 color);
     public uint queueCountAdd(uint bin, uint jobs);
     public uint queueCountLoad(uint bin);
     public uint queueCursorAdd(uint bin, uint jobs);
@@ -1040,6 +1049,15 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "_ = $1")
     __target_intrinsic(cuda, "fcptAddColor($0, $1)")
     public void addColor(int2 p, float4 color);
+    __target_intrinsic(wgsl, "(false)")
+    __target_intrinsic(cuda, "fcptRegenerates()")
+    public bool regenerates();
+    __target_intrinsic(wgsl, "0xFFFFFFFFu")
+    __target_intrinsic(cuda, "fcptTakeItem()")
+    public uint takeItem();
+    __target_intrinsic(wgsl, "_ = $1")
+    __target_intrinsic(cuda, "fcptStorePathColor($0, $1)")
+    public void storePathColor(uint item, float4 color);
     __target_intrinsic(wgsl, "atomicAdd(&shift_queue.counts[$0], $1)")
     __target_intrinsic(cuda, "fcptQueueCountAdd($0, $1)")
     public uint queueCountAdd(uint bin, uint jobs);
