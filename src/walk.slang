@@ -760,6 +760,15 @@ public interface IScene {
     public bool slotLeaf(uint n, uint j, uint4 trail_texel);
     public Light light(uint index);
     public uint triangleOffset(uint instance_index);
+#ifdef FK_FCPT_WALK
+    // Cycles' light distribution, which a scene with its light tree off picks lights by in place of the light tree:
+    // whether it is off, its entries' count, cumulative shares and slots, and a slot's share
+    public bool lightTreeOff();
+    public uint distributionCount();
+    public float distributionCdf(uint i);
+    public uint distributionSlot(uint i);
+    public float distributionShare(uint j);
+#endif
     public float3 calculatePointLightContrib(uint index, float3 dir, uint depth, uint lobe, float length);
     public float3 env_map_sample(float3 dir, uint depth, uint lobe);
     public bool zUp();
@@ -945,6 +954,23 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "(instance_uint[$0 * INSTANCE_UINT_SIZE] / TRIANGLE_SIZE)")
     __target_intrinsic(cuda, "fcptTriangleOffset($0)")
     public uint triangleOffset(uint instance_index);
+#ifdef FK_FCPT_WALK
+    __target_intrinsic(wgsl, "(false)")
+    __target_intrinsic(cuda, "fcptLightTreeOff()")
+    public bool lightTreeOff();
+    __target_intrinsic(wgsl, "(0u)")
+    __target_intrinsic(cuda, "fcptDistributionCount()")
+    public uint distributionCount();
+    __target_intrinsic(wgsl, "(1.0f)")
+    __target_intrinsic(cuda, "fcptDistributionCdf($0)")
+    public float distributionCdf(uint i);
+    __target_intrinsic(wgsl, "(0u)")
+    __target_intrinsic(cuda, "fcptDistributionSlot($0)")
+    public uint distributionSlot(uint i);
+    __target_intrinsic(wgsl, "(0.0f)")
+    __target_intrinsic(cuda, "fcptDistributionShare($0)")
+    public float distributionShare(uint j);
+#endif
     __target_intrinsic(wgsl, "calculatePointLightContrib($0)")
     __target_intrinsic(cuda, "fcptCalculatePointLightContrib($0, $1, $2, $3, $4)")
     public float3 calculatePointLightContrib(uint index, float3 dir, uint depth, uint lobe, float length);
@@ -1160,6 +1186,36 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     return scene.worldTriangle(leaf.y, triangle_index);
 }
 
+#ifdef FK_FCPT_WALK
+// Cycles' light distribution in place of the tree where the scene turns its light tree off (Cycles' light_distribution:
+// lamps uniform, emissive triangles by area, the host's CDF), none where it has no entries
+func distributed<S: IScene>(scene: S) -> bool { return scene.lightTreeOff() && scene.distributionCount() > 0u; }
+// The entry u in [0, 1) falls on in the distribution's CDF, cdf(i) the share up to and with i
+func distributionSearch<S: IScene>(scene: S, u: float) -> uint {
+    var low: uint = 0u;
+    var high: uint = scene.distributionCount() - 1u;
+    while (low < high) {
+        let middle: uint = (low + high) / 2u;
+        if (scene.distributionCdf(middle) > u) {
+            high = middle;
+        } else {
+            low = middle + 1u;
+        }
+    }
+    return low;
+}
+// Slot j's leaf, down its trail
+func trailLeaf<S: IScene>(scene: S, j: uint) -> uint {
+    var trail: uint2 = scene.lightTrail(j).xy;
+    var n: uint = 0u;
+    while (scene.lightNode(n).x == 0u) {
+        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
+        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
+    }
+    return n;
+}
+#endif
+
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
 // Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
 // PDF = solidAngle(P(light))
@@ -1178,6 +1234,15 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     var pick: float = random_pick.value;
     var probability: float = 1.0f;
     var n: uint = 0u;
+#ifdef FK_FCPT_WALK
+    // Light tree off: the light Cycles' distribution picks, P its share; else the tree's descent
+    let distribution: bool = distributed(scene);
+    if (distribution) {
+        let j: uint = scene.distributionSlot(distributionSearch(scene, pick));
+        n = trailLeaf(scene, j);
+        probability = scene.distributionShare(j);
+    } else {
+#endif
     while (scene.lightNode(n).x == 0u) {
         let second: uint = scene.lightSecond(n);
         let child: uint = pickChild(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, normal, pick, probability);
@@ -1189,6 +1254,9 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     if (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f)) {
         return sample;
     }
+#ifdef FK_FCPT_WALK
+    }
+#endif
     let leaf: uint4 = scene.lightNode(n);
     // A lamp's leaf and shape, none where the scene uses no lamp
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
@@ -1306,9 +1374,21 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
         n = select(n + 1u, second, (trail.x & 1u) == 1u);
         trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
     }
+#ifdef FK_FCPT_WALK
+    // As sampleLightTree picks: by Cycles' distribution with the light tree off, else the tree's descent
+    if (!scene.slotLeaf(n, j, trail_texel) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
+        return 0.0f;
+    }
+    probability = select(select(0.0f, probability, importance(scene.lightBounds(n), origin, smooth_n) > 0.0f),
+        scene.distributionShare(j), distributed(scene));
+    if (!(probability > 0.0f)) {
+        return 0.0f;
+    }
+#else
     if (!scene.slotLeaf(n, j, trail_texel) || !(importance(scene.lightBounds(n), origin, smooth_n) > 0.0f) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
         return 0.0f;
     }
+#endif
     let leaf: uint4 = scene.lightNode(n);
     // A lamp's leaf and shape, none where the scene uses no lamp
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
