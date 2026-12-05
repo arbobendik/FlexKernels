@@ -1260,7 +1260,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
 // Sphere: uniform in its cone, PDF = P(light) * sphereDensity
 // radiance = L * T / PDF; sided: light all around, origin lifted to the light's side of the face
 [noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
-    AT_FCPT(, context: ShadowContext)
+    AT_FCPT(, context: ShadowContext, bounce: uint)
     ) -> TreeSample {
     let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
     // The point's draws, a sphere's or a triangle's, past the descent
@@ -1287,8 +1287,9 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     // A lamp's leaf and shape, none where the scene uses no lamp
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-    // A lamp lights vertices up to its bounces alone, as Cycles' light max bounces: none past, no shadow ray traced
-    AT_FCPT(if (lamp && context.depth > scene.lightBounces(Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f))) return sample;)
+    // A lamp samples light at vertices up to its bounces alone, as Cycles' light max bounces: none past, no shadow ray
+    // traced; its hits past them count, MIS-weighted
+    AT_FCPT(if (lamp && bounce > scene.lightBounces(Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f))) return sample;)
     // Vector from start to the end of the shadow ray
     var shadow: float3;
     AT_FCPT(var emitter: Hit = noHit();)
@@ -1756,7 +1757,7 @@ uint extractBits(uint e, uint offset, uint count) {
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
     inout prev: Vertex, inout nee_vertex: NEEVertex, inout sky_pdf: float, inout sel: Selection, wavelength: float,
     spectral_weight: float3, last_b: uint, limits: uint, inout counts: uint, filter: float, inout min_pdf: float,
-    inout diffused: bool,
+    inout diffused: bool, AT_FCPT(passed_through: uint,)
     out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
     // Free flight by a channel's scattering coefficient, drawn uniformly, or tracking under a varying medium's majorant
@@ -1823,7 +1824,7 @@ uint extractBits(uint e, uint offset, uint count) {
 #ifdef FK_FCPT_WALK
                 , ShadowContext(extinction_in, extinction_in, uint2(filling), ray.unit_direction, b,
                     arrivalLobe(b, prev.lobe), false, along, width,
-                noHit(), false)
+                noHit(), false), b - passed_through
 #endif
                 );
             // radiance = L * T / PDF_light
@@ -2001,6 +2002,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
     var counts: uint = 0u;
+    // Transparent passes so far, which Cycles' bounce leaves out
+    AT_FCPT(var passed_through: uint = 0u;)
     var layered: bool = false;
     // Cycles' Filter Glossy: past a direction of density below 1 / filter, microfacets blurred
     let filter: float = select(POW32, 1.0f / scene.filterGlossy(), scene.filterGlossy() > 0.0f);
@@ -2030,7 +2033,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         AT_FCPT(let unscattered: uint = b;)
         if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
             throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev, nee_vertex,
-            sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, filter, min_pdf, diffused, ended)) {
+            sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, filter, min_pdf, diffused,
+            AT_FCPT(passed_through,) ended)) {
             return ended;
         }
         AT_FCPT(viewed = viewed && b == unscattered;)  // A scattering vertex counts in b
@@ -2173,8 +2177,6 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
-        // Nor met by the ray of a vertex past its bounces (b - 1 the vertex the ray left, the camera's not counted)
-        AT_FCPT(if (b >= 1u && b - 1u > scene.lightBounces(hit)) emission = float3(0.0f);)
         if (used && rgb_to_greyscale(emission) > 0.0f) {
             emission *= emissionWeight(scene, nee_vertex, hit, ray.origin);
         }
@@ -2214,7 +2216,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             var light_n: float3 = surface.smooth_n;
             AT_FCPT(light_n = select(light_n, float3(0.0f), hair);)
             light = sampleLightTree(scene, ray.origin, light_n, surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
-                AT_FCPT(, context)
+                AT_FCPT(, context, b - passed_through)
                 );
             // BSDF only for samples bringing light
             if (any(light.radiance != float3(0.0f))) {
@@ -2667,6 +2669,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         if ((!scatter || straight || passes) && last_b < LAST_VERTEX) {
             last_b++;
         }
+        AT_FCPT(if (!scatter || straight || passes) passed_through++;)
         if (!scatter || straight) {
             counts = counted(counts, BOUNCE_TRANSPARENT);
         }
@@ -2732,7 +2735,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, filter, min_pdf,
-                diffused, ended)) {
+                diffused, AT_FCPT(passed_through,) ended)) {
                 return ended;
             }
             AT_FCPT(viewed = viewed && b == unscattered;)
