@@ -101,10 +101,6 @@ __extern_cpp public struct Selection {
     __extern_cpp public float3 glow = float3(0.0f);
     // Contributions summed, not resampled
     __extern_cpp public bool sums = false;
-#ifdef FK_RESTIR_PASSES
-    // Regenerating, the work item of the path walked: its sample in the launch times the pixels, plus its pixel
-    __extern_cpp public uint item = 0u;
-#endif
 #endif
 }
 
@@ -3009,8 +3005,9 @@ func regenerating<S: IScene>(scene: S, sums: bool) -> bool {
     return sums && scene.regenerates() && scene.samples() == 1u;
 }
 
-// sel's item's colour, seen and its glow added as restir_initial adds a pixel's, stored and sel emptied; then the next
-// item that begins a path, r and path its, and false where none is left. An item outside the image stores w 0, none
+// The colour of sel's item, its random state summing, seen and its glow added as restir_initial adds a pixel's, stored
+// and sel emptied; then the next item that begins a path, r and path its, false where none is left. An item outside
+// the image stores w 0, none
 func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: float3, out r: Reservoir,
     out path: Domain) -> bool {
     r = emptyReservoir();
@@ -3019,22 +3016,22 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
     var w: float = 1.0f;
     for (;;) {
         color += sel.glow / float(scene.samples());
-        scene.storePathColor(sel.item, float4(color + sel.color, w));
+        scene.storePathColor(sel.random_state, float4(color + sel.color, w));
         sel.color = float3(0.0f);
         sel.glow = float3(0.0f);
         color = float3(0.0f);
-        sel.item = scene.takeItem();
-        if (sel.item == UINT_MAX) {
+        sel.random_state = scene.takeItem();
+        if (sel.random_state == UINT_MAX) {
             return false;
         }
         let size: uint2 = scene.renderSize();
-        let pixel: uint = sel.item % (size.x * size.y);
+        let pixel: uint = sel.random_state % (size.x * size.y);
         let p: int2 = int2(int(pixel % size.x), int(pixel / size.x));
         var dom: Domain = {};
         w = select(0.0f, 1.0f, scene.currentDomain(p, dom));
         // The item's sample k of the pixel, as restir_initial's of frame + sample at one path per pixel
-        if (w > 0.0f && beginPath(scene, p, pixel, scene.frame() + sel.item / (size.x * size.y), dom, scale, r, path,
-            color)) {
+        let k: uint = scene.frame() + sel.random_state / (size.x * size.y);
+        if (w > 0.0f && beginPath(scene, p, pixel, k, dom, scale, r, path, color)) {
             return true;
         }
     }
@@ -3045,15 +3042,11 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
 public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
     var dom: Domain = {};
-    let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     if (!scene.currentDomain(p, dom)) {
         scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
-        // Regenerating, its item stores none
-        if (regenerating(scene, !scene.restirUsed())) {
-            scene.storePathColor(pixel, float4(0.0f));
-        }
         return;
     }
+    let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     let pixel_seed: uint = stream(hash(scene.frame()), pixel);
     var initial: Selection = emptySelection();
     initial.random_state = stream(pixel_seed, STREAM_SELECT);
@@ -3065,25 +3058,15 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let scale: float = 1.0f / float(scene.samples());
     // The colour of the paths that miss, summed here and added with the rest once
     var seen: float3 = float3(0.0f);
-    // Regenerating, the pixel's path is item pixel's, the walk storing each path's colour and taking the next
-    if (regenerating(scene, initial.sums)) {
-        initial.item = pixel;
-        var r: Reservoir;
-        var path: Domain;
-        let begun: bool = beginPath(scene, p, pixel, scene.frame(), dom, scale, r, path, seen);
-        if (begun && initial.r.seed == r.seed) {
-            hit = path.hit;
-        }
-        if (begun || nextPath(scene, initial, scale, seen, r, path)) {
-            passWalk(scene, path, r, false, scale, initial);
-        }
-        scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
-        return;
-    }
     for (var i: uint = 0u; i < scene.samples(); i++) {
-        var r: Reservoir;
-        var path: Domain;
-        if (!beginPath(scene, p, pixel, scene.frame() * scene.samples() + i, dom, scale, r, path, seen)) {
+        var r: Reservoir = emptyReservoir();
+        let k: uint = scene.frame() * scene.samples() + i;
+        r.seed = noiseOrigin(global_invocation_id.xy, k);
+        r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(pixel, k),
+            PATH_STRATUM, 7u);
+        var path: Domain = dom;
+        if (!seedDomain(scene, p, r.seed, path)) {
+            seen += scene.missed(p, path, scale);
             continue;
         }
         passWalk(scene, path, r, false, scale, initial);
@@ -3095,6 +3078,38 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     // The camera medium's glow at the paths' share, the walks having summed it unscaled
     seen += initial.glow / float(scene.samples());
     scene.addColor(p, float4(select(seen, seen + initial.color, initial.sums), 1.0f));
+    scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
+}
+
+// The initial pass of a regenerating launch, as restir_initial's at one path per pixel: p's path is item pixel's, its
+// walk storing each path's colour and taking the next item where one ends; summing, the selection's random state,
+// unused, holds the item walked. An item outside the image stores none
+public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint3) {
+    let p: int2 = int2(global_invocation_id.xy);
+    var dom: Domain = {};
+    let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
+    if (!scene.currentDomain(p, dom)) {
+        scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
+        scene.storePathColor(pixel, float4(0.0f));
+        return;
+    }
+    let pixel_seed: uint = stream(hash(scene.frame()), pixel);
+    var initial: Selection = emptySelection();
+    initial.random_state = pixel;
+    initial.sums = true;
+    initial.r.seed = stream(pixel_seed, 0u);
+    var hit: Hit = dom.hit;
+    let scale: float = 1.0f / float(scene.samples());
+    var seen: float3 = float3(0.0f);
+    var r: Reservoir;
+    var path: Domain;
+    let begun: bool = beginPath(scene, p, pixel, scene.frame(), dom, scale, r, path, seen);
+    if (begun && initial.r.seed == r.seed) {
+        hit = path.hit;
+    }
+    if (begun || nextPath(scene, initial, scale, seen, r, path)) {
+        passWalk(scene, path, r, false, scale, initial);
+    }
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
@@ -3374,6 +3389,10 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 }
 #ifdef FK_RESTIR_PASSES
 [CudaDeviceExport] public func restir_initial_hook(global_invocation_id: uint3) { HookScene scene; restir_initial(scene, global_invocation_id); }
+[CudaDeviceExport] public func restir_initial_regen_hook(global_invocation_id: uint3) {
+    HookScene scene;
+    restir_initial_regen(scene, global_invocation_id);
+}
 [CudaDeviceExport] public func restir_temporal_hook(global_invocation_id: uint3) { HookScene scene; restir_temporal(scene, global_invocation_id); }
 [CudaDeviceExport] public func restir_temporal_shift_hook(workgroup_id: uint3, local_invocation_index: uint) {
     HookScene scene;
