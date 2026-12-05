@@ -801,6 +801,8 @@ public interface IScene {
     public bool regenerates();
     public uint takeItem();
     public void storePathColor(uint item, float4 color);
+    // The regenerating walk, run on cuda by the consumer
+    public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
     public uint queueCountAdd(uint bin, uint jobs);
     public uint queueCountLoad(uint bin);
     public uint queueCursorAdd(uint bin, uint jobs);
@@ -1054,6 +1056,8 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "_ = $1")
     __target_intrinsic(cuda, "fcptStorePathColor($0, $1)")
     public void storePathColor(uint item, float4 color);
+    __target_intrinsic(cuda, "fcptWalkRegen($0, $1, $2, $3)")
+    public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
     __target_intrinsic(wgsl, "atomicAdd(&shift_queue.counts[$0], $1)")
     __target_intrinsic(cuda, "fcptQueueCountAdd($0, $1)")
     public uint queueCountAdd(uint bin, uint jobs);
@@ -1290,8 +1294,10 @@ func emitted<S: IScene>(scene: S, emissive: float3, dir: float3, n: float3) -> f
 }
 
 // PDF = solidAngle(P(light)) or P(light) * sphereDensity, P(light) the product of child shares down the trail
-// of slot j; with no smooth_n, all around
-public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, start: float3, j: uint, light_point: float3) -> float {
+// of slot j; with no smooth_n, all around. An instance per walk instance (REGEN), each of one caller, which the
+// compiler inlines as it did the one walk's
+public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smooth_n: float3, start: float3, j: uint,
+    light_point: float3) -> float {
 #ifdef FK_FCPT_WALK
     // Lights of no slot are never sampled
     if (j == UINT_MAX) {
@@ -1374,12 +1380,14 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
     return select(f * light.radiance, f * light.radiance * light.density, weigh);
 }
 
-// Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met
-func emissionWeight<S: IScene>(scene: S, vertex: NEEVertex, hit: Hit, light_point: float3) -> float {
+// Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met; an instance
+// per walk instance (REGEN)
+func emissionWeight<S: IScene, let REGEN: bool>(scene: S, vertex: NEEVertex, hit: Hit, light_point: float3) -> float {
     if (vertex.none) {
         return 1.0f;
     }
-    return powerHeuristic(vertex.pdf, lightPdf(scene, vertex.origin, vertex.smooth_n, vertex.start, scene.lightSlot(hit), light_point));
+    return powerHeuristic(vertex.pdf, lightPdf<S, REGEN>(scene, vertex.origin, vertex.smooth_n, vertex.start,
+        scene.lightSlot(hit), light_point));
 }
 #endif
 
@@ -1833,10 +1841,16 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     chain_throughput = float3(0.0f);
 }
 
-// Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1), and
-// regenerating each next path walked from its own dom and r where one ends; their lets below r's, which hold no end.
+// Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1).
 // Replaying, the hybrid shift maps r into dom (Sec. 2.3) and returns f * |J| (Eq. 2), 0 outside its image.
-public func walk<S: IScene>(scene: S, first: Domain, first_r: Reservoir, replay: bool, scale: float,
+[ForceInline] public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float,
+    inout sel: Selection) -> Shift {
+    return walkPaths<S, false>(scene, dom, r, replay, scale, sel);
+}
+
+// The walk; REGEN, generating where regenerating, each next path walked from its own dom and r where one ends, their
+// lets below r's, which hold no end. Its instance of no REGEN is the walk's alone, every other launch's
+func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Reservoir, replay: bool, scale: float,
     inout sel: Selection) -> Shift {
     var dom: Domain = first;
     var r: Reservoir = first_r;
@@ -1922,17 +1936,14 @@ public func walk<S: IScene>(scene: S, first: Domain, first_r: Reservoir, replay:
     AT_FCPT(var raster: float2 = dom.raster;)
     // A generated path's end, every one taken at the loop's head
     var path_done: bool = false;
-#ifdef FK_RESTIR_PASSES
-    let regen: bool = !replay && regenerating(scene, sel.sums);
-#endif
 #ifdef FK_FCPT_WALK
     for (var b: uint = camera_b + 1u; ; b++) {
 #else
     for (var b: uint = 0u; ; b++) {
 #endif
-        if (path_done) {
+        if (REGEN && path_done) {
 #ifdef FK_RESTIR_PASSES
-            if (!regen || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
+            if (replay || !regenerating(scene, sel.sums) || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
                 break;
             }
             pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, weight, glowed, extinction_in,
@@ -2064,7 +2075,7 @@ public func walk<S: IScene>(scene: S, first: Domain, first_r: Reservoir, replay:
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
         if (used && rgb_to_greyscale(emission) > 0.0f) {
-            emission *= emissionWeight(scene, nee_vertex, hit, ray.origin);
+            emission *= emissionWeight<S, REGEN>(scene, nee_vertex, hit, ray.origin);
         }
         // Replaying the suffix after the reconnection vertex up to the emission it ends at
         if (replay && rc == RC_SURFACE && b > k && b == end && (end_type == END_EMIT || end_type == END_POINT)) {
@@ -2290,6 +2301,9 @@ public func walk<S: IScene>(scene: S, first: Domain, first_r: Reservoir, replay:
                     if (replay) {
                         return fail;
                     }
+                    if (!REGEN) {
+                        break;
+                    }
                     path_done = true;
                     continue;
                 }
@@ -2303,6 +2317,9 @@ public func walk<S: IScene>(scene: S, first: Domain, first_r: Reservoir, replay:
                     // Hair's row past a pole: no direction
                     if (replay) {
                         return fail;
+                    }
+                    if (!REGEN) {
+                        break;
                     }
                     path_done = true;
                     continue;
@@ -2540,6 +2557,9 @@ public func walk<S: IScene>(scene: S, first: Domain, first_r: Reservoir, replay:
                 survival_probability = survivalProbability(abs(throughput), density);
             }
             if (last || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
+                if (!REGEN) {
+                    break;
+                }
                 path_done = true;
                 continue;
             }
@@ -2581,7 +2601,7 @@ public func walk<S: IScene>(scene: S, first: Domain, first_r: Reservoir, replay:
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sky_pdf, sel, wavelength, spectral_weight, ended)) {
-                if (replay) {
+                if (!REGEN || replay) {
                     return ended;
                 }
                 path_done = true;
@@ -2591,6 +2611,13 @@ public func walk<S: IScene>(scene: S, first: Domain, first_r: Reservoir, replay:
         }
         if (hit.instance_index == UINT_MAX) {
             // The sky is sampled before the last vertex alone, so it is not met past it either, but straight through
+            if (!REGEN) {
+                if (b >= scene.maxBounces() && !straight) {
+                    return fail;
+                }
+                return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
+                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+            }
             if (replay && b >= scene.maxBounces() && !straight) {
                 return fail;
             }
@@ -3108,7 +3135,10 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
         hit = path.hit;
     }
     if (begun || nextPath(scene, initial, scale, seen, r, path)) {
-        passWalk(scene, path, r, false, scale, initial);
+        __target_switch {
+        case cuda: case cpp: scene.walkRegenCallable(path, r, scale, initial); break;
+        default: walkPaths<S, true>(scene, path, r, false, scale, initial);
+        }
     }
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
@@ -3387,6 +3417,13 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
     HookScene scene;
     return walk(scene, dom, r, replay, scale, sel);
 }
+#ifdef FK_RESTIR_PASSES
+// The walk of a regenerating launch's first paths
+[CudaDeviceExport] public func walk_regen_hook(dom: Domain, r: Reservoir, scale: float, inout sel: Selection) -> Shift {
+    HookScene scene;
+    return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel);
+}
+#endif
 #ifdef FK_RESTIR_PASSES
 [CudaDeviceExport] public func restir_initial_hook(global_invocation_id: uint3) { HookScene scene; restir_initial(scene, global_invocation_id); }
 [CudaDeviceExport] public func restir_initial_regen_hook(global_invocation_id: uint3) {
