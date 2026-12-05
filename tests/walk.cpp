@@ -290,6 +290,72 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
     return mean;
 }
 
+// Path regeneration: restir_initial over an RW x RH image at one path per pixel, ReSTIR off, each pixel's samples in
+// frames of their own against one launch whose walks take the further samples' work items; colours by item
+static const unsigned RW = 6, RH = 4, RP = RW * RH, RS = 3, RF = 5;
+static uint32_t regen_frame = 0, next_item = 0;
+static bool regen = false;
+static Vector<float, 4> item_colors[RP * RS];
+static int item_stores[RP * RS];
+static const V regen_camera(0, 0, 3);
+Vector<uint32_t, 2> HookScene_renderSize_0() { return Vector<uint32_t, 2>(RW, RH); }
+uint32_t HookScene_frame_0() { return regen_frame; }
+uint32_t HookScene_samples_0() { return 1; }
+bool HookScene_restirUsed_0() { return false; }
+bool HookScene_regenerates_0() { return regen; }
+uint32_t HookScene_takeItem_0() { return next_item < RP * RS ? next_item++ : 0xFFFFFFFFu; }
+void HookScene_storePathColor_0(uint32_t item, Vector<float, 4> color) { item_colors[item] = color, item_stores[item]++; }
+void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
+    const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
+    item_colors[item] = color, item_stores[item]++;
+}
+void HookScene_storeReservoirInitial_0(Vector<int32_t, 2>, Reservoir, Hit) {}
+// The last pixel is outside the image
+bool HookScene_currentDomain_0(Vector<int32_t, 2> p, Domain* dom) {
+    *dom = {};
+    return p.x != int(RW) - 1 || p.y != int(RH) - 1;
+}
+// The sample of seed at p: a ray through the pixel at a point of the seed, false where it misses
+bool HookScene_storedDomainInitial_0(Vector<int32_t, 2> p, uint32_t seed, Domain* dom) {
+    const Random u = pcg(seed), v = pcg(u.state);
+    const V d((p.x + u.value) / RW - 0.5f, 0.5f - (p.y + v.value) / RH, -1);
+    const V dir = scaled(d, 1 / sqrtf(dotv(d, d)));
+    const Hit hit = HookScene_traverseInstanceBVH_0(Ray{regen_camera, dir}, true, 1e30f, true, NO_HIT, true);
+    *dom = {};
+    dom->x0 = regen_camera, dom->x1 = regen_camera + scaled(dir, hit.distance), dom->hit = hit;
+    // Its distance the camera's segment measures again
+    dom->hit.distance = 0.5f * hit.distance;
+    return hit.instance_index != 0xFFFFFFFFu;
+}
+V HookScene_missed_0(Vector<int32_t, 2> p, Domain, float scale) { return V(0.25f * p.x * scale, 0.5f * p.y * scale, scale); }
+static int walk_calls = 0;
+Shift HookScene_walkCallable_0(Domain dom, Reservoir r, bool replay, float scale, Selection* sel) {
+    return walk_calls++, walk_hook(dom, r, replay, scale, sel);
+}
+// Each item's colour by its own frame's launch, then by one launch's regeneration, compared bit for bit
+static int regenerated(V center, const Medium& clear) {
+    scene = {{center, 1, false, {lambert(0.8f, 0)}, 1, 1, false, clear},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, clear}};
+    bounces = 6, walk_calls = 0;
+    for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
+        for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
+    Vector<float, 4> own[RP * RS];
+    memcpy(own, item_colors, sizeof own);
+    const int walked = walk_calls;
+    int stores = 0, unequal = 0;
+    for (unsigned i = 0; i < RP * RS; i++) stores += item_stores[i] > 1;
+    memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+    regen = true, regen_frame = RF, next_item = RP, walk_calls = 0;
+    for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
+    regen = false;
+    for (unsigned i = 0; i < RP * RS; i++)
+        unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
+    const bool ok = unequal == 0 && stores == 0 && next_item == RP * RS && walk_calls < walked && walked > int(RP);
+    printf("regenerated paths: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by %d"
+        " walks%s\n", unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
+    return !ok;
+}
+
 int main() {
     int failed = 0;
     const V camera(0, 0, 3), center(0, 0, 0);
@@ -755,5 +821,6 @@ int main() {
         misfits > 0 || segments == 0 ? "  FAILED" : "");
     failed += majorants_of_none != 0;
     printf("majorants asked of no medium: %d%s\n", majorants_of_none, majorants_of_none != 0 ? "  FAILED" : "");
+    failed += regenerated(center, none);
     return failed;
 }

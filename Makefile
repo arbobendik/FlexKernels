@@ -135,8 +135,8 @@ build/summing-cpu: tests/summing.cpp build/cpp-restir/pathtracer.cpp
 build/noise-cpu: tests/noise.cpp build/cuda-restir/noise.cpp
 	$(CXX) -std=c++20 -O2 -Ibuild/cuda-restir -I$(SLANG_PATH)/include $< -o $@
 
-build/walk-cpu: tests/walk.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
+build/walk-cpu: tests/walk.cpp build/cpp-passes/pathtracer.cpp
+	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@
 
 build/scatternee-cpu: tests/scatternee.cpp build/cpp-restir/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
