@@ -14,7 +14,7 @@ static const Hit NO_HIT = {F2(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static Material MIX[4]; static float WEIGHTS[4];
 static Material mixed(uint32_t offset, uint32_t k) { return MIX[offset + k]; }
 static float weight(uint32_t offset, uint32_t k) { return WEIGHTS[offset + k]; }
-struct Sphere { V center; float radius; Material mat; uint32_t offset, count; float tilt; };
+struct Sphere { V center; float radius; Material mat; uint32_t offset, count; };
 static Sphere SPHERES[4]; static uint32_t SPHERE_COUNT = 0, MAX_BOUNCES = 2;
 static bool USE_CDF = true, LOBE_WORLD = false; static int SKY_SHADOWS = 0;
 static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
@@ -47,12 +47,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, uint32_t, uint32_t, V, F2) {
     const Sphere& s = SPHERES[hit.instance_index];
     const V n = scaled(o - s.center, 1.0f / s.radius);
-    V smooth = n;
-    if (s.tilt != 0.0f) {
-        const V x = V(1, 0, 0) - scaled(n, n.x);
-        smooth = scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
-    }
-    Surface sf = {smooth, n, 1e-4f, s.mat, false, st, 1.0f, false, {ZERO, ZERO}, 0xFFFFFFFFu};
+    Surface sf = {n, n, 1e-4f, s.mat, false, st, 1.0f, false, {ZERO, ZERO}, 0xFFFFFFFFu};
     sf.closure_offset = s.offset, sf.closure_count = s.count;
     return sf;
 }
@@ -226,7 +221,7 @@ static bool skyTests() {
     bool ok = true;
     const Material lam = diffuse(ONE);
     MIX[0] = lam, MIX[1] = material(ONE, 0.3f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.4f;
-    SPHERES[0] = {ZERO, 1, material(V(0.1f, 0.1f, 0.1f), 0.5f, 0, 0), 0, 2, 0};
+    SPHERES[0] = {ZERO, 1, material(V(0.1f, 0.1f, 0.1f), 0.5f, 0, 0), 0, 2};
     SPHERE_COUNT = 1, MAX_BOUNCES = 2;
     const char* tag[2] = {"", "  FAILED"};
     for (int lp = 0; lp < 2; lp++) {
@@ -255,7 +250,7 @@ static bool skyTests() {
         const Domain dom = cameraDomain(V(0, 0, 3), ZERO, 0.3f, i);
         double y[2];
         for (int c = 0; c < 2; c++) {
-            SPHERES[0] = {ZERO, 1, glossy, 0, c == 0 ? 2u : 0u, 0};
+            SPHERES[0] = {ZERO, 1, glossy, 0, c == 0 ? 2u : 0u};
             y[c] = walked(dom, i).color.x;
         }
         sum += y[0] - y[1], sum2 += (y[0] - y[1]) * (y[0] - y[1]);
@@ -265,7 +260,7 @@ static bool skyTests() {
     printf("mixed sky lobes: one-closure mix minus the closure alone %.5f +- %.5f%s\n", d, d_se, tag[!alone]);
     ok = ok && alone;
     WEIGHTS[0] = 0, WEIGHTS[1] = 0, SPHERE_COUNT = 1;
-    SPHERES[0] = {ZERO, 1, lam, 0, 2, 0};
+    SPHERES[0] = {ZERO, 1, lam, 0, 2};
     bool zero_ok = true;
     for (int lp = 0; lp < 2; lp++) {
         LOBE_WORLD = lp == 1;
@@ -307,14 +302,13 @@ static bool replayed(const char* name, V cam, float angle, uint32_t need) {
 }
 static bool restirTests() {
     bool ok = true;
-    const char* tag[2] = {"", "  FAILED"};
     const Material lam = diffuse(ONE);
     // Two mixed spheres: RC_SURFACE and RC_ENV reconnections, END_SKY's among them, identity replay, and cross-domain
     // shift, by either world
     MIX[0] = diffuse(V(0.8f, 0.3f, 0.2f));
     MIX[1] = material(V(0.2f, 0.5f, 0.9f), 0.3f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.4f;
-    SPHERES[0] = {ZERO, 1, material(V(0.5f, 0.5f, 0.5f), 0.5f, 0, 0), 0, 2, 0};
-    SPHERES[1] = {V(0, 0, 2.5f), 1, material(V(0.5f, 0.5f, 0.5f), 0.5f, 0, 0), 0, 2, 0};
+    SPHERES[0] = {ZERO, 1, material(V(0.5f, 0.5f, 0.5f), 0.5f, 0, 0), 0, 2};
+    SPHERES[1] = {V(0, 0, 2.5f), 1, material(V(0.5f, 0.5f, 0.5f), 0.5f, 0, 0), 0, 2};
     SPHERE_COUNT = 2, MAX_BOUNCES = 3, USE_CDF = true;
     for (int lp = 0; lp < 2; lp++) {
         LOBE_WORLD = lp == 1;
@@ -322,56 +316,16 @@ static bool restirTests() {
     }
     // Mirror (roughness=0) + diffuse (roughness=1) with averaged material roughness=0.5
     MIX[0] = material(ONE, 0.0f, 1, 0), MIX[1] = lam, WEIGHTS[0] = 0.5f, WEIGHTS[1] = 0.5f;
-    SPHERES[0] = {ZERO, 1, material(ONE, 0.5f, 0.5f, 0), 0, 2, 0};
+    SPHERES[0] = {ZERO, 1, material(ONE, 0.5f, 0.5f, 0), 0, 2};
     SPHERE_COUNT = 1, MAX_BOUNCES = 2, USE_CDF = true, LOBE_WORLD = false;
-    int delta_env = 0, rough_env = 0;
-    double mirror_err = 0;
-    for (int i = 0; i < 4096; i++) {
-        const Domain dom = cameraDomain(V(0, 0, 3), ZERO, 0.3f, i);
-        Reservoir path = {};
-        path.seed = hash(3 * i + 2);
-        Selection sel = {};
-        sel.random_state = hash(3 * i + 3);
-        walk_hook(dom, path, false, 1, &sel);
-        const Reservoir kept = finalize(sel, 1);
-        const uint32_t rc = (kept.path >> 10) & 3u, type = (kept.path >> 12) & 7u;
-        if (!(kept.w > 0) || type != 3u) continue;
-        if (rc == 0u) delta_env++;
-        if (rc == 3u) rough_env++;
-        Selection dummy = {};
-        const Shift sh = walk_hook(dom, kept, true, 0, &dummy);
-        mirror_err = fmax(mirror_err, fabs(sh.f.x - kept.f.x) + fabs(sh.jac - 1.0f));
-    }
-    const bool mir_pass = delta_env > 0 && rough_env > 0 && mirror_err < 1e-4;
-    printf("mixed mirror+diffuse: delta %d, rough %d, replay err %.1e%s\n", delta_env, rough_env, mirror_err,
-        tag[!mir_pass]);
-    ok = ok && mir_pass;
+    ok = replayed("mixed mirror+diffuse", V(0, 0, 3), 0.3f, DELTA | RC_ENV) && ok;
     // Translucent + diffuse with opaque averaged surface.material: per-closure isTranslucent replay
     MIX[0] = lam;
     MIX[1] = diffuse(ZERO, ONE);
     WEIGHTS[0] = 0.5f, WEIGHTS[1] = 0.5f;
-    SPHERES[0] = {ZERO, 1, lam, 0, 2, 0};
+    SPHERES[0] = {ZERO, 1, lam, 0, 2};
     SPHERE_COUNT = 1, MAX_BOUNCES = 2, USE_CDF = true;
-    int tr_rc = 0;
-    double tr_err = 0;
-    for (int i = 0; i < 4096; i++) {
-        const Domain dom = cameraDomain(V(0, 0, 3), ZERO, 0.3f, i);
-        Reservoir path = {};
-        path.seed = hash(3 * i + 2);
-        Selection sel = {};
-        sel.random_state = hash(3 * i + 3);
-        walk_hook(dom, path, false, 1, &sel);
-        const Reservoir kept = finalize(sel, 1);
-        const uint32_t rc = (kept.path >> 10) & 3u;
-        if (!(kept.w > 0) || rc != 3u) continue;
-        tr_rc++;
-        Selection dummy = {};
-        const Shift sh = walk_hook(dom, kept, true, 0, &dummy);
-        tr_err = fmax(tr_err, fabs(sh.f.x - kept.f.x) + fabs(sh.jac - 1.0f));
-    }
-    const bool tr_pass = tr_rc > 0 && tr_err < 1e-4;
-    printf("mixed translucent+diffuse: RC_ENV %d, replay err %.1e%s\n", tr_rc, tr_err, tag[!tr_pass]);
-    return ok && tr_pass;
+    return replayed("mixed translucent+diffuse", V(0, 0, 3), 0.3f, RC_ENV) && ok;
 }
 
 int main() {
