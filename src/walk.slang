@@ -112,6 +112,11 @@ __extern_cpp public struct LightBounds {
     __extern_cpp public float3 w;
     __extern_cpp public float phi;
     __extern_cpp public float cos_theta_o;
+#ifdef FK_FCPT_WALK
+    // 0 lit on both faces, 1 on w's side alone (a lamp, or a node of lamps alone), 2 a planar lamp's leaf, dark
+    // behind its plane through the bounds' centre
+    __extern_cpp public uint8_t facing = 0;
+#endif
 };
 
 #ifdef FK_RESTIR
@@ -517,7 +522,14 @@ float interpolate(float a, float b, float t) {
     let wi: float3 = normalize(p - center);
     let d2: float = dot(p - center, p - center);
     let r2: float = dot(diagonal, diagonal) / 4.0f;
+#ifdef FK_FCPT_WALK
+    if (node.facing == 2u && !(dot(node.w, p - center) > 0.0f)) {
+        return 0.0f;
+    }
+    let cos_theta_w: float = select(abs(dot(node.w, wi)), dot(node.w, wi), node.facing != 0u);
+#else
     let cos_theta_w: float = abs(dot(node.w, wi));
+#endif
     let sin_theta_o: float = sine(node.cos_theta_o);
     // sin(theta_b) = r / d of the bounding sphere, all directions from inside it
     let cos_theta_b: float = select(sqrt(max(1.0f - r2 / d2, 0.0f)), -1.0f, d2 < r2);
