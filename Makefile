@@ -131,7 +131,7 @@ build/cpp-restir/pathtracer.cpp: $(SOURCE) $(SLANGC)
 
 build/cpp-passes/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-passes
-	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_REGEN=1 $< -target cpp -o $@
+	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_REGEN=1 -DFK_WAVE=1 $< -target cpp -o $@
 
 build/passes-cpu: tests/passes.cpp build/cpp-passes/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@
