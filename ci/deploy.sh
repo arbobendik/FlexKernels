@@ -16,7 +16,8 @@ for sha in $commits; do
     git -C "$tree" checkout -q "$sha"
     # A commit that does not build alone is skipped: its changes come with the next commit that builds. The last
     # must build (the build job built it), or the deploy fails
-    if ! make -C "$tree" -s clean all; then
+    make -C "$tree" -s clean  # Apart from the build, which make -j would run beside it
+    if ! make -C "$tree" -s all; then
         [ "$sha" != "${commits##*[[:space:]]}" ] || exit 1
         echo "::warning::$sha does not build alone; skipped, its changes deploy with the next commit that builds"
         continue
