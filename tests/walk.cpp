@@ -344,10 +344,13 @@ Shift HookScene_walkRegenCallable_0(Domain dom, Reservoir r, float scale, Select
     return walk_calls++, walk_regen_hook(dom, r, scale, sel);
 }
 // Each item's colour by its own frame's launch, then by one launch's regeneration, compared bit for bit
-static int regenerated(V center, const Medium& clear) {
+static int regenerated(V center, const Medium& clear, const char* what = "",
+    const std::vector<Shape>* shapes = nullptr, unsigned most = 6) {
     scene = {{center, 1, false, {lambert(0.8f, 0)}, 1, 1, false, clear},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, clear}};
-    bounces = 6, walk_calls = 0;
+    if (shapes) scene = *shapes;
+    bounces = most, walk_calls = 0;
+    memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);  // Of a row before
     for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
         for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
     Vector<float, 4> own[RP * RS];
@@ -362,8 +365,8 @@ static int regenerated(V center, const Medium& clear) {
     for (unsigned i = 0; i < RP * RS; i++)
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
     const bool ok = unequal == 0 && stores == 0 && next_item == RP * RS && walk_calls < walked && walked > int(RP);
-    printf("regenerated paths: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by %d"
-        " walks%s\n", unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
+    printf("regenerated paths%s: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by"
+        " %d walks%s\n", what, unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
     return !ok;
 }
 
@@ -1350,5 +1353,20 @@ int main() {
     failed += majorants_of_none != 0;
     printf("majorants asked of no medium: %d%s\n", majorants_of_none, majorants_of_none != 0 ? "  FAILED" : "");
     failed += regenerated(center, none);
+    // Regenerated paths under Cycles' light paths: a rough metal sphere of partial coverage, its transparent passes
+    // pushing the bounces back, inside a shell of two clear layers, before a white wall, under bounce limits by kind,
+    // both clamps, Filter Glossy and no caustics, each item bit for bit its own launch's, each path's state begun anew
+    // where it regenerates
+    const Material metal = {scaled(ONE, 0.9f), ZERO, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    const std::vector<Shape> lit = {{center, 1, false, {metal}, 1, 0.6f, false, none},
+        {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none},
+        {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none}};
+    fkBounceLimits = (0x1F7DF7DFu & ~0xFFFu) | 2u | 3u << 6;
+    fkClampDirect = 0.6f, fkClampIndirect = 0.4f, fkFilterGlossy = 1, fkCaustics = 0;
+    failed += regenerated(center, none, " under light paths", &lit);
+    fkBounceLimits = 0x1F7DF7DFu, fkClampDirect = fkClampIndirect = fkFilterGlossy = 0, fkCaustics = 3;
+    // and at 2 bounces alone, which the sphere's and the shell's transparent passes push back path by path
+    failed += regenerated(center, none, " past transparent passes", &lit, 2);
     return failed;
 }
