@@ -2646,15 +2646,9 @@ public func temporalJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout jo
         return false;
     }
     if (t == 0u) {
-        // Count and prepass, target false, read the 16-byte header alone and trace no target
-        if (!target) {
-            let head: uint4 = scene.reservoirPrevious(q, 0u);
-            job.r.path = head.y;
-            job.r.w = asfloat(head.z);
-            return job.r.w > 0.0f;
-        }
+        // Count and prepass, target false, trace no target; the shift pass finds none where the sample misses
         job.r = scene.loadReservoirPrevious(q);
-        return job.r.w > 0.0f && scene.storedDomainInitial(p, job.r.seed, job.dom);
+        return job.r.w > 0.0f && (!target || scene.storedDomainInitial(p, job.r.seed, job.dom));
     }
     job.r = scene.loadReservoirInitial(p);
     if (!target && scene.previousScenes()) {
@@ -2687,35 +2681,26 @@ public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJo
     if (t > 2u || any(p >= int2(scene.renderSize()))) {
         return false;
     }
+    job.r = scene.loadReservoirTemporal(p);
 #ifdef FK_FCPT_WALK
-    let head: uint4 = scene.reservoirTemporal(p, 0u);
     let q: int2 = partner(scene, p, t);
     // Count and prepass, target false, judge the partner by the image alone
     if (!target) {
-        job.r.path = head.y;
-        job.r.w = asfloat(head.z);
         return job.r.w > 0.0f && all(q >= int2(0)) && all(q < int2(scene.renderSize()));
     }
-    if (!(asfloat(head.z) > 0.0f) || !scene.storedDomainTemporal(q, head.x, job.dom)) {
-        return false;
-    }
-    job.r = scene.loadReservoirTemporal(p);
-    return true;
+    return job.r.w > 0.0f && scene.storedDomainTemporal(q, job.r.seed, job.dom);
 #else
-    job.r = scene.loadReservoirTemporal(p);
     return job.r.w > 0.0f && scene.storedDomainTemporal(partner(scene, p, t), job.r.seed, job.dom);
 #endif
 }
 
 // Compaction bin of shifting r: reconnection type, with environment next event estimation apart from light sampling, and replay depth
-func shiftBinPath(path: uint) -> uint {
-    let rc: uint = extractBits(path, PATH_RC, 2u);
-    let kind: uint = select(rc, 4u, rc == RC_LIGHT && extractBits(path, PATH_TYPE, 3u) == END_SKY);
-    let depth: uint = select(extractBits(path, PATH_K, 5u), extractBits(path, PATH_END, 5u) + 1u, rc == RC_NONE);
+public func shiftBin(r: Reservoir) -> uint {
+    let rc: uint = extractBits(r.path, PATH_RC, 2u);
+    let kind: uint = select(rc, 4u, rc == RC_LIGHT && extractBits(r.path, PATH_TYPE, 3u) == END_SKY);
+    let depth: uint = select(extractBits(r.path, PATH_K, 5u), extractBits(r.path, PATH_END, 5u) + 1u, rc == RC_NONE);
     return kind * SHIFT_DEPTHS + clamp(depth, 1u, SHIFT_DEPTHS) - 1u;
 }
-
-public func shiftBin(r: Reservoir) -> uint { return shiftBinPath(r.path); }
 
 // Bins of the jobs of p, SHIFT_BINS for shifts without work
 public func temporalBins<S: IScene>(scene: S, p: int2) -> uint[3] {
@@ -2732,31 +2717,16 @@ public func temporalBins<S: IScene>(scene: S, p: int2) -> uint[3] {
 
 public func spatialBins<S: IScene>(scene: S, p: int2) -> uint[3] {
     var bins: uint[3] = { SHIFT_BINS, SHIFT_BINS, SHIFT_BINS };
-#ifdef FK_FCPT_WALK
-    let size: int2 = int2(scene.renderSize());
-    if (any(p >= size)) {
-        return bins;
-    }
-    let head: uint4 = scene.reservoirTemporal(p, 0u);
-    if (!(asfloat(head.z) > 0.0f)) {
-        return bins;
-    }
-    let bin: uint = shiftBinPath(head.y);
-    let n: uint = min(scene.restirNeighbours(), 3u);
-    for (var t: uint = 0u; t < n; t++) {
-        let q: int2 = partner(scene, p, t);
-        if (all(q >= int2(0)) && all(q < size)) {
-            bins[t] = bin;
-        }
-    }
-#else
     for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
         var job: ShiftJob = emptyShiftJob();
+#ifdef FK_FCPT_WALK
+        if (spatialJob(scene, p, t, job, false)) {
+#else
         if (spatialJob(scene, p, t, job)) {
+#endif
             bins[t] = shiftBin(job.r);
         }
     }
-#endif
     return bins;
 }
 #endif
@@ -3086,7 +3056,6 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     var c_sum: float = r.c;
     // Each neighbour's partner and whether it has a domain, once for both loops; partner() takes t < 3
     var partners: int2[3];
-    var c_n: float[3];
     var domains: uint = 0u;
     for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
         let q: int2 = partner(scene, p, t);
@@ -3095,8 +3064,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
         if (scene.currentDomain(q, neighbor)) {
             domains |= 1u << t;
             count += 1.0f;
-            c_n[t] = asfloat(scene.reservoirTemporal(q, 0u).w);
-            c_sum += c_n[t];
+            c_sum += asfloat(scene.reservoirTemporal(q, 0u).w);
         }
     }
     // Confidence of the current pixel is split evenly across the pairs
@@ -3108,20 +3076,17 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
         let q: int2 = partners[t];
         if ((domains >> t & 1u) != 0u) {
-            let share: float = (c_n[t] + c_pair) / c_sum;  // Pair's share of all confidence (Sec. 3.2)
-            if (p_c > 0.0f) {
-                let to_there: float4 = asfloat(scene.shiftData(p, t));
-                // Pairwise MIS weight of the canonical sample, g_there its target shifted to the neighbor
-                canonical_mis += share * c_pair * p_c / (c_pair * p_c + c_n[t] * resamplingTarget(to_there.xyz));
-            }
+            let neighbor: Reservoir = scene.loadReservoirTemporal(q);
             let to_here: float4 = asfloat(scene.shiftData(q, t));
-            if (any(to_here.xyz != float3(0.0f)) && c_n[t] > 0.0f) {
-                let neighbor: Reservoir = scene.loadReservoirTemporal(q);
-                // Pairwise MIS weight of the neighbor's sample, g_here its target shifted to the current pixel
-                let p_n: float = resamplingTarget(neighbor.f);
-                offerShifted(sel, neighbor, Shift(to_here.xyz, to_here.w),
-                    share * c_n[t] * p_n / (c_n[t] * p_n + c_pair * resamplingTarget(to_here.xyz)));
+            let to_there: float4 = asfloat(scene.shiftData(p, t));
+            let share: float = (neighbor.c + c_pair) / c_sum;  // Pair's share of all confidence (Sec. 3.2)
+            if (p_c > 0.0f) {
+                // Pairwise MIS weight of the canonical sample, g_there its target shifted to the neighbor
+                canonical_mis += share * c_pair * p_c / (c_pair * p_c + neighbor.c * resamplingTarget(to_there.xyz));
             }
+            // Pairwise MIS weight of the neighbor's sample, g_here its target shifted to the current pixel
+            let p_n: float = resamplingTarget(neighbor.f);
+            offerShifted(sel, neighbor, Shift(to_here.xyz, to_here.w), share * neighbor.c * p_n / (neighbor.c * p_n + c_pair * resamplingTarget(to_here.xyz)));
         }
     }
     offerShifted(sel, r, Shift(r.f, 1.0f), canonical_mis);
