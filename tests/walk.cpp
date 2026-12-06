@@ -63,13 +63,18 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 }
 static V handed_direction;
 static int shaded_misfits = 0;
+static bool unit_normals = true;
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t depth, uint32_t,
     V dir, Vector<float, 2>) {
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[layer].ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
         && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
     const Shape& s = scene[hit.instance_index];
-    const V n = scaled(origin - s.center, (s.inward ? -1 : 1) / s.radius);
+    V n = scaled(origin - s.center, (s.inward ? -1 : 1) / s.radius);
+    // Of unit length off the sphere too, as FK asks of its host: a longer one scales the directions sampled about it,
+    // which the intersections take for unit, and paths drift off the spheres bounce by bounce; main's digests keep the
+    // radius's
+    if (unit_normals) n = scaled(n, 1 / sqrtf(dotv(n, n)));
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
@@ -230,6 +235,8 @@ static bool summing = false, seen = false;
 static bool resampled = false;
 // Standard error of the last furnace's mean
 static double furnace_se = 0;
+// Cycles' clamps of direct and indirect contributions, 0 for none
+static Vector<float, 2> clamps(0, 0);
 // Channel the furnace reads
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7
@@ -268,6 +275,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
+        sel.clamps = clamps;
         segment_start = camera, walk_tracks = 0;
         walk_hook(dom, path, false, 1, &sel);
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
@@ -336,10 +344,13 @@ Shift HookScene_walkRegenCallable_0(Domain dom, Reservoir r, float scale, Select
     return walk_calls++, walk_regen_hook(dom, r, scale, sel);
 }
 // Each item's colour by its own frame's launch, then by one launch's regeneration, compared bit for bit
-static int regenerated(V center, const Medium& clear) {
+static int regenerated(V center, const Medium& clear, const char* what = "",
+    const std::vector<Shape>* shapes = nullptr, unsigned most = 6) {
     scene = {{center, 1, false, {lambert(0.8f, 0)}, 1, 1, false, clear},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, clear}};
-    bounces = 6, walk_calls = 0;
+    if (shapes) scene = *shapes;
+    bounces = most, walk_calls = 0;
+    memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);  // Of a row before
     for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
         for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
     Vector<float, 4> own[RP * RS];
@@ -354,9 +365,38 @@ static int regenerated(V center, const Medium& clear) {
     for (unsigned i = 0; i < RP * RS; i++)
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
     const bool ok = unequal == 0 && stores == 0 && next_item == RP * RS && walk_calls < walked && walked > int(RP);
-    printf("regenerated paths: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by %d"
-        " walks%s\n", unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
+    printf("regenerated paths%s: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by"
+        " %d walks%s\n", what, unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
     return !ok;
+}
+
+// Pixels seeing instance 1 first, each paired with one seeing instance 2: the mean and standard error of their pairwise
+// MIS of their own sample and their pair's shifted (Sec. 3.2), each confidence 1, against their own sample's f * W,
+// which unbiased shifts keep
+static double pairwise(const std::vector<std::pair<Domain, Reservoir>>& paths, double& own, double& se) {
+    std::vector<size_t> seen[2];
+    for (size_t i = 0; i < paths.size(); i++) {
+        const uint32_t first = paths[i].first.hit.instance_index;
+        if (first == 1 || first == 2) seen[first - 1].push_back(i);
+    }
+    const size_t n = std::min(seen[0].size(), seen[1].size());
+    double sum = 0, sum2 = 0, alone = 0;
+    for (size_t i = 0; i < n; i++) {
+        const auto& [dom, r] = paths[seen[0][i]];
+        const auto& [pair_dom, pair_r] = paths[seen[1][i]];
+        Selection sel = {};
+        const Shift there = walk_hook(pair_dom, r, true, 1, &sel);
+        const Shift here = walk_hook(dom, pair_r, true, 1, &sel);
+        double y = 0;
+        if (r.f[0] > 0) y += r.f[0] / (r.f[0] + there.f[0]) * r.f[0] * r.w;
+        if (pair_r.f[0] > 0 && here.f[0] > 0) y += pair_r.f[0] / (pair_r.f[0] + here.f[0]) * here.f[0] * pair_r.w;
+        sum += y - r.f[0] * r.w;
+        sum2 += (y - r.f[0] * r.w) * (y - r.f[0] * r.w);
+        alone += r.f[0] * r.w;
+    }
+    own = alone / n;
+    se = sqrt(fmax(sum2 / n - sum / n * sum / n, 0) / n);
+    return sum / n + own;
 }
 
 int main() {
@@ -416,6 +456,477 @@ int main() {
     furnace("mirror at the last bounce, sky", camera, center, 0.3f, 0, failed);
     bounces = 64, scene[0].layer[0] = lambert(1, 0);
     {
+        // A clear shell is a transparent pass, which counts no bounce: one bounce lights the sphere behind it, and
+        // each kept path replays onto its own domain to its own f
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        bounces = 1;
+        scene.push_back({center, 2, false, {dielectric(1)}, 1, 1, false, none});
+        furnace("white sphere behind a clear shell", camera, center, 0.3f, 1, failed);
+        keeping = nullptr;
+        int bad = 0;
+        for (const auto& [dom, r] : paths) {
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            float f = 0;
+            if (shift.jac > 0) f = shift.f[0] / shift.jac;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += bad > 0;
+        printf("clear shell, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
+        // A hole in a covering shell passes alike, and a shell of two clear layers lights the sphere with one bounce as
+        // with 64
+        scene.back() = {center, 2, false, {lambert(1, 0)}, 1, 0, false, none};
+        furnace("white sphere behind a hole", camera, center, 0.3f, 1, failed);
+        scene.back() = {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none};
+        bounces = 64;
+        const double layered = furnace("white sphere behind two clear layers", camera, center, 0.3f, NAN, failed);
+        bounces = 1;
+        furnace("  1 bounce", camera, center, 0.3f, layered, failed);
+        // Passes push the bounces to vertex 30 alone, where K = b + 1 fills PATH_K: past 30 shells around the camera
+        // the sphere is the last vertex, which samples no sky (as without the passes pushing them)
+        scene.pop_back();
+        for (int i = 0; i < 30; i++) {
+            scene.push_back({camera, 0.1f + 0.01f * i, false, {dielectric(1)}, 1, 1, false, none});
+        }
+        furnace("white sphere past 30 clear shells", camera, center, 0.3f, 0, failed);
+        // Summed with 64 bounces as well, a path ends past 30 passes, its transparent count of 5 bits, as FCPT sends
+        // every limit at most 30: the sphere past the 30 shells is lit, past 31 dark
+        bounces = 64;
+        summing = true;
+        const double lit = furnace("  64 bounces, summed", camera, center, 0.3f, NAN, failed);
+        failed += !(lit > 0.9);
+        scene.push_back({camera, 0.4f, false, {dielectric(1)}, 1, 1, false, none});
+        furnace("  past 31 shells", camera, center, 0.3f, 0, failed);
+        summing = false;
+        scene.resize(1);
+        // Reconnections past a pass, its count stored with the suffix: in a shell of albedo 0.5 emitting 1 seen through
+        // a clear shell around the camera, each kept path replaying onto its own domain to its own f
+        bounces = 8;
+        paths.clear();
+        keeping = &paths;
+        scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none},
+            {camera, 0.5f, false, {dielectric(1)}, 1, 1, false, none}};
+        furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
+        keeping = nullptr;
+        int surfaces = 0;
+        bad = 0;
+        for (const auto& [dom, r] : paths) {
+            surfaces += (r.path >> 10 & 3) == 1;
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            float f = 0;
+            if (shift.jac > 0) f = shift.f[0] / shift.jac;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += surfaces == 0 || bad > 0;
+        printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ%s\n", surfaces, bad,
+            surfaces == 0 || bad > 0 ? "  FAILED" : "");
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
+        bounces = 64;
+    }
+    {
+        // Cycles' limits by kind: inside a shell of albedo 0.5 emitting 1, d diffuse bounces bring 1 - 0.5^(d + 1), and
+        // each kept path replays onto its own domain to its own f; a glossy limit stops no diffuse bounce
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none}};
+        fkBounceLimits = 0x1F7DF7C1u;
+        furnace("diffuse limit 1", camera, center, 0.3f, 0.75, failed);
+        keeping = nullptr;
+        int bad = 0;
+        for (const auto& [dom, r] : paths) {
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            float f = 0;
+            if (shift.jac > 0) f = shift.f[0] / shift.jac;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        int surfaces = 0;
+        for (const auto& [dom, r] : paths) {
+            surfaces += (r.path >> 10 & 3) == 1;
+        }
+        failed += bad > 0 || surfaces == 0;
+        printf("diffuse limit 1, replayed: %d of %zu differ, %d reconnected at a surface%s\n", bad, paths.size(),
+            surfaces, bad > 0 || surfaces == 0 ? "  FAILED" : "");
+        // A stored suffix past a prefix of other bounces: paths through a clear sphere around the camera in a bowl
+        // open to the sky, replayed with the sphere glass, refract where they passed and lose the bounce the pass
+        // left: under 3 bounces none meeting the sky from vertex 3 is in the image of the shift
+        paths.clear();
+        keeping = &paths;
+        const V inside(0, -3, 1);
+        scene = {{center, 5, true, {lambert(0.5f, 0)}, 1, 1, false, none},
+            {inside, 0.5f, false, {dielectric(1)}, 1, 1, false, none}};
+        scene[0].axis = V(0, 0, -1);
+        scene[0].cap = -0.5f;
+        bounces = 3;
+        fkBounceLimits = 0x1F7DF7DFu;
+        furnace("bowl past a clear sphere", inside, center, 0.5f, NAN, failed);
+        keeping = nullptr;
+        scene[1].layer[0] = dielectric(1.5f);
+        int past = 0, shifted = 0;
+        for (const auto& [dom, r] : paths) {
+            const uint32_t type = r.path >> 12 & 7;
+            if ((r.path >> 10 & 3) != 1 || (r.path & 31) != 3 || (type != 3 && type != 4)) continue;
+            Selection sel = {};
+            past++;
+            shifted += walk_hook(dom, r, true, 1, &sel).f[0] > 0;
+        }
+        failed += past == 0 || shifted > 0;
+        printf("  replayed through glass: %d of %d ending past the bounces shifted%s\n", shifted, past,
+            past == 0 || shifted > 0 ? "  FAILED" : "");
+        // A stored suffix a diffuse bounces longer, a = 0, 1, 2: its shift onto its own domain, past k diffuse
+        // bounces in the bowl, reconnects exactly while k + its diffuse bounces + a are within diffuse limit 2
+        paths.clear();
+        keeping = &paths;
+        scene.pop_back();
+        fkBounceLimits = 0x1F7DF7C2u;
+        bounces = 64;
+        furnace("bowl, diffuse limit 2", inside, center, 0.5f, NAN, failed);
+        keeping = nullptr;
+        int longer = 0, misshifted = 0;
+        for (const auto& [dom, r] : paths) {
+            const uint32_t type = r.path >> 12 & 7, k = r.path >> 5 & 31;
+            if ((r.path >> 10 & 3) != 1 || (r.path & 31) <= k || (type != 3 && type != 4)) continue;
+            for (uint32_t a = 0; a < 3; a++) {
+                Reservoir suffix = r;
+                suffix.bounces += a;
+                Selection sel = {};
+                longer++;
+                misshifted += (walk_hook(dom, suffix, true, 1, &sel).f[0] > 0) != (k + (r.bounces & 31) + a <= 2);
+            }
+        }
+        failed += longer == 0 || misshifted > 0;
+        printf("  suffixes longer: %d of %d shifted otherwise%s\n", misshifted, longer,
+            longer == 0 || misshifted > 0 ? "  FAILED" : "");
+        // Filter Glossy: microfacets at least as rough as the blur; at one bounce a mirror shell around a white sphere
+        // samples light past its diffuse bounce, blurred under filter 1, alone
+        fkBounceLimits = 0x1F7DF7DFu;
+        Material rough = mirror;
+        rough.coat_roughness = 0.2f;
+        rough = blurred(rough, 0.3f);
+        int blurs = rough.roughness != 0.3f || rough.coat_roughness != 0.3f || blurred(rough, 0.1f).roughness != 0.3f;
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none},
+            {center, 4, true, {mirror}, 1, 1, false, none}};
+        sun = true;
+        bounces = 1;
+        int reads[2] = {};
+        for (int filtered = 0; filtered < 2; filtered++) {
+            fkFilterGlossy = filtered;
+            light_reads = 0;
+            furnace("mirror shell, filter 0 and 1", camera, center, 0.3f, NAN, failed);
+            reads[filtered] = light_reads;
+        }
+        blurs += !(reads[1] > reads[0]);
+        sun = false;
+        bounces = 64;
+        // A stored suffix a blur reaches is reused by no shift: the bowl's under filter 1 replay onto their own domain
+        // to nothing, under none to their own f
+        scene = {{center, 5, true, {lambert(0.5f, 0)}, 1, 1, false, none}};
+        scene[0].axis = V(0, 0, -1);
+        scene[0].cap = -0.5f;
+        for (int filtered = 0; filtered < 2; filtered++) {
+            fkFilterGlossy = filtered;
+            paths.clear();
+            keeping = &paths;
+            furnace("bowl, filter 0 and 1", inside, center, 0.5f, NAN, failed);
+            keeping = nullptr;
+            for (const auto& [dom, r] : paths) {
+                const uint32_t type = r.path >> 12 & 7, k = r.path >> 5 & 31;
+                if ((r.path >> 10 & 3) != 1 || (r.path & 31) <= k || (type != 3 && type != 4)) continue;
+                Selection sel = {};
+                blurs += (walk_hook(dom, r, true, 1, &sel).f[0] > 0) == bool(filtered);
+            }
+        }
+        // Shifted from a rough metal sphere's pixels into a white sphere's, both in the bowl under filter 1.2: their
+        // pairwise MIS as the white pixels' own samples
+        paths.clear();
+        keeping = &paths;
+        scene.push_back({V(-0.6f, 0, 0), 0.5f, false, {lambert(0.8f, 0)}, 1, 1, false, none});
+        scene.push_back({V(0.6f, 0, 0), 0.5f, false, {Material{scaled(ONE, 0.8f), ZERO, 0.3f, 1, 0, 1.5f, ONE, ONE, 1,
+            ZERO, ZERO, 0.5f, 0, 0, ZERO}}, 1, 1, false, none});
+        fkFilterGlossy = 1.2f;
+        furnace("spheres in the bowl, filter 1.2", V(0, -2.5f, 0.5f), center, 0.35f, NAN, failed);
+        keeping = nullptr;
+        double own = 0, pair_se = 0;
+        const double paired = pairwise(paths, own, pair_se);
+        blurs += !(fabs(paired - own) < 4 * pair_se);
+        printf("  white pixels shifted from the metal's %.5f +- %.5f of %.5f\n", paired, pair_se, own);
+        fkFilterGlossy = 0;
+        failed += blurs > 0;
+        printf("filter glossy: %d wrong%s\n", blurs, blurs > 0 ? "  FAILED" : "");
+        // Filter Glossy's roughness sqrt(sqrt(1 - p / f) / 2) below density f
+        int blur_rows = 0;
+        for (const float pdf : {0.1f, 0.6f, 1.1f, 1.3f}) {
+            blur_rows += fabs(blurOf(1 / 1.2f, pdf) - sqrt(sqrt(fmax(1 - pdf / 1.2, 0)) / 2)) > 1e-6;
+        }
+        // Each half of the symmetric check fails a shift alone: the bowl's stored suffixes marked blurred, and their
+        // prefixes blurred under filter 1
+        scene.resize(1);
+        paths.clear();
+        keeping = &paths;
+        furnace("bowl, no filter", inside, center, 0.5f, NAN, failed);
+        keeping = nullptr;
+        int suffixes = 0, shifted_blurred[2] = {};
+        for (const auto& [dom, r] : paths) {
+            const uint32_t type = r.path >> 12 & 7, k = r.path >> 5 & 31;
+            if ((r.path >> 10 & 3) != 1 || (r.path & 31) <= k || (type != 3 && type != 4)) continue;
+            Reservoir marked = r;
+            marked.bounces |= 1u << 31;
+            Selection sel = {};
+            shifted_blurred[0] += walk_hook(dom, marked, true, 1, &sel).f[0] > 0;
+            fkFilterGlossy = 1;
+            shifted_blurred[1] += walk_hook(dom, r, true, 1, &sel).f[0] > 0;
+            fkFilterGlossy = 0;
+            suffixes++;
+        }
+        blur_rows += suffixes == 0 || shifted_blurred[0] > 0 || shifted_blurred[1] > 0;
+        // A volume's phase density blurs a mirror shell past a collision in fog: at one bounce it samples light there
+        sun = true;
+        bounces = 1;
+        camera_fog = {scaled(ONE, 2), scaled(ONE, 2)};
+        scene = {{center, 4, true, {mirror}, 1, 1, false, none}};
+        int fog_reads[2] = {};
+        for (int filtered = 0; filtered < 2; filtered++) {
+            fkFilterGlossy = filtered;
+            light_reads = 0;
+            furnace("mirror shell in fog, filter 0 and 1", camera, center, 0.3f, NAN, failed);
+            fog_reads[filtered] = light_reads;
+        }
+        blur_rows += !(fog_reads[1] > fog_reads[0]);
+        // Filter Glossy off (filter POW32) blurs nothing past any density, 0 and below 1 / POW32 too, so neither blurs
+        // a material nor marks or fails a shift, blurs() deciding all three
+        blur_rows += blurOf(4294967296.0f, 0) != 0 || blurOf(4294967296.0f, 1e-12f) != 0;
+        blur_rows += ::blurs(4294967296.0f, 0) || ::blurs(4294967296.0f, 1e-12f) || !::blurs(1, 0);
+        fkFilterGlossy = 0;
+        camera_fog = none;
+        sun = false;
+        bounces = 64;
+        failed += blur_rows > 0;
+        printf("filter glossy rows: %d wrong, %d suffixes, %d and %d shifted, %d and %d light samples%s\n", blur_rows,
+            suffixes, shifted_blurred[0], shifted_blurred[1], fog_reads[0], fog_reads[1], blur_rows > 0 ? "  FAILED" : "");
+        // Without reflective caustics a glossy shell emitting 1 around a white sphere reflects nothing past its
+        // diffuse bounce: exactly the shell's 1, through a clear shell too, which keeps the diffuse bounce; with them
+        // more
+        fkBounceLimits = 0x1F7DF7DFu;
+        sky = 0;
+        const Material glossy_glow = {ONE, ONE, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}, {center, 4, true, {glossy_glow}, 1, 1, false,
+            none}};
+        int caustic = 0;
+        fkCaustics = 2;
+        furnace("glossy shell, no reflective caustics", camera, center, 0.3f, 1, failed);
+        scene.push_back({center, 2, false, {dielectric(1)}, 1, 1, false, none});
+        furnace("  past a clear shell", camera, center, 0.3f, 1, failed);
+        scene.pop_back();
+        // Its reservoirs reconnected at the shell past the sphere's diffuse bounce, reflected there and on, replayed
+        // without reflective caustics, none shifted; with them, all
+        paths.clear();
+        keeping = &paths;
+        fkCaustics = 3;
+        caustic += !(furnace("  reflective caustics", camera, center, 0.3f, NAN, failed) > 1.01);
+        keeping = nullptr;
+        int dropped = 0, kept_lobe[2] = {};
+        for (const auto& [dom, r] : paths) {
+            if ((r.path >> 10 & 3) != 1 || (r.path >> 18 & 7) != 2 || (r.path >> 15 & 7) != 0
+                || (r.path & 31) <= (r.path >> 5 & 31)) continue;
+            for (const uint32_t c : {2u, 3u}) {
+                fkCaustics = c;
+                Selection sel = {};
+                kept_lobe[c - 2] += walk_hook(dom, r, true, 1, &sel).f[0] > 0;
+            }
+            dropped++;
+        }
+        caustic += kept_lobe[0] > 0 || kept_lobe[1] != dropped || dropped == 0;
+        // Without refractive caustics a glass shell around a white sphere and an emitter keeps its reflection: the
+        // refractions it drops reach the black sky alone
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none},
+            {V(0, 2, 0), 0.3f, false, {lambert(0, 5)}, 1, 1, false, none},
+            {center, 4, true, {dielectric(1.5f)}, 1, 1, false, none}};
+        fkCaustics = 3;
+        const double glass = furnace("glass shell, caustics", camera, center, 0.3f, NAN, failed);
+        fkCaustics = 1;
+        furnace("  no refractive caustics", camera, center, 0.3f, glass, failed);
+        fkCaustics = 0;
+        caustic += !(furnace("  no caustics", camera, center, 0.3f, NAN, failed) < glass);
+        fkCaustics = 3;
+        sky = 1;
+        failed += caustic > 0;
+        printf("caustics: %d and %d of %d replays shifted, %d wrong%s\n", kept_lobe[0], kept_lobe[1], dropped, caustic,
+            caustic > 0 ? "  FAILED" : "");
+        // Glossy past glossy is kept without caustics: a glossy shell of albedo 0.5 emitting 1 alike with and without;
+        // a volume's scattering ends a diffuse bounce's: a white sphere in fog inside it alike too
+        sky = 0;
+        scene = {{center, 2, true, {Material{scaled(ONE, 0.5f), ONE, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0,
+            ZERO}}, 1, 1, false, none}};
+        for (const float sigma : {0.0f, 6.0f}) {
+            camera_fog = {scaled(ONE, sigma), scaled(ONE, sigma)};
+            fkCaustics = 3;
+            const double kept = furnace("glossy shell, caustics", V(0, 0, 1.01f), center, 0.3f, NAN, failed);
+            fkCaustics = 0;
+            furnace("  none", V(0, 0, 1.01f), center, 0.3f, kept, failed);
+            scene.push_back({center, 1, false, {lambert(1, 0)}, 1, 1, false, none});
+        }
+        scene.pop_back();
+        camera_fog = none;
+        fkCaustics = 3;
+        sky = 1;
+        // Layer passes count no transparent pass: a coated sphere under the sky alike at transparent limits 0 and 8
+        scene = {{center, 1, false, {dielectric(1.5f), lambert(0.8f, 0)}, 2, 1, false, none}};
+        fkBounceLimits = 0x087DF7DFu;
+        const double coated = furnace("coated sphere, transparent limit 8", camera, center, 0.3f, NAN, failed);
+        fkBounceLimits = 0x007DF7DFu;
+        furnace("  transparent limit 0", camera, center, 0.3f, coated, failed);
+        // No reconnection past a layer pass, which pushes the bounces back uncounted by the transparent passes: none
+        // seen through a clear coat over a white sphere in the bowl
+        paths.clear();
+        keeping = &paths;
+        scene = {{center, 5, true, {lambert(0.5f, 0)}, 1, 1, false, none},
+            {center, 1, false, {dielectric(1), lambert(0.8f, 0)}, 2, 1, false, none}};
+        scene[0].axis = V(0, 0, -1);
+        scene[0].cap = -0.5f;
+        fkBounceLimits = 0x1F7DF7DFu;
+        furnace("clear coat in the bowl", inside, center, 0.2f, NAN, failed);
+        keeping = nullptr;
+        int coat_reconnections = 0;
+        for (const auto& [dom, r] : paths) {
+            coat_reconnections += (r.path >> 10 & 3) == 1;
+        }
+        failed += coat_reconnections > 0;
+        printf("  %d reconnections at a surface%s\n", coat_reconnections, coat_reconnections > 0 ? "  FAILED" : "");
+        bounces = 64;
+        scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none}};
+        fkBounceLimits = 0x1F7DF01Fu;
+        furnace("glossy limit 0", camera, center, 0.3f, 1, failed);
+        // Past a kind's limit a ray passes transparent surfaces still: diffuse limit 0 lights a white sphere in a clear
+        // shell by an emitting one
+        sky = 0;
+        fkBounceLimits = 0x1F7DF7C0u;
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none},
+            {center, 2, false, {dielectric(1)}, 1, 1, false, none},
+            {center, 4, true, {lambert(0, 1)}, 1, 1, false, none}};
+        furnace("diffuse limit 0, past a clear shell", camera, center, 0.3f, 1, failed);
+        // Translucency is transmission: a translucent sphere's two passes light it under transmission limit 1 alone
+        scene[0].layer[0] = Material{ZERO, ZERO, 1, 0, 0, 1, ONE, ONE, 1, ONE, ZERO, 0.5f, 0, 0, ZERO};
+        scene.erase(scene.begin() + 1);
+        fkBounceLimits = 0x1F7C17C0u;
+        furnace("translucent, transmission limit 1", camera, center, 0.3f, 1, failed);
+        fkBounceLimits = 0x1F7C07DFu;
+        furnace("translucent, transmission limit 0", camera, center, 0.3f, 0, failed);
+        // Past T transparent passes the next surface ends the path, T = 0 as 1: an emitter past clear shells
+        scene = {{center, 1, false, {lambert(0, 1)}, 1, 1, false, none},
+            {center, 1.5f, false, {dielectric(1)}, 1, 1, false, none}};
+        fkBounceLimits = 0x007DF7DFu;
+        furnace("1 clear shell, transparent limit 0", camera, center, 0.3f, 1, failed);
+        scene.push_back({center, 2, false, {dielectric(1)}, 1, 1, false, none});
+        for (const uint32_t t : {0u, 1u, 2u}) {
+            fkBounceLimits = 0x007DF7DFu | t << 24;
+            furnace("2 clear shells, transparent limit 0, 1, 2", camera, center, 0.3f, double(t == 2), failed);
+        }
+        // A mirror shell of albedo 0.5 emitting 1: glossy limit 2 as 2 bounces, a limit above them as none
+        scene = {{center, 4, true, {Material{scaled(ONE, 0.5f), ONE, 0, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0,
+            ZERO}}, 1, 1, false, none}};
+        fkBounceLimits = 0x1F7DF7DFu;
+        bounces = 2;
+        const double two = furnace("mirror shell, 2 bounces", camera, center, 0.3f, NAN, failed);
+        fkBounceLimits = 0x1F7DF15Fu;
+        furnace("  glossy limit 5", camera, center, 0.3f, two, failed);
+        bounces = 64;
+        fkBounceLimits = 0x1F7DF09Fu;
+        furnace("  glossy limit 2, 64 bounces", camera, center, 0.3f, two, failed);
+        // Volume limits 0 and 1: single, and single and double scattering of the sun in fog
+        sun = true;
+        camera_fog = {scaled(ONE, 0.2f), scaled(ONE, 0.2f)};
+        scene = {{center, 1, false, {dielectric(1)}, 1, 1, true, camera_fog}};
+        fkBounceLimits = 0x1F01F7DFu;
+        furnace("sun in fog 0.2, volume limit 0", center, V(0, 0, -1), 0, 0.0123111280712487, failed);
+        fkBounceLimits = 0x1F05F7DFu;
+        furnace("sun in fog 0.2, volume limit 1", center, V(0, 0, -1), 0, 0.014264, failed);
+        // Kinds as Cycles counts them, by lobe and passing through: diffuse, glossy, transmission
+        const uint32_t table[][3] = {{0, 0, 0}, {0, 1, 12}, {1, 0, 12}, {2, 0, 6}, {4, 0, 0}, {5, 0, 6}, {6, 0, 0}};
+        int wrong = 0;
+        for (const auto& row : table) {
+            wrong += bounceKind(row[0], row[1]) != row[2];
+        }
+        // Counts against limits field by field as the scalar comparison, the others all 0 or 31, counts held at 31
+        for (uint32_t kind = 0; kind <= 24; kind += 6) {
+            for (const uint32_t other : {0u, 31u}) {
+                const uint32_t rest = other * 0x1041041u & ~(31u << kind);
+                for (uint32_t c = 0; c < 32; c++) {
+                    for (uint32_t l = 0; l < 32; l++) {
+                        wrong += withinLimits(rest | c << kind, rest | l << kind) != (c <= l);
+                    }
+                    wrong += counted(rest | c << kind, kind) != (rest | std::min(c + 1, 31u) << kind);
+                    wrong += withinLimits(c << kind | 1u << (kind + 6) % 30, 31u << kind);
+                }
+            }
+        }
+        // A suffix's bounces by kind past its reconnection vertex's, the last taken apart past an escape, and the
+        // transparent passes before it; within the limits past a prefix of as many transparent passes alone
+        const uint32_t prefix = 1 | 2u << 24, marked = 3 | 1u << 6 | 2u << 24 | 32u << 6;
+        wrong += suffixBounces(marked, prefix, true, false) != (2 | 2u << 24);
+        wrong += suffixBounces(marked, prefix, false, false) != (2 | 1u << 6 | 2u << 24);
+        wrong += !suffixWithin(prefix, 1 | 2u << 24, 0x1F7DF7C2u) || suffixWithin(prefix, 2 | 2u << 24, 0x1F7DF7C2u);
+        wrong += suffixWithin(prefix, 1 | 1u << 24, 0x1F7DF7C2u);
+        failed += wrong > 0;
+        printf("bounce kinds and limits: %d wrong%s\n", wrong, wrong > 0 ? "  FAILED" : "");
+        // Cycles' clamps: sum(|rgb|) <= 3 c, none for c = 0; direct for light sampled at the first vertex and what its
+        // bounce meets, transparent passes aside; the clamped colour alone, w_sum as resampled
+        const V red(3, 0, 0);
+        int clamped = clampContribution(red, 0.5f)[0] != 1.5f || clampContribution(red, 0)[0] != 3;
+        clamped += clampContribution(V(-1, 0, 0), 1)[0] != -1 || clampContribution(V(NAN, 1, 0), 0)[0] != 0;
+        const Reservoir empty = {};
+        const uint32_t kinds[][3] = {{0, 0, 1}, {0, 1, 0}, {1, 1, 1}, {1, 2, 0}, {1, 1 | 1u << 6, 0}, {3, 1u << 12, 1},
+            {0, 3u << 24, 1}, {4, 1u << 18, 0}};
+        for (const auto& row : kinds) {
+            clamped += (withEnd(empty, row[0], 1, ONE, row[1]).bounces >> 30 & 1) != row[2];
+        }
+        Selection resampling = {};
+        resampling.clamps = Vector<float, 2>(1, 0);
+        offer(&resampling, withEnd(empty, 0, 1, ONE, 0), V(3, 3, 3));
+        clamped += resampling.color[0] != 1 || resampling.w_sum != 3;
+        // A shifted sample's f * W clamped before its MIS weight
+        Reservoir unit = withEnd(empty, 0, 1, ONE, 0);
+        unit.w = 1;
+        offerShifted(&resampling, unit, Shift{V(3, 3, 3), 1}, 0.25f);
+        clamped += fabsf(resampling.color[0] - 1.25f) > 1e-6f || resampling.clamps[0] != 1;
+        // Inside a shell of albedo 0.5 emitting 1, ReSTIR off: an indirect clamp near 0 leaves the direct 0.5;
+        // resampled, the reservoirs alike under any clamp; an emitter of 5 seen directly clamped to 1
+        sky = 0;
+        sun = false;
+        camera_fog = none;
+        fkBounceLimits = 0x1F7DF7DFu;
+        scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none}};
+        summing = true;
+        clamps = Vector<float, 2>(0, 1e-6f);
+        furnace("shell, indirect clamp 1e-6", camera, center, 0.3f, 0.5, failed);
+        summing = false;
+        std::vector<std::pair<Domain, Reservoir>> kept[2];
+        for (int run = 0; run < 2; run++) {
+            clamps = Vector<float, 2>(0.1f * run, 0.1f * run);
+            keeping = &kept[run];
+            furnace("shell, clamps 0 and 0.1, resampled", camera, center, 0.3f, NAN, failed);
+        }
+        keeping = nullptr;
+        for (size_t i = 0; i < kept[0].size(); i++) {
+            clamped += memcmp(&kept[0][i].second, &kept[1][i].second, sizeof(Reservoir)) != 0;
+        }
+        seen = true;
+        clamps = Vector<float, 2>(1, 0);
+        scene[0].layer[0] = lambert(0, 5);
+        furnace("emitter of 5 seen, direct clamp 1", camera, center, 0.3f, 1, failed);
+        seen = false;
+        clamps = Vector<float, 2>(0, 0);
+        sky = 1;
+        failed += clamped > 0;
+        printf("clamps: %d wrong%s\n", clamped, clamped > 0 ? "  FAILED" : "");
+        sun = false;
+        camera_fog = none;
+        sky = 1;
+        fkBounceLimits = 0x1F7DF7DFu;
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
+    }
+    {
         // A world reading the ray's kind lights a glossy sphere alike through its sky samples and its escapes
         lobe_world = true;
         scene[0].layer[0] = Material{ONE, ZERO, 0.4f, 0, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
@@ -428,7 +939,7 @@ int main() {
         printf("world by ray kind: sampled and escaped %s%s\n", alike ? "agree" : "differ", alike ? "" : "  FAILED");
         // A world reading no Light Path keeps main's walk bit for bit, its stored sky radiance the world times the
         // transmittance: two diffuse spheres side by side under a sky of 0.7, sampled
-        cdf = true, lobe_world = false, sky = 0.7f, digest = 1469598103934665603ull;
+        cdf = true, lobe_world = false, sky = 0.7f, digest = 1469598103934665603ull, unit_normals = false;
         scene[0].layer[0] = lambert(0.8f, 0);
         scene.push_back({V(1.5f, 0, 0), 0.6f, false, {lambert(0.8f, 0)}, 1, 1, false, none});
         furnace("two diffuse spheres, sky 0.7", camera, center, 0.3f, NAN, failed);
@@ -464,9 +975,24 @@ int main() {
         failed += !kept_main;
         printf("hair at the sky, replayed: %d paths %s main's (digest %016llx)%s\n", replayed,
             kept_main ? "equal" : "differ from", (unsigned long long)digest, kept_main ? "" : "  FAILED");
+        unit_normals = true;
     }
     summing = true;
     furnace("white sphere, ReSTIR off", camera, center, 0.3f, 1, failed);
+    {
+        // A closed furnace past 10 bounces: inside a shell of albedo 0.9 emitting 1, 30 bounces sum 0.9 + ... + 0.9^30,
+        // of which normals of other than unit length lose a share bounce by bounce, the paths drifting off the shell
+        const std::vector<Shape> kept_scene = scene;
+        const float kept_sky = sky;
+        const uint32_t kept_bounces = bounces;
+        bounces = 30, sky = 0, scene = {{center, 4, true, {lambert(0.9f, 1)}, 1, 1, false, none}};
+        const double truth = 9 * (1 - pow(0.9, 30)), closed = furnace("closed furnace, 30 bounces", center,
+            V(center.x + 1, center.y, center.z), 0.3f, NAN, failed);
+        const bool sums = fabs(closed - truth) < 4 * furnace_se;
+        failed += !sums;
+        printf("  of %.5f%s\n", truth, sums ? "" : "  FAILED");
+        scene = kept_scene, sky = kept_sky, bounces = kept_bounces;
+    }
     {
         // White and coloured metal by their rebounces, limited per view: never above what they receive (1 and 4 standard
         // errors) and not below the values measured with the limit, less 0.002 and 4 standard errors
@@ -526,7 +1052,9 @@ int main() {
         lobe.coat_tint = ONE, lobe.coat_roughness = 0.3f, lobe.coat_ior = 2.0f;
         scene = {{center, 1, false, {lobe}, 1, 1, false, none}};
         bounces = 1024;
+        summing = true;
         furnace("rough coat 2.0 over glass 1.5", camera, center, 0.3f, 1, failed);
+        summing = false;
         bounces = 64;
     }
     // Each wavelength's weights integrate to white: a dispersive glass in the white sky keeps 1 in red, the channel
@@ -825,5 +1353,20 @@ int main() {
     failed += majorants_of_none != 0;
     printf("majorants asked of no medium: %d%s\n", majorants_of_none, majorants_of_none != 0 ? "  FAILED" : "");
     failed += regenerated(center, none);
+    // Regenerated paths under Cycles' light paths: a rough metal sphere of partial coverage, its transparent passes
+    // pushing the bounces back, inside a shell of two clear layers, before a white wall, under bounce limits by kind,
+    // both clamps, Filter Glossy and no caustics, each item bit for bit its own launch's, each path's state begun anew
+    // where it regenerates
+    const Material metal = {scaled(ONE, 0.9f), ZERO, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    const std::vector<Shape> lit = {{center, 1, false, {metal}, 1, 0.6f, false, none},
+        {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none},
+        {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none}};
+    fkBounceLimits = (0x1F7DF7DFu & ~0xFFFu) | 2u | 3u << 6;
+    fkClampDirect = 0.6f, fkClampIndirect = 0.4f, fkFilterGlossy = 1, fkCaustics = 0;
+    failed += regenerated(center, none, " under light paths", &lit);
+    fkBounceLimits = 0x1F7DF7DFu, fkClampDirect = fkClampIndirect = fkFilterGlossy = 0, fkCaustics = 3;
+    // and at 2 bounces alone, which the sphere's and the shell's transparent passes push back path by path
+    failed += regenerated(center, none, " past transparent passes", &lit, 2);
     return failed;
 }
