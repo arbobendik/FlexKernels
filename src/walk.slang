@@ -3633,11 +3633,69 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 #ifdef FK_REGEN
 [CudaDeviceExport] public func walk_regen_hook(dom: Domain, r: Reservoir, scale: float, inout sel: Selection) -> Shift {
     HookScene scene;
+#ifdef FK_WAVE
+    var wave: WaveState = noWave();
+    return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel, wave);
+#else
     return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel);
+#endif
 }
 [CudaDeviceExport] public func restir_initial_regen_hook(global_invocation_id: uint3) {
     HookScene scene;
     restir_initial_regen(scene, global_invocation_id);
+}
+#endif
+#ifdef FK_WAVE
+// Wavefront (scratch): restir_initial's pass at one path per pixel, ReSTIR off, split at the walk loop's heads. Path
+// path (its pixel's index) begins as restir_initial's sample 0 or resumes from its kept state; walked up to vertex
+// stop's head it is kept with its next hit's key, else its colour is added as restir_initial adds it and it ends
+func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
+    let size: uint2 = scene.renderSize();
+    let p: int2 = int2(int(path % size.x), int(path / size.x));
+    let scale: float = 1.0f / float(scene.samples());
+    var sel: Selection = emptySelection();
+    sel.sums = true;
+    var r: Reservoir = emptyReservoir();
+    var dom: Domain = {};
+    var wave: WaveState = noWave();
+    if (resume) {
+        scene.waveLoad(path, wave);
+        sel.color = wave.color;
+        sel.glow = wave.glow;
+        r.seed = wave.seed;
+        r.path = wave.rpath;
+    } else {
+        if (!scene.currentDomain(p, dom)) {
+            scene.waveSave(path, wave, UINT_MAX);
+            return;
+        }
+        let k: uint = scene.frame() * scene.samples();
+        r.seed = noiseOrigin(uint2(p), k);
+        r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(path, k), PATH_STRATUM, 7u);
+        if (!seedDomain(scene, p, r.seed, dom)) {
+            scene.addColor(p, float4(scene.missed(p, dom, scale), 1.0f));
+            scene.waveSave(path, wave, UINT_MAX);
+            return;
+        }
+    }
+    wave.stop = resume ? max(stop, wave.b + 1u) : stop; // A resumed path walks one vertex at least
+    wave.resume = resume;
+    wave.suspended = false;
+    walkPaths<S, false>(scene, dom, r, false, scale, sel, wave);
+    if (wave.suspended) {
+        wave.color = sel.color;
+        wave.glow = sel.glow;
+        wave.seed = r.seed;
+        wave.rpath = r.path;
+        scene.waveSave(path, wave, scene.waveKey(wave.hit));
+        return;
+    }
+    scene.addColor(p, float4(sel.glow / float(scene.samples()) + sel.color, 1.0f));
+    scene.waveSave(path, wave, UINT_MAX);
+}
+[CudaDeviceExport] public func wave_hook(path: uint, resume: bool, stop: uint) {
+    HookScene scene;
+    wave(scene, path, resume, stop);
 }
 #endif
 #if defined(FK_RESTIR_PASSES) && !defined(FK_REGEN_ALONE)
