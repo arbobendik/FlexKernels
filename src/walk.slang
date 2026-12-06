@@ -805,6 +805,12 @@ public interface IScene {
     // The regenerating walk, run on cuda by the consumer
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
 #endif
+#ifdef FK_WAVE
+    // Wavefront: a path's state kept between launches, by path, and the key its next vertex sorts by
+    public void waveSave(uint path, WaveState s, uint key);
+    public void waveLoad(uint path, out WaveState s);
+    public uint waveKey(Hit hit);
+#endif
     public uint queueCountAdd(uint bin, uint jobs);
     public uint queueCountLoad(uint bin);
     public uint queueCursorAdd(uint bin, uint jobs);
@@ -1061,6 +1067,14 @@ public struct HookScene : IScene {
     public void storePathColor(uint item, float4 color);
     __target_intrinsic(cuda, "fcptWalkRegen($0, $1, $2, $3)")
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
+#endif
+#ifdef FK_WAVE
+    __target_intrinsic(cuda, "fcptWaveSave($0, $1, $2)")
+    public void waveSave(uint path, WaveState s, uint key);
+    __target_intrinsic(cuda, "fcptWaveLoad($0, $1)")
+    public void waveLoad(uint path, out WaveState s);
+    __target_intrinsic(cuda, "fcptWaveKey($0)")
+    public uint waveKey(Hit hit);
 #endif
     __target_intrinsic(wgsl, "atomicAdd(&shift_queue.counts[$0], $1)")
     __target_intrinsic(cuda, "fcptQueueCountAdd($0, $1)")
@@ -1806,6 +1820,23 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     return fail;
 }
 
+#ifdef FK_WAVE
+// Wavefront: a path's state at the walk loop's head, which a launch resumes where the last suspended it
+// The walk loop's locals a suspended path keeps, one list for the struct and for its save and restore
+#define WAVE_LOCALS(X) X(Ray, ray) X(Hit, hit) X(float, spread) X(float, width) X(uint, layer) X(bool, passed) \
+    X(bool, passes) X(float3, scatter_in) X(float3, weight) X(float3, glowed) X(float3, extinction_in) X(float, g_in) \
+    X(uint, filling) X(bool, turned) X(float3, throughput) X(float, density) X(bool, is_inside) X(float, wavelength) \
+    X(float3, spectral_weight) X(NEEVertex, nee_vertex) X(float, threshold) X(float3, reconnection) X(Vertex, prev) \
+    X(float, sky_pdf) X(Reservoir, chain) X(uint, strata) X(float3, chain_throughput)
+#define WAVE_FIELD(T, n) T n;
+public struct WaveState {
+    WAVE_LOCALS(WAVE_FIELD)
+    bool viewed; uint camera_b; float2 raster; uint b; float3 color; float3 glow; uint seed; uint rpath;
+    // The launch's control, not kept: the vertex to suspend at, whether resumed, whether suspended
+    uint stop; bool resume; bool suspended;
+};
+func noWave() -> WaveState { var w: WaveState; w.stop = UINT_MAX; w.resume = false; w.suspended = false; return w; }
+#endif
 #ifdef FK_REGEN
 // The state of a path from dom of r's seed and wavelength stratum, before its camera segment
 [ForceInline] func pathStart(dom: Domain, r: Reservoir, out ray: Ray, out hit: Hit, out spread: float, out width: float,
