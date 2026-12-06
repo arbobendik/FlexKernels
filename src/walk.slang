@@ -796,6 +796,7 @@ public interface IScene {
     public float3 missed(int2 p, Domain dom, float scale);
     // Color added to p's accumulation, w its sample count
     public void addColor(int2 p, float4 color);
+#ifdef FK_FCPT_WALK
     // Path regeneration, ReSTIR off at one path per pixel, under a camera in no medium: a walk takes the next work
     // item where its path ends, UINT_MAX where none is left, and stores each item's colour, w its sample count
     public bool regenerates();
@@ -803,6 +804,7 @@ public interface IScene {
     public void storePathColor(uint item, float4 color);
     // The regenerating walk, run on cuda by the consumer
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
+#endif
     public uint queueCountAdd(uint bin, uint jobs);
     public uint queueCountLoad(uint bin);
     public uint queueCursorAdd(uint bin, uint jobs);
@@ -1047,6 +1049,7 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "_ = $1")
     __target_intrinsic(cuda, "fcptAddColor($0, $1)")
     public void addColor(int2 p, float4 color);
+#ifdef FK_FCPT_WALK
     __target_intrinsic(wgsl, "(false)")
     __target_intrinsic(cuda, "fcptRegenerates()")
     public bool regenerates();
@@ -1058,6 +1061,7 @@ public struct HookScene : IScene {
     public void storePathColor(uint item, float4 color);
     __target_intrinsic(cuda, "fcptWalkRegen($0, $1, $2, $3)")
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
+#endif
     __target_intrinsic(wgsl, "atomicAdd(&shift_queue.counts[$0], $1)")
     __target_intrinsic(cuda, "fcptQueueCountAdd($0, $1)")
     public uint queueCountAdd(uint bin, uint jobs);
@@ -1294,10 +1298,15 @@ func emitted<S: IScene>(scene: S, emissive: float3, dir: float3, n: float3) -> f
 }
 
 // PDF = solidAngle(P(light)) or P(light) * sphereDensity, P(light) the product of child shares down the trail
+#ifdef FK_FCPT_WALK
 // of slot j; with no smooth_n, all around. An instance per walk instance (REGEN), each of one caller, which the
 // compiler inlines as it did the one walk's
 public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smooth_n: float3, start: float3, j: uint,
     light_point: float3) -> float {
+#else
+// of slot j; with no smooth_n, all around
+public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, start: float3, j: uint, light_point: float3) -> float {
+#endif
 #ifdef FK_FCPT_WALK
     // Lights of no slot are never sampled
     if (j == UINT_MAX) {
@@ -1380,14 +1389,23 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
     return select(f * light.radiance, f * light.radiance * light.density, weigh);
 }
 
+#ifdef FK_FCPT_WALK
 // Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met; an instance
 // per walk instance (REGEN)
 func emissionWeight<S: IScene, let REGEN: bool>(scene: S, vertex: NEEVertex, hit: Hit, light_point: float3) -> float {
+#else
+// Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met
+func emissionWeight<S: IScene>(scene: S, vertex: NEEVertex, hit: Hit, light_point: float3) -> float {
+#endif
     if (vertex.none) {
         return 1.0f;
     }
+#ifdef FK_FCPT_WALK
     return powerHeuristic(vertex.pdf, lightPdf<S, REGEN>(scene, vertex.origin, vertex.smooth_n, vertex.start,
         scene.lightSlot(hit), light_point));
+#else
+    return powerHeuristic(vertex.pdf, lightPdf(scene, vertex.origin, vertex.smooth_n, vertex.start, scene.lightSlot(hit), light_point));
+#endif
 }
 #endif
 
@@ -1788,6 +1806,7 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     return fail;
 }
 
+#ifdef FK_FCPT_WALK
 // The state of a path from dom of r's seed and wavelength stratum, before its camera segment
 [ForceInline] func pathStart(dom: Domain, r: Reservoir, out ray: Ray, out hit: Hit, out spread: float, out width: float,
     out layer: uint, out passed: bool, out passes: bool, out scatter_in: float3, out weight: float3, out glowed: float3,
@@ -1841,8 +1860,10 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     chain_throughput = float3(0.0f);
 }
 
+#endif
 // Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1).
 // Replaying, the hybrid shift maps r into dom (Sec. 2.3) and returns f * |J| (Eq. 2), 0 outside its image.
+#ifdef FK_FCPT_WALK
 [ForceInline] public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float,
     inout sel: Selection) -> Shift {
     return walkPaths<S, false>(scene, dom, r, replay, scale, sel);
@@ -1854,6 +1875,9 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
     inout sel: Selection) -> Shift {
     var dom: Domain = first;
     var r: Reservoir = first_r;
+#else
+public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection) -> Shift {
+#endif
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     let end: uint = extractBits(r.path, PATH_END, 5u);
     let k: uint = extractBits(r.path, PATH_K, 5u);
@@ -1867,6 +1891,7 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
     // Replaying stops sampling at x_k-1 for reconnections and at the path end otherwise
     let stop: uint = select(k - 1u, end + select(0u, 1u, end_type == END_ENV), rc == RC_NONE);
     let rc_hit: Hit = reservoirHit(r);
+#ifdef FK_FCPT_WALK
     // The path's state, as pathStart begins it
     var ray: Ray;
     var hit: Hit;
@@ -1898,8 +1923,57 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
     pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, weight, glowed, extinction_in, g_in,
         filling, turned, throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold,
         reconnection, prev, sky_pdf, chain, strata, chain_throughput);
+#else
+    var ray: Ray = Ray(dom.x1, normalize(dom.x1 - dom.x0));
+    var hit: Hit = dom.hit;
+    // Path cone: width at the hit and spread
+    var spread: float = 0.0f;
+    var width: float = 0.0f;
+    // Layer of the hit's material the ray meets, and whether it came from another layer of the hit
+    var layer: uint = 0u;
+    var passed: bool = false;
+    var passes: bool = false;
+    // Medium the ray travels in, a varying one's material key or UINT_MAX, and whether facing the ray turned the face
+    var scatter_in: float3 = float3(0.0f);
+    // Varying medium's tracking weight and emission up to the hit
+    var weight: float3 = float3(1.0f);
+    var glowed: float3 = float3(0.0f);
+    var extinction_in: float3 = float3(0.0f);
+    var g_in: float = 0.0f;
+    var filling: uint = UINT_MAX;
+    var turned: bool = false;
+    if (coneUsed()) {
+        spread = coneOf(dom).y;
+        width = coneOf(dom).x + spread * length(dom.x1 - dom.x0);
+    }
+    var throughput: float3 = float3(1.0f);
+    // Replaying the densities of the reconnection, generating the product of Russian roulette survival probabilities
+    var density: float = 1.0f;
+    var is_inside: bool = false;
+    // Wavelength from the first dispersive hit on, 0 before
+    var wavelength: float = 0.0f;
+    // Colour weight w_c(λ) / p(λ) of a spectral path, which its colour takes at accumulation
+    var spectral_weight: float3 = float3(1.0f);
+#endif
     // Seen straight from the camera: past refractions at equal indices only, no scattering
     AT_FCPT(var viewed: bool = true;)
+#ifdef FK_FCPT_WALK
+#else
+    // Light sampling at the vertex the ray left, none at the camera
+    var nee_vertex: NEEVertex = NEEVertex(true, 0.0f, float3(0.0f), float3(0.0f), float3(0.0f));
+    var threshold: float = 0.0f;
+    var reconnection: float3 = {};
+    var prev: Vertex = {};
+    // Density of the direction an escape leaves along, which the escape weighs against sky light sampling
+    var sky_pdf: float = 0.0f;
+    // Template for generated paths reconnecting at the first vertex meeting both footprint criteria
+    var chain: Reservoir = emptyReservoir();
+    chain.seed = r.seed;
+    // Every candidate keeps the wavelength's stratum, which its replays draw again
+    let strata: uint = insertBits(0u, extractBits(r.path, PATH_STRATIFIED, 8u), PATH_STRATIFIED, 8u);
+    chain.path = strata;
+    var chain_throughput: float3 = float3(0.0f);
+#endif
     // Last vertex of the camera's segment
     AT_FCPT(var camera_b: uint = UINT_MAX;)
     if (mediaUsed()) {
@@ -1934,8 +2008,10 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
     }
     // The sample's raster point at the first hit, (-1, -1) past it
     AT_FCPT(var raster: float2 = dom.raster;)
+#ifdef FK_FCPT_WALK
     // A generated path's end, every one taken at the loop's head
     var path_done: bool = false;
+#endif
 #ifdef FK_FCPT_WALK
     for (var b: uint = camera_b + 1u; ; b++) {
 #else
