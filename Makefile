@@ -17,7 +17,8 @@ all: build/cuda/pathtracer.cuh build/cuda-restir/noise.cuh build/cuda-restir/noi
 	build/cuda-restir/noise-start.spv build/cuda-restir/noise-sweep.spv \
 	build/wgsl/pathtracer.wgsl build/glsl/pathtracer.glsl build/cuda/pathtracer.slang-module build/cuda/noise.slang-module \
 	build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl \
-	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh
+	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
+	build/cuda-restir/wave.cuh
 
 # ReSTIR variants
 build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR=1
@@ -25,6 +26,9 @@ build/cuda-restir/pathtracer.cuh: SLANGFLAGS += -DFK_FCPT_WALK=1 -DFK_RESTIR_PAS
 # The regenerating walk and initial pass alone, a module of their own
 build/cuda-restir/regen.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1 \
 	-DFK_REGEN=1 -DFK_REGEN_ALONE=1 -DFK_HAIR=1 -DFK_TOON=1
+# The wavefront walk and its entry alone, a module of its own that a consumer compiles only where it wants waves
+build/cuda-restir/wave.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1 \
+	-DFK_REGEN=1 -DFK_REGEN_ALONE=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_WAVE=1 -DFK_WAVE_ALONE=1
 build/cuda-restir/passes.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_RESTIR_PASSES=1 -DFK_PASS_KERNELS=1
 build/cuda-restir/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_FCPT_WALK=1 -DFK_HAIR=1 \
 	-DFK_TOON=1 -DFK_RESTIR_PASSES=1
@@ -37,7 +41,8 @@ build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR_PASSES=1
 build/restir-passes/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1
 
 # Prelude included by name, Matrix renamed SlangMatrix
-build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh: \
+build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
+		build/cuda-restir/wave.cuh: \
 		$(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) $< -target cuda -o $@
@@ -57,6 +62,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
 	case $@ in *-restir/*) sed -i 's/^__device__ float childShare(/__device__ __forceinline__ float childShare(/' $@;; esac
 	echo '#undef Matrix' >> $@
+	case '$(SLANGFLAGS)' in *-DFK_WAVE=1*) sed -i '1i #define FK_WAVE 1' $@;; esac
 
 build/wgsl/pathtracer.wgsl build/wgsl-restir/pathtracer.wgsl: $(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
