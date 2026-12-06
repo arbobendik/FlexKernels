@@ -346,7 +346,8 @@ void HookScene_waveLoad_0(uint32_t path, WaveState_0* s) { *s = wave_states[path
 uint32_t HookScene_waveKey_0(Hit hit) { return hit.instance_index == 0xFFFFFFFFu ? 1000u : hit.instance_index; }
 // Each pixel's colour by restir_initial, then by the wave split at every loop head (stop 1, 2, ...: one launch per
 // vertex, paths resumed in reverse order), compared bit for bit
-static int waved(V center, const Medium& clear, const char* what, const std::vector<Shape>* shapes) {
+static int waved(V center, const Medium& clear, const char* what, const std::vector<Shape>* shapes,
+    bool resumes = false) {
     scene = {{center, 1, false, {lambert(0.8f, 0)}, 1, 1, false, clear},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, clear}};
     if (shapes) scene = *shapes;
@@ -369,8 +370,9 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
     int unequal = 0, stores = 0;
     for (unsigned i = 0; i < RP * RS; i++)
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] > 1;
-    // A convex sphere's bounces all escape before a second vertex: only the second scene suspends paths
-    const bool ok = unequal == 0 && stores == 0 && (suspended > 0 || !shapes);
+    // Where paths must have been resumed: a convex sphere's bounces escape before a second loop head, and a camera in
+    // fog walks its paths' scattering within its medium's crossing
+    const bool ok = unequal == 0 && stores == 0 && (suspended > 0 || !resumes);
     printf("wavefront%s: %d of %u pixels' colours unequal to restir_initial's, %d stored twice, %d resumptions%s\n", what,
         unequal, RP * RS, stores, suspended, ok ? "" : "  FAILED");
     return !ok;
@@ -872,6 +874,12 @@ int main() {
         {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none},
         {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none}};
-    failed += waved(center, none, " of metal, glass layers and partial coverage", &mixed);
+    failed += waved(center, none, " of metal, glass layers and partial coverage", &mixed, true);
+    // and in a scattering fog filling the scene (media: scattering vertices, transmittance, the camera's segment)
+    const std::vector<Shape> fogged = {{center, 1, false, {metal}, 1, 0.6f, false, fog},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, fog}};
+    camera_fog = fog;
+    failed += waved(center, fog, " in fog", &fogged);
+    camera_fog = none;
     return failed;
 }

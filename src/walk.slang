@@ -2124,8 +2124,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
 #endif
 #ifdef FK_WAVE
-        // Suspended at vertex stop's head, its hit traced: the next launch resumes it here
-        if (b == wave.stop) {
+        // Suspended at the first loop head at or past vertex stop (a medium's scattering vertices count in b
+        // within one iteration), its hit traced: the next launch resumes it here
+        if (b >= wave.stop) {
             wave.ray = ray; wave.hit = hit; wave.spread = spread; wave.width = width; wave.layer = layer;
             wave.passed = passed; wave.passes = passes; wave.scatter_in = scatter_in; wave.weight = weight;
             wave.glowed = glowed; wave.extinction_in = extinction_in; wave.g_in = g_in; wave.filling = filling;
@@ -3677,7 +3678,7 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
             return;
         }
     }
-    wave.stop = stop;
+    wave.stop = resume ? max(stop, wave.b + 1u) : stop; // A resumed path walks one vertex at least
     wave.resume = resume;
     wave.suspended = false;
     walkPaths<S, false>(scene, dom, r, false, scale, sel, wave);
