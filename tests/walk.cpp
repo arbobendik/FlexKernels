@@ -117,10 +117,19 @@ LightBounds HookScene_lightBounds_0(uint32_t) {
 }
 Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit) { return 0; }
+// Lights casting no shadow: light sampled whole, their hits after a light sample counting nothing
+static bool shadowless = false;
+bool HookScene_lightShadowless_0(Hit) { return shadowless; }
 static bool slot_leaf = false;
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf; }
 Light HookScene_light_0(uint32_t) { return Light{SUN, 0, ONE, 1e8f, 0}; }
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
+// The light tree on: lights picked by it alone, Cycles' light distribution none
+bool HookScene_lightTreeOff_0() { return false; }
+uint32_t HookScene_distributionCount_0() { return 0; }
+float HookScene_distributionCdf_0(uint32_t) { return 1; }
+uint32_t HookScene_distributionSlot_0(uint32_t) { return 0; }
+float HookScene_distributionShare_0(uint32_t) { return 0; }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
 V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return ZERO; }
 V HookScene_hitPosition_0(Hit hit) {
@@ -166,6 +175,7 @@ static float sky = 1;
 static bool escapes_checked = false;
 static int escapes = 0, escape_misfits = 0;
 static V below(0, 0, 0);
+static bool cell_sky = false;
 // A world reading the ray's kind: half as bright to rays leaving by any lobe but the diffuse one
 static bool lobe_world = false;
 bool HookScene_worldReadsPath_0() { return lobe_world; }
@@ -173,6 +183,9 @@ bool HookScene_flagsEscapes_0() { return true; }
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     lobe &= ~8u;  // An escape's flag, pathtracer.slang's LOBE_ESCAPE
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
+    // A sky lit in its cell (1, 0) alone (s in [0.25, 0.5), z > 0), the light one_cell's draws find
+    if (cell_sky && !(atan2f(-dir.y, dir.x) / 6.2831853f + 0.5f >= 0.25f && atan2f(-dir.y, dir.x) / 6.2831853f + 0.5f < 0.5f
+        && dir.z > 0)) return ZERO;
     return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 ? 0.5f : 1));
 }
 V HookScene_ambient_0() { return ONE; }
@@ -951,6 +964,29 @@ int main() {
         sky = 1, scene[0].layer[0] = lambert(1, 0);
     }
     {
+        // A smooth metal (roughness 0.07) under a sky lit in one cell samples that light too, MIS-weighted: its mean
+        // that of its escapes alone, within noise, its variance no higher (the cell is wide against the lobe; the
+        // small lights it lowers variance for are the bench's); a mirror (roughness 0, delta) samples none
+        cell_sky = one_cell = true, sky = 4;
+        scene[0].layer[0] = Material{scaled(ONE, 0.9f), ZERO, 0.07f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        cdf_reads = 0;
+        const double sampled = furnace("smooth metal, lit cell sampled", camera, center, 0.3f, NAN, failed),
+            sampled_se = furnace_se;
+        const bool took = cdf_reads > 0;
+        cdf = false;
+        const double escaped = furnace("  lit cell unsampled", camera, center, 0.3f, NAN, failed);
+        const bool alike = fabs(sampled - escaped) < 4 * hypot(sampled_se, furnace_se), lower = sampled_se < 1.05 * furnace_se;
+        cdf = true, cdf_reads = 0;
+        scene[0].layer[0].roughness = 0;
+        furnace("  mirror, lit cell", camera, center, 0.3f, NAN, failed);
+        const bool mirror_none = cdf_reads == 0;
+        failed += !took + !alike + !lower + !mirror_none;
+        printf("smooth metal: light sampled %s, means %s, se %.5f %s %.5f, mirror samples %s%s\n", took ? "yes" : "no",
+            alike ? "agree" : "differ", sampled_se, lower ? "<= 1.05 x" : "> 1.05 x", furnace_se, mirror_none ? "none" : "the light",
+            took && alike && lower && mirror_none ? "" : "  FAILED");
+        cell_sky = one_cell = false, sky = 1, scene[0].layer[0] = lambert(1, 0);
+    }
+    {
         // Paths ending at the sky from a glossy sphere, replayed with it as hair under a world reading the ray's kind
         // and one reading none: its sky lobes by the facets main draws there
         lobe_world = true;
@@ -1202,6 +1238,18 @@ int main() {
     scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}, {V(0, 2.2f, 0), 1, false, {lambert(0, 1)}, 1, 1,
         false, none}};
     twins("hidden emitter after a bounce", V(0, 0, 5), center, 0.1f, 1);
+    // A light casting no shadow is light sampled whole: met after a light sample, as this emitter is after the floor's,
+    // it adds nothing (its light sample, which this scene's tree cannot draw, takes all of its light)
+    {
+        scene[1].hidden = false;
+        const double lit = furnace("  lit after a bounce", V(0, 0, 5), center, 0.1f, NAN, failed);
+        shadowless = true;
+        const double unlit = furnace("  shadowless after a bounce", V(0, 0, 5), center, 0.1f, NAN, failed);
+        shadowless = false;
+        const bool off = !(lit > 0) || unlit != 0;
+        failed += off;
+        printf("shadowless emitter after a bounce: %.5f (casting shadows %.5f)%s\n", unlit, lit, off ? "  FAILED" : "");
+    }
     camera_fog = {scaled(ONE, 0.3f), scaled(ONE, 0.3f)};
     scene = {{center, 10, true, {lambert(0, 0)}, 1, 1, false, none}, {V(0, 3, 0), 1, false, {lambert(0, 1)}, 1, 1,
         false, none}, {V(0, 3, 0), 1.5f, false, {dielectric(1)}, 1, 1, false, none}};

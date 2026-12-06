@@ -79,6 +79,14 @@ struct TestScene : IScene {
     bool slotLeaf(uint n, uint j, uint4 trail_texel) { return n == trail_texel.z; }
     Light light(uint index) { return Light(float3(float(index)), 0.0f, float3(1.0f), 1.0f, 0.1f); }
     uint triangleOffset(uint instance_index) { return instance_index; }
+#ifdef FK_FCPT_WALK
+    bool lightShadowless(Hit hit) { return false; }
+    bool lightTreeOff() { return true; }
+    uint distributionCount() { return 1u; }
+    float distributionCdf(uint i) { return 1.0f; }
+    uint distributionSlot(uint i) { return i; }
+    float distributionShare(uint j) { return 1.0f; }
+#endif
     float3 calculatePointLightContrib(uint index, float3 dir, uint depth, uint lobe, float length) {
         return float3(float(index));
     }
