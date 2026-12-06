@@ -335,6 +335,46 @@ Shift HookScene_walkCallable_0(Domain dom, Reservoir r, bool replay, float scale
 Shift HookScene_walkRegenCallable_0(Domain dom, Reservoir r, float scale, Selection* sel) {
     return walk_calls++, walk_regen_hook(dom, r, scale, sel);
 }
+// Wavefront: a path kept at the walk loop's head between launches, by path, with its next hit's key
+static WaveState_0 wave_states[RP];
+static uint32_t wave_keys[RP];
+void HookScene_waveSave_0(uint32_t path, WaveState_0 s, uint32_t key) {
+    if (key != 0xFFFFFFFFu) wave_states[path] = s;
+    wave_keys[path] = key;
+}
+void HookScene_waveLoad_0(uint32_t path, WaveState_0* s) { *s = wave_states[path]; }
+uint32_t HookScene_waveKey_0(Hit hit) { return hit.instance_index == 0xFFFFFFFFu ? 1000u : hit.instance_index; }
+// Each pixel's colour by restir_initial, then by the wave split at every loop head (stop 1, 2, ...: one launch per
+// vertex, paths resumed in reverse order), compared bit for bit
+static int waved(V center, const Medium& clear, const char* what, const std::vector<Shape>* shapes) {
+    scene = {{center, 1, false, {lambert(0.8f, 0)}, 1, 1, false, clear},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, clear}};
+    if (shapes) scene = *shapes;
+    bounces = 6;
+    memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+    for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
+        for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
+    Vector<float, 4> own[RP * RS];
+    memcpy(own, item_colors, sizeof own);
+    memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+    int launches = 0, suspended = 0;
+    for (regen_frame = RF; regen_frame < RF + RS; regen_frame++) {
+        for (unsigned i = 0; i < RP; i++) wave_hook(i, false, 1), launches++;
+        for (unsigned stop = 2; stop < 64; stop++) {
+            bool any = false;
+            for (unsigned j = RP; j-- > 0;) if (wave_keys[j] != 0xFFFFFFFFu) wave_hook(j, true, stop), any = true, suspended++;
+            if (!any) break;
+        }
+    }
+    int unequal = 0, stores = 0;
+    for (unsigned i = 0; i < RP * RS; i++)
+        unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] > 1;
+    const bool ok = unequal == 0 && stores == 0 && suspended > 0;  // Paths resumed, else nothing was tested
+    printf("wavefront%s: %d of %u pixels' colours unequal to restir_initial's, %d stored twice, %d resumptions%s\n", what,
+        unequal, RP * RS, stores, suspended, ok ? "" : "  FAILED");
+    return !ok;
+}
+
 // Each item's colour by its own frame's launch, then by one launch's regeneration, compared bit for bit
 static int regenerated(V center, const Medium& clear) {
     scene = {{center, 1, false, {lambert(0.8f, 0)}, 1, 1, false, clear},
@@ -825,5 +865,24 @@ int main() {
     failed += majorants_of_none != 0;
     printf("majorants asked of no medium: %d%s\n", majorants_of_none, majorants_of_none != 0 ? "  FAILED" : "");
     failed += regenerated(center, none);
+    const Material metal = {scaled(ONE, 0.9f), ZERO, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    const std::vector<Shape> mixed = {{center, 1, false, {metal}, 1, 0.6f, false, none},
+        {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none},
+        {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none}};
+    failed += waved(center, none, " of metal, glass layers and partial coverage", &mixed);
+    // and in thin fog, the camera's segment and the walk's scattering vertices suspended between surfaces and resumed
+    const Medium thin = {scaled(ONE, 0.1f), scaled(ONE, 0.1f)};
+    const std::vector<Shape> thinned = {{center, 1, false, {metal}, 1, 0.6f, false, thin},
+        {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, thin},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, thin}};
+    camera_fog = thin;
+    failed += waved(center, thin, " in thin fog", &thinned);
+    camera_fog = none;
+    // and a fog ball the camera sees, a floor under it: paths suspended within and past its medium, resumed there
+    const std::vector<Shape> fog_ball = {{center, 1, false, {dielectric(1)}, 1, 1, true, fog},
+        {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none}};
+    failed += waved(center, none, " of a fog ball", &fog_ball);
     return failed;
 }
