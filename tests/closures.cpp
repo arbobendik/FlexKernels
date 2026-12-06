@@ -67,7 +67,7 @@ uint32_t HookScene_distributionCount_0() { return 0; }
 float HookScene_distributionCdf_0(uint32_t) { return 1; }
 uint32_t HookScene_distributionSlot_0(uint32_t) { return 0; }
 float HookScene_distributionShare_0(uint32_t) { return 0; }
-bool HookScene_lightShadowless_0(Hit) { return false; }
+bool HookScene_lightMisOff_0(Hit) { return false; }
 U4 HookScene_lightNode_0(uint32_t) { return U4(1, 0, 0, 0); }
 U4 HookScene_lightTrail_0(uint32_t) { return U4(0, 0, 0, 0); }
 LightBounds HookScene_lightBounds_0(uint32_t) { return LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1}; }

@@ -117,9 +117,9 @@ LightBounds HookScene_lightBounds_0(uint32_t) {
 }
 Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit) { return 0; }
-// Lights casting no shadow: light sampled whole, their hits after a light sample counting nothing
-static bool shadowless = false;
-bool HookScene_lightShadowless_0(Hit) { return shadowless; }
+// Lights whose MIS is off (Cycles' use_mis): light sampled whole, no hit but a camera ray's counting
+static bool mis_off = false;
+bool HookScene_lightMisOff_0(Hit) { return mis_off; }
 static bool slot_leaf = false;
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf; }
 Light HookScene_light_0(uint32_t) { return Light{SUN, 0, ONE, 1e8f, 0}; }
@@ -1211,17 +1211,18 @@ int main() {
     scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}, {V(0, 2.2f, 0), 1, false, {lambert(0, 1)}, 1, 1,
         false, none}};
     twins("hidden emitter after a bounce", V(0, 0, 5), center, 0.1f, 1);
-    // A light casting no shadow is light sampled whole: met after a light sample, as this emitter is after the floor's,
-    // it adds nothing (its light sample, which this scene's tree cannot draw, takes all of its light)
+    // A light whose MIS is off counts no hit but a camera ray's, as Cycles' (light.h, no non-camera hits), a delta
+    // bounce's too, which Cycles shows in no mirror: a mirror inside an inward emitting shell, seen from within it
     {
-        scene[1].hidden = false;
-        const double lit = furnace("  lit after a bounce", V(0, 0, 5), center, 0.1f, NAN, failed);
-        shadowless = true;
-        const double unlit = furnace("  shadowless after a bounce", V(0, 0, 5), center, 0.1f, NAN, failed);
-        shadowless = false;
-        const bool off = !(lit > 0) || unlit != 0;
-        failed += off;
-        printf("shadowless emitter after a bounce: %.5f (casting shadows %.5f)%s\n", unlit, lit, off ? "  FAILED" : "");
+        const Material chrome = {ONE, ZERO, 0, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        scene = {{center, 1, false, {chrome}, 1, 1, false, none}, {center, 4, true, {lambert(0, 1)}, 1, 1, false, none}};
+        const double on = furnace("  MIS on in a mirror", V(0, 0, 3), center, 0.05f, NAN, failed);
+        mis_off = true;
+        const double off = furnace("  MIS off in a mirror", V(0, 0, 3), center, 0.05f, NAN, failed);
+        mis_off = false;
+        const bool bad = !(on > 0.5) || off != 0;
+        failed += bad;
+        printf("MIS-off emitter in a mirror: %.5f (MIS on %.5f)%s\n", off, on, bad ? "  FAILED" : "");
     }
     camera_fog = {scaled(ONE, 0.3f), scaled(ONE, 0.3f)};
     scene = {{center, 10, true, {lambert(0, 0)}, 1, 1, false, none}, {V(0, 3, 0), 1, false, {lambert(0, 1)}, 1, 1,

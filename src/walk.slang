@@ -802,7 +802,7 @@ public interface IScene {
     public uint lightSecond(uint n);
     public uint lightSlot(Hit hit);
 #ifdef FK_FCPT_WALK
-    public bool lightShadowless(Hit hit);
+    public bool lightMisOff(Hit hit);
 #endif
     public uint4 lightTrail(uint j);
     public bool slotLeaf(uint n, uint j, uint4 trail_texel);
@@ -1005,8 +1005,8 @@ public struct HookScene : IScene {
     __target_intrinsic(cuda, "fcptLightSlot($0)")
     public uint lightSlot(Hit hit);
 #ifdef FK_FCPT_WALK
-    __target_intrinsic(cuda, "fcptLightShadowless($0)")
-    public bool lightShadowless(Hit hit);
+    __target_intrinsic(cuda, "fcptLightMisOff($0)")
+    public bool lightMisOff(Hit hit);
 #endif
     __target_intrinsic(wgsl, "access_light_tree(access_light_tree(0u).y + $0)")
     __target_intrinsic(cuda, "fcptLightTrail($0)")
@@ -1623,9 +1623,9 @@ func trailLeaf<S: IScene>(scene: S, j: uint) -> uint {
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
     }
 #endif
-    // A light casting no shadow lights past what lies between, where no BSDF ray reaches it: its sample takes all of
-    // its light, unweighed as a delta light's (density 0), and emissionWeight weighs its hits nothing
-    AT_FCPT(if (emitter.instance_index != UINT_MAX && scene.lightShadowless(emitter)) sample.density = 0.0f;)
+    // A light whose MIS is off (Cycles' use_mis), which no ray but a camera's counts: its sample takes all of its
+    // light, unweighed as a delta light's (density 0). Casting no shadow changes only its shadow ray, not this
+    AT_FCPT(if (emitter.instance_index != UINT_MAX && scene.lightMisOff(emitter)) sample.density = 0.0f;)
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     return sample;
 }
@@ -1766,8 +1766,6 @@ func emissionWeight<S: IScene>(scene: S, vertex: NEEVertex, hit: Hit, light_poin
     if (vertex.none) {
         return 1.0f;
     }
-    // A light casting no shadow is light sampled whole, its hits after a light sample count nothing
-    AT_FCPT(if (scene.lightShadowless(hit)) return 0.0f;)
 #ifdef FK_REGEN
     return powerHeuristic(vertex.pdf, lightPdf<S, REGEN>(scene, vertex.origin, vertex.smooth_n, vertex.start,
         scene.lightSlot(hit), light_point));
@@ -2615,6 +2613,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         }
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
+        // A light whose MIS is off counts where a camera ray meets it alone, as Cycles': none after any bounce, a
+        // delta one's too, its light sample taking all of its light
+#ifdef FK_FCPT_WALK
+        if (used && !viewed && rgb_to_greyscale(emission) > 0.0f && scene.lightMisOff(hit)) {
+            emission = float3(0.0f);
+        }
+#endif
         if (used && rgb_to_greyscale(emission) > 0.0f) {
 #ifdef FK_REGEN
             emission *= emissionWeight<S, REGEN>(scene, nee_vertex, hit, ray.origin);
