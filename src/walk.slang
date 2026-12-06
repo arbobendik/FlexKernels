@@ -153,6 +153,16 @@ __extern_cpp public struct Medium {
     __extern_cpp public float g = 0.0f;
 }
 
+// The path a varying medium is shaded for: the camera's own segment, the lobe it left by, its bounce, length and width
+// width: its cone's width, a medium's texture level; 0 on the walk's own segments, as flex-cuda-pt's tracking had
+__extern_cpp public struct MediumRay {
+    __extern_cpp public bool camera;
+    __extern_cpp public uint lobe;
+    __extern_cpp public uint depth;
+    __extern_cpp public float length;
+    __extern_cpp public float width;
+}
+
 // Media behind and in front of a hit's face
 __extern_cpp public struct MediumSides {
     __extern_cpp public Medium behind;
@@ -735,6 +745,7 @@ public interface IScene {
     public Medium outsideMedium(Hit hit);
     public Medium cameraMedium(float3 direction, float distance, out uint filling);
     public float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, inout float g, uint depth, uint lobe, bool camera);
+    public Medium mediumAt(uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow);
     public void scattered(float3 scatter, float3 extinction);
     public float3 hitPosition(Hit hit);
     public float3x3 worldTriangle(uint instance_index, uint triangle_index);
@@ -904,6 +915,9 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "0.0f")
     __target_intrinsic(cuda, "fcptTrackMedium($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)")
     public float trackMedium(uint filling, float3 origin, float3 dir, float distance, inout uint random_state, inout float3 weight, inout float3 glowed, inout float3 scatter, inout float3 extinction, inout float g, uint depth, uint lobe, bool camera);
+    __target_intrinsic(wgsl, "Medium()")
+    __target_intrinsic(cuda, "fcptMediumAt($0, $1, $2, $3, $4)")
+    public Medium mediumAt(uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow);
     __target_intrinsic(wgsl, "")
     __target_intrinsic(cuda, "fcptScattered($0, $1)")
     public void scattered(float3 scatter, float3 extinction);
@@ -1137,6 +1151,71 @@ public struct HookScene : IScene {
 #endif
 
 #ifdef FK_RESTIR
+#ifndef FK_CPU
+[CudaDeviceExport]
+#endif
+public float random(inout uint state) {
+    return float((state = hash(state)) >> 8) * (1.0f / 16777216.0f);
+}
+// Spectral tracking under the majorant, next real scattering, past distance for none
+// PDF(along) = majorant * exp(-majorant * along) => along -= log(1 - u) / majorant
+// P_scatter = mean / majorant, P_null = (majorant - mean) / majorant
+// scattered: weight *= at.scatter / majorant / P_scatter => weight * at.scatter / mean
+// null: weight *= (majorant - at.extinction) / majorant / P_null
+//    => weight * (majorant - at.extinction) / (majorant - mean)
+// passing: mean = 0, ratio tracking; absorbing alone: at.extinction - at.scatter
+// glowed += weight * glow / majorant at each tentative collision
+float track<S: IScene>(S scene, inout Medium medium, uint material, float3 origin, float3 direction, float distance,
+    inout uint state, inout float3 weight, inout float3 glowed, MediumRay ray, bool passing = false,
+    bool absorbing = false) {
+    const float stored = scene.majorant(material), majorant = abs(stored);
+    // majorant = extinction, every collision real: weight *= at.scatter / majorant, glowed += weight * glow / majorant
+    // passing => weight *= exp(-majorant * distance)
+    if (stored < 0 && !absorbing) {
+        if (passing) {
+            weight = weight * exp(-majorant * distance);
+            return distance;
+        }
+        const float along = -log(1 - random(state)) / majorant;
+        if (!(along < distance)) return along;
+        float3 glow;
+        const Medium at = scene.mediumAt(material, origin + direction * along, direction, ray, glow);
+        glowed = glowed + weight * glow / majorant, weight = weight * at.scatter / majorant, medium = at;
+        return along;
+    }
+    for (float along = 0;;) {
+        along -= log(1 - random(state)) / majorant;
+        if (!(along < distance)) return along;
+        float3 glow;
+        const Medium at = scene.mediumAt(material, origin + direction * along, direction, ray, glow);
+        glowed = glowed + weight * glow / majorant;
+        const float mean = select((at.scatter.x + at.scatter.y + at.scatter.z) / 3, 0.0f, passing);
+        if (random(state) * majorant < mean) {
+            weight = weight * at.scatter / mean, medium = at;
+            return along;
+        }
+        weight = weight * (float3(1, 1, 1) * majorant - at.extinction + select(float3(0, 0, 0), at.scatter, absorbing))
+            / (majorant - mean);
+    }
+}
+// T = exp(-extinction * (to - from)), absorbing alone exp(-(extinction - scatter) * (to - from))
+// Varying: ratio tracking
+public float3 passing<S: IScene>(S scene, Medium medium, uint material, float3 origin, float3 direction, float from,
+    float to, inout uint state, MediumRay ray, bool absorbing = false) {
+    float3 glowed = float3(0, 0, 0);
+    return passing(scene, medium, material, origin, direction, from, to, state, ray, absorbing, glowed);
+}
+public float3 passing<S: IScene>(S scene, Medium medium, uint material, float3 origin, float3 direction, float from,
+    float to, inout uint state, MediumRay ray, bool absorbing, inout float3 glowed) {
+    if (!mediaUsed() || material == UINT_MAX)
+        return exp(select(medium.extinction * (from - to), (medium.scatter - medium.extinction) * (to - from),
+            absorbing));
+    float3 passed = float3(1, 1, 1);
+    track(scene, medium, material, origin + direction * from, direction, to - from, state, passed, glowed, ray, true,
+        absorbing);
+    return passed;
+}
+
 // Shadow test toward a light sample, short of its end
 func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_offset: float, light_dir: float3
     , context: ShadowContext, random_state: uint, light: Hit
@@ -3421,6 +3500,12 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 
 #ifdef FK_RESTIR
 #ifndef FK_PASS_KERNELS
+// A consumer's shadow ray through a varying medium's segment from to to, as the walk tracks it
+[CudaDeviceExport] public func passing_hook(medium: Medium, material: uint, origin: float3, direction: float3,
+    from: float, to: float, inout state: uint, ray: MediumRay, absorbing: bool, inout glowed: float3) -> float3 {
+    HookScene scene;
+    return passing(scene, medium, material, origin, direction, from, to, state, ray, absorbing, glowed);
+}
 // The regenerating walk and initial pass where FK_REGEN asks for them, alone where FK_REGEN_ALONE does: a consumer's
 // module of its own, which leaves every other module's code where it was
 #ifndef FK_REGEN_ALONE

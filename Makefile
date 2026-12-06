@@ -102,6 +102,8 @@ build/cuda/pathtracer.slang-module build/cuda-restir/pathtracer.slang-module \
 	mkdir -p $(@D)
 	$(SLANGC) $< -warnings-as-errors 30081 $(MODULEFLAGS) -DFK_NOISE_LINKED=1 -o $@
 
+# The CPU tests' builds: FK_CPU keeps random unexported, as glibc's random() takes its C name there
+build/cpp%: SLANGFLAGS += -DFK_CPU=1
 build/cpp/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp
 	$(SLANGC) $(SLANGFLAGS) $< -target cpp -o $@
