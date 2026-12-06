@@ -536,6 +536,16 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
     }
 }
 
+// FCPT's walk rolls as Cycles: q's square root, none at the first hit (b = 0); others q
+#ifdef FK_FCPT_WALK
+func rouletteProbability(throughput: float3, density: float, b: uint) -> float {
+    return select(sqrt(survivalProbability(throughput, density)), 1.0f, b == 0u);
+}
+#define ROULETTE(throughput, density, b) rouletteProbability(throughput, density, b)
+#else
+#define ROULETTE(throughput, density, b) survivalProbability(throughput, density)
+#endif
+
 float interpolate(float a, float b, float t) {
     __target_switch {
     case wgsl: __intrinsic_asm "mix($0, $1, $2)";
@@ -1887,7 +1897,7 @@ uint extractBits(uint e, uint offset, uint count) {
                 candidate.path = insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
             }
             offer(sel, withEnd(candidate, END_NEE, b, f, counts), f * scale / density);
-            let survival_probability: float = survivalProbability(abs(throughput), density);
+            let survival_probability: float = ROULETTE(abs(throughput), density, b);
             if (b >= last_b || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
                 return true;
             }
@@ -2890,7 +2900,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             var survival_probability: float = 1.0f;
             if (point_light_lighting || scatter) {
-                survival_probability = survivalProbability(abs(throughput), density);
+                survival_probability = ROULETTE(abs(throughput), density, b);
             }
             if (last || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
 #ifdef FK_REGEN
