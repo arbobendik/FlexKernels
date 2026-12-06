@@ -805,6 +805,12 @@ public interface IScene {
     // The regenerating walk, run on cuda by the consumer
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
 #endif
+#ifdef FK_WAVE
+    // Wavefront (scratch): a path's state kept between launches, by path, and the key its next vertex sorts by
+    public void waveSave(uint path, WaveState s, uint key);
+    public void waveLoad(uint path, out WaveState s);
+    public uint waveKey(Hit hit);
+#endif
     public uint queueCountAdd(uint bin, uint jobs);
     public uint queueCountLoad(uint bin);
     public uint queueCursorAdd(uint bin, uint jobs);
@@ -1061,6 +1067,14 @@ public struct HookScene : IScene {
     public void storePathColor(uint item, float4 color);
     __target_intrinsic(cuda, "fcptWalkRegen($0, $1, $2, $3)")
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
+#endif
+#ifdef FK_WAVE
+    __target_intrinsic(cuda, "fcptWaveSave($0, $1, $2)")
+    public void waveSave(uint path, WaveState s, uint key);
+    __target_intrinsic(cuda, "fcptWaveLoad($0, $1)")
+    public void waveLoad(uint path, out WaveState s);
+    __target_intrinsic(cuda, "fcptWaveKey($0)")
+    public uint waveKey(Hit hit);
 #endif
     __target_intrinsic(wgsl, "atomicAdd(&shift_queue.counts[$0], $1)")
     __target_intrinsic(cuda, "fcptQueueCountAdd($0, $1)")
@@ -1806,6 +1820,19 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     return fail;
 }
 
+#ifdef FK_WAVE
+// Wavefront (scratch): a path's state at the walk loop's head, which a launch resumes where the last suspended it
+public struct WaveState {
+    Ray ray; Hit hit; float spread; float width; uint layer; bool passed; bool passes; float3 scatter_in;
+    float3 weight; float3 glowed; float3 extinction_in; float g_in; uint filling; bool turned; float3 throughput;
+    float density; bool is_inside; float wavelength; float3 spectral_weight; NEEVertex nee_vertex; float threshold;
+    float3 reconnection; Vertex prev; float sky_pdf; Reservoir chain; uint strata; float3 chain_throughput;
+    bool viewed; uint camera_b; float2 raster; uint b; float3 color; float3 glow; uint seed; uint rpath;
+    // The launch's control, not kept: the vertex to suspend at, whether resumed, whether suspended
+    uint stop; bool resume; bool suspended;
+};
+func noWave() -> WaveState { var w: WaveState; w.stop = UINT_MAX; w.resume = false; w.suspended = false; return w; }
+#endif
 #ifdef FK_REGEN
 // The state of a path from dom of r's seed and wavelength stratum, before its camera segment
 [ForceInline] func pathStart(dom: Domain, r: Reservoir, out ray: Ray, out hit: Hit, out spread: float, out width: float,
@@ -1866,13 +1893,22 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
 #ifdef FK_REGEN
 [ForceInline] public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float,
     inout sel: Selection) -> Shift {
+#ifdef FK_WAVE
+    var wave: WaveState = noWave();
+    return walkPaths<S, false>(scene, dom, r, replay, scale, sel, wave);
+#else
     return walkPaths<S, false>(scene, dom, r, replay, scale, sel);
+#endif
 }
 
 // The walk; REGEN, generating where regenerating, each next path walked from its own dom and r where one ends, their
 // lets below r's, which hold no end. Its instance of no REGEN is the walk's alone, every other launch's
 func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Reservoir, replay: bool, scale: float,
-    inout sel: Selection) -> Shift {
+    inout sel: Selection
+#ifdef FK_WAVE
+    , inout wave: WaveState
+#endif
+    ) -> Shift {
     var dom: Domain = first;
     var r: Reservoir = first_r;
 #else
@@ -1920,6 +1956,37 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     var chain: Reservoir;
     var strata: uint;
     var chain_throughput: float3;
+#ifdef FK_WAVE
+    if (wave.resume) {
+        ray = wave.ray;
+        hit = wave.hit;
+        spread = wave.spread;
+        width = wave.width;
+        layer = wave.layer;
+        passed = wave.passed;
+        passes = wave.passes;
+        scatter_in = wave.scatter_in;
+        weight = wave.weight;
+        glowed = wave.glowed;
+        extinction_in = wave.extinction_in;
+        g_in = wave.g_in;
+        filling = wave.filling;
+        turned = wave.turned;
+        throughput = wave.throughput;
+        density = wave.density;
+        is_inside = wave.is_inside;
+        wavelength = wave.wavelength;
+        spectral_weight = wave.spectral_weight;
+        nee_vertex = wave.nee_vertex;
+        threshold = wave.threshold;
+        reconnection = wave.reconnection;
+        prev = wave.prev;
+        sky_pdf = wave.sky_pdf;
+        chain = wave.chain;
+        strata = wave.strata;
+        chain_throughput = wave.chain_throughput;
+    } else
+#endif
     pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, weight, glowed, extinction_in, g_in,
         filling, turned, throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold,
         reconnection, prev, sky_pdf, chain, strata, chain_throughput);
@@ -1976,7 +2043,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #endif
     // Last vertex of the camera's segment
     AT_FCPT(var camera_b: uint = UINT_MAX;)
+#ifdef FK_WAVE
+    if (mediaUsed() && !wave.resume) {
+#else
     if (mediaUsed()) {
+#endif
         // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
         var b: uint = UINT_MAX;
         ray.origin = dom.x0;
@@ -2012,7 +2083,14 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     // A generated path's end, every one taken at the loop's head
     var path_done: bool = false;
 #endif
-#ifdef FK_FCPT_WALK
+#ifdef FK_WAVE
+    if (wave.resume) {
+        viewed = wave.viewed;
+        camera_b = wave.camera_b;
+        raster = wave.raster;
+    }
+    for (var b: uint = select(camera_b + 1u, wave.b, wave.resume); ; b++) {
+#elif defined(FK_FCPT_WALK)
     for (var b: uint = camera_b + 1u; ; b++) {
 #else
     for (var b: uint = 0u; ; b++) {
@@ -2043,6 +2121,22 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #else
             break;
 #endif
+        }
+#endif
+#ifdef FK_WAVE
+        // Suspended at the first loop head at or past vertex stop (a medium's scattering vertices count in b
+        // within one iteration), its hit traced: the next launch resumes it here
+        if (b >= wave.stop) {
+            wave.ray = ray; wave.hit = hit; wave.spread = spread; wave.width = width; wave.layer = layer;
+            wave.passed = passed; wave.passes = passes; wave.scatter_in = scatter_in; wave.weight = weight;
+            wave.glowed = glowed; wave.extinction_in = extinction_in; wave.g_in = g_in; wave.filling = filling;
+            wave.turned = turned; wave.throughput = throughput; wave.density = density; wave.is_inside = is_inside;
+            wave.wavelength = wavelength; wave.spectral_weight = spectral_weight; wave.nee_vertex = nee_vertex;
+            wave.threshold = threshold; wave.reconnection = reconnection; wave.prev = prev; wave.sky_pdf = sky_pdf;
+            wave.chain = chain; wave.strata = strata; wave.chain_throughput = chain_throughput;
+            wave.viewed = viewed; wave.camera_b = camera_b; wave.raster = raster; wave.b = b;
+            wave.suspended = true;
+            return fail;
         }
 #endif
         AT_FCPT(let at_raster: float2 = raster; raster = float2(-1.0f);)
@@ -3247,7 +3341,11 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
     if (begun || nextPath(scene, initial, scale, seen, r, path)) {
         __target_switch {
         case cuda: case cpp: scene.walkRegenCallable(path, r, scale, initial); break;
+#ifdef FK_WAVE
+        default: { var wave: WaveState = noWave(); walkPaths<S, true>(scene, path, r, false, scale, initial, wave); }
+#else
         default: walkPaths<S, true>(scene, path, r, false, scale, initial);
+#endif
         }
     }
 #endif
@@ -3535,11 +3633,69 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 #ifdef FK_REGEN
 [CudaDeviceExport] public func walk_regen_hook(dom: Domain, r: Reservoir, scale: float, inout sel: Selection) -> Shift {
     HookScene scene;
+#ifdef FK_WAVE
+    var wave: WaveState = noWave();
+    return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel, wave);
+#else
     return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel);
+#endif
 }
 [CudaDeviceExport] public func restir_initial_regen_hook(global_invocation_id: uint3) {
     HookScene scene;
     restir_initial_regen(scene, global_invocation_id);
+}
+#endif
+#ifdef FK_WAVE
+// Wavefront (scratch): restir_initial's pass at one path per pixel, ReSTIR off, split at the walk loop's heads. Path
+// path (its pixel's index) begins as restir_initial's sample 0 or resumes from its kept state; walked up to vertex
+// stop's head it is kept with its next hit's key, else its colour is added as restir_initial adds it and it ends
+func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
+    let size: uint2 = scene.renderSize();
+    let p: int2 = int2(int(path % size.x), int(path / size.x));
+    let scale: float = 1.0f / float(scene.samples());
+    var sel: Selection = emptySelection();
+    sel.sums = true;
+    var r: Reservoir = emptyReservoir();
+    var dom: Domain = {};
+    var wave: WaveState = noWave();
+    if (resume) {
+        scene.waveLoad(path, wave);
+        sel.color = wave.color;
+        sel.glow = wave.glow;
+        r.seed = wave.seed;
+        r.path = wave.rpath;
+    } else {
+        if (!scene.currentDomain(p, dom)) {
+            scene.waveSave(path, wave, UINT_MAX);
+            return;
+        }
+        let k: uint = scene.frame() * scene.samples();
+        r.seed = noiseOrigin(uint2(p), k);
+        r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(path, k), PATH_STRATUM, 7u);
+        if (!seedDomain(scene, p, r.seed, dom)) {
+            scene.addColor(p, float4(scene.missed(p, dom, scale), 1.0f));
+            scene.waveSave(path, wave, UINT_MAX);
+            return;
+        }
+    }
+    wave.stop = resume ? max(stop, wave.b + 1u) : stop; // A resumed path walks one vertex at least
+    wave.resume = resume;
+    wave.suspended = false;
+    walkPaths<S, false>(scene, dom, r, false, scale, sel, wave);
+    if (wave.suspended) {
+        wave.color = sel.color;
+        wave.glow = sel.glow;
+        wave.seed = r.seed;
+        wave.rpath = r.path;
+        scene.waveSave(path, wave, scene.waveKey(wave.hit));
+        return;
+    }
+    scene.addColor(p, float4(sel.glow / float(scene.samples()) + sel.color, 1.0f));
+    scene.waveSave(path, wave, UINT_MAX);
+}
+[CudaDeviceExport] public func wave_hook(path: uint, resume: bool, stop: uint) {
+    HookScene scene;
+    wave(scene, path, resume, stop);
 }
 #endif
 #if defined(FK_RESTIR_PASSES) && !defined(FK_REGEN_ALONE)
