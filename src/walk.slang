@@ -2017,6 +2017,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #else
     for (var b: uint = 0u; ; b++) {
 #endif
+#ifdef FK_FCPT_WALK
         if (REGEN && path_done) {
 #ifdef FK_RESTIR_PASSES
             if (replay || !regenerating(scene, sel.sums) || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
@@ -2043,6 +2044,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             break;
 #endif
         }
+#endif
         AT_FCPT(let at_raster: float2 = raster; raster = float2(-1.0f);)
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
         // A reconnection ray meeting another surface first is not in the image of the shift
@@ -2151,7 +2153,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
         if (used && rgb_to_greyscale(emission) > 0.0f) {
+#ifdef FK_FCPT_WALK
             emission *= emissionWeight<S, REGEN>(scene, nee_vertex, hit, ray.origin);
+#else
+            emission *= emissionWeight(scene, nee_vertex, hit, ray.origin);
+#endif
         }
         // Replaying the suffix after the reconnection vertex up to the emission it ends at
         if (replay && rc == RC_SURFACE && b > k && b == end && (end_type == END_EMIT || end_type == END_POINT)) {
@@ -2377,11 +2383,15 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     if (replay) {
                         return fail;
                     }
+#ifdef FK_FCPT_WALK
                     if (!REGEN) {
                         break;
                     }
                     path_done = true;
                     continue;
+#else
+                    break;
+#endif
                 }
                 var bsdf_sampled: SampleBSDF;
                 AT_FCPT(if (hair) bsdf_sampled = scene.sampleHair(surface.hair, material.albedo,
@@ -2394,11 +2404,15 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     if (replay) {
                         return fail;
                     }
+#ifdef FK_FCPT_WALK
                     if (!REGEN) {
                         break;
                     }
                     path_done = true;
                     continue;
+#else
+                    break;
+#endif
                 }
 #endif
                 // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
@@ -2633,11 +2647,15 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 survival_probability = survivalProbability(abs(throughput), density);
             }
             if (last || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
+#ifdef FK_FCPT_WALK
                 if (!REGEN) {
                     break;
                 }
                 path_done = true;
                 continue;
+#else
+                break;
+#endif
             }
             density *= survival_probability;
         }
@@ -2677,16 +2695,21 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sky_pdf, sel, wavelength, spectral_weight, ended)) {
+#ifdef FK_FCPT_WALK
                 if (!REGEN || replay) {
                     return ended;
                 }
                 path_done = true;
                 continue;
+#else
+                return ended;
+#endif
             }
             AT_FCPT(viewed = viewed && b == unscattered;)
         }
         if (hit.instance_index == UINT_MAX) {
             // The sky is sampled before the last vertex alone, so it is not met past it either, but straight through
+#ifdef FK_FCPT_WALK
             if (!REGEN) {
                 if (b >= scene.maxBounces() && !straight) {
                     return fail;
@@ -2695,8 +2718,12 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
             }
             if (replay && b >= scene.maxBounces() && !straight) {
+#else
+            if (b >= scene.maxBounces() && !straight) {
+#endif
                 return fail;
             }
+#ifdef FK_FCPT_WALK
             if (replay) {
                 return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
@@ -2707,6 +2734,10 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             }
             path_done = true;
             continue;
+#else
+            return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
+                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+#endif
         }
         // No glow past the last vertex, as none before the vertex a light sampling one ends at
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight,
@@ -3088,6 +3119,7 @@ func seedDomain<S: IScene>(scene: S, p: int2, seed: uint, inout dom: Domain) -> 
     }
 }
 
+#ifdef FK_FCPT_WALK
 // The path of p's sample k: its seed and wavelength stratum in r, its domain the seed's, from p's dom; false where it
 // misses, the world it sees at the paths' share added to seen
 func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, scale: float, out r: Reservoir,
@@ -3141,6 +3173,7 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
     return false;
 }
 
+#endif
 // Initial candidates of p, each path from the domain of its own seed
 public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
@@ -3181,6 +3214,7 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     // The camera medium's glow at the paths' share, the walks having summed it unscaled
     seen += initial.glow / float(scene.samples());
     scene.addColor(p, float4(select(seen, seen + initial.color, initial.sums), 1.0f));
+#ifdef FK_FCPT_WALK
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
@@ -3216,6 +3250,7 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
         default: walkPaths<S, true>(scene, path, r, false, scale, initial);
         }
     }
+#endif
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
