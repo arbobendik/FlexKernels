@@ -15,6 +15,8 @@ struct Shape { V center; float radius; bool inward; Material layer[2]; unsigned 
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static Medium camera_fog = {ZERO, ZERO};
+// The fog's emission per unit length
+static V fog_glow = ZERO;
 static float handed_distance;
 static V segment_start;
 static bool checking = false;
@@ -209,7 +211,7 @@ static int tracked = 0, tracked_misfits = 0;
 // The camera's fog alike at every point; the camera's own segment the one its rays leave by no lobe
 Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay ray, V* glow) {
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
-    return *glow = ZERO, camera_fog;
+    return *glow = fog_glow, camera_fog;
 }
 // A scattering vertex's medium as the walk hands it on, checked in the homogeneous fog of albedo 1
 static bool scatters_checked = false;
@@ -887,5 +889,27 @@ int main() {
         {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none}};
     failed += waved(center, none, " of a fog ball", &fog_ball, true);
+    {
+        // FlexKernels' ratio tracking through a fog of extinction 0.5 glowing 1 over d = 2, its majorant the
+        // extinction, 2^18 seeds: it passes T = exp(-0.5 d) and gathers the glow g (1 - T) / sigma (the walk's furnaces
+        // through fog above check its delta tracking)
+        const float d = 2, sigma = 0.5f, T = expf(-sigma * d);
+        camera_fog = {scaled(ONE, sigma), scaled(ONE, sigma)}, fog_glow = ONE;
+        double passed = 0, glowed = 0;
+        const unsigned N = 1u << 18;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO;
+            passed += passing_hook(camera_fog, 0, ZERO, V(0, 0, 1), 0, d, &state, MediumRay{false, 0, 0, d, 0}, false,
+                &glow).x;
+            glowed += glow.x;
+        }
+        const double pass = passed / N, glow = glowed / N;
+        const bool off = fabs(pass - T) > 0.005 || fabs(glow - (1 - T) / sigma) > 0.01;
+        failed += off;
+        printf("tracking: passed %.4f of %.4f, glow %.4f of %.4f%s\n", pass, T, glow, (1 - T) / sigma,
+            off ? "  FAILED" : "");
+        camera_fog = {ZERO, ZERO}, fog_glow = ZERO;
+    }
     return failed;
 }
