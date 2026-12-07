@@ -402,6 +402,35 @@ static int regenerated(V center, const Medium& clear) {
     return !ok;
 }
 
+// Refilling waves (scratch), of a scene whose paths reach later loop heads: each item's colour by its own frame's
+// launch, then by waves whose slots, where a path ends,
+// take regeneration's next item, one vertex a launch past the first, compared bit for bit
+static int refilled(const std::vector<Shape>& shapes) {
+    scene = shapes;
+    bounces = 6;
+    memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+    for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
+        for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
+    Vector<float, 4> own[RP * RS];
+    memcpy(own, item_colors, sizeof own);
+    memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+    regen = true, regen_frame = RF, next_item = RP;
+    int launches = 1, resumed = 0;
+    for (unsigned i = 0; i < RP; i++) wave_hook(i, false, 1);
+    for (bool any = true; any; launches++) {
+        any = false;
+        for (unsigned j = RP; j-- > 0;) if (wave_keys[j] != 0xFFFFFFFFu) wave_hook(j, true, 1), any = true, resumed++;
+    }
+    regen = false;
+    int unequal = 0, stores = 0;
+    for (unsigned i = 0; i < RP * RS; i++)
+        unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
+    const bool ok = unequal == 0 && stores == 0 && next_item == RP * RS && resumed > 0;
+    printf("refilled waves: %d of %u items unequal to their own launch's, %d not stored once, %d resumptions over %d"
+        " launches%s\n", unequal, RP * RS, stores, resumed, launches, ok ? "" : "  FAILED");
+    return !ok;
+}
+
 int main() {
     int failed = 0;
     const V camera(0, 0, 3), center(0, 0, 0);
@@ -875,6 +904,7 @@ int main() {
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none},
         {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none}};
     failed += waved(center, none, " of metal, glass layers and partial coverage", &mixed, true);
+    failed += refilled(mixed);
     // and in a scattering fog filling the scene (media: scattering vertices, transmittance, the camera's segment)
     const std::vector<Shape> fogged = {{center, 1, false, {metal}, 1, 0.6f, false, fog},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, fog}};

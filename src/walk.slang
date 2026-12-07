@@ -1828,6 +1828,7 @@ public struct WaveState {
     float density; bool is_inside; float wavelength; float3 spectral_weight; NEEVertex nee_vertex; float threshold;
     float3 reconnection; Vertex prev; float sky_pdf; Reservoir chain; uint strata; float3 chain_throughput;
     bool viewed; uint camera_b; float2 raster; uint b; float3 color; float3 glow; uint seed; uint rpath;
+    uint item; // Refilling (scratch): the regeneration item the slot walks, whose colour it stores
     // The launch's control, not kept: the vertex to suspend at, whether resumed, whether suspended
     uint stop; bool resume; bool suspended;
 };
@@ -2118,6 +2119,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             AT_FCPT(raster = dom.raster;)
             b = 0u;
             path_done = false;
+#ifdef FK_WAVE
+            if (wave.stop != UINT_MAX) {
+                wave.stop = 1u; // A slot's next item (refilling, scratch): its first vertex in this launch
+            }
+#endif
 #else
             break;
 #endif
@@ -2135,6 +2141,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             wave.threshold = threshold; wave.reconnection = reconnection; wave.prev = prev; wave.sky_pdf = sky_pdf;
             wave.chain = chain; wave.strata = strata; wave.chain_throughput = chain_throughput;
             wave.viewed = viewed; wave.camera_b = camera_b; wave.raster = raster; wave.b = b;
+            wave.seed = r.seed; wave.rpath = r.path; // The walk's own: a refilling slot's next item has its own
             wave.suspended = true;
             return fail;
         }
@@ -3658,12 +3665,31 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     var r: Reservoir = emptyReservoir();
     var dom: Domain = {};
     var wave: WaveState = noWave();
+    // Refilling (scratch) where the consumer regenerates: a slot whose path ends takes regeneration's next item and
+    // walks on, each item's colour stored by the walk as regeneration's are; one vertex a launch past the first
+    let refill: bool = regenerating(scene, true);
     if (resume) {
         scene.waveLoad(path, wave);
         sel.color = wave.color;
         sel.glow = wave.glow;
         r.seed = wave.seed;
         r.path = wave.rpath;
+        sel.random_state = wave.item;
+    } else if (refill) {
+        sel.random_state = path; // The slot's first item, its pixel's path, as restir_initial_regen's
+        var seen: float3 = float3(0.0f);
+        var begun: bool = scene.currentDomain(p, dom);
+        if (!begun) {
+            scene.storePathColor(path, float4(0.0f));
+            scene.waveSave(path, wave, UINT_MAX);
+            return;
+        }
+        let first: Domain = dom;
+        begun = beginPath(scene, p, path, scene.frame(), first, scale, r, dom, seen);
+        if (!begun && !nextPath(scene, sel, scale, seen, r, dom)) {
+            scene.waveSave(path, wave, UINT_MAX);
+            return;
+        }
     } else {
         if (!scene.currentDomain(p, dom)) {
             scene.waveSave(path, wave, UINT_MAX);
@@ -3681,16 +3707,21 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     wave.stop = resume ? max(stop, wave.b + 1u) : stop; // A resumed path walks one vertex at least
     wave.resume = resume;
     wave.suspended = false;
-    walkPaths<S, false>(scene, dom, r, false, scale, sel, wave);
+    if (refill) {
+        walkPaths<S, true>(scene, dom, r, false, scale, sel, wave);
+    } else {
+        walkPaths<S, false>(scene, dom, r, false, scale, sel, wave);
+    }
     if (wave.suspended) {
         wave.color = sel.color;
         wave.glow = sel.glow;
-        wave.seed = r.seed;
-        wave.rpath = r.path;
+        wave.item = sel.random_state;
         scene.waveSave(path, wave, scene.waveKey(wave.hit));
         return;
     }
-    scene.addColor(p, float4(sel.glow / float(scene.samples()) + sel.color, 1.0f));
+    if (!refill) { // Refilling, the walk stored each item's colour as it ended
+        scene.addColor(p, float4(sel.glow / float(scene.samples()) + sel.color, 1.0f));
+    }
     scene.waveSave(path, wave, UINT_MAX);
 }
 [CudaDeviceExport] public func wave_hook(path: uint, resume: bool, stop: uint) {
