@@ -16,7 +16,7 @@ static Material mixed(uint32_t offset, uint32_t k) { return MIX[offset + k]; }
 static float weight(uint32_t offset, uint32_t k) { return WEIGHTS[offset + k]; }
 struct Sphere { V center; float radius; Material mat; uint32_t offset, count; };
 static Sphere SPHERES[4]; static uint32_t SPHERE_COUNT = 0, MAX_BOUNCES = 2;
-static bool USE_CDF = true, LOBE_WORLD = false; static int SKY_SHADOWS = 0;
+static bool USE_CDF = true, LOBE_WORLD = false, SUMS = false; static int SKY_SHADOWS = 0;
 static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
@@ -207,6 +207,7 @@ static Selection walked(const Domain& dom, int i) {  // Camera sample i's path, 
     path.seed = hash(3 * i + 2);
     Selection sel = {};
     sel.random_state = hash(3 * i + 3);
+    sel.sums = SUMS;
     walk_hook(dom, path, false, 1, &sel);
     return sel;
 }
@@ -271,6 +272,34 @@ static bool skyTests() {
     }
     printf("mixed sky zero weights: finite zero %d%s\n", zero_ok, tag[!zero_ok]);
     return ok && zero_ok;
+}
+// A mix sampled by one closure and weighed by every closure toward the direction (Cycles' estimate): a convex sphere under
+// the CDF-sampled sky, lit by one bounce, so its mean is the closures' weighted means; for a blackboard's mix (0.94 of a dark
+// Lambert, 0.06 of a white glossy of roughness 0.612) and half of each: the mix within two standard errors of the weighted
+// closures alone, its per-sample standard deviation printed (the estimate's variance against the picked closure's); summed, as
+// with ReSTIR off, where the estimate applies
+static bool mixFurnace() {
+    bool ok = true;
+    const char* tag[2] = {"", "  FAILED"};
+    MIX[0] = diffuse(V(0.05f, 0.05f, 0.05f)), MIX[1] = material(V(0.8f, 0.8f, 0.8f), 0.612f, 1, 0);
+    SPHERE_COUNT = 1, MAX_BOUNCES = 2, LOBE_WORLD = false, USE_CDF = true, SUMS = true;  // ReSTIR off: summed
+    const float GLOSSY_SHARES[2] = {0.06f, 0.5f};
+    for (const float g : GLOSSY_SHARES) {
+        double m[3], se[3], sd = 0;
+        const float w[3][2] = {{1 - g, g}, {1, 0}, {0, 1}};
+        for (int c = 0; c < 3; c++) {
+            WEIGHTS[0] = w[c][0], WEIGHTS[1] = w[c][1];
+            SPHERES[0] = {ZERO, 1, MIX[0], 0, 2};
+            furnaceWalk(1 << 18, V(0, 0, 3), ZERO, 0.3f, m[c], se[c]);
+            if (c == 0) sd = se[0] * sqrt(double(1 << 18));
+        }
+        const double ref = (1 - g) * m[1] + g * m[2], e = sqrt(se[0] * se[0] + (1 - g) * (1 - g) * se[1] * se[1] + g * g * se[2] * se[2]);
+        const bool pass = fabs(m[0] - ref) < 2 * e;
+        printf("mix furnace %.2f glossy: %.5f vs weighted closures %.5f +- %.5f, per-sample std %.5f%s\n", g, m[0], ref, e, sd,
+            tag[!pass]);
+        ok = ok && pass;
+    }
+    return ok;
 }
 // The kept paths of 4096 camera samples, each replayed onto itself (f within 1e-5 of the kept times the jacobian, that
 // within 5e-4 of 1) and shifted to a camera moved aside; counted by kind, failing on no path of a kind need asks for
@@ -386,5 +415,6 @@ int main() {
     const bool mix_ok = finite && mix_err < 1e-5;
     printf("diffuse and translucent: finite %d, off weighted sum by %.1e%s\n", finite, mix_err,
         mix_ok ? "" : "  FAILED");
-    return !(ok & mix_ok & skyTests() & restirTests());  // Every row run, whichever fails
+    const bool rows = ok & mix_ok & skyTests() & restirTests();
+    return !(rows & mixFurnace());  // Every row run, whichever fails, the mix furnace last (it sets the scene)
 }

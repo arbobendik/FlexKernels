@@ -2580,6 +2580,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
             var closure_total: float = 1.0f;
+            AT_FCPT(var mixed_on: bool = false;)  // The sample weighed by every closure, its own lobe dropped or not
             if (mixed AT_FCPT(&& !hair)) {
                 let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surface.closure_offset,
                     surface.closure_count, wavelength, blur, surface.random_state);
@@ -2655,6 +2656,23 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 }
                 if (mixed AT_FCPT(&& !hair)) {
                     bsdf_sampled.throughput *= closure_total;
+#ifdef FK_FCPT_WALK
+                    // As Cycles: a sample of no singular lobe weighed by every closure toward it, sum_k w_k f_k over
+                    // sum_k w_k / W PDF_k, its picked closure's estimate past a singular lobe and where ReSTIR resamples
+                    // (its shifts replay the picked closure's)
+                    let spread: bool = bsdf_sampled.lobe == LOBE_DIFFUSE || bsdf_sampled.lobe == LOBE_SHEEN_VELVET
+                        || bsdf_sampled.lobe == LOBE_TOON;
+                    let rough: float = select(material.roughness, material.coat_roughness, bsdf_sampled.lobe == LOBE_COAT);
+                    if ((spread || !(rough == 0.0f || (bsdf_sampled.lobe == LOBE_REFRACT && eta.x == eta.y))) && !wrong_side
+                        && bsdf_sampled.pdf > 0.0f && sel.sums) {
+                        var all_density: float;
+                        let all_f: float3 = closuresBSDF(ray.unit_direction, bsdf_sampled.unit_direction, surface.smooth_n,
+                            surface.closure_offset, surface.closure_count, wavelength, blur, mask, eta.x, eta.y,
+                            bsdf_sampled.refracted, surface.random_state, all_density);
+                        if (all_density > 0.0f) bsdf_sampled.throughput = all_f / all_density;
+                        mixed_on = all_density > 0.0f && any(all_f != float3(0.0f));
+                    }
+#endif
                 }
                 lobe_index = bsdf_sampled.lobe;
                 dir = bsdf_sampled.unit_direction;
@@ -2748,8 +2766,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #else
             straight = lobe_index == LOBE_REFRACT && material.ior == 1.0f;
 #endif
-            // Past the bounces a transparent pass alone goes on, past a diffuse bounce no dropped lobe
-            if ((!live && !straight) || (AT_FCPT(!hair &&) (droppedLobes(mask, material) >> lobe_index & 1u) == 1u)) {
+            // Past the bounces a transparent pass alone goes on, past a diffuse bounce no dropped lobe but where another
+            // closure reaches the direction
+            if ((!live && !straight) || (AT_FCPT(!hair && !mixed_on &&) (droppedLobes(mask, material) >> lobe_index & 1u) == 1u)) {
                 if (replay) {
                     return fail;
                 }
