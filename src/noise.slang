@@ -313,12 +313,14 @@ func sobol(i: uint, d: uint) -> uint {
     return r;
 }
 // A first vertex's variable: its pixel's sequence (seed by the address's texel, the variable's pair), index the
-// address's time, shuffled by its own scramble; the light's pick dimension 2 of its point's pair
+// address's time, shuffled by its own scramble within its 512-block (Cycles' shuffled_index_mask); the light's pick
+// dimension 2 of its point's pair. Past 512 paths the origin's shift reseeds it: a pixel's samples are independent
+// 512-point nets, the time field (9 bits beside the flag, the seed's 32 holding x and y in 11 each) the limit
 func sobolDraw(address: uint, variable: uint) -> float {
     let pick: bool = (variable & ~NOISE_SECOND) == NOISE_LIGHT_PICK;
     let seed: uint = stream(address & 0x3FFFFFu, select(variable & ~NOISE_SECOND, NOISE_LIGHT_U, pick));
     let d: uint = select(select(0u, 1u, (variable & NOISE_SECOND) != 0u), 2u, pick);
-    let x: uint = owen(sobol(owen(address >> 23u, seed), d), hash(seed + d));
+    let x: uint = owen(sobol(owen(address >> 23u, seed) & 511u, d), hash(seed + d));  // A block of 512, as Cycles masks
     return (float(x >> 8u) + 0.5f) / 16777216.0f;
 }
 
