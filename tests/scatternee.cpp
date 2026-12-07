@@ -60,7 +60,7 @@ int main() {
         for (int i = 0; i < N; i++) {
             ShadowContext context = {V(0.1f, 0.1f, 0.1f), V(0.1f, 0.1f, 0.1f), Vector<uint32_t, 2>(9, 9), dir, 3, 0, false,
                 0, 0, {}, false};
-            const TreeSample s = sampleLightTree_0(V(0, 0, 0), dir, dir, 0, true, hash(i), &context);
+            const TreeSample s = sampleLightTree_0(V(0, 0, 0), dir, dir, 0, true, hash(i), &context, 0);
             sum += s.radiance.x, sum2 += double(s.radiance.x) * s.radiance.x;
         }
         const double mean = sum / N, se = sqrt((sum2 / N - mean * mean) / N);
@@ -80,7 +80,7 @@ int main() {
         for (int i = 0; i < N; i++) {
             ShadowContext context = {V(0.1f, 0.1f, 0.1f), V(0.1f, 0.1f, 0.1f), Vector<uint32_t, 2>(9, 9), DOWN, 3, 0,
                 false, 0, 0, {}, false};
-            const TreeSample s = sampleLightTree_0(from, DOWN, DOWN, 0, true, hash(i), &context);
+            const TreeSample s = sampleLightTree_0(from, DOWN, DOWN, 0, true, hash(i), &context, 0);
             sum += s.radiance.x, sum2 += double(s.radiance.x) * s.radiance.x;
         }
         const double mean = sum / N, se = sqrt((sum2 / N - mean * mean) / N);
@@ -95,9 +95,9 @@ int main() {
             0, 0, {}, false};
         blocked = i % 3 == 0;
         shadow_first = true;
-        const TreeSample after = sampleLightTree_0(V(0, 0, 0), DOWN, DOWN, 0, true, hash(i), &context);
+        const TreeSample after = sampleLightTree_0(V(0, 0, 0), DOWN, DOWN, 0, true, hash(i), &context, 0);
         shadow_first = false;
-        const TreeSample before = sampleLightTree_0(V(0, 0, 0), DOWN, DOWN, 0, true, hash(i), &context);
+        const TreeSample before = sampleLightTree_0(V(0, 0, 0), DOWN, DOWN, 0, true, hash(i), &context, 0);
         unlike += after.radiance.x != before.radiance.x || after.dir.x != before.dir.x || after.dir.z != before.dir.z
             || after.density != before.density;
     }
