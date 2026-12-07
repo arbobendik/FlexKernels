@@ -117,6 +117,9 @@ LightBounds HookScene_lightBounds_0(uint32_t) {
 }
 Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit) { return 0; }
+// The sun's bounces, as Cycles' light max bounces: it lights vertices up to them alone
+static uint32_t sun_bounces = 0xFFFFFFFFu;
+uint32_t HookScene_lightBounces_0(Hit) { return sun_bounces; }
 static bool slot_leaf = false;
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf; }
 Light HookScene_light_0(uint32_t) { return Light{SUN, 0, ONE, 1e8f, 0}; }
@@ -1137,6 +1140,9 @@ int main() {
     camera_fog = {scaled(ONE, 0.2f), scaled(ONE, 0.2f)};
     scene = {{center, 1, false, {dielectric(1)}, 1, 1, true, camera_fog}};
     furnace("sun in fog 0.2, bounces 1", center, V(0, 0, -1), 0, 0.014264, failed);
+    sun_bounces = 0;  // The sun capped at no bounce: single scattering alone
+    furnace("sun in fog 0.2, the sun capped at 0 bounces", center, V(0, 0, -1), 0, 0.0123111, failed);
+    sun_bounces = 0xFFFFFFFFu;
     // (s / 4 pi) int_0^T exp(-s (t + sqrt(1 - t^2) - x)) dt at the camera's x, by scipy's quad
     bounces = 0;
     camera_fog = {scaled(ONE, 10), scaled(ONE, 10)};

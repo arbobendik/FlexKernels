@@ -75,6 +75,9 @@ struct TestScene : IScene {
     uint4 lightNode(uint n) { return uint4(n == 0u ? 0u : n, n, 0u, 0u); }
     uint lightSecond(uint n) { return 2u; }
     uint lightSlot(Hit hit) { return hit.triangle_index; }
+#ifdef FK_FCPT_WALK
+    uint lightBounces(Hit hit) { return hit.triangle_index % 9u; }
+#endif
     uint4 lightTrail(uint j) { return uint4(j, 0u, 1u + j % 2u, 0u); }
     bool slotLeaf(uint n, uint j, uint4 trail_texel) { return n == trail_texel.z; }
     Light light(uint index) { return Light(float3(float(index)), 0.0f, float3(1.0f), 1.0f, 0.1f); }
