@@ -1417,7 +1417,7 @@ func closuresLight(in_dir: float3, light: TreeSample, surface: Surface, waveleng
     let refracted: bool = dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, light.dir) <= 0.0f;
     var density: float;
     let f: float3 = closuresBSDF(in_dir, light.dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
-        wavelength, eta.x, eta.y, refracted, surface.random_state, density);
+        wavelength, 0.0f, eta.x, eta.y, refracted, surface.random_state, density);
     let weigh: bool = competing && light.density != 0.0f;
     return f * light.radiance * select(1.0f, light.density * light.density / (light.density * light.density
         + density * density), weigh);
@@ -1582,7 +1582,7 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
     var terms: float3[6];
     var pdfs: float[6];
     var density: float;
-    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, eta_i, eta_o,
+    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, 0.0f, eta_i, eta_o,
         wrongSide(is_inside, false, dir, geometry_n), random_state, terms, pdfs, density);
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
@@ -2213,7 +2213,7 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
         let passing: bool = !live && b < LAST_VERTEX
             && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u);
         var nee: bool = scatter && live;
-        if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, n_dot_v, eta.x,
+        if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, 0.0f, n_dot_v, eta.x,
             eta.y);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         // Light is sampled at the top layer alone
@@ -2425,7 +2425,7 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
             var closure_total: float = 1.0f;
             if (mixed && !hair) {
                 let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, surface.random_state);
+                    surfaceClosureCount(surface), wavelength, 0.0f, surface.random_state);
                 closure_total = picked.total;
                 if (closure_total > 0.0f) {
                     material = picked.material;
@@ -2604,7 +2604,7 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
                 mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, eta.x, eta.y, mis_refracted, surface.random_state);
+                    surfaceClosureCount(surface), wavelength, 0.0f, eta.x, eta.y, mis_refracted, surface.random_state);
             }
             if (nee && !delta && !wrong_side) {
                 let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, through);
