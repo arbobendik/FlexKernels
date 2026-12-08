@@ -37,10 +37,16 @@ for sha in $commits; do
         git -C "$consumer" reset -q --hard
         continue
     fi
-    case ${1%%:*} in
+    # A commit the consumer cannot build alone is skipped as above; the last must still build
+    if ! case ${1%%:*} in
         cuda*) make -C "$consumer" ;;
         wgsl*) (cd "$consumer" && bash ./build-script) ;;
-    esac
+    esac; then
+        [ "$sha" != "${commits##*[[:space:]]}" ] || exit 1
+        echo "::warning::$sha does not build the consumer alone; skipped, its changes deploy with the next commit that builds"
+        git -C "$consumer" reset -q --hard
+        continue
+    fi
     GIT_COMMITTER_DATE=$(git log -1 --format=%cI "$sha") git -C "$consumer" commit -q -m "$(git log -1 --format=%B "$sha")" \
         --author="$(git log -1 --format='%an <%ae>' "$sha")" --date="$(git log -1 --format=%aI "$sha")"
 done
