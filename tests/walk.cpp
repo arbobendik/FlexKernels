@@ -230,6 +230,8 @@ static bool summing = false, seen = false;
 static bool resampled = false;
 // Standard error of the last furnace's mean
 static double furnace_se = 0;
+// Cycles' clamps of direct and indirect contributions, 0 for none
+static Vector<float, 2> clamps(0, 0);
 // Channel the furnace reads
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7
@@ -268,6 +270,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
+        sel.clamps = clamps;
         segment_start = camera, walk_tracks = 0;
         walk_hook(dom, path, false, 1, &sel);
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
@@ -710,6 +713,56 @@ int main() {
         wrong += suffixWithin(prefix, 1 | 1u << 24, 0x1F7DF7C2u);
         failed += wrong > 0;
         printf("bounce kinds and limits: %d wrong%s\n", wrong, wrong > 0 ? "  FAILED" : "");
+        // Cycles' clamps: sum(|rgb|) <= 3 c, none for c = 0; direct for light sampled at the first vertex and what its
+        // bounce meets, transparent passes aside; the clamped colour alone, w_sum as resampled
+        const V red(3, 0, 0);
+        int clamped = clampContribution(red, 0.5f)[0] != 1.5f || clampContribution(red, 0)[0] != 3;
+        clamped += clampContribution(V(-1, 0, 0), 1)[0] != -1 || clampContribution(V(NAN, 1, 0), 0)[0] != 0;
+        const Reservoir empty = {};
+        const uint32_t kinds[][3] = {{0, 0, 1}, {0, 1, 0}, {1, 1, 1}, {1, 2, 0}, {1, 1 | 1u << 6, 0}, {3, 1u << 12, 1},
+            {0, 3u << 24, 1}, {4, 1u << 18, 0}};
+        for (const auto& row : kinds) {
+            clamped += (withEnd(empty, row[0], 1, ONE, row[1]).bounces >> 30 & 1) != row[2];
+        }
+        Selection resampling = {};
+        resampling.clamps = Vector<float, 2>(1, 0);
+        offer(&resampling, withEnd(empty, 0, 1, ONE, 0), V(3, 3, 3));
+        clamped += resampling.color[0] != 1 || resampling.w_sum != 3;
+        // A shifted sample's f * W clamped before its MIS weight
+        Reservoir unit = withEnd(empty, 0, 1, ONE, 0);
+        unit.w = 1;
+        offerShifted(&resampling, unit, Shift{V(3, 3, 3), 1}, 0.25f);
+        clamped += fabsf(resampling.color[0] - 1.25f) > 1e-6f || resampling.clamps[0] != 1;
+        // Inside a shell of albedo 0.5 emitting 1, ReSTIR off: an indirect clamp near 0 leaves the direct 0.5;
+        // resampled, the reservoirs alike under any clamp; an emitter of 5 seen directly clamped to 1
+        sky = 0;
+        sun = false;
+        camera_fog = none;
+        fkBounceLimits = 0x1F7DF7DFu;
+        scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none}};
+        summing = true;
+        clamps = Vector<float, 2>(0, 1e-6f);
+        furnace("shell, indirect clamp 1e-6", camera, center, 0.3f, 0.5, failed);
+        summing = false;
+        std::vector<std::pair<Domain, Reservoir>> kept[2];
+        for (int run = 0; run < 2; run++) {
+            clamps = Vector<float, 2>(0.1f * run, 0.1f * run);
+            keeping = &kept[run];
+            furnace("shell, clamps 0 and 0.1, resampled", camera, center, 0.3f, NAN, failed);
+        }
+        keeping = nullptr;
+        for (size_t i = 0; i < kept[0].size(); i++) {
+            clamped += memcmp(&kept[0][i].second, &kept[1][i].second, sizeof(Reservoir)) != 0;
+        }
+        seen = true;
+        clamps = Vector<float, 2>(1, 0);
+        scene[0].layer[0] = lambert(0, 5);
+        furnace("emitter of 5 seen, direct clamp 1", camera, center, 0.3f, 1, failed);
+        seen = false;
+        clamps = Vector<float, 2>(0, 0);
+        sky = 1;
+        failed += clamped > 0;
+        printf("clamps: %d wrong%s\n", clamped, clamped > 0 ? "  FAILED" : "");
         sun = false;
         camera_fog = none;
         sky = 1;
