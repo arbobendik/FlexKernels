@@ -402,6 +402,35 @@ static int regenerated(V center, const Medium& clear) {
     return !ok;
 }
 
+// Pixels seeing instance 1 first, each paired with one seeing instance 2: the mean and standard error of their pairwise
+// MIS of their own sample and their pair's shifted (Sec. 3.2), each confidence 1, against their own sample's f * W,
+// which unbiased shifts keep
+static double pairwise(const std::vector<std::pair<Domain, Reservoir>>& paths, double& own, double& se) {
+    std::vector<size_t> seen[2];
+    for (size_t i = 0; i < paths.size(); i++) {
+        const uint32_t first = paths[i].first.hit.instance_index;
+        if (first == 1 || first == 2) seen[first - 1].push_back(i);
+    }
+    const size_t n = std::min(seen[0].size(), seen[1].size());
+    double sum = 0, sum2 = 0, alone = 0;
+    for (size_t i = 0; i < n; i++) {
+        const auto& [dom, r] = paths[seen[0][i]];
+        const auto& [pair_dom, pair_r] = paths[seen[1][i]];
+        Selection sel = {};
+        const Shift there = walk_hook(pair_dom, r, true, 1, &sel);
+        const Shift here = walk_hook(dom, pair_r, true, 1, &sel);
+        double y = 0;
+        if (r.f[0] > 0) y += r.f[0] / (r.f[0] + there.f[0]) * r.f[0] * r.w;
+        if (pair_r.f[0] > 0 && here.f[0] > 0) y += pair_r.f[0] / (pair_r.f[0] + here.f[0]) * here.f[0] * pair_r.w;
+        sum += y - r.f[0] * r.w;
+        sum2 += (y - r.f[0] * r.w) * (y - r.f[0] * r.w);
+        alone += r.f[0] * r.w;
+    }
+    own = alone / n;
+    se = sqrt(fmax(sum2 / n - sum / n * sum / n, 0) / n);
+    return sum / n + own;
+}
+
 int main() {
     int failed = 0;
     const V camera(0, 0, 3), center(0, 0, 0);
@@ -614,6 +643,62 @@ int main() {
         failed += longer == 0 || misshifted > 0;
         printf("  suffixes longer: %d of %d shifted otherwise%s\n", misshifted, longer,
             longer == 0 || misshifted > 0 ? "  FAILED" : "");
+        // Filter Glossy: microfacets at least as rough as the blur; at one bounce a mirror shell around a white sphere
+        // samples light past its diffuse bounce, blurred under filter 1, alone
+        fkBounceLimits = 0x1F7DF7DFu;
+        Material rough = mirror;
+        rough.coat_roughness = 0.2f;
+        rough = blurred(rough, 0.3f);
+        int blurs = rough.roughness != 0.3f || rough.coat_roughness != 0.3f || blurred(rough, 0.1f).roughness != 0.3f;
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none},
+            {center, 4, true, {mirror}, 1, 1, false, none}};
+        sun = true;
+        bounces = 1;
+        int reads[2] = {};
+        for (int filtered = 0; filtered < 2; filtered++) {
+            fkFilterGlossy = filtered;
+            light_reads = 0;
+            furnace("mirror shell, filter 0 and 1", camera, center, 0.3f, NAN, failed);
+            reads[filtered] = light_reads;
+        }
+        blurs += !(reads[1] > reads[0]);
+        sun = false;
+        bounces = 64;
+        // A stored suffix a blur reaches is reused by no shift: the bowl's under filter 1 replay onto their own domain
+        // to nothing, under none to their own f
+        scene = {{center, 5, true, {lambert(0.5f, 0)}, 1, 1, false, none}};
+        scene[0].axis = V(0, 0, -1);
+        scene[0].cap = -0.5f;
+        for (int filtered = 0; filtered < 2; filtered++) {
+            fkFilterGlossy = filtered;
+            paths.clear();
+            keeping = &paths;
+            furnace("bowl, filter 0 and 1", inside, center, 0.5f, NAN, failed);
+            keeping = nullptr;
+            for (const auto& [dom, r] : paths) {
+                const uint32_t type = r.path >> 12 & 7, k = r.path >> 5 & 31;
+                if ((r.path >> 10 & 3) != 1 || (r.path & 31) <= k || (type != 3 && type != 4)) continue;
+                Selection sel = {};
+                blurs += (walk_hook(dom, r, true, 1, &sel).f[0] > 0) == bool(filtered);
+            }
+        }
+        // Shifted from a rough metal sphere's pixels into a white sphere's, both in the bowl under filter 1.2: their
+        // pairwise MIS as the white pixels' own samples
+        paths.clear();
+        keeping = &paths;
+        scene.push_back({V(-0.6f, 0, 0), 0.5f, false, {lambert(0.8f, 0)}, 1, 1, false, none});
+        scene.push_back({V(0.6f, 0, 0), 0.5f, false, {Material{scaled(ONE, 0.8f), ZERO, 0.3f, 1, 0, 1.5f, ONE, ONE, 1,
+            ZERO, ZERO, 0.5f, 0, 0, ZERO}}, 1, 1, false, none});
+        fkFilterGlossy = 1.2f;
+        furnace("spheres in the bowl, filter 1.2", V(0, -2.5f, 0.5f), center, 0.35f, NAN, failed);
+        keeping = nullptr;
+        double own = 0, pair_se = 0;
+        const double paired = pairwise(paths, own, pair_se);
+        blurs += !(fabs(paired - own) < 4 * pair_se);
+        printf("  white pixels shifted from the metal's %.5f +- %.5f of %.5f\n", paired, pair_se, own);
+        fkFilterGlossy = 0;
+        failed += blurs > 0;
+        printf("filter glossy: %d wrong%s\n", blurs, blurs > 0 ? "  FAILED" : "");
         // Layer passes count no transparent pass: a coated sphere under the sky alike at transparent limits 0 and 8
         scene = {{center, 1, false, {dielectric(1.5f), lambert(0.8f, 0)}, 2, 1, false, none}};
         fkBounceLimits = 0x087DF7DFu;
