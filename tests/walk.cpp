@@ -63,13 +63,18 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 }
 static V handed_direction;
 static int shaded_misfits = 0;
+static bool unit_normals = true;
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t depth, uint32_t,
     V dir, Vector<float, 2>) {
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[layer].ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
         && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
     const Shape& s = scene[hit.instance_index];
-    const V n = scaled(origin - s.center, (s.inward ? -1 : 1) / s.radius);
+    V n = scaled(origin - s.center, (s.inward ? -1 : 1) / s.radius);
+    // Of unit length off the sphere too, as FK asks of its host: a longer one scales the directions sampled about it,
+    // which the intersections take for unit, and paths drift off the spheres bounce by bounce; main's digests keep the
+    // radius's
+    if (unit_normals) n = scaled(n, 1 / sqrtf(dotv(n, n)));
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
@@ -379,10 +384,13 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
 }
 
 // Each item's colour by its own frame's launch, then by one launch's regeneration, compared bit for bit
-static int regenerated(V center, const Medium& clear) {
+static int regenerated(V center, const Medium& clear, const char* what = "",
+    const std::vector<Shape>* shapes = nullptr, unsigned most = 6) {
     scene = {{center, 1, false, {lambert(0.8f, 0)}, 1, 1, false, clear},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, clear}};
-    bounces = 6, walk_calls = 0;
+    if (shapes) scene = *shapes;
+    bounces = most, walk_calls = 0;
+    memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);  // Of a row before
     for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
         for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
     Vector<float, 4> own[RP * RS];
@@ -397,8 +405,8 @@ static int regenerated(V center, const Medium& clear) {
     for (unsigned i = 0; i < RP * RS; i++)
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
     const bool ok = unequal == 0 && stores == 0 && next_item == RP * RS && walk_calls < walked && walked > int(RP);
-    printf("regenerated paths: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by %d"
-        " walks%s\n", unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
+    printf("regenerated paths%s: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by"
+        " %d walks%s\n", what, unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
     return !ok;
 }
 
@@ -540,10 +548,18 @@ int main() {
             scene.push_back({camera, 0.1f + 0.01f * i, false, {dielectric(1)}, 1, 1, false, none});
         }
         furnace("white sphere past 30 clear shells", camera, center, 0.3f, 1, failed);
+        // Summed with 64 bounces as well, a path ends past 30 passes, its transparent count of 5 bits, as FCPT sends
+        // every limit at most 30: the sphere past the 30 shells is lit, past 31 dark
+        bounces = 64;
+        summing = true;
+        const double lit = furnace("  64 bounces, summed", camera, center, 0.3f, NAN, failed);
+        failed += !(lit > 0.9);
+        scene.push_back({camera, 0.4f, false, {dielectric(1)}, 1, 1, false, none});
+        furnace("  past 31 shells", camera, center, 0.3f, 0, failed);
+        summing = false;
         scene.resize(1);
         // Reconnections past a pass, its count stored with the suffix: in a shell of albedo 0.5 emitting 1 seen through
-        // a clear shell around the camera, each kept path replaying onto its own domain to its own f but main's one
-        // emission past the clear shell (seed 875115243, k 2, end 8) at half, its own fix's
+        // a clear shell around the camera, each kept path replaying onto its own domain to its own f
         bounces = 8;
         paths.clear();
         keeping = &paths;
@@ -551,7 +567,7 @@ int main() {
             {camera, 0.5f, false, {dielectric(1)}, 1, 1, false, none}};
         furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
         keeping = nullptr;
-        int surfaces = 0, pinned = 0;
+        int surfaces = 0;
         bad = 0;
         for (const auto& [dom, r] : paths) {
             surfaces += (r.path >> 10 & 3) == 1;
@@ -559,13 +575,11 @@ int main() {
             const Shift shift = walk_hook(dom, r, true, 1, &sel);
             float f = 0;
             if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            const bool off = !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-            pinned += off && r.seed == 875115243u;
-            bad += off && r.seed != 875115243u;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
         }
-        failed += surfaces == 0 || bad > 0 || pinned != 1;
-        printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ, main's %d%s\n",
-            surfaces, bad, pinned, surfaces == 0 || bad > 0 || pinned != 1 ? "  FAILED" : "");
+        failed += surfaces == 0 || bad > 0;
+        printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ%s\n", surfaces, bad,
+            surfaces == 0 || bad > 0 ? "  FAILED" : "");
         scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
         bounces = 64;
     }
@@ -764,7 +778,7 @@ int main() {
         furnace("  past a clear shell", camera, center, 0.3f, 1, failed);
         scene.pop_back();
         // Its reservoirs reconnected at the shell past the sphere's diffuse bounce, reflected there and on, replayed
-        // without reflective caustics, none shifted; with them as main's (4385 of 119482 off, its own fix's)
+        // without reflective caustics, none shifted; with them, all
         paths.clear();
         keeping = &paths;
         fkCaustics = 3;
@@ -781,7 +795,7 @@ int main() {
             }
             dropped++;
         }
-        caustic += kept_lobe[0] > 0 || kept_lobe[1] != 115097 || dropped != 119482;
+        caustic += kept_lobe[0] > 0 || kept_lobe[1] != dropped || dropped == 0;
         // Without refractive caustics a glass shell around a white sphere and an emitter keeps its reflection: the
         // refractions it drops reach the black sky alone
         scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none},
@@ -983,7 +997,7 @@ int main() {
         printf("world by ray kind: sampled and escaped %s%s\n", alike ? "agree" : "differ", alike ? "" : "  FAILED");
         // A world reading no Light Path keeps main's walk bit for bit, its stored sky radiance the world times the
         // transmittance: two diffuse spheres side by side under a sky of 0.7, sampled
-        cdf = true, lobe_world = false, sky = 0.7f, digest = 1469598103934665603ull;
+        cdf = true, lobe_world = false, sky = 0.7f, digest = 1469598103934665603ull, unit_normals = false;
         scene[0].layer[0] = lambert(0.8f, 0);
         scene.push_back({V(1.5f, 0, 0), 0.6f, false, {lambert(0.8f, 0)}, 1, 1, false, none});
         furnace("two diffuse spheres, sky 0.7", camera, center, 0.3f, NAN, failed);
@@ -1019,9 +1033,24 @@ int main() {
         failed += !kept_main;
         printf("hair at the sky, replayed: %d paths %s main's (digest %016llx)%s\n", replayed,
             kept_main ? "equal" : "differ from", (unsigned long long)digest, kept_main ? "" : "  FAILED");
+        unit_normals = true;
     }
     summing = true;
     furnace("white sphere, ReSTIR off", camera, center, 0.3f, 1, failed);
+    {
+        // A closed furnace past 10 bounces: inside a shell of albedo 0.9 emitting 1, 30 bounces sum 0.9 + ... + 0.9^30,
+        // of which normals of other than unit length lose a share bounce by bounce, the paths drifting off the shell
+        const std::vector<Shape> kept_scene = scene;
+        const float kept_sky = sky;
+        const uint32_t kept_bounces = bounces;
+        bounces = 30, sky = 0, scene = {{center, 4, true, {lambert(0.9f, 1)}, 1, 1, false, none}};
+        const double truth = 9 * (1 - pow(0.9, 30)), closed = furnace("closed furnace, 30 bounces", center,
+            V(center.x + 1, center.y, center.z), 0.3f, NAN, failed);
+        const bool sums = fabs(closed - truth) < 4 * furnace_se;
+        failed += !sums;
+        printf("  of %.5f%s\n", truth, sums ? "" : "  FAILED");
+        scene = kept_scene, sky = kept_sky, bounces = kept_bounces;
+    }
     {
         // White and coloured metal by their rebounces, limited per view: never above what they receive (1 and 4 standard
         // errors) and not below the values measured with the limit, less 0.002 and 4 standard errors
@@ -1081,7 +1110,9 @@ int main() {
         lobe.coat_tint = ONE, lobe.coat_roughness = 0.3f, lobe.coat_ior = 2.0f;
         scene = {{center, 1, false, {lobe}, 1, 1, false, none}};
         bounces = 1024;
+        summing = true;
         furnace("rough coat 2.0 over glass 1.5", camera, center, 0.3f, 1, failed);
+        summing = false;
         bounces = 64;
     }
     // Each wavelength's weights integrate to white: a dispersive glass in the white sky keeps 1 in red, the channel
@@ -1399,5 +1430,22 @@ int main() {
         {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none}};
     failed += waved(center, none, " of a fog ball", &fog_ball);
+    // Regenerated paths under Cycles' light paths: a rough metal sphere of partial coverage, its transparent passes
+    // pushing the bounces back, inside a shell of two clear layers, before a white wall, under bounce limits by kind,
+    // both clamps, Filter Glossy and no caustics, each item bit for bit its own launch's, each path's state begun anew
+    // where it regenerates
+    const std::vector<Shape> lit = {{center, 1, false, {metal}, 1, 0.6f, false, none},
+        {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none},
+        {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none}};
+    fkBounceLimits = (0x1F7DF7DFu & ~0xFFFu) | 2u | 3u << 6;
+    fkClampDirect = 0.6f, fkClampIndirect = 0.4f, fkFilterGlossy = 1, fkCaustics = 0;
+    failed += regenerated(center, none, " under light paths", &lit);
+    // and suspended at every loop head and resumed, the bounces counted by kind, Filter Glossy's density and the
+    // diffuse bounce caustics keep carried across each suspension
+    failed += waved(center, none, " under light paths", &lit);
+    fkBounceLimits = 0x1F7DF7DFu, fkClampDirect = fkClampIndirect = fkFilterGlossy = 0, fkCaustics = 3;
+    // and at 2 bounces alone, which the sphere's and the shell's transparent passes push back path by path
+    failed += regenerated(center, none, " past transparent passes", &lit, 2);
     return failed;
 }
