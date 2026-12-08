@@ -302,14 +302,16 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
 // frames of their own against one launch whose walks take the further samples' work items; colours by item
 static const unsigned RW = 6, RH = 4, RP = RW * RH, RS = 3, RF = 5;
 static uint32_t regen_frame = 0, next_item = 0;
-static bool regen = false;
+static bool regen = false, regen_restir = false;
 static Vector<float, 4> item_colors[RP * RS];
+static Reservoir item_reservoirs[RP * RS];
+static Hit item_hits[RP * RS];
 static int item_stores[RP * RS];
 static const V regen_camera(0, 0, 3);
 Vector<uint32_t, 2> HookScene_renderSize_0() { return Vector<uint32_t, 2>(RW, RH); }
 uint32_t HookScene_frame_0() { return regen_frame; }
 uint32_t HookScene_samples_0() { return 1; }
-bool HookScene_restirUsed_0() { return false; }
+bool HookScene_restirUsed_0() { return regen_restir; }
 bool HookScene_regenerates_0() { return regen; }
 uint32_t HookScene_takeItem_0() { return next_item < RP * RS ? next_item++ : 0xFFFFFFFFu; }
 void HookScene_storePathColor_0(uint32_t item, Vector<float, 4> color) { item_colors[item] = color, item_stores[item]++; }
@@ -317,7 +319,10 @@ void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
     item_colors[item] = color, item_stores[item]++;
 }
-void HookScene_storeReservoirInitial_0(Vector<int32_t, 2>, Reservoir, Hit) {}
+void HookScene_storeReservoirInitial_0(Vector<int32_t, 2> p, Reservoir r, Hit h) {
+    const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
+    item_reservoirs[item] = r, item_hits[item] = h;
+}
 // The last pixel is outside the image
 bool HookScene_currentDomain_0(Vector<int32_t, 2> p, Domain* dom) {
     *dom = {};
@@ -360,11 +365,15 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
     if (shapes) scene = *shapes;
     bounces = 6;
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+    memset(item_reservoirs, 0, sizeof item_reservoirs), memset(item_hits, 0, sizeof item_hits);
     for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
         for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
     Vector<float, 4> own[RP * RS];
-    memcpy(own, item_colors, sizeof own);
+    Reservoir own_r[RP * RS];
+    Hit own_h[RP * RS];
+    memcpy(own, item_colors, sizeof own), memcpy(own_r, item_reservoirs, sizeof own_r), memcpy(own_h, item_hits, sizeof own_h);
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+    memset(item_reservoirs, 0, sizeof item_reservoirs), memset(item_hits, 0, sizeof item_hits);
     int launches = 0, suspended = 0;
     for (regen_frame = RF; regen_frame < RF + RS; regen_frame++) {
         for (unsigned i = 0; i < RP; i++) wave_hook(i, false, 1), launches++;
@@ -376,7 +385,9 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
     }
     int unequal = 0, stores = 0;
     for (unsigned i = 0; i < RP * RS; i++)
-        unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] > 1;
+        unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0
+            || (regen_restir && (memcmp(&own_r[i], &item_reservoirs[i], sizeof own_r[i]) != 0
+                || memcmp(&own_h[i], &item_hits[i], sizeof own_h[i]) != 0)), stores += item_stores[i] > 1;
     const bool ok = unequal == 0 && stores == 0 && suspended > 0;  // Paths resumed, else nothing was tested
     printf("wavefront%s: %d of %u pixels' colours unequal to restir_initial's, %d stored twice, %d resumptions%s\n", what,
         unequal, RP * RS, stores, suspended, ok ? "" : "  FAILED");
@@ -1444,8 +1455,14 @@ int main() {
     // and suspended at every loop head and resumed, the bounces counted by kind, Filter Glossy's density and the
     // diffuse bounce caustics keep carried across each suspension
     failed += waved(center, none, " under light paths", &lit);
+    regen_restir = true;
+    failed += waved(center, none, " with ReSTIR on under light paths", &lit);
+    regen_restir = false;
     fkBounceLimits = 0x1F7DF7DFu, fkClampDirect = fkClampIndirect = fkFilterGlossy = 0, fkCaustics = 3;
     // and at 2 bounces alone, which the sphere's and the shell's transparent passes push back path by path
     failed += regenerated(center, none, " past transparent passes", &lit, 2);
+    regen_restir = true;
+    failed += waved(center, none, " with ReSTIR on", &mixed);
+    regen_restir = false;
     return failed;
 }

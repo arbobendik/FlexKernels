@@ -1996,6 +1996,7 @@ public struct WaveState {
     WAVE_LOCALS(WAVE_FIELD)
     bool viewed; uint camera_b; float2 raster; uint b; float3 color; float3 glow; uint seed; uint rpath;
     uint last_b; uint counts; bool layered; float min_pdf; bool diffused;
+    Reservoir sel_r; float sel_w_sum; uint sel_random_state; Hit dom_hit; Hit path_hit;
     // The launch's control, not kept: the vertex to suspend at, whether resumed, whether suspended
     uint stop; bool resume; bool suspended;
 };
@@ -3894,44 +3895,57 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     let p: int2 = int2(int(path % size.x), int(path / size.x));
     let scale: float = 1.0f / float(scene.samples());
     var sel: Selection = emptySelection();
-    sel.sums = true;
+    sel.sums = !scene.restirUsed();
     sel.clamps = float2(scene.clampDirect(), scene.clampIndirect()) / float(scene.samples());
     var r: Reservoir = emptyReservoir();
     var dom: Domain = {};
     var wave: WaveState = noWave();
     if (resume) {
         scene.waveLoad(path, wave);
-        sel.color = wave.color;
-        sel.glow = wave.glow;
-        r.seed = wave.seed;
-        r.path = wave.rpath;
+        sel.color = wave.color; sel.glow = wave.glow; r.seed = wave.seed; r.path = wave.rpath;
+        if (!sel.sums) {
+            sel.r = wave.sel_r; sel.w_sum = wave.sel_w_sum; sel.random_state = wave.sel_random_state;
+        }
     } else {
         if (!scene.currentDomain(p, dom)) {
+            if (!sel.sums) scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
             scene.waveSave(path, wave, UINT_MAX);
             return;
         }
+        let pixel_seed: uint = stream(hash(scene.frame()), path);
+        sel.random_state = stream(pixel_seed, STREAM_SELECT);
+        sel.r.seed = stream(pixel_seed, 0u);
+        wave.dom_hit = dom.hit;
         let k: uint = scene.frame() * scene.samples();
         r.seed = noiseOrigin(uint2(p), k);
         r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(path, k), PATH_STRATUM, 7u);
         if (!seedDomain(scene, p, r.seed, dom)) {
             scene.addColor(p, float4(scene.missed(p, dom, scale), 1.0f));
+            if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), wave.dom_hit);
             scene.waveSave(path, wave, UINT_MAX);
             return;
         }
+        wave.path_hit = dom.hit;
     }
     wave.stop = select(resume, max(stop, wave.b + 1u), stop); // A resumed path walks one vertex at least
     wave.resume = resume;
     wave.suspended = false;
     walkPaths<S, false>(scene, dom, r, false, scale, sel, wave);
     if (wave.suspended) {
-        wave.color = sel.color;
-        wave.glow = sel.glow;
-        wave.seed = r.seed;
-        wave.rpath = r.path;
+        wave.color = sel.color; wave.glow = sel.glow; wave.seed = r.seed; wave.rpath = r.path;
+        if (!sel.sums) {
+            wave.sel_r = sel.r; wave.sel_w_sum = sel.w_sum; wave.sel_random_state = sel.random_state;
+        }
         scene.waveSave(path, wave, scene.waveKey(wave.hit));
         return;
     }
-    scene.addColor(p, float4(sel.glow / float(scene.samples()) + sel.color, 1.0f));
+    let seen: float3 = sel.glow / float(scene.samples());
+    scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
+    if (!sel.sums) {
+        var hit: Hit = wave.dom_hit;
+        if (sel.r.seed == r.seed) hit = wave.path_hit;
+        scene.storeReservoirInitial(p, finalize(sel, 1.0f), hit);
+    }
     scene.waveSave(path, wave, UINT_MAX);
 }
 [CudaDeviceExport] public func wave_hook(path: uint, resume: bool, stop: uint) {
