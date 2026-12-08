@@ -707,8 +707,8 @@ int main() {
         // A suffix's bounces by kind past its reconnection vertex's, the last taken apart past an escape, and the
         // transparent passes before it; within the limits past a prefix of as many transparent passes alone
         const uint32_t prefix = 1 | 2u << 24, marked = 3 | 1u << 6 | 2u << 24 | 32u << 6;
-        wrong += suffixBounces(marked, prefix, true) != (2 | 2u << 24);
-        wrong += suffixBounces(marked, prefix, false) != (2 | 1u << 6 | 2u << 24);
+        wrong += suffixBounces(marked, prefix, true, false) != (2 | 2u << 24);
+        wrong += suffixBounces(marked, prefix, false, false) != (2 | 1u << 6 | 2u << 24);
         wrong += !suffixWithin(prefix, 1 | 2u << 24, 0x1F7DF7C2u) || suffixWithin(prefix, 2 | 2u << 24, 0x1F7DF7C2u);
         wrong += suffixWithin(prefix, 1 | 1u << 24, 0x1F7DF7C2u);
         failed += wrong > 0;

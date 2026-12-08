@@ -805,6 +805,7 @@ public interface IScene {
     public uint bounceLimits();
     public float clampDirect();
     public float clampIndirect();
+    public float filterGlossy();
 #ifdef FK_RESTIR_PASSES
     public uint2 renderSize();
     public uint frame();
@@ -1053,6 +1054,16 @@ public struct HookScene : IScene {
         case cpp:
             __requirePrelude("static float fkClampIndirect = 0.0f;\n");
             __intrinsic_asm "(fkClampIndirect)";
+        default: return 0.0f;
+        }
+    }
+    // Cycles' Filter Glossy, none on WGSL and GLSL, the tests' on the CPU
+    public float filterGlossy() {
+        __target_switch {
+        case cuda: __intrinsic_asm "fcptFilterGlossy()";
+        case cpp:
+            __requirePrelude("static float fkFilterGlossy = 0.0f;\n");
+            __intrinsic_asm "(fkFilterGlossy)";
         default: return 0.0f;
         }
     }
@@ -1734,10 +1745,23 @@ uint extractBits(uint e, uint offset, uint count) {
 
 // A stored suffix's bounces by kind from its reconnection vertex's on, up to the vertex it ends at, past an escape the
 // last bounce taken apart, and the transparent passes before it, from counts before the reconnection vertex's bounce
-[CudaDeviceExport] public func suffixBounces(counts: uint, before: uint, escaped: bool) -> uint {
+// Bit 31 set where Filter Glossy blurs a vertex of the path up to its end
+[CudaDeviceExport] public func suffixBounces(counts: uint, before: uint, escaped: bool, blurs: bool) -> uint {
     let last: uint = select(0u, (counts & BOUNCE_GUARDS) >> 5u, escaped);
     let suffix: uint = (counts & ~BOUNCE_GUARDS) - last - before;
-    return insertBits(suffix, extractBits(before, BOUNCE_TRANSPARENT, 5u), BOUNCE_TRANSPARENT, 5u);
+    let kinds: uint = insertBits(suffix, extractBits(before, BOUNCE_TRANSPARENT, 5u), BOUNCE_TRANSPARENT, 5u);
+    return insertBits(kinds, select(0u, 1u, blurs), 31u, 1u);
+}
+
+// Filter Glossy's microfacet roughness past directions of least density min_pdf: alpha = sqrt(1 - filter * min_pdf) / 2
+// below density 1 / filter, as roughness sqrt(alpha)
+[CudaDeviceExport] public func blurOf(filter: float, min_pdf: float) -> float {
+    return select(0.0f, sqrt(sqrt(1.0f - filter * min_pdf) * 0.5f), blurs(filter, min_pdf));
+}
+
+// Whether Filter Glossy blurs past min_pdf, set (filter not POW32) and above density 1 / filter
+[CudaDeviceExport] public func blurs(filter: float, min_pdf: float) -> bool {
+    return filter < POW32 && filter * min_pdf < 1.0f;
 }
 
 // A stored suffix within the limits past a prefix of counts, which passes the same transparent surfaces
@@ -1857,7 +1881,7 @@ uint extractBits(uint e, uint offset, uint count) {
             let strata: uint = insertBits(0u, extractBits(chain.path, PATH_STRATIFIED, 8u), PATH_STRATIFIED, 8u);
             if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
                 candidate.radiance = safeDivide(f, chain_throughput);
-                candidate.bounces = suffixBounces(counts, chain.bounces, false);
+                candidate.bounces = suffixBounces(counts, chain.bounces, false, false);
             } else {
                 candidate.path = insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
             }
@@ -1928,7 +1952,7 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
         // Escaping right after x_k, the shift evaluates the weight with the new incoming direction
         candidate.radiance = safeDivide(f * select(weight, 1.0f, extractBits(chain.path, PATH_K, 5u) == b), chain_throughput);
-        candidate.bounces = suffixBounces(counts, chain.bounces, true);
+        candidate.bounces = suffixBounces(counts, chain.bounces, true, false);
     } else if (prev.rough) {
         // Reconnection to the environment direction, guarded by the roughness threshold only (Sec. 4.2)
         candidate.path = insertBits(insertBits(insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_ENV, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
@@ -2527,7 +2551,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(f, chain_throughput);
-                    candidate.bounces = suffixBounces(counts, chain.bounces, false);
+                    candidate.bounces = suffixBounces(counts, chain.bounces, false, false);
                 } else if (footprint) {
                     candidate = here;
                     candidate.path = insertBits(candidate.path, 1u, PATH_NEE, 1u);
@@ -2548,7 +2572,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(f, chain_throughput);
-                    candidate.bounces = suffixBounces(counts, chain.bounces, false);
+                    candidate.bounces = suffixBounces(counts, chain.bounces, false, false);
                 } else if (footprint) {
                     candidate = here;
                     candidate.path = insertBits(candidate.path, 1u, PATH_NEE, 1u);
