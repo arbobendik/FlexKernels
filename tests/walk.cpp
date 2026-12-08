@@ -477,6 +477,151 @@ int main() {
     furnace("mirror at the last bounce, sky", camera, center, 0.3f, 1, failed);
     bounces = 64, scene[0].layer[0] = lambert(1, 0);
     {
+        // A clear shell is a transparent pass, which counts no bounce: one bounce lights the sphere behind it, and
+        // each kept path replays onto its own domain to its own f
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        bounces = 1;
+        scene.push_back({center, 2, false, {dielectric(1)}, 1, 1, false, none});
+        furnace("white sphere behind a clear shell", camera, center, 0.3f, 1, failed);
+        keeping = nullptr;
+        int bad = 0;
+        for (const auto& [dom, r] : paths) {
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            float f = 0;
+            if (shift.jac > 0) f = shift.f[0] / shift.jac;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += bad > 0;
+        printf("clear shell, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
+        // A hole in a covering shell passes alike, and a shell of two clear layers lights the sphere with one bounce as
+        // with 64
+        scene.back() = {center, 2, false, {lambert(1, 0)}, 1, 0, false, none};
+        furnace("white sphere behind a hole", camera, center, 0.3f, 1, failed);
+        scene.back() = {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none};
+        bounces = 64;
+        const double layered = furnace("white sphere behind two clear layers", camera, center, 0.3f, NAN, failed);
+        bounces = 1;
+        furnace("  1 bounce", camera, center, 0.3f, layered, failed);
+        // Passes push the bounces to vertex 30 alone, where K = b + 1 fills PATH_K: past 30 shells around the camera the
+        // sphere is the last vertex, which samples the sky as a last vertex does
+        scene.pop_back();
+        for (int i = 0; i < 30; i++) {
+            scene.push_back({camera, 0.1f + 0.01f * i, false, {dielectric(1)}, 1, 1, false, none});
+        }
+        furnace("white sphere past 30 clear shells", camera, center, 0.3f, 1, failed);
+        scene.resize(1);
+        // No reconnection past a pass, which would shift the bounces its stored suffix has left: none in a shell of
+        // albedo 0.5 emitting 1 seen through a clear shell around the camera
+        bounces = 8;
+        paths.clear();
+        keeping = &paths;
+        scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none},
+            {camera, 0.5f, false, {dielectric(1)}, 1, 1, false, none}};
+        furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
+        keeping = nullptr;
+        int surfaces = 0;
+        for (const auto& [dom, r] : paths) {
+            surfaces += (r.path >> 10 & 3) == 1;
+        }
+        failed += surfaces > 0;
+        printf("emitting shell past a clear one: %d reconnections at a surface%s\n", surfaces,
+            surfaces > 0 ? "  FAILED" : "");
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
+        bounces = 64;
+    }
+    {
+        // Cycles' limits by kind: inside a shell of albedo 0.5 emitting 1, d diffuse bounces bring 1 - 0.5^(d + 1), and
+        // each kept path replays onto its own domain to its own f; a glossy limit stops no diffuse bounce
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none}};
+        fkBounceLimits = 0x1F7DF7C1u;
+        furnace("diffuse limit 1", camera, center, 0.3f, 0.75, failed);
+        keeping = nullptr;
+        int bad = 0;
+        for (const auto& [dom, r] : paths) {
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            float f = 0;
+            if (shift.jac > 0) f = shift.f[0] / shift.jac;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += bad > 0;
+        printf("diffuse limit 1, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
+        fkBounceLimits = 0x1F7DF01Fu;
+        furnace("glossy limit 0", camera, center, 0.3f, 1, failed);
+        // Past a kind's limit a ray passes transparent surfaces still: diffuse limit 0 lights a white sphere in a clear
+        // shell by an emitting one
+        sky = 0;
+        fkBounceLimits = 0x1F7DF7C0u;
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none},
+            {center, 2, false, {dielectric(1)}, 1, 1, false, none}, {center, 4, true, {lambert(0, 1)}, 1, 1, false, none}};
+        furnace("diffuse limit 0, past a clear shell", camera, center, 0.3f, 1, failed);
+        // Translucency is transmission: a translucent sphere's two passes light it under transmission limit 1 alone
+        scene[0].layer[0] = Material{ZERO, ZERO, 1, 0, 0, 1, ONE, ONE, 1, ONE, ZERO, 0.5f, 0, 0, ZERO};
+        scene.erase(scene.begin() + 1);
+        fkBounceLimits = 0x1F7C17C0u;
+        furnace("translucent, transmission limit 1", camera, center, 0.3f, 1, failed);
+        fkBounceLimits = 0x1F7C07DFu;
+        furnace("translucent, transmission limit 0", camera, center, 0.3f, 0, failed);
+        // Past T transparent passes the next surface ends the path, T = 0 as 1: an emitter past clear shells
+        scene = {{center, 1, false, {lambert(0, 1)}, 1, 1, false, none},
+            {center, 1.5f, false, {dielectric(1)}, 1, 1, false, none}};
+        fkBounceLimits = 0x007DF7DFu;
+        furnace("1 clear shell, transparent limit 0", camera, center, 0.3f, 1, failed);
+        scene.push_back({center, 2, false, {dielectric(1)}, 1, 1, false, none});
+        for (const uint32_t t : {0u, 1u, 2u}) {
+            fkBounceLimits = 0x007DF7DFu | t << 24;
+            furnace("2 clear shells, transparent limit 0, 1, 2", camera, center, 0.3f, double(t == 2), failed);
+        }
+        // A mirror shell of albedo 0.5 emitting 1: glossy limit 2 as 2 bounces, a limit above them as none
+        scene = {{center, 4, true, {Material{scaled(ONE, 0.5f), ONE, 0, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0,
+            ZERO}}, 1, 1, false, none}};
+        fkBounceLimits = 0x1F7DF7DFu;
+        bounces = 2;
+        const double two = furnace("mirror shell, 2 bounces", camera, center, 0.3f, NAN, failed);
+        fkBounceLimits = 0x1F7DF15Fu;
+        furnace("  glossy limit 5", camera, center, 0.3f, two, failed);
+        bounces = 64;
+        fkBounceLimits = 0x1F7DF09Fu;
+        furnace("  glossy limit 2, 64 bounces", camera, center, 0.3f, two, failed);
+        // Volume limits 0 and 1: single, and single and double scattering of the sun in fog
+        sun = true;
+        camera_fog = {scaled(ONE, 0.2f), scaled(ONE, 0.2f)};
+        scene = {{center, 1, false, {dielectric(1)}, 1, 1, true, camera_fog}};
+        fkBounceLimits = 0x1F01F7DFu;
+        furnace("sun in fog 0.2, volume limit 0", center, V(0, 0, -1), 0, 0.0123111280712487, failed);
+        fkBounceLimits = 0x1F05F7DFu;
+        furnace("sun in fog 0.2, volume limit 1", center, V(0, 0, -1), 0, 0.014264, failed);
+        // Kinds as Cycles counts them, by lobe and passing through: diffuse, glossy, transmission
+        const uint32_t table[][3] = {{0, 0, 0}, {0, 1, 12}, {1, 0, 12}, {2, 0, 6}, {4, 0, 0}, {5, 0, 6}, {6, 0, 0}};
+        int wrong = 0;
+        for (const auto& row : table) {
+            wrong += bounceKind(row[0], row[1]) != row[2];
+        }
+        // Counts against limits field by field as the scalar comparison, the others all 0 or 31, counts held at 31
+        for (uint32_t kind = 0; kind <= 24; kind += 6) {
+            for (const uint32_t other : {0u, 31u}) {
+                const uint32_t rest = other * 0x1041041u & ~(31u << kind);
+                for (uint32_t c = 0; c < 32; c++) {
+                    for (uint32_t l = 0; l < 32; l++) {
+                        wrong += withinLimits(rest | c << kind, rest | l << kind) != (c <= l);
+                    }
+                    wrong += counted(rest | c << kind, kind) != (rest | std::min(c + 1, 31u) << kind);
+                }
+            }
+        }
+        failed += wrong > 0;
+        printf("bounce kinds and limits: %d wrong%s\n", wrong, wrong > 0 ? "  FAILED" : "");
+        sun = false;
+        camera_fog = none;
+        sky = 1;
+        fkBounceLimits = 0x1F7DF7DFu;
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
+    }
+    {
         // A world reading the ray's kind lights a glossy sphere alike through its sky samples and its escapes
         lobe_world = true;
         scene[0].layer[0] = Material{ONE, ZERO, 0.4f, 0, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
