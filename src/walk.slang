@@ -94,6 +94,8 @@ __extern_cpp public struct Reservoir {
     // Direction leaving the reconnection vertex and the radiance arriving along it
     __extern_cpp public float3 dir;
     __extern_cpp public float3 radiance;
+    // Bounces by kind of a stored suffix, and the transparent passes before it
+    __extern_cpp public uint bounces;
 }
 
 __target_intrinsic(cuda, "Shift")
@@ -1667,9 +1669,30 @@ uint extractBits(uint e, uint offset, uint count) {
     return counts + select(0u, 1u << kind, extractBits(counts, kind, 5u) < 31u);
 }
 
-// Every kind's count within its limit: no field borrows from its guard bit
+// Every kind's count within its limit: no field borrows from its guard bit, the kind last taken's marker aside
 [CudaDeviceExport] public func withinLimits(counts: uint, limits: uint) -> bool {
-    return (((limits | BOUNCE_GUARDS) - counts) & BOUNCE_GUARDS) == BOUNCE_GUARDS;
+    return (((limits | BOUNCE_GUARDS) - (counts & ~BOUNCE_GUARDS)) & BOUNCE_GUARDS) == BOUNCE_GUARDS;
+}
+
+// One more bounce taken, of the kind marked in its guard bit as the last
+[CudaDeviceExport] public func taken(counts: uint, kind: uint) -> uint {
+    return counted(counts & ~BOUNCE_GUARDS, kind) | 32u << kind;
+}
+
+// A stored suffix's bounces by kind from its reconnection vertex's on, up to the vertex it ends at, past an escape the
+// last bounce taken apart, and the transparent passes before it, from counts before the reconnection vertex's bounce
+[CudaDeviceExport] public func suffixBounces(counts: uint, before: uint, escaped: bool) -> uint {
+    let last: uint = select(0u, (counts & BOUNCE_GUARDS) >> 5u, escaped);
+    let suffix: uint = (counts & ~BOUNCE_GUARDS) - last - before;
+    return insertBits(suffix, extractBits(before, BOUNCE_TRANSPARENT, 5u), BOUNCE_TRANSPARENT, 5u);
+}
+
+// A stored suffix within the limits past a prefix of counts, which passes the same transparent surfaces
+[CudaDeviceExport] public func suffixWithin(counts: uint, suffix: uint, limits: uint) -> bool {
+    let kinds: uint = insertBits(suffix, 0u, BOUNCE_TRANSPARENT, 5u);
+    let left: uint = (limits | BOUNCE_GUARDS) - (counts & ~BOUNCE_GUARDS) - kinds;
+    return extractBits(counts, BOUNCE_TRANSPARENT, 5u) == extractBits(suffix, BOUNCE_TRANSPARENT, 5u)
+        && (left & BOUNCE_GUARDS) == BOUNCE_GUARDS;
 }
 
 // Cycles' kind of a sampled lobe's bounce: diffuse and sheen reflection, transmission through the surface, else glossy
@@ -1781,6 +1804,7 @@ uint extractBits(uint e, uint offset, uint count) {
             let strata: uint = insertBits(0u, extractBits(chain.path, PATH_STRATIFIED, 8u), PATH_STRATIFIED, 8u);
             if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
                 candidate.radiance = safeDivide(f, chain_throughput);
+                candidate.bounces = suffixBounces(counts, chain.bounces, false);
             } else {
                 candidate.path = insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
             }
@@ -1793,7 +1817,7 @@ uint extractBits(uint e, uint offset, uint count) {
         }
         var phase_pdf: float = 0.0f;
         ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
-        counts = counted(counts, BOUNCE_VOLUME);
+        counts = taken(counts, BOUNCE_VOLUME);
         // Emission met next is weighed against the light sampled here
         nee_vertex = NEEVertex(false, phase_pdf, ray.origin, float3(0.0f), ray.origin);
         // Scattering vertex: never reconnected, PDF 0 against the sky
@@ -1831,7 +1855,7 @@ uint extractBits(uint e, uint offset, uint count) {
 func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
     scale: float, strata: uint, chain: Reservoir, chain_throughput: float3, b: uint, ray: Ray, throughput: float3,
     density: float, prev: Vertex, nee_vertex: NEEVertex, sky_pdf: float, spectral_weight: float3, wavelength: float,
-    inout sel: Selection) -> Shift {
+    counts: uint, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, !nee_vertex.none), ray.unit_direction);
@@ -1851,6 +1875,7 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
         // Escaping right after x_k, the shift evaluates the weight with the new incoming direction
         candidate.radiance = safeDivide(f * select(weight, 1.0f, extractBits(chain.path, PATH_K, 5u) == b), chain_throughput);
+        candidate.bounces = suffixBounces(counts, chain.bounces, true);
     } else if (prev.rough) {
         // Reconnection to the environment direction, guarded by the roughness threshold only (Sec. 4.2)
         candidate.path = insertBits(insertBits(insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_ENV, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
@@ -1873,7 +1898,7 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
 public struct WaveState {
     WAVE_LOCALS(WAVE_FIELD)
     bool viewed; uint camera_b; float2 raster; uint b; float3 color; float3 glow; uint seed; uint rpath;
-    uint last_b; uint counts;
+    uint last_b; uint counts; bool layered;
     // The launch's control, not kept: the vertex to suspend at, whether resumed, whether suspended
     uint stop; bool resume; bool suspended;
 };
@@ -2064,17 +2089,16 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
     var counts: uint = 0u;
+    var layered: bool = false;
     var limits: uint = scene.bounceLimits();
     if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u) {
         limits -= 1u << BOUNCE_TRANSPARENT;
     }
 #ifdef FK_WAVE
     if (wave.resume) {
-        last_b = wave.last_b; counts = wave.counts;
+        last_b = wave.last_b; counts = wave.counts; layered = wave.layered;
     }
 #endif
-    // Limits by kind but the transparent one would leave a stored suffix's bounces to its shifted prefix
-    let limited: bool = extractBits(limits, 0u, 24u) != extractBits(NO_BOUNCE_LIMITS, 0u, 24u);
 #ifdef FK_WAVE
     if (mediaUsed() && !wave.resume) {
 #else
@@ -2103,7 +2127,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         // Escape ends the walk
         if (hit.instance_index == UINT_MAX) {
             return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
-                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
         }
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density, spectral_weight,
             wavelength, ray, throughput, width, sel);
@@ -2151,6 +2175,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             b = 0u;
             last_b = scene.maxBounces();
             counts = 0u;
+            layered = false;
             path_done = false;
 #else
             break;
@@ -2164,7 +2189,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #define WAVE_SAVE(T, n) wave.n = n;
             WAVE_LOCALS(WAVE_SAVE)
             wave.viewed = viewed; wave.camera_b = camera_b; wave.raster = raster; wave.b = b;
-            wave.last_b = last_b; wave.counts = counts;
+            wave.last_b = last_b; wave.counts = counts; wave.layered = layered;
             wave.suspended = true;
             return fail;
         }
@@ -2230,10 +2255,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 threshold = RESTIR_FOOTPRINT / geometry_density;
             }
         }
-        // Ray footprint criterion for reconnecting from the previous vertex to this one (Eq. 5), past no transparent
-        // pass, which would shift the bounces the stored suffix has left
-        let footprint: bool = scatter && prev.rough && prev.pdf * geometry_density * threshold <= 1.0f
-            && last_b == scene.maxBounces() && !limited;
+        // Ray footprint criterion for reconnecting from the previous vertex to this one (Eq. 5), past no layer pass,
+        // which pushes the bounces back uncounted by the transparent passes
+        let footprint: bool = scatter && prev.rough && prev.pdf * geometry_density * threshold <= 1.0f && !layered;
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
         // First dispersive hit: λ from the seed and the path's stratum, which every replay draws again
         // f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ)
@@ -2449,6 +2473,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(f, chain_throughput);
+                    candidate.bounces = suffixBounces(counts, chain.bounces, false);
                 } else if (footprint) {
                     candidate = here;
                     candidate.path = insertBits(candidate.path, 1u, PATH_NEE, 1u);
@@ -2469,6 +2494,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(f, chain_throughput);
+                    candidate.bounces = suffixBounces(counts, chain.bounces, false);
                 } else if (footprint) {
                     candidate = here;
                     candidate.path = insertBits(candidate.path, 1u, PATH_NEE, 1u);
@@ -2711,6 +2737,10 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     if (k == end && end_type == END_ENV) {
                         weight = escapeWeight(scene, select(0.0f, mis_pdf, nee), r.dir);
                     }
+                    // The stored suffix past this prefix: within the limits, after as many transparent passes
+                    if (k < end && !suffixWithin(counts, r.bounces, limits)) {
+                        return fail;
+                    }
                     return Shift(throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight / r.jac, density * lobe.pdf / r.jac);
                 }
                 // The weight of emission depends on the reconnected BSDF, the suffix replays instead of its radiance
@@ -2741,11 +2771,12 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 chain.jac *= lobe.pdf;
                 chain.dir = dir;
                 chain_throughput = throughput;
+                chain.bounces = counts & ~BOUNCE_GUARDS;
             }
             prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
             // Its bounce by Cycles' kind, a transparent pass's or a layer's apart
             if (!straight && !passes) {
-                counts = counted(counts, bounceKind(lobe_index, through));
+                counts = taken(counts, bounceKind(lobe_index, through));
             }
             // Straight transmission keeps the preceding vertex's density against the sky
             sky_pdf = select(mis_pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
@@ -2791,6 +2822,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         if (!scatter || straight) {
             counts = counted(counts, BOUNCE_TRANSPARENT);
         }
+        layered = layered || passes;
         // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
         // a vertex or medium collision ends it
         var last: bool = b >= last_b && (nee || !scatter);
@@ -2880,7 +2912,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     return fail;
                 }
                 return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
-                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
             }
             if (replay && b > last_b && !straight) {
 #else
@@ -2891,17 +2923,17 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
 #ifdef FK_REGEN
             if (replay) {
                 return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
-                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
             }
             if (b <= last_b || straight) {
                 escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
-                    throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+                    throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
             }
             path_done = true;
             continue;
 #else
             return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
-                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
 #endif
         }
         // No glow past the last vertex, as none before the vertex a light sampling one ends at
