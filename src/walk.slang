@@ -1490,7 +1490,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 
 // Next event estimation toward the environment map, drawing a direction by its luminance
 func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: float, eta: float2, is_inside: bool,
-    init_random_state: uint, facets: Facets
+    init_random_state: uint, facets: Facets, competing: bool
     AT_FCPT(, context: ShadowContext)
     ) -> SkySample {
     let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
@@ -1509,13 +1509,13 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     if (closuresActive(true) && surface.closure_count >= 2u) {
         seen = closuresSky(scene, ray.unit_direction, dir, surface.smooth_n, surface.geometry_n,
             surface.closure_offset, surface.closure_count, wavelength, eta.x, eta.y, is_inside, surface.random_state,
-            pdf AT_FCPT(, context.depth + 1u));
+            pdf, competing AT_FCPT(, context.depth + 1u));
     } else {
         // The material at the path's wavelength, before the shadow ray
         let material: Material = pathMaterial(surface.material, wavelength);
         var terms: float3[6];
         var pdfs: float[6];
-        seen = skyLobes(ray.unit_direction, dir, surface, material, eta, is_inside, facets, pdf, terms, pdfs);
+        seen = skyLobes(ray.unit_direction, dir, surface, material, eta, is_inside, facets, pdf, competing, terms, pdfs);
 #ifdef FK_FCPT_WALK
         // Where the world reads Light Path, the world as each lobe's ray sees it, the ray toward the sky being the
         // path's next; taken before the shadow ray, so nothing of the surface stays live across its trace
@@ -1535,16 +1535,17 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
 }
 
 // Per lobe against the BSDF sampled escape of PDF pdf: w_balance = pdf / (pdf + PDF_lobe)
-// => throughput * PDF_lobe / pdf * w_balance = throughput * PDF_lobe / (PDF_lobe + pdf)
+// => throughput * PDF_lobe / pdf * w_balance = throughput * PDF_lobe / (PDF_lobe + pdf); w_balance = 1 where no escape
+// competes (the last vertex, whose BSDF ray is not traced)
 // Each lobe reached toward dir by its term in terms, their sum returned
 func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material, eta: float2, is_inside: bool,
-    facets: Facets, pdf: float, out terms: float3[6], out pdfs: float[6]) -> float3 {
+    facets: Facets, pdf: float, competing: bool, out terms: float3[6], out pdfs: float[6]) -> float3 {
     let refracted: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
     BSDF(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets, terms, pdfs);
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
-            terms[i] = terms[i] * pdfs[i] / (pdfs[i] + pdf);
+            terms[i] = terms[i] * pdfs[i] / (select(0.0f, pdfs[i], competing) + pdf);
             f += terms[i];
         }
     }
@@ -1554,7 +1555,7 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
 // Sky NEE through a surface's closures: weighted BSDF / (mixture density + pdf), matching escapeWeight & skyColor
 [noinline] func closuresSky<S: IScene>(scene: S, in_dir: float3, dir: float3, smooth_n: float3, geometry_n: float3,
     offset: uint, count: uint, wavelength: float, eta_i: float, eta_o: float, is_inside: bool, random_state: uint,
-    pdf: float AT_FCPT(, depth: uint)) -> float3 {
+    pdf: float, competing: bool AT_FCPT(, depth: uint)) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
     var density: float;
@@ -1563,7 +1564,7 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
-            terms[i] /= density + pdf;
+            terms[i] /= select(0.0f, density, competing) + pdf;
             f += terms[i];
         }
     }
@@ -1580,7 +1581,7 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
     is_inside: bool, facets: Facets, pdf: float) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
-    return skyLobes(in_dir, dir, surface, material, eta, is_inside, facets, pdf, terms, pdfs);
+    return skyLobes(in_dir, dir, surface, material, eta, is_inside, facets, pdf, true, terms, pdfs);
 }
 
 #ifdef FK_FCPT_WALK
@@ -1923,9 +1924,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
     let k: uint = extractBits(r.path, PATH_K, 5u);
     let rc: uint = extractBits(r.path, PATH_RC, 2u);
     let end_type: uint = extractBits(r.path, PATH_TYPE, 3u);
-    // The sky is sampled before the last bounce, emission met past it, by its BSDF ray where it samples no light
-    if (replay && end + select(0u, 1u, end_type == END_SKY)
-        > scene.maxBounces() + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT)) {
+    // The sky is sampled up to the last bounce, emission met past it, by its BSDF ray where it samples no light
+    if (replay && end > scene.maxBounces() + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT)) {
         return fail;
     }
     // Replaying stops sampling at x_k-1 for reconnections and at the path end otherwise
@@ -2304,7 +2304,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 if (mixed) {
                     let sky_f: float3 = closuresSky(scene, ray.unit_direction, r.dir, surface.smooth_n,
                         surface.geometry_n, surface.closure_offset, surface.closure_count, wavelength, eta.x, eta.y,
-                        is_inside, surface.random_state, environmentPdf(scene, r.dir) AT_FCPT(, b + 1u));
+                        is_inside, surface.random_state, environmentPdf(scene, r.dir), b < scene.maxBounces()
+                        AT_FCPT(, b + 1u));
                     return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
                         density / r.jac);
                 }
@@ -2313,15 +2314,17 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     let pdf: float = environmentPdf(scene, r.dir);
                     var terms: float3[6];
                     var pdfs: float[6];
-                    skyLobes(ray.unit_direction, r.dir, surface, material, eta, is_inside, facets, pdf, terms,
-                        pdfs);
+                    skyLobes(ray.unit_direction, r.dir, surface, material, eta, is_inside, facets, pdf,
+                        b < scene.maxBounces(), terms, pdfs);
                     return Shift(pathColor(throughput * (skyColor(scene, r.dir, terms, pdfs, b + 1u) * r.radiance),
                         spectral_weight, wavelength) / r.jac, density / r.jac);
                 }
 #endif
-                return Shift(pathColor(throughput * skyBSDF(ray.unit_direction, r.dir, surface, material, eta,
-                    is_inside, facets, environmentPdf(scene, r.dir)) * r.radiance, spectral_weight,
-                    wavelength) / r.jac, density / r.jac);
+                var terms: float3[6];
+                var pdfs: float[6];
+                return Shift(pathColor(throughput * skyLobes(ray.unit_direction, r.dir, surface, material, eta,
+                    is_inside, facets, environmentPdf(scene, r.dir), b < scene.maxBounces(), terms, pdfs) * r.radiance,
+                    spectral_weight, wavelength) / r.jac, density / r.jac);
             }
             if (nee != (extractBits(r.path, PATH_NEE, 1u) == 1u)) {
                 return fail;
@@ -2335,8 +2338,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 }
 #endif
                 // Forced reconnection to the environment direction, drawn independently of the vertex (unit Jacobian)
-                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
-                    AT_FCPT(, context)
+                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
+                    b < scene.maxBounces() AT_FCPT(, context)
                     );
                 return Shift(pathColor(throughput * sky.color, spectral_weight, wavelength), 1.0f);
             }
@@ -2391,9 +2394,9 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 offer(sel, withEnd(candidate, END_NEE, b, f), f * scale / density);
             }
             // No sky sample at hair
-            if (nee AT_FCPT(&& !hair) && environmentMapped(scene) && b < scene.maxBounces()) {
-                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets
-                    AT_FCPT(, context)
+            if (nee AT_FCPT(&& !hair) && environmentMapped(scene)) {
+                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
+                    b < scene.maxBounces() AT_FCPT(, context)
                     );
                 let f: float3 = pathColor(throughput * sky.color, spectral_weight, wavelength);
                 var candidate: Reservoir = chain;
@@ -2776,18 +2779,18 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             AT_FCPT(viewed = viewed && b == unscattered;)
         }
         if (hit.instance_index == UINT_MAX) {
-            // The sky is sampled before the last vertex alone, so it is not met past it either, but straight through
+            // The sky, sampled up to the last vertex, is met past it as emission is: by a last vertex sampling no light
 #ifdef FK_REGEN
             if (!REGEN) {
-                if (b >= scene.maxBounces() && !straight) {
+                if (b > scene.maxBounces() && !straight) {
                     return fail;
                 }
                 return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
             }
-            if (replay && b >= scene.maxBounces() && !straight) {
+            if (replay && b > scene.maxBounces() && !straight) {
 #else
-            if (b >= scene.maxBounces() && !straight) {
+            if (b > scene.maxBounces() && !straight) {
 #endif
                 return fail;
             }
@@ -2796,7 +2799,7 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
             }
-            if (b < scene.maxBounces() || straight) {
+            if (b <= scene.maxBounces() || straight) {
                 escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
                     throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
             }
