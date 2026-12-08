@@ -117,7 +117,7 @@ __device__ Result evaluate(const Case& c) {
     const float shifted[] = {fabsf(c.in[3]), fabsf(c.in[4]), fabsf(c.in[5])};
     offerShifted(&r.sel, b, Shift{vec(shifted), 0.5f + c.in[17]}, 0.6f);
     r.r = finalize(r.sel, 3);
-    r.path = withEnd(r.r, 1, 3, albedo).path;
+    r.path = withEnd(r.r, 1, 3, albedo, 0).path;
     r.beer_lambert = beerLambert(c.in[18] + c.in[19], albedo);
     r.point_light = pointLightRadiance(albedo, c.in[18], 1.0f + c.in[16]);
     const bool refracted = (dot3(in_dir, vec(c.in + 9)) <= 0) != (dot3(out_dir, vec(c.in + 9)) > 0);
