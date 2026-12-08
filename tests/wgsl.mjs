@@ -277,7 +277,7 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     r[101] = bitcast<u32>(sel.w_sum);
     parity_put(&r, 102u, sel.color);
     r[105] = sel.random_state;
-    r[106] = withEnd(reservoir, 1u, 3u, albedo).path;
+    r[106] = withEnd(reservoir, 1u, 3u, albedo, 0u).path;
     parity_put(&r, 107u, ${FLEXLIGHT ? "parity_beerLambert" : "beerLambert"}(v[18] + v[19], albedo));
     ${FLEXLIGHT ? "" : "parity_put(&r, 110u, pointLightRadiance(albedo, v[18], 1.0 + v[16]));"}
     let g_n = vec3<f32>(v[9], v[10], v[11]);
