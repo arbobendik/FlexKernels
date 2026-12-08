@@ -1614,6 +1614,12 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return rough;
 }
 
+// Lobes of BSDF's arrays Cycles drops without caustics, of mask: reflection and coat (bits 2, 5), refraction (bit 1)
+// but at IOR 1, a transparent pass
+[CudaDeviceExport] public func droppedLobes(mask: uint, material: Material) -> uint {
+    return select(mask, mask & ~2u, material.ior == 1.0f);
+}
+
 // Indices at the path's wavelength past its first dispersive hit, at the material's IOR before (wavelength 0)
 [CudaDeviceExport] public func wavelengthEta(material: Material, n_dot_v: float, wavelength: float) -> float2 {
     var refractive: Material = material;
@@ -1732,7 +1738,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
 // weighs its own, so a light sample's terms match what sampling the closure reaches
 // => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
 [ForceInline] func closuresLobes(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
-    wavelength: float, blur: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint,
+    wavelength: float, blur: float, mask: uint, eta_i: float, eta_o: float, refracted: bool, random_state: uint,
     out terms: float3[6], out pdfs: float[6], out density: float) {
     terms = {};
     pdfs = {};
@@ -1751,9 +1757,10 @@ public func closureWeight(offset: uint, k: uint) -> float {
         BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, drawFacets(in_dir, n, material, random_state),
             throughputs, lp);
         let weight: float = closureWeight(offset, k);
+        let dropped: uint = droppedLobes(mask, material);
         for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
-                terms[i] += weight * throughputs[i] * lp[i];
+                terms[i] += select(weight * throughputs[i] * lp[i], float3(0.0f), (dropped >> i & 1u) == 1u);
                 let p: float = weight / total * lp[i];
                 pdfs[i] += p;
                 density += p;
@@ -1763,12 +1770,12 @@ public func closureWeight(offset: uint, k: uint) -> float {
 }
 
 [noinline] [CudaDeviceExport] public func closuresBSDF(in_dir: float3, out_dir: float3, n: float3, offset: uint,
-    count: uint, wavelength: float, blur: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint,
-    out density: float) -> float3 {
+    count: uint, wavelength: float, blur: float, mask: uint, eta_i: float, eta_o: float, refracted: bool,
+    random_state: uint, out density: float) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
-    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, blur, eta_i, eta_o, refracted, random_state, terms,
-        pdfs, density);
+    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, blur, mask, eta_i, eta_o, refracted, random_state,
+        terms, pdfs, density);
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         f += terms[i];
@@ -1782,8 +1789,8 @@ public func closureWeight(offset: uint, k: uint) -> float {
     var terms: float3[6];
     var pdfs: float[6];
     var density: float;
-    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, blur, eta_i, eta_o, refracted, random_state, terms,
-        pdfs, density);
+    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, blur, 0u, eta_i, eta_o, refracted, random_state,
+        terms, pdfs, density);
     return density;
 }
 
@@ -1848,8 +1855,8 @@ struct ClosurePick {
     sample.throughput *= picked.total;
     if (count > 1u && sample.pdf > 0.0f) {
         var density: float;
-        closuresBSDF(in_dir, sample.unit_direction, n, offset, count, wavelength, 0.0f, eta_i, eta_o, sample.refracted,
-            random_init, density);
+        closuresBSDF(in_dir, sample.unit_direction, n, offset, count, wavelength, 0.0f, 0u, eta_i, eta_o,
+            sample.refracted, random_init, density);
         sample.pdf = density;
     }
     return sample;
