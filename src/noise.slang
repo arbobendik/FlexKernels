@@ -269,14 +269,75 @@ public func noiseSize() -> uint {
     return (uint2(k * 3242174889u, k * 2447445414u) >> 16u) * size >> 16u;
 }
 
+#ifdef FK_FCPT_WALK
+static const bool FCPT_NOISE = true;
+#else
+static const bool FCPT_NOISE = false;
+#endif
+// FCPT's walk: a path's first vertex draws its variables as Cycles does a pixel's, sample k the k-th point of an
+// Owen-scrambled Sobol sequence (Burley 2020, Cycles' sobol_burley.h) per pixel and variable, so a pixel's samples are
+// stratified in each (its light pick and point one 3-D point); past it, the blue-noise tensor
+public static const uint NOISE_FIRST = 1u << 22u;
+func reversed(x: uint) -> uint {
+    return reversebits(x);
+}
+// A nested uniform scramble of x's bits by seed: Laine and Karras's permutation of its reversed bits
+func owen(x: uint, seed: uint) -> uint {
+    var v: uint = reversed(x) + seed;
+    v ^= v * 0x6c50b47cu;
+    v ^= v * 0xb82f1e52u;
+    v ^= v * 0xc7afe638u;
+    v ^= v * 0x8d22f6e6u;
+    return reversed(v);
+}
+// Sobol's dimension d of a 9-bit index i: 0 the van der Corput sequence, 1 and 2 by their direction numbers' (1; 1, 3)
+// first 9 columns
+static const uint SOBOL_1[9] = { 0x80000000u, 0xC0000000u, 0xA0000000u, 0xF0000000u, 0x88000000u, 0xCC000000u,
+    0xAA000000u, 0xFF000000u, 0x80800000u };
+static const uint SOBOL_2[9] = { 0x80000000u, 0xC0000000u, 0x60000000u, 0x90000000u, 0xE8000000u, 0x5C000000u,
+    0x8E000000u, 0xC5000000u, 0x68800000u };
+func sobol(i: uint, d: uint) -> uint {
+    if (d == 0u) {
+        return reversed(i);
+    }
+    var r: uint = 0u;
+    for (var j: uint = 0u; j < 9u; j++) {
+        r ^= select(0u, select(SOBOL_1[j], SOBOL_2[j], d == 2u), ((i >> j) & 1u) != 0u);
+    }
+    return r;
+}
+// A flagged vertex's variable: its pair's seed and its dimension
+func sobolSeed(address: uint, variable: uint) -> uint2 {
+    // The light's pick dimension 2 of its point's pair, the roulette's of the BSDF direction's, so a lamp met by that
+    // direction and the path's survival there are stratified jointly
+    let v: uint = variable & ~NOISE_SECOND;
+    let third: bool = v == NOISE_LIGHT_PICK || v == NOISE_RR;
+    let seed: uint = stream(address & 0x3FFFFFu, select(v, select(NOISE_DIR_1, NOISE_LIGHT_U, v == NOISE_LIGHT_PICK), third));
+    return uint2(seed, select(select(0u, 1u, (variable & NOISE_SECOND) != 0u), 2u, third));
+}
+// Dimension d of the point of shuffled index i (a block of 512, as Cycles masks it), its value scrambled by seed
+func sobolValue(seed: uint, i: uint, d: uint) -> float {
+    return (float(owen(sobol(i, d), hash(seed + d)) >> 8u) + 0.5f) / 16777216.0f;
+}
+func sobolDraw(address: uint, variable: uint) -> float {
+    let sd: uint2 = sobolSeed(address, variable);
+    return sobolValue(sd.x, owen(address >> 23u, sd.x) & 511u, sd.y);
+}
+
 // Origin of the k-th path of pixel p over all frames: pixel p + O(8192 + k / 1024 + 2^20 * tile), shifted every 1024
 // paths so that no origin repeats and by its 2048-pixel tile, and its time k mod 1024; packed as x, y in 11 bits each
 // and the time in 10, the reservoir's seed. Kept modulo 2048, draw taking the texel, so that every pixel keeps a seed
 // and white numbers of its own
 [CudaDeviceExport] public func noiseOrigin(p: uint2, k: uint) -> uint {
     let tile: uint = p.x >> 11u | p.y >> 11u << 4u;
+#ifdef FK_FCPT_WALK
+    // FCPT's walk: the time k mod 512 above bit 23, shifted every 512 paths; bit 22 marks a first vertex's address
+    let at: uint2 = (p + noiseOffset(8192u + (k >> 9u) + (tile << 20u), noiseSize())) & 2047u;
+    return at.x | at.y << 11u | (k & 511u) << 23u;
+#else
     let at: uint2 = (p + noiseOffset(8192u + (k >> 10u) + (tile << 20u), noiseSize())) & 2047u;
     return at.x | at.y << 11u | (k & 1023u) << 22u;
+#endif
 }
 
 // Address of a vertex at bounce b: origin + O(64 + b * NOISE_VARIABLES) of the origin's time, packed as the origin is.
@@ -285,7 +346,11 @@ public func noiseSize() -> uint {
 [CudaDeviceExport] public func noiseAddress(origin: uint, bounce: uint) -> uint {
     let at: uint2 = (uint2(origin & 2047u, origin >> 11u & 2047u)
         + noiseOffset(64u + bounce * NOISE_VARIABLES, noiseSize())) & 2047u;
+#ifdef FK_FCPT_WALK
+    return at.x | at.y << 11u | origin >> 23u << 23u | select(0u, NOISE_FIRST, bounce == 0u);
+#else
     return at.x | at.y << 11u | origin >> 22u << 22u;
+#endif
 }
 
 // Variable v at a vertex's address: the rank of v's channel of the tensor's texel at address + O(v) of the address's
@@ -295,6 +360,11 @@ public func noiseSize() -> uint {
 // Each epoch also shifts each pair's texel by the halves of its own stream(e, v), so that no two variables keep one
 // epoch's correlation: a shift, unlike a rotation of the ranks, keeps each layer's rank order, its blue noise
 [noinline] [CudaDeviceExport] public func draw(address: uint, variable: uint) -> Random {
+#ifdef FK_FCPT_WALK
+    if ((address & NOISE_FIRST) != 0u) {
+        return Random(address, sobolDraw(address, variable));
+    }
+#endif
     let texel: uint = noiseTexel(address, variable);
     let second: bool = (variable & NOISE_SECOND) != 0u;
     // White numbers only without a tensor, a pair's second member only where asked
@@ -312,6 +382,13 @@ public func noiseSize() -> uint {
 
 // Both members of the pair of first member v at a vertex's address, each what draw gives it, from one texel
 [noinline] [CudaDeviceExport] public func drawPair(address: uint, variable: uint) -> float2 {
+#ifdef FK_FCPT_WALK
+    if ((address & NOISE_FIRST) != 0u) {
+        let seed: uint = sobolSeed(address, variable).x;  // A pair's members share its seed and shuffled index
+        let i: uint = owen(address >> 23u, seed) & 511u;
+        return float2(sobolValue(seed, i, 0u), sobolValue(seed, i, 1u));
+    }
+#endif
     let texel: uint = noiseTexel(address, variable);
     if (texel == NOISE_UNBOUND) {
         let white: Random = pcg(stream(address, variable));
@@ -322,7 +399,7 @@ public func noiseSize() -> uint {
 
 // The texel of v's pair at a vertex's address, draw's, NOISE_UNBOUND without a tensor
 func noiseTexel(address: uint, variable: uint) -> uint {
-    let f: uint = address >> 22u;
+    let f: uint = address >> select(22u, 23u, FCPT_NOISE);
     let e: uint = f / NOISE_LAYERS;
     let size: uint = noiseSize();
     let moved: uint = stream(e, variable & ~NOISE_SECOND);
