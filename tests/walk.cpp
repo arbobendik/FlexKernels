@@ -1448,5 +1448,40 @@ int main() {
     fkBounceLimits = 0x1F7DF7DFu, fkClampDirect = fkClampIndirect = fkFilterGlossy = 0, fkCaustics = 3;
     // and at 2 bounces alone, which the sphere's and the shell's transparent passes push back path by path
     failed += regenerated(center, none, " past transparent passes", &lit, 2);
+    // Bounce-0 (NOISE_FIRST) Owen-scrambled Sobol stratification: 1D and 2D unique strata at N = 16, 64, 256,
+    // draw vs drawPair equality, and dim-2 joint stratification for NOISE_LIGHT_PICK (with LIGHT_U/V) and NOISE_RR
+    {
+        static const uint32_t NOISE_FIRST = 1u << 22u, NOISE_SECOND = 0x80000000u;
+        static const uint32_t TRIPLES[2][2] = {{5u, 4u}, {3u, 8u}};
+        static const char* const TAG[2] = {"", "  FAILED"};
+        int sobol_bad = 0;
+        const Vector<uint32_t, 2> pixel(17u, 29u);
+        for (const auto& t : TRIPLES) {
+            const uint32_t v0 = t[0], v1 = t[0] | NOISE_SECOND, v2 = t[1];
+            for (const uint32_t side : {4u, 8u, 16u}) {
+                const uint32_t n = side * side, half = side / 2u;
+                std::vector<uint32_t> s0(n), s1(n), s2(n), s2d(n), j012(n / 2u), j021(n / 2u);
+                for (uint32_t k = 0; k < n; k++) {
+                    const uint32_t orig = noiseOrigin(pixel, k);
+                    const uint32_t addr = noiseAddress(orig, 0u);
+                    sobol_bad += (addr & NOISE_FIRST) == 0u || (noiseAddress(orig, 1u) & NOISE_FIRST) != 0u;
+                    const Vector<float, 2> uv = drawPair(addr, v0);
+                    const Random r0 = draw(addr, v0), r1 = draw(addr, v1), r2 = draw(addr, v2);
+                    sobol_bad += uv.x != r0.value || uv.y != r1.value || r0.state != addr;
+                    const uint32_t b0 = uint32_t(r0.value * n), b1 = uint32_t(r1.value * n), b2 = uint32_t(r2.value * n);
+                    const uint32_t c2d = uint32_t(uv.x * side) + uint32_t(uv.y * side) * side;
+                    const uint32_t c012 = uint32_t(uv.x * half) + (uint32_t(uv.y * half) + uint32_t(r2.value * 2u) * half) * half;
+                    const uint32_t c021 = uint32_t(uv.x * half) + (uint32_t(r2.value * half) + uint32_t(uv.y * 2u) * half) * half;
+                    if (b0 < n && b1 < n && b2 < n && c2d < n && c012 < n / 2u && c021 < n / 2u)
+                        s0[b0]++, s1[b1]++, s2[b2]++, s2d[c2d]++, j012[c012]++, j021[c021]++;
+                    else sobol_bad++;
+                }
+                for (uint32_t i = 0; i < n; i++) sobol_bad += s0[i] != 1u || s1[i] != 1u || s2[i] != 1u || s2d[i] != 1u;
+                for (uint32_t i = 0; i < n / 2u; i++) sobol_bad += j012[i] != 2u || j021[i] != 2u;
+            }
+        }
+        failed += sobol_bad > 0;
+        printf("bounce-0 sobol stratification: %d misfits%s\n", sobol_bad, TAG[sobol_bad > 0]);
+    }
     return failed;
 }
