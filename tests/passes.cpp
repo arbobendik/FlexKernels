@@ -74,10 +74,17 @@ static int shifted_previous = 0, walked = 0, asked[2] = {};
 Shift HookScene_shiftPrevious_0(Domain, Reservoir) { return shifted_previous++, Shift{Vector<float, 3>(1, 1, 1), 1}; }
 // A path offers its own sample at its scale and sums its camera medium's glow unscaled, as the walk does
 static Vector<float, 3> path_glow(0, 0, 0);
+static float path_spike = 0;
 Shift HookScene_walkCallable_0(Domain, Reservoir r, bool replay, float scale, Selection* sel) {
     r.f = Vector<float, 3>(1, 1, 1);
     if (!replay) sel->glow = sel->glow + path_glow;
-    if (!replay) offer(sel, r, Vector<float, 3>(scale, scale, scale));
+    if (!replay && path_spike > 0) {
+        offer(sel, withEnd(r, 0, 1, r.f, 0), Vector<float, 3>(scale, scale, scale));
+        offer(sel, withEnd(r, 0, 1, Vector<float, 3>(path_spike, path_spike, path_spike), 1),
+            Vector<float, 3>(path_spike * scale, path_spike * scale, path_spike * scale));
+    } else if (!replay) {
+        offer(sel, r, Vector<float, 3>(scale, scale, scale));
+    }
     return walked += replay, Shift{Vector<float, 3>(1, 1, 1), 1};
 }
 static bool reuse = true;
@@ -152,7 +159,7 @@ Vector<uint32_t, 4> HookScene_reservoirTemporal_0(Vector<int32_t, 2> q, uint32_t
     const Reservoir& r = temporal[q.y * W + q.x];
     return Vector<uint32_t, 4>(r.seed, r.path, *(const uint32_t*)&r.w, *(const uint32_t*)&r.c);
 }
-void HookScene_storeReservoirPrevious_0(Vector<int32_t, 2>, Reservoir, Hit) {}
+void HookScene_storeReservoirPrevious_0(Vector<int32_t, 2> p, Reservoir r, Hit) { previous[p.y * W + p.x] = r; }
 void HookScene_storePreviousLayer_0(Vector<int32_t, 2>, uint32_t, Vector<uint32_t, 4>) {}
 
 int main() {
@@ -449,5 +456,45 @@ int main() {
     failed += unclamped != offered;
     printf("spatial colour: %d of %d pixels above 65519 to addColor%s\n", unclamped, offered,
         unclamped != offered ? "  FAILED" : "");
+    // ReSTIR clamping: initial, temporal and spatial bound r.f * r.w to the clamps; clamps = 0 stays unclamped
+    path_spike = 100.0f;
+    fkClampDirect = 0.0f, fkClampIndirect = 0.0f;
+    initial_pass();
+    std::vector<Reservoir> init_unclamped(stored, stored + W * H);
+    fkClampDirect = 5.5f, fkClampIndirect = 3.0f;
+    initial_pass();
+    int init_bad = 0;
+    for (int i = 0; i < W * H; i++)
+        init_bad += fabsf(resamplingTarget(stored[i].f) * stored[i].w - 4.0f) > 1e-4f
+            || fabsf(resamplingTarget(init_unclamped[i].f) * init_unclamped[i].w - 101.0f) > 1e-3f;
+    path_spike = 0.0f, unchanged = false, queued_round = true;
+    uint32_t f100, f1;
+    const float v100 = 100.0f, v1 = 1.0f;
+    memcpy(&f100, &v100, 4), memcpy(&f1, &v1, 4);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        const int i = y * W + x;
+        ::initial[i] = previous[i] = Reservoir{};
+        ::initial[i].w = previous[i].w = ::initial[i].c = 1.0f, previous[i].c = 20.0f;
+        ::initial[i].f = previous[i].f = Vector<float, 3>(1, 1, 1);
+        neighbors[i] = Vector<int32_t, 2>(x, y);
+        slots[0][i] = Vector<uint32_t, 4>(f100, f100, f100, f1);
+        slots[1][i] = Vector<uint32_t, 4>(f1, f1, f1, f1);
+    }
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) restir_temporal_hook(Vector<uint32_t, 3>(x, y, 0));
+    int temp_bad = 0;
+    for (int i = 0; i < W * H; i++) temp_bad += resamplingTarget(reused[i].f) * reused[i].w > 3.0f + 1e-4f;
+    for (int i = 0; i < W * H; i++) {
+        ::temporal[i] = Reservoir{};
+        ::temporal[i].w = ::temporal[i].c = 1.0f, ::temporal[i].f = Vector<float, 3>(100, 100, 100);
+        added[i] = Vector<float, 4>(0);
+    }
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) restir_spatial_hook(Vector<uint32_t, 3>(x, y, 0));
+    int spat_bad = 0;
+    for (int i = 0; i < W * H; i++)
+        spat_bad += added[i].x > 3.0f + 1e-4f || resamplingTarget(previous[i].f) * previous[i].w > 3.0f + 1e-4f;
+    fkClampDirect = fkClampIndirect = 0.0f;
+    failed += init_bad > 0 || temp_bad > 0 || spat_bad > 0;
+    printf("restir clamps: %d initial, %d temporal, %d spatial off%s\n", init_bad, temp_bad, spat_bad,
+        init_bad + temp_bad + spat_bad > 0 ? "  FAILED" : "");
     return failed;
 }

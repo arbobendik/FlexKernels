@@ -446,7 +446,7 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
 
 // Weighted reservoir sampling (Sec. 6.3): w_sum += w, candidate kept with probability w / w_sum
 [CudaDeviceExport] public func offer(inout sel: Selection, candidate: Reservoir, weight: float3) {
-    let w: float = resamplingTarget(weight);
+    var w: float = resamplingTarget(weight);
     // Reject 0, NaN and infinite weights
     if (!(w > 0.0f && w < 3.0e38f)) {
         return;
@@ -461,6 +461,12 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
     // ReSTIR off: contributions summed
     if (sel.sums) {
         sel.color += clamped;
+        return;
+    }
+#endif
+#ifdef FK_RESTIR
+    w = resamplingTarget(clamped);
+    if (!(w > 0.0f)) {
         return;
     }
 #endif
@@ -3646,6 +3652,7 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         let p_t: float = resamplingTarget(temporal.f);
         var sel: Selection = emptySelection();
         sel.random_state = stream(stream(hash(scene.frame()), global_invocation_id.x + scene.renderSize().x * global_invocation_id.y), STREAM_SELECT + 1u);
+        sel.clamps = float2(scene.clampDirect(), scene.clampIndirect());
         // Temporal MIS weights, p_t->c = g_previous the previous sample shifted here, p_c->t = g_current
         // m_c = c * p_c / (c * p_c + c_t * p_t->c)
         // m_t = c_t * p_t / (c_t * p_t + c * p_c->t)
