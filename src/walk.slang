@@ -2056,6 +2056,16 @@ func noWave() -> WaveState { var w: WaveState; w.stop = UINT_MAX; w.resume = fal
 }
 
 #endif
+// Reconnection at this vertex for a path ending or turning here
+[ForceInline] func markVertex(inout r: Reservoir, strata: uint, b: uint, prev: Vertex, wavelength: float,
+    geometry_density: float, hit: Hit) {
+    r.path = insertBits(insertBits(insertBits(insertBits(strata, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u), prev.lobe,
+        PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
+    r.path = insertBits(r.path, select(0u, 1u, wavelength > 0.0f), PATH_SPECTRAL, 1u);
+    r.jac = prev.pdf * geometry_density;
+    withReservoirHit(r, hit);
+}
+
 // Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1).
 // Replaying, the hybrid shift maps r into dom (Sec. 2.3) and returns f * |J| (Eq. 2), 0 outside its image.
 #ifdef FK_REGEN
@@ -2402,9 +2412,6 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         // The vertex's eta and facets, drawn once for its light, its sky and its bounce; hair's facets for its sky
         // alone
         let eta: float2 = wavelengthEta(material, n_dot_v, wavelength);
-        var facets: Facets;
-        AT_FCPT(if (hair) facets = Facets(float3(0.0f), float3(0.0f)); else)
-        facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
         let mixed: bool = closuresActive(surface.closure_count >= 2u);  // Of closures: theirs in place of the material's BSDF
         // Within the bounces: light sampled and a bounce taken, past them emission met and transparent passes alone,
         // and past the transparent ones emission alone
@@ -2442,13 +2449,13 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             return Shift(pathColor(throughput * emission, spectral_weight, wavelength) / r.jac, density / r.jac);
         }
         let chain_found: bool = extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE;
-        // Reconnection at this vertex for paths ending here
-        var here: Reservoir = chain;
-        here.path = insertBits(insertBits(insertBits(insertBits(strata, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
-        here.path = insertBits(here.path, select(0u, 1u, wavelength > 0.0f), PATH_SPECTRAL, 1u);
-        here.jac = prev.pdf * geometry_density;
-        withReservoirHit(here, hit);
+        let build_here: bool = !replay AT_FCPT(&& !sel.sums) && !chain_found && footprint;
         let arrived: bool = replay && rc == RC_SURFACE && b == k;
+        var facets: Facets = Facets(float3(0.0f), float3(0.0f));
+        if (AT_FCPT(!hair &&) scatter && !point_light_lighting && !mixed && (live || passing)
+            && !(arrived && k == end && end_type == END_EMIT)) {
+            facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
+        }
         // Light sampled once: for the replayed sample at the reconnection vertex, the forced reconnection, or the walk
         let forced: bool = b == stop && (!scatter || (rc != RC_SURFACE && rc != RC_ENV)) && rc == RC_LIGHT && !footprint
             && end_type != END_SKY;
@@ -2570,31 +2577,31 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             return fail;
         } else if (!replay && scatter) {
             // Emission seen directly carries no randomness to resample, shading adds it
-            if (b > 0u) {
+            if (b > 0u && any(emission != float3(0.0f))) {
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(throughput * emission, chain_throughput);
-                } else if (footprint) {
-                    candidate = here;
+                } else if (build_here) {
+                    markVertex(candidate, strata, b, prev, wavelength, geometry_density, hit);
                 }
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
                 offer(sel, withEnd(candidate, END_EMIT, b, f, counts), f * scale / density);
             }
 #ifdef FK_FCPT_WALK
-            else {
+            else if (b == 0u) {
                 // Seen from the camera through its medium
                 addGlow(sel, clampContribution(pathColor(throughput * emission, spectral_weight, wavelength),
                     sel.clamps.x / scale));
             }
 #endif
-            if (nee) {
+            if (nee && any(lit != float3(0.0f))) {
                 let f: float3 = pathColor(throughput * lit, spectral_weight, wavelength);
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(f, chain_throughput);
                     candidate.bounces = suffixBounces(counts, chain.bounces, false, blurs(filter, min_pdf));
-                } else if (footprint) {
-                    candidate = here;
+                } else if (build_here) {
+                    markVertex(candidate, strata, b, prev, wavelength, geometry_density, hit);
                     candidate.path = insertBits(candidate.path, 1u, PATH_NEE, 1u);
                     candidate.dir = light.dir;
                     candidate.radiance = light.radiance;
@@ -2605,18 +2612,21 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 offer(sel, withEnd(candidate, END_NEE, b, f, counts), f * scale / density);
             }
             // No sky sample at hair
+            var sky: SkySample = SkySample(float3(0.0f), float3(0.0f), float3(0.0f), 0u);
             if (nee AT_FCPT(&& !hair) && environmentMapped(scene)) {
-                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, blur, mask, eta, is_inside,
+                sky = sampleSky(scene, ray, surface, wavelength, blur, mask, eta, is_inside,
                     noiseAddress(r.seed, b), facets,
                     b < last_b AT_FCPT(, context)
                     );
+            }
+            if (any(sky.color != float3(0.0f))) {
                 let f: float3 = pathColor(throughput * sky.color, spectral_weight, wavelength);
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(f, chain_throughput);
                     candidate.bounces = suffixBounces(counts, chain.bounces, false, blurs(filter, min_pdf));
-                } else if (footprint) {
-                    candidate = here;
+                } else if (build_here) {
+                    markVertex(candidate, strata, b, prev, wavelength, geometry_density, hit);
                     candidate.path = insertBits(candidate.path, 1u, PATH_NEE, 1u);
                     candidate.dir = sky.dir;
                     candidate.radiance = sky.radiance;
@@ -2890,8 +2900,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             } else {
                 throughput *= max(lobe.throughput, float3(0.0f));
             }
-            if (!replay && !chain_found && footprint && inverse_footprint) {
-                chain = here;
+            if (build_here && inverse_footprint) {
+                markVertex(chain, strata, b, prev, wavelength, geometry_density, hit);
                 chain.path = insertBits(insertBits(chain.path, lobe_index, PATH_LOBE, 3u), select(0u, 1u, nee), PATH_NEE, 1u);
                 chain.jac *= lobe.pdf;
                 chain.dir = dir;

@@ -704,6 +704,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // Half vector from the VNDF, an anisotropic material's in its frame
 [CudaDeviceExport] public func sampleHalfVector(v: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
     inout random_state: uint, first: uint) -> float3 {
+    if (!(alpha > 0.0f)) {
+        return n_i;
+    }
     // Generate random values for sampling
     let random_h: float2 = drawPair(random_state, first);
     // One tangent frame (tangent, n_i x tangent, n_i): the anisotropic frame's, else one about n_i, isotropic
