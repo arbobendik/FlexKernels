@@ -1742,8 +1742,8 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
         reconnection, prev, sky_pdf, chain, strata, chain_throughput);
     var viewed: bool = true;
     var camera_b: uint = UINT_MAX;
-    // Last vertex of the bounces, pushed back by each transparent pass, which counts as none
     var last_b: uint = scene.maxBounces();
+    if (!sel.sums) last_b = min(last_b, LAST_VERTEX);
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
     var counts: uint = 0u;
@@ -1785,7 +1785,8 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
             raster = dom.raster;
             b = 0u;
             last_b = scene.maxBounces();
-                    counts = 0u;
+            if (!sel.sums) last_b = min(last_b, LAST_VERTEX);
+            counts = 0u;
             layered = false;
             path_done = false;
 #else
