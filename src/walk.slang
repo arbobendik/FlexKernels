@@ -86,6 +86,10 @@ __extern_cpp public struct Selection {
     __extern_cpp public float3 glow = float3(0.0f);
     // Contributions summed, not resampled
     __extern_cpp public bool sums = false;
+#ifdef FK_RESTIR_PASSES
+    // Regenerating, the work item of the path walked: its sample in the launch times the pixels, plus its pixel
+    __extern_cpp public uint item = 0u;
+#endif
 #endif
 }
 
@@ -800,6 +804,9 @@ public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_DECL, SCENE_DECL_CUDA, SCENE_DECL)
+    public bool regenerates() { return false; }
+    public uint takeItem() { return UINT_MAX; }
+    public void storePathColor(uint item, float4 color) {}
     SCENE_LIST_5(SCENE_DECL)
 #endif
 }
@@ -812,6 +819,13 @@ public struct HookScene : IScene {
     SCENE_LIST_1(SCENE_HOOK, SCENE_BOOL)
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_HOOK, SCENE_CUDA, SCENE_BOOL)
+    SCENE_BOOL(bool, regenerates, (), false, "fcptRegenerates()", override)
+    __target_intrinsic(wgsl, "0xFFFFFFFFu")
+    __target_intrinsic(cuda, "fcptTakeItem()")
+    override public uint takeItem();
+    __target_intrinsic(wgsl, "_ = $1")
+    __target_intrinsic(cuda, "fcptStorePathColor($0, $1)")
+    override public void storePathColor(uint item, float4 color);
     SCENE_LIST_5(SCENE_HOOK)
 #endif
 }
@@ -1523,7 +1537,11 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
         camera_b = b;
     }
     var raster: float2 = dom.raster;
+    var path_done: bool = false;
     for (var b: uint = camera_b + 1u; ; b++) {
+        if (path_done) {
+            break;
+        }
         let at_raster: float2 = raster; raster = float2(-1.0f);
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
         // A reconnection ray meeting another surface first is not in the image of the shift
@@ -1828,7 +1846,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     if (replay) {
                         return fail;
                     }
-                    break;
+                    path_done = true;
+                    continue;
                 }
                 var bsdf_sampled: SampleBSDF;
                 if (hair) bsdf_sampled = scene.sampleHair(surfaceHair(surface), material.albedo,
@@ -1839,7 +1858,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                     if (replay) {
                         return fail;
                     }
-                    break;
+                    path_done = true;
+                    continue;
                 }
                 // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
@@ -2014,7 +2034,8 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
                 survival_probability = survivalProbability(abs(throughput), density);
             }
             if (last || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
-                break;
+                path_done = true;
+                continue;
             }
             density *= survival_probability;
         }
@@ -2047,17 +2068,29 @@ public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, s
             if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sky_pdf, sel, wavelength, spectral_weight, ended)) {
-                return ended;
+                if (replay) {
+                    return ended;
+                }
+                path_done = true;
+                continue;
             }
             viewed = viewed && b == unscattered;
         }
         if (hit.instance_index == UINT_MAX) {
             // The sky is sampled before the last vertex alone, so it is not met past it either, but straight through
-            if (b >= scene.maxBounces() && !straight) {
+            if (replay && b >= scene.maxBounces() && !straight) {
                 return fail;
             }
-            return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
-                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+            if (replay) {
+                return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
+                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+            }
+            if (b < scene.maxBounces() || straight) {
+                escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
+                    throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, sel);
+            }
+            path_done = true;
+            continue;
         }
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight,
             select(glowed, float3(0.0f), b >= scene.maxBounces()), spread, density, spectral_weight, wavelength, ray,
