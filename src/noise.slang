@@ -323,6 +323,11 @@ func sobolDraw(address: uint, variable: uint) -> float {
     let sd: uint2 = sobolSeed(address, variable);
     return sobolValue(sd.x, owen(address >> 23u, sd.x) & 511u, sd.y);
 }
+// First vertex: address bit 22; camera and lens pairs at the origin: v - NOISE_CAMERA_X < 2,
+// v = variable & ~NOISE_SECOND
+func sobolFirst(address: uint, variable: uint) -> bool {
+    return (address & NOISE_FIRST) != 0u || (variable & ~NOISE_SECOND) - NOISE_CAMERA_X < 2u;
+}
 
 // Origin of the k-th path of pixel p over all frames: pixel p + O(8192 + k / 1024 + 2^20 * tile), shifted every 1024
 // paths so that no origin repeats and by its 2048-pixel tile, and its time k mod 1024; packed as x, y in 11 bits each
@@ -361,7 +366,7 @@ func sobolDraw(address: uint, variable: uint) -> float {
 // epoch's correlation: a shift, unlike a rotation of the ranks, keeps each layer's rank order, its blue noise
 [noinline] [CudaDeviceExport] public func draw(address: uint, variable: uint) -> Random {
 #ifdef FK_FCPT_WALK
-    if ((address & NOISE_FIRST) != 0u) {
+    if (sobolFirst(address, variable)) {
         return Random(address, sobolDraw(address, variable));
     }
 #endif
@@ -383,7 +388,7 @@ func sobolDraw(address: uint, variable: uint) -> float {
 // Both members of the pair of first member v at a vertex's address, each what draw gives it, from one texel
 [noinline] [CudaDeviceExport] public func drawPair(address: uint, variable: uint) -> float2 {
 #ifdef FK_FCPT_WALK
-    if ((address & NOISE_FIRST) != 0u) {
+    if (sobolFirst(address, variable)) {
         let seed: uint = sobolSeed(address, variable).x;  // A pair's members share its seed and shuffled index
         let i: uint = owen(address >> 23u, seed) & 511u;
         return float2(sobolValue(seed, i, 0u), sobolValue(seed, i, 1u));
