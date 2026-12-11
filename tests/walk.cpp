@@ -474,6 +474,61 @@ int main() {
     furnace("mirror at the last bounce, sky", camera, center, 0.3f, 1, failed);
     bounces = 64, scene[0].layer[0] = lambert(1, 0);
     {
+        // A clear shell is a transparent pass, which counts no bounce: one bounce lights the sphere behind it, and
+        // each kept path replays onto its own domain to its own f
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        bounces = 1;
+        scene.push_back({center, 2, false, {dielectric(1)}, 1, 1, false, none});
+        furnace("white sphere behind a clear shell", camera, center, 0.3f, 1, failed);
+        keeping = nullptr;
+        int bad = 0;
+        for (const auto& [dom, r] : paths) {
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            float f = 0;
+            if (shift.jac > 0) f = shift.f[0] / shift.jac;
+            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += bad > 0;
+        printf("clear shell, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
+        // A hole in a covering shell passes alike, and a shell of two clear layers lights the sphere with one bounce as
+        // with 64
+        scene.back() = {center, 2, false, {lambert(1, 0)}, 1, 0, false, none};
+        furnace("white sphere behind a hole", camera, center, 0.3f, 1, failed);
+        scene.back() = {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none};
+        bounces = 64;
+        const double layered = furnace("white sphere behind two clear layers", camera, center, 0.3f, NAN, failed);
+        bounces = 1;
+        furnace("  1 bounce", camera, center, 0.3f, layered, failed);
+        // Passes push the bounces to vertex 30 alone, where K = b + 1 fills PATH_K: past 30 shells around the camera the
+        // sphere is the last vertex, which samples the sky as a last vertex does
+        scene.pop_back();
+        for (int i = 0; i < 30; i++) {
+            scene.push_back({camera, 0.1f + 0.01f * i, false, {dielectric(1)}, 1, 1, false, none});
+        }
+        furnace("white sphere past 30 clear shells", camera, center, 0.3f, 1, failed);
+        scene.resize(1);
+        // No reconnection past a pass, which would shift the bounces its stored suffix has left: none in a shell of
+        // albedo 0.5 emitting 1 seen through a clear shell around the camera
+        bounces = 8;
+        paths.clear();
+        keeping = &paths;
+        scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none},
+            {camera, 0.5f, false, {dielectric(1)}, 1, 1, false, none}};
+        furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
+        keeping = nullptr;
+        int surfaces = 0;
+        for (const auto& [dom, r] : paths) {
+            surfaces += (r.path >> 10 & 3) == 1;
+        }
+        failed += surfaces > 0;
+        printf("emitting shell past a clear one: %d reconnections at a surface%s\n", surfaces,
+            surfaces > 0 ? "  FAILED" : "");
+        scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
+        bounces = 64;
+    }
+    {
         // A world reading the ray's kind lights a glossy sphere alike through its sky samples and its escapes
         lobe_world = true;
         scene[0].layer[0] = Material{ONE, ZERO, 0.4f, 0, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
