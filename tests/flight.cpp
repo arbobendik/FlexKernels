@@ -15,7 +15,7 @@ int main() {
         const float u = 3 * pcg(hash(2 * i + 1)).value;
         const int k = u < 1 ? 0 : u < 2 ? 1 : 2;
         const float t = - logf(1.0f - (u - k)) / (k == 0 ? scatter.x : k == 1 ? scatter.y : scatter.z);
-        const V w = flightWeight_0(scatter, extinction, t < d ? t : d, t < d);
+        const V w = flightWeight_0(scatter, extinction, t < d ? t : d, t < d, V(1, 1, 1));
         const double c[3] = {w.x, w.y, w.z};
         for (int k = 0; k < 3; k++) {
             const double p = t < d ? 0 : c[k], f = t < d ? c[k] : 0;
