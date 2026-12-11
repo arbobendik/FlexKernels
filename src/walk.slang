@@ -1272,6 +1272,49 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
 #endif
 }
 
+#ifdef FK_FCPT_WALK
+static const float SOLID_ANGLE_MIN = 1e-5f;
+// Cycles' safe_normalize: a zero vector kept
+func safeNormalize(v: float3) -> float3 {
+    let l: float = length(v);
+    return select(v, v / l, l != 0.0f);
+}
+// Whether all vertices of triangle t lie strictly on one side of plane (p, n)
+func oneSide(p: float3, n: float3, t: float3x3) -> bool {
+    let s: float3 = float3(dot(n, t[0] - p), dot(n, t[1] - p), dot(n, t[2] - p));
+    return all(s > 0.0f) || all(s < 0.0f);
+}
+// Cycles' switch (kernel/light/triangle.h): max_edge^2 > plane_distance^2
+func triangleSpherical(p: float3, t: float3x3) -> bool {
+    let n: float3 = cross(t[1] - t[0], t[2] - t[0]);
+    let e: float3 = float3(dot(t[1] - t[0], t[1] - t[0]), dot(t[2] - t[0], t[2] - t[0]), dot(t[2] - t[1], t[2] - t[1]));
+    let dn: float = dot(n, t[0] - p);
+    return max(e.x, max(e.y, e.z)) * dot(n, n) > dn * dn;
+}
+// Arvo (1995) spherical-triangle sampling: direction in xyz, Van Oosterom-Strackee solid angle in w
+func sphericalTriangle(p: float3, t: float3x3, rand: float2) -> float4 {
+    let A: float3 = safeNormalize(t[0] - p);
+    let B: float3 = safeNormalize(t[1] - p);
+    let C: float3 = safeNormalize(t[2] - p);
+    let cos_b: float = dot(A, C);
+    let cos_c: float = dot(A, B);
+    let solid_angle: float = 2.0f * atan2(abs(dot(A, cross(B, C))), 1.0f + dot(B, C) + cos_b + cos_c);
+    let cos_alpha: float = clamp(dot(safeNormalize(cross(A, B)), safeNormalize(cross(A, C))), -1.0f, 1.0f);
+    let sin_alpha: float = sqrt(max(1.0f - cos_alpha * cos_alpha, 0.0f));
+    let phi: float = rand.x * solid_angle - acos(cos_alpha);
+    let sin_phi: float = sin(phi);
+    let cos_phi: float = cos(phi);
+    let u: float = cos_phi - cos_alpha;
+    let v: float = sin_phi + sin_alpha * cos_c;
+    let den: float = (v * sin_phi + u * cos_phi) * sin_alpha;
+    let q: float = clamp(select(((v * cos_phi - u * sin_phi) * cos_alpha - v) / den, 1.0f, den == 0.0f), -1.0f, 1.0f);
+    let C_: float3 = safeNormalize(q * A + sqrt(max(1.0f - q * q, 0.0f)) * safeNormalize(C - cos_b * A));
+    let cos_cb: float = dot(C_, B);
+    let z: float = 1.0f - rand.y * (1.0f - cos_cb);
+    return float4(z * B + sqrt(max(1.0f - z * z, 0.0f)) * safeNormalize(C_ - cos_cb * B), solid_angle);
+}
+#endif
+
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
 // its disk facing p, sampled and weighed as an ellipse: emitting its radiance toward p, the pdf alone carrying the
 // disk's cosine, as Cycles' (Ng = -D)
@@ -1362,13 +1405,39 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         } else if (shape >= 2u) {
             uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
         }
+#ifdef FK_FCPT_WALK
+        var point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
+        let whole: bool = !sided || geometry_offset == 0.0f || all(smooth_n == float3(0.0f))
+            || oneSide(origin, smooth_n, t);
+        if (sided && geometry_offset > 0.0f && whole && !lamp && shape == 0u) {
+            lift_n = smooth_n * sign(dot(geometry_n, (t[0] + t[1] + t[2]) / 3.0f - origin));
+            start = origin + geometry_offset * lift_n;
+        }
+        var solid_angle: float = 0.0f;
+        if (!lamp && shape == 0u && whole && triangleSpherical(start, t)) {
+            let drawn: float4 = sphericalTriangle(start, t, random_uv);
+            if (drawn.w >= SOLID_ANGLE_MIN) {
+                let e1: float3 = t[1] - t[0];
+                let e2: float3 = t[2] - t[0];
+                let n: float3 = cross(e1, e2);
+                let hit_t: float = dot(n, t[0] - start) / dot(n, drawn.xyz);
+                if (!(hit_t > 0.0f && isfinite(hit_t))) return sample;
+                point = start + drawn.xyz * hit_t;
+                let w: float3 = point - t[0];
+                uv = float2(dot(cross(w, e2), n), dot(cross(e1, w), n)) / dot(n, n);
+                solid_angle = drawn.w;
+            }
+        }
+#else
         let point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
+#endif
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
         if (lamp && !(dot(normal, point - origin) > 0.0f)) {
             return sample;  // A lamp lit from its front alone
         }
         if (sided) {
-            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n, shape == 3u);
+            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n,
+                shape == 3u AT_FCPT(|| solid_angle > 0.0f && geometry_offset > 0.0f));
             start = origin + geometry_offset * lift_n;
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
@@ -1378,7 +1447,8 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
         emitter_point = point;
         sample.dir = normalize(point - start);
-        sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
+        sample.density = select(solidAngle(probability, normal * areaOver(shape), point - start),
+            probability / solid_angle, solid_angle > 0.0f);
         shadow = point - start;
 #else
         let surface: Surface = scene.surfaceAt(Hit(uv, leaf.y, triangle_index, 0u, 0.0f), point, init_random_state);
@@ -1452,6 +1522,13 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
         triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
     }
     let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
+#ifdef FK_FCPT_WALK
+    let whole: bool = dot(smooth_n, smooth_n) > 0.0f || all(start == origin) || oneSide(origin, start - origin, t);
+    if (!lamp && shape == 0u && whole && triangleSpherical(start, t)) {
+        let solid_angle: float = sphericalTriangle(start, t, float2(0.0f)).w;
+        if (solid_angle >= SOLID_ANGLE_MIN) return probability / solid_angle;
+    }
+#endif
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
