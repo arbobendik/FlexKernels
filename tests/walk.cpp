@@ -449,11 +449,29 @@ int main() {
         printf("emission past the last bounce, replayed: %d unreconnected, %d at a surface, %d differ%s\n", past[0],
             past[1], bad, past[0] == 0 || past[1] == 0 || bad > 0 ? "  FAILED" : "");
     }
-    // The sky, sampled before the last vertex alone, is met past it by no material but straight through
+    // The sky lights the last vertex as emission does, sampled at it and met past it where it samples no light, as
+    // Cycles' direct light at its Max Bounces
     bounces = 0, sky = 1, scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
-    furnace("white sphere at the last bounce", camera, center, 0.3f, 0, failed);
+    {
+        // Its sky samples replayed onto their own domains: the same f
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        furnace("white sphere at the last bounce", camera, center, 0.3f, 1, failed);
+        keeping = nullptr;
+        int replayed = 0, bad = 0;
+        for (const auto& [dom, r] : paths) {
+            // Its type END_SKY (4) at bit 12, its end the last bounce
+            if ((r.path >> 12 & 7) != 4 || (r.path & 31) != 0 || !(r.f[0] > 0)) continue;
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            replayed++, bad += !(fabsf(shift.f[0] - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += replayed == 0 || bad > 0;
+        printf("sky at the last bounce, replayed: %d, %d differ%s\n", replayed, bad,
+            replayed == 0 || bad > 0 ? "  FAILED" : "");
+    }
     scene[0].layer[0] = mirror;
-    furnace("mirror at the last bounce, sky", camera, center, 0.3f, 0, failed);
+    furnace("mirror at the last bounce, sky", camera, center, 0.3f, 1, failed);
     bounces = 64, scene[0].layer[0] = lambert(1, 0);
     {
         // A world reading the ray's kind lights a glossy sphere alike through its sky samples and its escapes
