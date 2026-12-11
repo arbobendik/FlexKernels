@@ -195,6 +195,7 @@ bool fcptVaryingUsed() { return true; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptRoughGlassUsed() { return true; }
+bool fcptCameraMediaUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 static Medium world = {ZERO, ZERO};
