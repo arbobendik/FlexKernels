@@ -93,6 +93,7 @@ F4 HookScene_environmentCdf_0(U2 c) {
 Medium HookScene_cameraMedium_0(V, float, uint32_t* f) { *f = 0xFFFFFFFFu; return Medium{ZERO, ZERO}; }
 bool fcptVaryingUsed() { return false; }                  bool fcptHairUsed() { return false; }
 bool fcptLampsUsed() { return false; }                    bool fcptDispersionUsed() { return false; }
+bool fcptCameraMediaUsed() { return true; }
 bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
 Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
