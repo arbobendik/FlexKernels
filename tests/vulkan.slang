@@ -114,6 +114,9 @@ struct TestScene : IScene {
     override bool regenerates() { return false; }
     override uint takeItem() { return UINT_MAX; }
     override void storePathColor(uint item, float4 color) {}
+    override Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel) {
+        return Shift(float3(0.0f), 0.0f);
+    }
     uint queueCountAdd(uint bin, uint jobs) { uint before; InterlockedAdd(queue[bin], jobs, before); return before; }
     uint queueCountLoad(uint bin) { return queue[bin]; }
     uint queueCursorAdd(uint bin, uint jobs) { uint before; InterlockedAdd(queue[40u + bin], jobs, before); return before; }
