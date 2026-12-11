@@ -1366,7 +1366,9 @@ int main() {
     twins("hidden emitter past hair", camera, center, 0.1f, 1);
     sky = 1, cdf = true;
     sun = slot_leaf = true;
-    const float unslotted = lightPdf_0(ZERO, ZERO, ZERO, 0xFFFFFFFFu, SUN), slotted = lightPdf_0(ZERO, ZERO, ZERO, 0, SUN);
+    bool whole = false;
+    const float unslotted = lightPdf_0(ZERO, ZERO, ZERO, 0xFFFFFFFFu, SUN, &whole),
+        slotted = lightPdf_0(ZERO, ZERO, ZERO, 0, SUN, &whole);
     sun = slot_leaf = false;
     failed += unslotted != 0 || !(slotted > 0);
     printf("light of no slot: density %g, the sun's %g%s\n", unslotted, slotted,
