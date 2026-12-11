@@ -49,6 +49,7 @@ struct TestScene : IScene {
     bool dispersionUsed() { return true; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
+    bool passesSeen() { return false; }
     bool flagsEscapes() { return true; }
     Medium outsideMedium(Hit hit) { return Medium(float3(0.125f), float3(0.25f), 0.0f); }
     Medium cameraMedium(float3 direction, float distance, out uint filling) {
@@ -83,6 +84,7 @@ struct TestScene : IScene {
     uint2 environmentMapSize() { return uint2(4u, 4u); }
     float3 ambient() { return float3(0.1f); }
     uint maxBounces() { return 4u; }
+    uint bounceLimits() { return 0x1F7DF7C2u; }
     uint2 renderSize() { return uint2(64u, 48u); }
     uint frame() { return 7u; }
     float3x3 viewMatrix() { return float3x3(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), float3(0.0f, 0.0f, 1.0f)); }
