@@ -1401,6 +1401,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
     }
 #endif
+    sample.density = select(sample.density, 0.0f, lamp && leaf.z != 0u);
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     return sample;
 }
@@ -1415,10 +1416,11 @@ func emitted<S: IScene>(scene: S, emissive: float3, dir: float3, n: float3) -> f
 // of slot j; with no smooth_n, all around. An instance per walk instance (REGEN), each of one caller, which the
 // compiler inlines as it did the one walk's
 public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smooth_n: float3, start: float3, j: uint,
-    light_point: float3) -> float {
+    light_point: float3, inout bool whole) -> float {
 #else
 // of slot j; with no smooth_n, all around
-public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, start: float3, j: uint, light_point: float3) -> float {
+public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, start: float3, j: uint, light_point: float3,
+    inout bool whole) -> float {
 #endif
 #ifdef FK_FCPT_WALK
     // Lights of no slot are never sampled
@@ -1443,6 +1445,7 @@ public func lightPdf<S: IScene>(scene: S, origin: float3, smooth_n: float3, star
     // A lamp's leaf and shape, none where the scene uses no lamp
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+    whole = lamp && leaf.z != 0u;
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
         return probability * sphereDensity(light.position, light.variance, start);
@@ -1515,12 +1518,15 @@ func emissionWeight<S: IScene>(scene: S, vertex: NEEVertex, hit: Hit, light_poin
     if (vertex.none) {
         return 1.0f;
     }
+    var whole: bool = false;
 #ifdef FK_REGEN
-    return powerHeuristic(vertex.pdf, lightPdf<S, REGEN>(scene, vertex.origin, vertex.smooth_n, vertex.start,
-        scene.lightSlot(hit), light_point));
+    let pdf: float = lightPdf<S, REGEN>(scene, vertex.origin, vertex.smooth_n, vertex.start,
+        scene.lightSlot(hit), light_point, whole);
 #else
-    return powerHeuristic(vertex.pdf, lightPdf(scene, vertex.origin, vertex.smooth_n, vertex.start, scene.lightSlot(hit), light_point));
+    let pdf: float = lightPdf(scene, vertex.origin, vertex.smooth_n, vertex.start, scene.lightSlot(hit), light_point,
+        whole);
 #endif
+    return select(powerHeuristic(vertex.pdf, pdf), 0.0f, whole && pdf > 0.0f);
 }
 #endif
 
