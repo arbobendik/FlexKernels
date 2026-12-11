@@ -2745,14 +2745,9 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let scale: float = 1.0f / float(scene.samples());
     var seen: float3 = float3(0.0f);
     for (var i: uint = 0u; i < scene.samples(); i++) {
-        var r: Reservoir = emptyReservoir();
-        let k: uint = scene.frame() * scene.samples() + i;
-        r.seed = noiseOrigin(global_invocation_id.xy, k);
-        r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(pixel, k),
-            PATH_STRATUM, 7u);
-        var path: Domain = dom;
-        if (!seedDomain(scene, p, r.seed, path)) {
-            seen += scene.missed(p, path, scale);
+        var r: Reservoir;
+        var path: Domain;
+        if (!beginPath(scene, p, pixel, scene.frame() * scene.samples() + i, dom, scale, r, path, seen)) {
             continue;
         }
         passWalk(scene, path, r, false, scale, initial);
@@ -3081,12 +3076,62 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
     return walk(scene, dom, r, replay, scale, sel);
 }
 #endif
-#ifdef FK_REGEN
+#if defined(FK_REGEN) && !defined(FK_WAVE_ALONE)
 [CudaDeviceExport] public func walk_regen_hook(dom: Domain, r: Reservoir, scale: float, inout sel: Selection) -> Shift {
     HookScene scene;
+#ifdef FK_WAVE
+    var wave: WaveState = noWave();
+    return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel, wave);
+#else
     return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel);
+#endif
 }
 HOOK_EXPORT(restir_initial_regen, (global_invocation_id: uint3), global_invocation_id)
+#endif
+#ifdef FK_WAVE
+func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
+    let size: uint2 = scene.renderSize();
+    let p: int2 = int2(int(path % size.x), int(path / size.x));
+    let scale: float = 1.0f / float(scene.samples());
+    var sel: Selection = emptySelection();
+    sel.sums = true;
+    var r: Reservoir = emptyReservoir();
+    var dom: Domain = {};
+    var wave: WaveState = noWave();
+    if (resume) {
+        scene.waveLoad(path, wave);
+        sel.color = wave.color;
+        sel.glow = wave.glow;
+        r.seed = wave.seed;
+        r.path = wave.rpath;
+    } else {
+        if (!scene.currentDomain(p, dom)) {
+            scene.waveSave(path, wave, UINT_MAX);
+            return;
+        }
+        var seen: float3 = float3(0.0f);
+        if (!beginPath(scene, p, path, scene.frame() * scene.samples(), dom, scale, r, dom, seen)) {
+            scene.addColor(p, float4(seen, 1.0f));
+            scene.waveSave(path, wave, UINT_MAX);
+            return;
+        }
+    }
+    wave.stop = select(resume, max(stop, wave.b + 1u), stop);
+    wave.resume = resume;
+    wave.suspended = false;
+    walkPaths<S, false>(scene, dom, r, false, scale, sel, wave);
+    if (wave.suspended) {
+        wave.color = sel.color;
+        wave.glow = sel.glow;
+        wave.seed = r.seed;
+        wave.rpath = r.path;
+        scene.waveSave(path, wave, scene.waveKey(wave.hit));
+        return;
+    }
+    scene.addColor(p, float4(sel.glow / float(scene.samples()) + sel.color, 1.0f));
+    scene.waveSave(path, wave, UINT_MAX);
+}
+HOOK_EXPORT(wave, (path: uint, resume: bool, stop: uint), path, resume, stop)
 #endif
 #if defined(FK_RESTIR_PASSES) && !defined(FK_REGEN_ALONE)
 [CudaDeviceExport] public func restir_initial_hook(global_invocation_id: uint3) { HookScene scene; restir_initial(scene, global_invocation_id); }
