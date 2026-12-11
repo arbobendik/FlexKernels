@@ -357,6 +357,9 @@ void HookScene_waveSave_0(uint32_t path, WaveState_0 s, uint32_t key) {
 }
 void HookScene_waveLoad_0(uint32_t path, WaveState_0* s) { *s = wave_states[path]; }
 uint32_t HookScene_waveKey_0(Hit hit) { return hit.instance_index == 0xFFFFFFFFu ? 1000u : hit.instance_index; }
+static WaveSelect_0 wave_selects[RP];
+void HookScene_waveSelectSave_0(uint32_t path, WaveSelect_0 s) { wave_selects[path] = s; }
+void HookScene_waveSelectLoad_0(uint32_t path, WaveSelect_0* s) { *s = wave_selects[path]; }
 // Each pixel's colour by restir_initial, then by the wave split at every loop head (stop 1, 2, ...: one launch per
 // vertex, paths resumed in reverse order), compared bit for bit
 static int waved(V center, const Medium& clear, const char* what, const std::vector<Shape>* shapes) {
