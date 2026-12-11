@@ -766,6 +766,10 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(bool, restirUsed, (), "(RESTIR_USED)", "fcptRestirUsed()") \
     X(float3, missed, (int2 p, Domain dom, float scale), "vec3<f32>(0.0f)", "fcptMissed($0, $1, $2)") \
     X(void, addColor, (int2 p, float4 color), "_ = $1", "fcptAddColor($0, $1)")
+#define SCENE_WAVE(XC) \
+    XC(void, waveSave, (uint path, WaveState s, uint key), "fcptWaveSave($0, $1, $2)") \
+    XC(void, waveLoad, (uint path, out WaveState s), "fcptWaveLoad($0, $1)") \
+    XC(uint, waveKey, (Hit hit), "fcptWaveKey($0)")
 #define SCENE_LIST_5(X) \
     X(uint, queueCountAdd, (uint bin, uint jobs), "atomicAdd(&shift_queue.counts[$0], $1)", \
         "fcptQueueCountAdd($0, $1)") \
@@ -814,6 +818,9 @@ public interface IScene {
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel) {
         return Shift(float3(0.0f), 0.0f);
     }
+#ifdef FK_WAVE
+    SCENE_WAVE(SCENE_DECL_CUDA)
+#endif
     SCENE_LIST_5(SCENE_DECL)
 #endif
 }
@@ -835,6 +842,9 @@ public struct HookScene : IScene {
     override public void storePathColor(uint item, float4 color);
     __target_intrinsic(cuda, "fcptWalkRegen($0, $1, $2, $3)")
     override public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
+#ifdef FK_WAVE
+    SCENE_WAVE(SCENE_CUDA)
+#endif
     SCENE_LIST_5(SCENE_HOOK)
 #endif
 }
@@ -1490,6 +1500,20 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
     return fail;
 }
 
+#ifdef FK_WAVE
+#define WAVE_LOCALS(X) X(Ray, ray) X(Hit, hit) X(float, spread) X(float, width) X(uint, layer) X(bool, passed) \
+    X(bool, passes) X(float3, scatter_in) X(float3, weight) X(float3, glowed) X(float3, extinction_in) X(float, g_in) \
+    X(uint, filling) X(bool, turned) X(float3, throughput) X(float, density) X(bool, is_inside) X(float, wavelength) \
+    X(float3, spectral_weight) X(NEEVertex, nee_vertex) X(float, threshold) X(float3, reconnection) X(Vertex, prev) \
+    X(float, sky_pdf) X(Reservoir, chain) X(uint, strata) X(float3, chain_throughput)
+#define WAVE_FIELD(T, n) T n;
+public struct WaveState {
+    WAVE_LOCALS(WAVE_FIELD)
+    bool viewed; uint camera_b; float2 raster; uint b; float3 color; float3 glow; uint seed; uint rpath;
+    uint stop; bool resume; bool suspended;
+};
+func noWave() -> WaveState { var w: WaveState; w.stop = UINT_MAX; w.resume = false; w.suspended = false; return w; }
+#endif
 [ForceInline] func pathStart(dom: Domain, r: Reservoir, out ray: Ray, out hit: Hit, out spread: float, out width: float,
     out layer: uint, out passed: bool, out passes: bool, out scatter_in: float3, out weight: float3, out glowed: float3,
     out extinction_in: float3, out g_in: float, out filling: uint, out turned: bool, out throughput: float3,
@@ -1541,11 +1565,20 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
 // Replaying, the hybrid shift maps r into dom (Sec. 2.3) and returns f * |J| (Eq. 2), 0 outside its image.
 [ForceInline] public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float,
     inout sel: Selection) -> Shift {
+#ifdef FK_WAVE
+    var wave: WaveState = noWave();
+    return walkPaths<S, false>(scene, dom, r, replay, scale, sel, wave);
+#else
     return walkPaths<S, false>(scene, dom, r, replay, scale, sel);
+#endif
 }
 
 func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Reservoir, replay: bool, scale: float,
-    inout sel: Selection) -> Shift {
+    inout sel: Selection
+#ifdef FK_WAVE
+    , inout wave: WaveState
+#endif
+    ) -> Shift {
     var dom: Domain = first;
     var r: Reservoir = first_r;
     let fail: Shift = Shift(float3(0.0f), 0.0f);
@@ -1588,12 +1621,22 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
     var chain: Reservoir;
     var strata: uint;
     var chain_throughput: float3;
+#ifdef FK_WAVE
+    if (wave.resume) {
+#define WAVE_LOAD(T, n) n = wave.n;
+        WAVE_LOCALS(WAVE_LOAD)
+    } else
+#endif
     pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, weight, glowed, extinction_in, g_in,
         filling, turned, throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold,
         reconnection, prev, sky_pdf, chain, strata, chain_throughput);
     var viewed: bool = true;
     var camera_b: uint = UINT_MAX;
+#ifdef FK_WAVE
+    if (mediaUsed() && !wave.resume) {
+#else
     if (mediaUsed()) {
+#endif
         // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
         var b: uint = UINT_MAX;
         ray.origin = dom.x0;
@@ -1624,7 +1667,16 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
     }
     var raster: float2 = dom.raster;
     var path_done: bool = false;
+#ifdef FK_WAVE
+    if (wave.resume) {
+        viewed = wave.viewed;
+        camera_b = wave.camera_b;
+        raster = wave.raster;
+    }
+    for (var b: uint = select(camera_b + 1u, wave.b, wave.resume); ; b++) {
+#else
     for (var b: uint = camera_b + 1u; ; b++) {
+#endif
         if (REGEN && path_done) {
 #ifdef FK_RESTIR_PASSES
             if (replay || !regenerating(scene, sel.sums) || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
@@ -1650,6 +1702,15 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
             break;
 #endif
         }
+#ifdef FK_WAVE
+        if (b >= wave.stop) {
+#define WAVE_SAVE(T, n) wave.n = n;
+            WAVE_LOCALS(WAVE_SAVE)
+            wave.viewed = viewed; wave.camera_b = camera_b; wave.raster = raster; wave.b = b;
+            wave.suspended = true;
+            return fail;
+        }
+#endif
         let at_raster: float2 = raster; raster = float2(-1.0f);
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
         // A reconnection ray meeting another surface first is not in the image of the shift
@@ -2646,7 +2707,11 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
     if (begun || nextPath(scene, initial, scale, seen, r, path)) {
         __target_switch {
         case cuda: case cpp: scene.walkRegenCallable(path, r, scale, initial); break;
+#ifdef FK_WAVE
+        default: { var wave: WaveState = noWave(); walkPaths<S, true>(scene, path, r, false, scale, initial, wave); }
+#else
         default: walkPaths<S, true>(scene, path, r, false, scale, initial);
+#endif
         }
     }
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
