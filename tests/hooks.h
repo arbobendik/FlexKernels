@@ -1,4 +1,7 @@
 // The constant hooks, called by name from the generated CPU code
 bool fcptVaryingUsed(), fcptHairUsed(), fcptDispersionUsed(), fcptLampsUsed(), fcptShadowFirst(), fcptWorldReadsPath(),
     fcptFlagsEscapes(), fcptSceneUnchanged(), fcptPreviousScenes(), fcptTemporalQueued(), fcptRegenerates(),
-    fcptCameraMediaUsed(), fcptRoughGlassUsed();
+    fcptCameraMediaUsed(), fcptRoughGlassUsed(), fcptPassesSeen(), fcptSubsurfaceUsed();
+// The answers of a test that says nothing else
+__attribute__((weak)) bool fcptPassesSeen() { return false; }
+__attribute__((weak)) bool fcptSubsurfaceUsed() { return false; }
