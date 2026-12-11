@@ -501,16 +501,17 @@ int main() {
         const double layered = furnace("white sphere behind two clear layers", camera, center, 0.3f, NAN, failed);
         bounces = 1;
         furnace("  1 bounce", camera, center, 0.3f, layered, failed);
-        // Passes push the bounces to vertex 30 alone, where K = b + 1 fills PATH_K: past 30 shells around the camera the
-        // sphere is the last vertex, which samples the sky as a last vertex does
+        // Passes push the bounces to vertex 30 alone, where K = b + 1 fills PATH_K: past 30 shells around the camera
+        // the sphere is the last vertex, which samples the sky as a last vertex does (as without the passes pushing them)
         scene.pop_back();
         for (int i = 0; i < 30; i++) {
             scene.push_back({camera, 0.1f + 0.01f * i, false, {dielectric(1)}, 1, 1, false, none});
         }
         furnace("white sphere past 30 clear shells", camera, center, 0.3f, 1, failed);
         scene.resize(1);
-        // No reconnection past a pass, which would shift the bounces its stored suffix has left: none in a shell of
-        // albedo 0.5 emitting 1 seen through a clear shell around the camera
+        // Reconnections past a pass, its count stored with the suffix: in a shell of albedo 0.5 emitting 1 seen through
+        // a clear shell around the camera, each kept path replaying onto its own domain to its own f but main's one
+        // emission past the clear shell (seed 875115243, k 2, end 8) at half, its own fix's
         bounces = 8;
         paths.clear();
         keeping = &paths;
@@ -518,13 +519,21 @@ int main() {
             {camera, 0.5f, false, {dielectric(1)}, 1, 1, false, none}};
         furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
         keeping = nullptr;
-        int surfaces = 0;
+        int surfaces = 0, pinned = 0;
+        bad = 0;
         for (const auto& [dom, r] : paths) {
             surfaces += (r.path >> 10 & 3) == 1;
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            float f = 0;
+            if (shift.jac > 0) f = shift.f[0] / shift.jac;
+            const bool off = !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
+            pinned += off && r.seed == 875115243u;
+            bad += off && r.seed != 875115243u;
         }
-        failed += surfaces > 0;
-        printf("emitting shell past a clear one: %d reconnections at a surface%s\n", surfaces,
-            surfaces > 0 ? "  FAILED" : "");
+        failed += surfaces == 0 || bad > 0 || pinned != 1;
+        printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ, main's %d%s\n",
+            surfaces, bad, pinned, surfaces == 0 || bad > 0 || pinned != 1 ? "  FAILED" : "");
         scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
         bounces = 64;
     }
