@@ -2840,18 +2840,21 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 #define HOOK_EXPORT(N, P, ...) [CudaDeviceExport] public func N##_hook P { HookScene scene; N(scene, __VA_ARGS__); }
 #ifdef FK_RESTIR
 #ifndef FK_PASS_KERNELS
+#ifndef FK_REGEN_ALONE
 [CudaDeviceExport] public func walk_hook(dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection) -> Shift {
     HookScene scene;
     return walk(scene, dom, r, replay, scale, sel);
 }
-#ifdef FK_RESTIR_PASSES
-// The walk of a regenerating launch's first paths
+#endif
+#ifdef FK_REGEN
 [CudaDeviceExport] public func walk_regen_hook(dom: Domain, r: Reservoir, scale: float, inout sel: Selection) -> Shift {
     HookScene scene;
     return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel);
 }
-[CudaDeviceExport] public func restir_initial_hook(global_invocation_id: uint3) { HookScene scene; restir_initial(scene, global_invocation_id); }
 HOOK_EXPORT(restir_initial_regen, (global_invocation_id: uint3), global_invocation_id)
+#endif
+#if defined(FK_RESTIR_PASSES) && !defined(FK_REGEN_ALONE)
+[CudaDeviceExport] public func restir_initial_hook(global_invocation_id: uint3) { HookScene scene; restir_initial(scene, global_invocation_id); }
 [CudaDeviceExport] public func restir_temporal_hook(global_invocation_id: uint3) { HookScene scene; restir_temporal(scene, global_invocation_id); }
 HOOK_EXPORT(restir_temporal_shift, (workgroup_id: uint3, local_invocation_index: uint),
     workgroup_id, local_invocation_index)
