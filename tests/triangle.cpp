@@ -91,5 +91,15 @@ int main() {
     failed += check("inside 10x", 10, mul(add(c, mul(down, edge * 0.98f)), 10), up, 0, false, 1);
     failed += check("outside 10x", 10, mul(add(c, mul(down, edge * 1.02f)), 10), up, 0, false, -1);
     failed += check("tiny < 1e-5 sr", 1, add(add(c, mul(cut_n, 4.0f)), mul(down, 0.001f)), up, 0, false, -1);
-    return failed;
+    place(1);  // The density integrates to 1 over a 512 x 512 grid of barycentric cells from the near point
+    const V p = add(c, mul(down, 0.05f)); double integral = 0; const int G = 512;
+    for (int i = 0; i < G; i++) for (int j = 0; j < G - i; j++) for (int k = 0; k < 2; k++) {
+        if (k && i + j + 1 >= G) continue;
+        const float a = (i + (1.0f + float(k)) / 3) / G, b = (j + (1.0f + float(k)) / 3) / G;
+        const V at = add(add(mul(b0, 1 - a - b), mul(b1, a)), mul(b2, b)), d = sub(at, p);
+        integral += lightPdf_0(p, up, p, 0, at) * fabs(dotd(d, n)) / len(d) / dotd(d, d) / 2 / (double(G) * G);
+    }
+    const bool whole = fabs(integral - 1) < 5e-3;
+    printf("triangle density integral: %.5f (1)%s\n", integral, "  FAILED" + 8 * whole);
+    return failed + !whole;
 }
