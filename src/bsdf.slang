@@ -14,6 +14,8 @@ public static const uint LOBE_REFLECT = 2u;
 public static const uint LOBE_SHEEN_VELVET = 4u;
 public static const uint LOBE_COAT = 5u;
 public static const uint LOBE_TOON = 6u;
+// A metal's light that met more than one facet, drawn as the diffuse, for a renderer a glossy reflection (lobeRead)
+public static const uint LOBE_METAL = 7u;
 // Flagging the lobe an escape leaves by where the scene asks, for a renderer's denoising guides, which take its sky
 public static const uint LOBE_ESCAPE = 8u;
 
@@ -1181,6 +1183,20 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return f / w.p_diffuse;
 }
 
+// The lobe of the diffuse's draw in front: a metal alone has no diffuse, a blend's counts as its diffuse
+[ForceInline] public func diffuseLobe(material: Material) -> uint {
+    return select(LOBE_DIFFUSE, LOBE_METAL, material.metallic >= 1.0f);
+}
+
+// BSDF()'s lobes, terms = throughput * PDF, for those who read them by kind: LOBE_METAL's join the reflection
+[ForceInline] public func metalGlossy(material: Material, inout terms: float3[6], inout pdfs: float[6]) {
+    if (diffuseLobe(material) == LOBE_METAL) {
+        terms[2] = select(float3(0.0f), terms[2], pdfs[2] > 0.0f) + select(float3(0.0f), terms[0], pdfs[0] > 0.0f);
+        pdfs[2] += pdfs[0];
+        pdfs[0] = 0.0f;
+    }
+}
+
 // Diffuse case of sampleBSDF, u its draw over the base lobes
 [CudaDeviceExport] public func diffuseSample(u: float, n_i: float3, n_i_dot_v: float, material: Material, w: Weights,
     random_state: uint) -> SampleBSDF {
@@ -1191,7 +1207,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let through: bool = u < w.p_diffuse * w.translucent_share;
     let toward: float = select(cosine_hemisphere.y, - cosine_hemisphere.y, through);
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
-    return SampleBSDF(dir, diffuseBSDF(dir, n_i, material, w), random_state, through, LOBE_DIFFUSE,
+    return SampleBSDF(dir, diffuseBSDF(dir, n_i, material, w), random_state, through,
+        select(diffuseLobe(material), LOBE_DIFFUSE, through),
         diffusePDF(toward, n_i_dot_v, material, w));
 }
 
@@ -1881,9 +1898,10 @@ public func closureWeight(offset: uint, k: uint) -> float {
         let weight: float = closureWeight(offset, k);
         for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
-                terms[i] += weight * throughputs[i] * lp[i];
+                let slot: uint = select(i, 2u, i == 0u && diffuseLobe(material) == LOBE_METAL);  // As metalGlossy
+                terms[slot] += weight * throughputs[i] * lp[i];
                 let p: float = weight / total * lp[i];
-                pdfs[i] += p;
+                pdfs[slot] += p;
                 density += p;
             }
         }
