@@ -186,7 +186,7 @@ $(ACTIONLINT):
 	curl -sSfL https://github.com/rhysd/actionlint/releases/download/v$(ACTIONLINT_VERSION)/actionlint_$(ACTIONLINT_VERSION)_linux_amd64.tar.gz \
 		| tar -xz -C .deps actionlint
 
-.PHONY: all lint test test-cpu test-wgsl test-cuda test-vulkan golden-wgsl deploy-local clean
+.PHONY: all lint test test-cpu test-wgsl test-cuda test-vulkan golden-wgsl clean
 lint: $(ACTIONLINT)
 	$(ACTIONLINT)
 
@@ -239,15 +239,6 @@ test-vulkan: tests/vulkan.slang build/cuda/pathtracer.slang-module build/cuda-re
 
 golden-wgsl: tests/wgsl.mjs tests/golden-cuda.txt $(WGSL_REFERENCE)
 	node tests/wgsl.mjs $(WGSL_REFERENCE) --flexlight < tests/golden-cuda.txt > tests/golden-wgsl.txt
-
-deploy-local: all
-	mkdir -p $(FLEX_CUDA_PT)/src/shaders/flexkernels $(FLEXLIGHT)/src/flexlight/webgpu/shaders/flexkernels \
-		$(FLEXLIGHT)/src/flexlight/webgl2/shaders/flexkernels
-	cp build/cuda/* $(FLEX_CUDA_PT)/src/shaders/flexkernels
-	cp build/wgsl/* $(FLEXLIGHT)/src/flexlight/webgpu/shaders/flexkernels
-	cp build/glsl/* $(FLEXLIGHT)/src/flexlight/webgl2/shaders/flexkernels
-	git rev-parse HEAD | tee $(FLEX_CUDA_PT)/src/shaders/flexkernels/VERSION $(FLEXLIGHT)/src/flexlight/webgl2/shaders/flexkernels/VERSION \
-		> $(FLEXLIGHT)/src/flexlight/webgpu/shaders/flexkernels/VERSION
 
 clean:
 	rm -rf build
