@@ -1011,7 +1011,7 @@ public struct HookScene : IScene {
     public Shift walkCallable(Domain dom, Reservoir r, bool replay, float scale, inout Selection sel);
     __target_intrinsic(cuda, "fcptPixelOf($0, $1)")
     public float2 pixelOf(float3 position, bool previous);
-    __target_intrinsic(wgsl, "(true)")
+    __target_intrinsic(wgsl, "(RESTIR_USED)")
     __target_intrinsic(cuda, "fcptRestirUsed()")
     public bool restirUsed();
     __target_intrinsic(wgsl, "vec3<f32>(0.0f)")
@@ -1072,7 +1072,7 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "uniforms_float.inv_view_matrix")
     __target_intrinsic(cuda, "fcptInvViewMatrix()")
     public float3x3 invViewMatrix();
-    __target_intrinsic(wgsl, "storeReservoir(reservoir_initial_out, $0, $1, $2)")
+    __target_intrinsic(wgsl, "if (RESTIR_USED) { storeReservoir(reservoir_initial_out, $0, $1, $2); }")
     __target_intrinsic(cuda, "fcptStoreReservoirInitial($0, $1, $2)")
     public void storeReservoirInitial(int2 p, Reservoir r, Hit x1);
     __target_intrinsic(wgsl, "storeReservoir(reservoir_temp_out, $0, $1, $2)")
@@ -3005,6 +3005,13 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
     var dom: Domain = {};
     if (!scene.currentDomain(p, dom)) {
+        __target_switch {
+        case wgsl:
+            if (!scene.restirUsed()) storeImage(scene, p, global_invocation_id, dom, false, float3(0.0f),
+                emptySelection());
+            break;
+        default: break;
+        }
         scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
         return;
     }
@@ -3035,6 +3042,12 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
     }
     seen += initial.glow / float(scene.samples());
     scene.addColor(p, float4(select(seen, seen + initial.color, initial.sums), 1.0f));
+    __target_switch {
+    case wgsl:
+        if (!scene.restirUsed()) storeImage(scene, p, global_invocation_id, dom, true, seen + initial.color, initial);
+        break;
+    default: break;
+    }
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
@@ -3210,13 +3223,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
         scene.storeReservoirPrevious(p, emptyReservoir(), dom.hit);
         __target_switch {
         case wgsl:
-            // No hit: its temporal layer empty
-            let screen_space: float2 = float2(global_invocation_id.xy) / float2(scene.renderSize().xy) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
-            // If there is no triangle render ambient color
-            scene.storeColor(p, 0u, float4(environment(scene, normalize(mul(float3(screen_space, 1.0f), scene.invViewMatrix())), 0u, LOBE_NONE), 1.0f));
-            if (scene.isTemporal() == 1u) {
-                scene.storeColor(p, 1u, float4(0.0f));
-            }
+            storeImage(scene, p, global_invocation_id, dom, false, float3(0.0f), emptySelection());
             break;
         default: break;
         }
@@ -3269,17 +3276,33 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     scene.storePreviousLayer(p, 5u, uint4(asuint(dom.hit.uv), 0u, 0u));
     __target_switch {
     case wgsl:
+        storeImage(scene, p, global_invocation_id, dom, true, sel.color, sel);
+        break;
+    default:
+        scene.addColor(p, float4(sel.color, 0.0f));
+    }
+}
+
+// p's layers: sky where !hit, else color + primary emission (in color already where sel.sums)
+void storeImage<S: IScene>(S scene, int2 p, uint3 global_invocation_id, Domain dom, bool hit, float3 color,
+    Selection sel) {
+    if (!hit) {
+        // No hit: its temporal layer empty
+        let screen_space: float2 = float2(global_invocation_id.xy) / float2(scene.renderSize().xy) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+        // If there is no triangle render ambient color
+        scene.storeColor(p, 0u, float4(environment(scene, normalize(mul(float3(screen_space, 1.0f), scene.invViewMatrix())), 0u, LOBE_NONE), 1.0f));
+        if (scene.isTemporal() == 1u) {
+            scene.storeColor(p, 1u, float4(0.0f));
+        }
+    } else {
         let primary: Surface = scene.surfaceAt(dom.hit, dom.x1, sel.random_state);
-        let emission: float3 = select(primary.material.emissive * max(sign(dot(normalize(dom.x0 - dom.x1), primary.smooth_n)), 0.0f), float3(0.0f), primary.skip);
+        let emission: float3 = select(primary.material.emissive * max(sign(dot(normalize(dom.x0 - dom.x1), primary.smooth_n)), 0.0f), float3(0.0f), primary.skip || sel.sums);
         // Clamp color to 16 bit float
-        let final_color: float3 = clamp(sel.color + emission, float3(-65519.0f), float3(65519.0f));
+        let final_color: float3 = clamp(color + emission, float3(-65519.0f), float3(65519.0f));
         scene.storeColor(p, 0u, float4(final_color, 1.0f));
         if (scene.isTemporal() == 1u) {
             scene.storeColor(p, 1u, float4(dom.x1, float(dom.hit.instance_index)));
         }
-        break;
-    default:
-        scene.addColor(p, float4(sel.color, 0.0f));
     }
 }
 #endif
