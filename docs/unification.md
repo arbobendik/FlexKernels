@@ -104,8 +104,8 @@ is a deletion and the composition; flex-cuda-pt's adapts its call sites.
 
 ## Toolchain decisions
 
-- Slang 2026.19, fetched into `.deps/slang-2026.19` by the `Makefile`, so that commits generated again by the
-  deployment each take their own. `src/bsdf.slang` holds all shared code and is compiled once per target into
+- Slang 2026.19, fetched into `.deps/slang-2026.19` by the `Makefile`, so that each commit a consumer pins generates
+  with its own. `src/bsdf.slang` holds all shared code and is compiled once per target into
   one output each, `pathtracer.cuh` for CUDA, `pathtracer.wgsl` and, for the parity tests, `pathtracer.cpp`;
   every consumer shader takes the one file of its target.
 - Stable names: exported functions carry `[CudaDeviceExport]`, which keeps them alive and unmangled for CUDA, WGSL
@@ -250,28 +250,21 @@ hold; the branch was rebased onto it and checked against both.
 
 ## Deployment
 
-Every push to `main` builds and tests the kernels, then the `deploy` job, one at a time over both consumers, runs
-`ci/deploy.sh` in a checkout of the consumer's `main` made with its write deploy key (`FLEX_CUDA_PT_DEPLOY_KEY`,
-`FLEXLIGHT_DEPLOY_KEY`; pushes with the default token would start none of the consumer's workflows): for each
-FlexKernels commit to `src/` or the `Makefile` since the consumer's `VERSION`, it generates the kernels in a worktree of
-that commit, replaces the vendored directory with them, writes `VERSION` and, if the kernels changed, builds the
-consumer with its own toolchain and commands and commits with that commit's message, author and dates, so that the
-consumer's history follows the commit conventions as FlexKernels' does: commits leaving its kernels as they were
-(documentation, CI, tests, the other target) pass nothing on. It pushes them together, rebasing once if `main` moved.
-The consumer's own workflows then release the extension and deploy the website.
-
-Rehearsed locally against bare clones of both consumers' `main`, from a scratch clone of FlexKernels with a change
-to the Makefile that leaves the kernels as they were, a kernel change and a documentation change on top: each consumer
-got one commit, the kernel change's, with its subject, author and dates, and was built with it first; the Makefile's
-change passed nothing on, and the documentation was never built. A second deploy committed nothing, and a push racing
-the deploy was rebased onto. From a fresh clone without `.deps`, as CI deploys, onto a flex-cuda-pt
-`main` that cannot build the kernels: Slang was fetched once and the deploy stopped with nothing committed or pushed.
+Every push to `main` builds and tests the kernels. Each consumer pins FlexKernels as its submodule `flexkernels` and
+generates the kernels it uses with this `Makefile`, which fetches its own Slang. If `src/` or the `Makefile` changed
+since a consumer's pin, the `deploy` job, one at a time per consumer, builds the consumer at the new pin with its own
+build commands and, only if that builds, commits the new pointer to its `main` with its write deploy key
+(`FLEX_CUDA_PT_DEPLOY_KEY`): `chore(flexkernels): pin FlexKernels <sha7>`, the FlexKernels commit's subject as its body,
+rebased and built again once if `main` moved; a consumer that does not build fails the job and keeps its pin. The
+consumer's own workflows then build it, release the extension and deploy the website. Otherwise the pointer moves only
+in a consumer commit that needs the new kernel, or the next. FlexLight is not in the job: its build bundles the WGSL as
+text and compiles none of it, so it moves its pointer in its own commits.
 
 ## Vulkan
 
 flex-cuda-pt's Vulkan renderer is Slang itself, so it imports the shared code instead of including generated code:
 `build/cuda/pathtracer.slang-module` is the module serialized, which only the Slang version that wrote it loads, next to
-the CUDA header, with which the deployment vendors it. It is compiled without debug information, which would embed the
+the CUDA header, with which a consumer generates it. It is compiled without debug information, which would embed the
 source's absolute path, and from the relative one, so that it is the same wherever it is built. Its structs are the
 shared code's own, `Reservoir`'s reconnection record FlexLight's `uint4`. `tests/vulkan.slang` imports it into a
 compute shader compiled to SPIR-V, calling what the renderer calls.
@@ -282,7 +275,7 @@ WebGL2 has no compute passes, so it takes the shared functions alone, not ReSTIR
 exported function through `src/glsl.slang`, an entry point that calls none, and the `Makefile` strips the version and
 layout lines and that entry from `build/glsl/pathtracer.glsl`, which is valid GLSL ES 3.00. FlexLight's
 `common.glsl` declares `Material` before it (`__target_intrinsic(glsl, "Material")`) and `pcg` takes FlexLight's
-generator, as for WGSL. The deployment vendors it beside the WGSL.
+generator, as for WGSL. A consumer generates it beside the WGSL.
 
 ## `walk` behind `ITracer` (sketch, not implemented)
 
