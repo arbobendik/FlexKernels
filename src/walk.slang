@@ -1686,22 +1686,23 @@ func noWave() -> WaveState { var w: WaveState; w.stop = UINT_MAX; w.resume = fal
 
 // Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1).
 // Replaying, the hybrid shift maps r into dom (Sec. 2.3) and returns f * |J| (Eq. 2), 0 outside its image.
-[ForceInline] public func walk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float,
-    inout sel: Selection) -> Shift {
+[ForceInline] public func walk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Reservoir,
+    replay: bool, scale: float, inout sel: Selection) -> Shift {
 #ifdef FK_WAVE
     var wave: WaveState = noWave();
-    return walkPaths<S, false>(scene, dom, r, replay, scale, sel, wave);
+    return walkPaths<S, false, RESAMPLE>(scene, dom, r, replay, scale, sel, wave);
 #else
-    return walkPaths<S, false>(scene, dom, r, replay, scale, sel);
+    return walkPaths<S, false, RESAMPLE>(scene, dom, r, replay, scale, sel);
 #endif
 }
 
-func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Reservoir, replay: bool, scale: float,
-    inout sel: Selection
+func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, first: Domain, first_r: Reservoir,
+    replay: bool, scale: float, inout sel: Selection
 #ifdef FK_WAVE
     , inout wave: WaveState
 #endif
     ) -> Shift {
+    let replay: bool = RESAMPLE && replay;
     var dom: Domain = first;
     var r: Reservoir = first_r;
     let fail: Shift = Shift(float3(0.0f), 0.0f);
@@ -1751,7 +1752,7 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
     var viewed: bool = true;
     var camera_b: uint = UINT_MAX;
     var last_b: uint = scene.maxBounces();
-    if (!sel.sums) last_b = min(last_b, LAST_VERTEX);
+    if (RESAMPLE && !sel.sums) last_b = min(last_b, LAST_VERTEX);
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
     var counts: uint = 0u;
@@ -1793,7 +1794,7 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
             raster = dom.raster;
             b = 0u;
             last_b = scene.maxBounces();
-            if (!sel.sums) last_b = min(last_b, LAST_VERTEX);
+            if (RESAMPLE && !sel.sums) last_b = min(last_b, LAST_VERTEX);
             counts = 0u;
             layered = false;
             path_done = false;
@@ -2270,7 +2271,7 @@ func walkPaths<S: IScene, let REGEN: bool>(scene: S, first: Domain, first_r: Res
             } else {
                 throughput *= max(lobe.throughput, float3(0.0f));
             }
-            if (!replay && !chain_found && footprint && inverse_footprint) {
+            if (RESAMPLE && !replay && !chain_found && footprint && inverse_footprint) {
                 chain = here;
                 chain.path = insertBits(insertBits(chain.path, lobe_index, PATH_LOBE, 3u), select(0u, 1u, nee), PATH_NEE, 1u);
                 chain.jac *= lobe.pdf;
@@ -2529,11 +2530,11 @@ public func partner<S: IScene>(scene: S, p: int2, t: uint) -> int2 {
 
 #ifdef FK_RESTIR
 #ifdef FK_RESTIR_PASSES
-func passWalk<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection)
-    -> Shift {
+func passWalk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float,
+    inout sel: Selection) -> Shift {
     __target_switch {
     case cuda: case cpp: return scene.walkCallable(dom, r, replay, scale, sel);
-    default: return walk(scene, dom, r, replay, scale, sel);
+    default: return walk<S, RESAMPLE>(scene, dom, r, replay, scale, sel);
     }
 }
 func passShift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
@@ -2831,7 +2832,7 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
         if (!beginPath(scene, p, pixel, scene.frame() * scene.samples() + i, dom, scale, r, path, seen)) {
             continue;
         }
-        passWalk(scene, path, r, false, scale, initial);
+        passWalk<S, STORE>(scene, path, r, false, scale, initial);
         if (STORE && initial.r.seed == r.seed) {
             hit = path.hit;
         }
@@ -3156,9 +3157,9 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
     HookScene scene;
 #ifdef FK_WAVE
     var wave: WaveState = noWave();
-    return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel, wave);
+    return walkPaths<HookScene, true, false>(scene, dom, r, false, scale, sel, wave);
 #else
-    return walkPaths<HookScene, true>(scene, dom, r, false, scale, sel);
+    return walkPaths<HookScene, true, false>(scene, dom, r, false, scale, sel);
 #endif
 }
 HOOK_EXPORT(restir_initial_regen, (global_invocation_id: uint3), global_invocation_id)
