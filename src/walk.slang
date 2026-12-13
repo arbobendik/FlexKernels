@@ -854,8 +854,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(uint, isTemporal, (), "uniforms_uint.is_temporal", "fcptIsTemporal()") \
     X(float3x3, invViewMatrix, (), "uniforms_float.inv_view_matrix", "fcptInvViewMatrix()") \
     X(void, storeReservoirInitial, (int2 p, Reservoir r, Hit x1), \
-        "if (RESTIR_USED) { storeReservoirInitial($0, $1, $2); }", \
-        "fcptStoreReservoirInitial($0, $1, $2)") \
+        "storeReservoirInitial($0, $1, $2)", "fcptStoreReservoirInitial($0, $1, $2)") \
     X(void, storeReservoirTemporal, (int2 p, Reservoir r, Hit x1), "storeReservoirTemporal($0, $1, $2)", \
         "fcptStoreReservoirTemporal($0, $1, $2)") \
     X(void, storeReservoirPrevious, (int2 p, Reservoir r, Hit x1), "storeReservoirPrevious($0, $1, $2)", \
@@ -2819,10 +2818,11 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
     return false;
 }
 
-public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
+public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
     var dom: Domain = {};
     if (!scene.currentDomain(p, dom)) {
+        if (STORE) scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
         storeSky(scene, p, global_invocation_id, dom, true);
         return;
     }
@@ -2842,13 +2842,13 @@ public func restir_initial<S: IScene>(scene: S, global_invocation_id: uint3) {
             continue;
         }
         passWalk(scene, path, r, false, scale, initial);
-        if (initial.r.seed == r.seed) {
+        if (STORE && initial.r.seed == r.seed) {
             hit = path.hit;
         }
     }
     seen += initial.glow / float(scene.samples());
     storeImage(scene, p, dom, initial, seen, true);
-    scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
+    if (STORE) scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
 // Its walks take on further items where the consumer regenerates, at one path per pixel alone; launched only then
@@ -3066,8 +3066,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
 
 // p's layers: sky, or sel.color + seen + primary emission (none where sel.sums); not by initial under ReSTIR
 [ForceInline] void storeSky<S: IScene>(S scene, int2 p, uint3 global_invocation_id, inout Domain dom, bool initial) {
-    if (initial) scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
-    else scene.storeReservoirPrevious(p, emptyReservoir(), dom.hit);
+    if (!initial) scene.storeReservoirPrevious(p, emptyReservoir(), dom.hit);
     __target_switch {
     case wgsl:
         if (initial && scene.restirUsed()) return;
@@ -3248,6 +3247,7 @@ HOOK_EXPORT(restir_spatial, (global_invocation_id: uint3), global_invocation_id)
 #endif
 #if defined(FK_RESTIR_PASSES) && !defined(FK_RAYGEN_PASSES)
 #ifndef FK_PASS_KERNELS
+[CudaDeviceExport] public func pt_initial_hook(id: uint3) { restir_initial<HookScene, false>(HookScene(), id); }
 HOOK_EXPORT(restir_temporal_count, (global_invocation_id: uint3, local_invocation_index: uint),
     global_invocation_id, local_invocation_index)
 HOOK_EXPORT(restir_temporal_prepass, (global_invocation_id: uint3, local_invocation_index: uint),
