@@ -815,8 +815,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptWalk($0, $1, $2, $3, $4)") \
     XC(float2, pixelOf, (float3 position, bool previous), "fcptPixelOf($0, $1)") \
     X(bool, restirUsed, (), "(RESTIR_USED)", "fcptRestirUsed()") \
-    X(float3, missed, (int2 p, Domain dom, float scale), "vec3<f32>(0.0f)", "fcptMissed($0, $1, $2)") \
-    X(void, addColor, (int2 p, float4 color), "_ = $1", "fcptAddColor($0, $1)")
+    X(float3, missed, (int2 p, Domain dom, float scale), "missed($0, $1, $2)", "fcptMissed($0, $1, $2)") \
+    X(void, addColor, (int2 p, float4 color), "addColor($0, $1)", "fcptAddColor($0, $1)")
 #define SCENE_WAVE(XC) \
     XC(void, waveSave, (uint path, WaveState s, uint key), "fcptWaveSave($0, $1, $2)") \
     XC(void, waveLoad, (uint path, out WaveState s), "fcptWaveLoad($0, $1)") \
@@ -834,8 +834,6 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(bool, currentDomain, (int2 p, out Domain dom), "currentDomain($0, &$1)", "fcptCurrentDomain($0, $1)") \
     X(uint, samples, (), "uniforms_uint.samples", "fcptSamples()") \
     X(uint, restirDecorrelation, (), "uniforms_uint.restir_decorrelation", "fcptRestirDecorrelation()") \
-    X(uint, isTemporal, (), "uniforms_uint.is_temporal", "fcptIsTemporal()") \
-    X(float3x3, invViewMatrix, (), "uniforms_float.inv_view_matrix", "fcptInvViewMatrix()") \
     X(void, storeReservoirInitial, (int2 p, Reservoir r, Hit x1), \
         "storeReservoirInitial($0, $1, $2)", "fcptStoreReservoirInitial($0, $1, $2)") \
     X(void, storeReservoirTemporal, (int2 p, Reservoir r, Hit x1), "storeReservoirTemporal($0, $1, $2)", \
@@ -855,9 +853,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(void, storeShiftData, (int2 p, uint layer, uint4 value), "textureStore(shift_data_out, $0, $1, $2)", \
         "fcptStoreShiftData($0, $1, $2)") \
     X(uint4, reservoirTemporal, (int2 q, uint layer), "textureLoad(reservoir_temp, $0, $1, 0)", \
-        "fcptReservoirTemporal($0, $1)") \
-    X(void, storeColor, (int2 p, uint layer, float4 color), "textureStore(compute_out, $0, $1, $2)", \
-        "fcptStoreColor($0, $1, $2)")
+        "fcptReservoirTemporal($0, $1)")
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
     public uint bounceLimits();
@@ -2746,7 +2742,7 @@ public func queuedShift<S: IScene>(scene: S, workgroup_id: uint3, local_invocati
 
 func seedDomain<S: IScene>(scene: S, p: int2, seed: uint, inout dom: Domain) -> bool {
     __target_switch {
-    case wgsl: return true;
+    case wgsl: return dom.hit.instance_index != UINT_MAX;
     default: return scene.storedDomainInitial(p, seed, dom);
     }
 }
@@ -2803,7 +2799,6 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
     var dom: Domain = {};
     if (!scene.currentDomain(p, dom)) {
         if (STORE) scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
-        storeSky(scene, p, global_invocation_id, dom, true);
         return;
     }
     let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
@@ -2988,7 +2983,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
     var dom: Domain = {};
     if (!scene.currentDomain(p, dom)) {
-        storeSky(scene, p, global_invocation_id, dom, false);
+        storeSky(scene, p, dom);
         return;
     }
     let r: Reservoir = scene.loadReservoirTemporal(p);
@@ -3040,41 +3035,13 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
 }
 
 // p's layers: sky, or sel.color + seen + primary emission (none where sel.sums); not by initial under ReSTIR
-[ForceInline] void storeSky<S: IScene>(S scene, int2 p, uint3 global_invocation_id, inout Domain dom, bool initial) {
-    if (!initial) scene.storeReservoirPrevious(p, emptyReservoir(), dom.hit);
-    __target_switch {
-    case wgsl:
-        if (initial && scene.restirUsed()) return;
-        // No hit: its temporal layer empty
-        let screen_space: float2 = float2(global_invocation_id.xy) / float2(scene.renderSize().xy) * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
-        // If there is no triangle render ambient color
-        scene.storeColor(p, 0u, float4(environment(scene, normalize(mul(float3(screen_space, 1.0f), scene.invViewMatrix())), 0u, LOBE_NONE), 1.0f));
-        if (scene.isTemporal() == 1u) {
-            scene.storeColor(p, 1u, float4(0.0f));
-        }
-        break;
-    default: break;
-    }
+[ForceInline] void storeSky<S: IScene>(S scene, int2 p, inout Domain dom) {
+    scene.storeReservoirPrevious(p, emptyReservoir(), dom.hit);
 }
 [ForceInline] void storeImage<S: IScene>(S scene, int2 p, inout Domain dom, inout Selection sel, inout float3 seen,
     bool initial) {
-    __target_switch {
-    case wgsl:
-        if (initial && scene.restirUsed()) return;
-        let primary: Surface = scene.surfaceAt(dom.hit, dom.x1, sel.random_state);
-        let emission: float3 = select(primary.material.emissive * max(sign(dot(normalize(dom.x0 - dom.x1),
-            primary.smooth_n)), 0.0f), float3(0.0f), primary.skip || sel.sums);
-        // Clamp color to 16 bit float
-        let final_color: float3 = clamp(sel.color + seen + emission, float3(-65519.0f), float3(65519.0f));
-        scene.storeColor(p, 0u, float4(final_color, 1.0f));
-        if (scene.isTemporal() == 1u) {
-            scene.storeColor(p, 1u, float4(dom.x1, float(dom.hit.instance_index)));
-        }
-        break;
-    default:
-        if (initial) scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
-        else scene.addColor(p, float4(sel.color, 0.0f));
-    }
+    if (initial) scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
+    else scene.addColor(p, float4(sel.color, 0.0f));
 }
 #endif
 
