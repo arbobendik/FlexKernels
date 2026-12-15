@@ -310,12 +310,12 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
 func boundsVolume(surface: Surface) -> bool {
     return surfaceEncloses(surface);
 }
-func mediumSides(surface: Surface, medium: Medium, filling: uint, dir: float3, outside: Medium) -> MediumSides {
-    var sides: MediumSides = MediumSides(medium, medium, uint2(filling), surface.geometry_n);
+func mediumSides(surface: Surface, n: float3, medium: Medium, filling: uint, dir: float3, outside: Medium) -> MediumSides {
+    var sides: MediumSides = MediumSides(medium, medium, uint2(filling), n);
     if (surfaceEncloses(surface)) {
         sides.behind = surfaceVolume(surface);
         sides.fillings.x = surfaceFills(surface);
-        if (dot(dir, surface.geometry_n) > 0.0f) {
+        if (dot(dir, n) > 0.0f) {
             sides.front = outside;
             sides.fillings.y = UINT_MAX;
         }
@@ -326,9 +326,8 @@ func mediumSides(surface: Surface, medium: Medium, filling: uint, dir: float3, o
 func shadowContext(surface: Surface, turned: bool, extinction: float3, filling: uint, dir: float3, depth: uint, lobe: uint, length: float, width: float, own: Hit, fiber: bool, outside: Medium) -> ShadowContext {
     var context: ShadowContext = ShadowContext(extinction, extinction, uint2(filling), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
     if (surfaceEncloses(surface)) {
-        var faced: Surface = surface;
-        faced.geometry_n = select(surface.geometry_n, - surface.geometry_n, turned);
-        let sides: MediumSides = mediumSides(faced, Medium(float3(0.0f), extinction, 0.0f), filling, dir, outside);
+        let sides: MediumSides = mediumSides(surface, select(surface.geometry_n, - surface.geometry_n, turned),
+            Medium(float3(0.0f), extinction, 0.0f), filling, dir, outside);
         context = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
         if (turned) {
             context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.yx, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
@@ -2316,11 +2315,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (mediaUsed() && boundsVolume(surface) && !(layersUsed() && passes)) {
                 // Into the medium on the side the ray leaves by
-                var faced: Surface = surface;
-                faced.geometry_n = select(surface.geometry_n, - surface.geometry_n, turned);
-                let sides: MediumSides = mediumSides(faced, Medium(scatter_in, extinction_in, g_in), filling,
+                let faced_n: float3 = select(surface.geometry_n, - surface.geometry_n, turned);
+                let sides: MediumSides = mediumSides(surface, faced_n, Medium(scatter_in, extinction_in, g_in), filling,
                     ray.unit_direction, scene.outsideMedium(hit));
-                let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced.geometry_n) > 0.0f);
+                let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced_n) > 0.0f);
                 scatter_in = select(sides.behind.scatter, sides.front.scatter, front);
                 scatter_in = select(scatter_in, float3(upsample(scatter_in, wavelength)), wavelength > 0.0f);
                 extinction_in = select(sides.behind.extinction, sides.front.extinction, front);
