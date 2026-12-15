@@ -2829,36 +2829,14 @@ groupshared uint bin_offsets[SHIFT_BINS];
     }
 }
 
-public func countShifts<S: IScene>(scene: S, bins: uint[3], local_invocation_index: uint) {
+public func queueShifts<S: IScene, let COUNT: bool>(scene: S, p: int2, bins: uint[3], global_invocation_id: uint3,
+    local_invocation_index: uint) {
     __target_switch {
     case cpp:
         for (var t: uint = 0u; t < 3u; t++) {
-            if (bins[t] < SHIFT_BINS) {
+            if (bins[t] < SHIFT_BINS && COUNT) {
                 scene.queueCountAdd(bins[t], 1u);
-            }
-        }
-    default:
-        zeroBins(local_invocation_index);
-        for (var t: uint = 0u; t < 3u; t++) {
-            if (bins[t] < SHIFT_BINS) {
-                bin_jobs[bins[t]].add(1u);
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (local_invocation_index < SHIFT_BINS) {
-            let jobs: uint = bin_jobs[local_invocation_index].load();
-            if (jobs > 0u) {
-                scene.queueCountAdd(local_invocation_index, jobs);
-            }
-        }
-    }
-}
-
-public func queueShifts<S: IScene>(scene: S, p: int2, bins: uint[3], global_invocation_id: uint3, local_invocation_index: uint) {
-    __target_switch {
-    case cpp:
-        for (var t: uint = 0u; t < 3u; t++) {
-            if (bins[t] < SHIFT_BINS) {
+            } else if (bins[t] < SHIFT_BINS) {
                 var start: uint = 0u;
                 for (var bin: uint = 0u; bin < bins[t]; bin++) {
                     start += scene.queueCountLoad(bin);
@@ -2870,20 +2848,27 @@ public func queueShifts<S: IScene>(scene: S, p: int2, bins: uint[3], global_invo
         zeroBins(local_invocation_index);
         var slots: uint[3] = {};
         for (var t: uint = 0u; t < 3u; t++) {
-            if (bins[t] < SHIFT_BINS) {
+            if (bins[t] < SHIFT_BINS && COUNT) {
+                bin_jobs[bins[t]].add(1u);
+            } else if (bins[t] < SHIFT_BINS) {
                 slots[t] = bin_jobs[bins[t]].add(1u);
             }
         }
         GroupMemoryBarrierWithGroupSync();
         if (local_invocation_index < SHIFT_BINS) {
             let jobs: uint = bin_jobs[local_invocation_index].load();
-            if (jobs > 0u) {
+            if (jobs > 0u && COUNT) {
+                scene.queueCountAdd(local_invocation_index, jobs);
+            } else if (jobs > 0u) {
                 var start: uint = 0u;
                 for (var bin: uint = 0u; bin < local_invocation_index; bin++) {
                     start += scene.queueCountLoad(bin);
                 }
                 bin_offsets[local_invocation_index] = start + scene.queueCursorAdd(local_invocation_index, jobs);
             }
+        }
+        if (COUNT) {
+            return;
         }
         GroupMemoryBarrierWithGroupSync();
         for (var t: uint = 0u; t < 3u; t++) {
@@ -2892,7 +2877,7 @@ public func queueShifts<S: IScene>(scene: S, p: int2, bins: uint[3], global_invo
             }
         }
     }
-    if (all(global_invocation_id.xy == uint2(0u))) {
+    if (!COUNT && all(global_invocation_id.xy == uint2(0u))) {
         var groups: uint = 0u;
         for (var bin: uint = 0u; bin < SHIFT_BINS; bin++) {
             groups += (scene.queueCountLoad(bin) + 63u) / 64u;
@@ -3112,7 +3097,7 @@ public func restir_temporal_count<S: IScene>(scene: S, global_invocation_id: uin
             scene.storeTemporalNeighbor(p, pixelNeighbor(scene, p));
         }
     }
-    countShifts(scene, temporalBins(scene, int2(global_invocation_id.xy)), local_invocation_index);
+    queueShifts<S, true>(scene, p, temporalBins(scene, p), global_invocation_id, local_invocation_index);
 }
 
 public func restir_temporal_prepass<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_index: uint) {
@@ -3123,7 +3108,7 @@ public func restir_temporal_prepass<S: IScene>(scene: S, global_invocation_id: u
             scene.storeTemporalShift(p, t, uint4(0u));
         }
     }
-    queueShifts(scene, p, bins, global_invocation_id, local_invocation_index);
+    queueShifts<S, false>(scene, p, bins, global_invocation_id, local_invocation_index);
 }
 
 public func restir_temporal_shift<S: IScene>(scene: S, workgroup_id: uint3, local_invocation_index: uint) {
@@ -3136,7 +3121,8 @@ public func restir_temporal_shift<S: IScene>(scene: S, workgroup_id: uint3, loca
 }
 
 public func restir_count<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_index: uint) {
-    countShifts(scene, spatialBins(scene, int2(global_invocation_id.xy)), local_invocation_index);
+    let p: int2 = int2(global_invocation_id.xy);
+    queueShifts<S, true>(scene, p, spatialBins(scene, p), global_invocation_id, local_invocation_index);
 }
 
 public func restir_prepass<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_index: uint) {
@@ -3147,7 +3133,7 @@ public func restir_prepass<S: IScene>(scene: S, global_invocation_id: uint3, loc
             scene.storeShiftData(p, t, uint4(0u));
         }
     }
-    queueShifts(scene, p, bins, global_invocation_id, local_invocation_index);
+    queueShifts<S, false>(scene, p, bins, global_invocation_id, local_invocation_index);
 }
 
 public func restir_shift<S: IScene>(scene: S, workgroup_id: uint3, local_invocation_index: uint) {
