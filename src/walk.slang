@@ -1652,9 +1652,10 @@ public struct WaveState {
     bool viewed; uint camera_b; float2 raster; uint b; float3 color; float3 glow; uint seed; uint rpath;
     uint last_b; uint counts; bool layered;
     Reservoir sel_r; float sel_w_sum; uint sel_random_state; Hit dom_hit; Hit path_hit;
-    uint stop; bool resume; bool suspended;
 };
-func noWave() -> WaveState { var w: WaveState; w.stop = UINT_MAX; w.resume = false; w.suspended = false; return w; }
+// The launch's walk: the vertex to suspend at, whether resumed, whether suspended, not kept
+public struct WaveWalk { WaveState s; uint stop; bool resume; bool suspended; };
+func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false; w.suspended = false; return w; }
 #endif
 [ForceInline] func pathStart(dom: Domain, r: Reservoir, out ray: Ray, out hit: Hit, out spread: float, out width: float,
     out layer: uint, out passed: bool, out passes: bool, out scatter_in: float3, out weight: float3, out glowed: float3,
@@ -1708,7 +1709,7 @@ func noWave() -> WaveState { var w: WaveState; w.stop = UINT_MAX; w.resume = fal
 [ForceInline] public func walk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Reservoir,
     replay: bool, scale: float, inout sel: Selection) -> Shift {
 #ifdef FK_WAVE
-    var wave: WaveState = noWave();
+    var wave: WaveWalk = noWave();
     return walkPaths<S, false, RESAMPLE>(scene, dom, r, replay, scale, sel, wave);
 #else
     return walkPaths<S, false, RESAMPLE>(scene, dom, r, replay, scale, sel);
@@ -1718,7 +1719,7 @@ func noWave() -> WaveState { var w: WaveState; w.stop = UINT_MAX; w.resume = fal
 func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY: bool = RESAMPLE>(scene: S,
     first: Domain, first_r: Reservoir, replay: bool, scale: float, inout sel: Selection
 #ifdef FK_WAVE
-    , inout wave: WaveState
+    , inout wave: WaveWalk
 #endif
     ) -> Shift {
     let replay: bool = REPLAY && replay;
@@ -1761,7 +1762,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var chain_throughput: float3;
 #ifdef FK_WAVE
     if (wave.resume) {
-#define WAVE_LOAD(T, n) n = wave.n;
+#define WAVE_LOAD(T, n) n = wave.s.n;
         WAVE_LOCALS(WAVE_LOAD)
     } else
 #endif
@@ -1784,7 +1785,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var camera_pending: bool = mediaUsed();
 #ifdef FK_WAVE
     if (wave.resume) {
-        last_b = wave.last_b; counts = wave.counts; layered = wave.layered;
+        last_b = wave.s.last_b; counts = wave.s.counts; layered = wave.s.layered;
         camera_pending = false;
     }
 #endif
@@ -1792,11 +1793,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var path_done: bool = false;
 #ifdef FK_WAVE
     if (wave.resume) {
-        viewed = wave.viewed;
-        camera_b = wave.camera_b;
-        raster = wave.raster;
+        viewed = wave.s.viewed;
+        camera_b = wave.s.camera_b;
+        raster = wave.s.raster;
     }
-    for (var b: uint = select(camera_b + 1u, wave.b, wave.resume); ; b++) {
+    for (var b: uint = select(camera_b + 1u, wave.s.b, wave.resume); ; b++) {
 #else
     for (var b: uint = camera_b + 1u; ; b++) {
 #endif
@@ -1868,10 +1869,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
 #ifdef FK_WAVE
         if (b >= wave.stop) {
-#define WAVE_SAVE(T, n) wave.n = n;
+#define WAVE_SAVE(T, n) wave.s.n = n;
             WAVE_LOCALS(WAVE_SAVE)
-            wave.viewed = viewed; wave.camera_b = camera_b; wave.raster = raster; wave.b = b;
-            wave.last_b = last_b; wave.counts = counts; wave.layered = layered;
+            wave.s.viewed = viewed; wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
+            wave.s.last_b = last_b; wave.s.counts = counts; wave.s.layered = layered;
             wave.suspended = true;
             return fail;
         }
@@ -2866,7 +2867,7 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
         __target_switch {
         case cuda: case cpp: scene.walkRegenCallable(path, r, scale, initial); break;
 #ifdef FK_WAVE
-        default: { var wave: WaveState = noWave(); walkPaths<S, true, false>(scene, path, r, false, scale, initial, wave); }
+        default: { var wave: WaveWalk = noWave(); walkPaths<S, true, false>(scene, path, r, false, scale, initial, wave); }
 #else
         default: walkPaths<S, true, false>(scene, path, r, false, scale, initial);
 #endif
@@ -3126,7 +3127,7 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 [CudaDeviceExport] public func walk_regen_hook(dom: Domain, r: Reservoir, scale: float, inout sel: Selection) -> Shift {
     HookScene scene;
 #ifdef FK_WAVE
-    var wave: WaveState = noWave();
+    var wave: WaveWalk = noWave();
     return walkPaths<HookScene, true, false>(scene, dom, r, false, scale, sel, wave);
 #else
     return walkPaths<HookScene, true, false>(scene, dom, r, false, scale, sel);
@@ -3143,53 +3144,53 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     sel.sums = !scene.restirUsed();
     var r: Reservoir = emptyReservoir();
     var dom: Domain = {};
-    var wave: WaveState = noWave();
+    var wave: WaveWalk = noWave();
     if (resume) {
-        scene.waveLoad(path, wave);
-        sel.color = wave.color; sel.glow = wave.glow; r.seed = wave.seed; r.path = wave.rpath;
+        scene.waveLoad(path, wave.s);
+        sel.color = wave.s.color; sel.glow = wave.s.glow; r.seed = wave.s.seed; r.path = wave.s.rpath;
         if (!sel.sums) {
-            sel.r = wave.sel_r; sel.w_sum = wave.sel_w_sum; sel.random_state = wave.sel_random_state;
+            sel.r = wave.s.sel_r; sel.w_sum = wave.s.sel_w_sum; sel.random_state = wave.s.sel_random_state;
         }
     } else {
         if (!scene.currentDomain(p, dom)) {
             if (!sel.sums) scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
-            scene.waveSave(path, wave, UINT_MAX);
+            scene.waveSave(path, wave.s, UINT_MAX);
             return;
         }
         let pixel_seed: uint = stream(hash(scene.frame()), path);
         sel.random_state = stream(pixel_seed, STREAM_SELECT);
         sel.r.seed = stream(pixel_seed, 0u);
-        wave.dom_hit = dom.hit;
+        wave.s.dom_hit = dom.hit;
         var seen: float3 = float3(0.0f);
         if (!beginPath(scene, p, path, scene.frame() * scene.samples(), dom, scale, r, dom, seen)) {
             scene.addColor(p, float4(seen, 1.0f));
-            if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), wave.dom_hit);
-            scene.waveSave(path, wave, UINT_MAX);
+            if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), wave.s.dom_hit);
+            scene.waveSave(path, wave.s, UINT_MAX);
             return;
         }
-        wave.path_hit = dom.hit;
+        wave.s.path_hit = dom.hit;
     }
-    wave.stop = select(resume, max(stop, wave.b + 1u), stop);
+    wave.stop = select(resume, max(stop, wave.s.b + 1u), stop);
     wave.resume = resume;
     wave.suspended = false;
     if (sel.sums) walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave);
     else walkPaths<S, false, true, false>(scene, dom, r, false, scale, sel, wave);
     if (wave.suspended) {
-        wave.color = sel.color; wave.glow = sel.glow; wave.seed = r.seed; wave.rpath = r.path;
+        wave.s.color = sel.color; wave.s.glow = sel.glow; wave.s.seed = r.seed; wave.s.rpath = r.path;
         if (!sel.sums) {
-            wave.sel_r = sel.r; wave.sel_w_sum = sel.w_sum; wave.sel_random_state = sel.random_state;
+            wave.s.sel_r = sel.r; wave.s.sel_w_sum = sel.w_sum; wave.s.sel_random_state = sel.random_state;
         }
-        scene.waveSave(path, wave, scene.waveKey(wave.hit));
+        scene.waveSave(path, wave.s, scene.waveKey(wave.s.hit));
         return;
     }
     let seen: float3 = sel.glow / float(scene.samples());
     scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
     if (!sel.sums) {
-        var hit: Hit = wave.dom_hit;
-        if (sel.r.seed == r.seed) hit = wave.path_hit;
+        var hit: Hit = wave.s.dom_hit;
+        if (sel.r.seed == r.seed) hit = wave.s.path_hit;
         scene.storeReservoirInitial(p, finalize(sel, 1.0f), hit);
     }
-    scene.waveSave(path, wave, UINT_MAX);
+    scene.waveSave(path, wave.s, UINT_MAX);
 }
 HOOK_EXPORT(wave, (path: uint, resume: bool, stop: uint), path, resume, stop)
 #endif
