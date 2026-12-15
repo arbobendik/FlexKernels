@@ -15,7 +15,8 @@ int main() {
                 Vector<float, 2> eta = vertexEta(coat.material, -in.z);
                 const SampleBSDF c = sampleBSDF(in, up, coat.material, eta.x, eta.y, hash(3 * i + 1), NO_SCREEN);
                 if (!c.refracted) continue;
-                Surface b = facingRay_0(&base, c.unit_direction);
+                Surface b = base;
+                facingRay_0(&b, c.unit_direction);
                 bool inside = arrivesBehind_0(c.unit_direction, b.geometry_n);
                 eta = vertexEta(b.material, dot_0(b.smooth_n, -c.unit_direction));
                 const SampleBSDF d = sampleBSDF(c.unit_direction, b.smooth_n, b.material, eta.x, eta.y, hash(3 * i + 2),
@@ -24,7 +25,8 @@ int main() {
                 alone += wrongSide_0(false, d.refracted, d.unit_direction, b.geometry_n);
                 smooth += roughness == 0 && wrongSide_0(inside, d.refracted, d.unit_direction, b.geometry_n);
                 if (d.refracted || !(d.unit_direction.z > 0)) continue;
-                Surface a = facingRay_0(&coat, d.unit_direction);
+                Surface a = coat;
+                facingRay_0(&a, d.unit_direction);
                 inside = arrivesBehind_0(d.unit_direction, a.geometry_n);
                 eta = vertexEta(a.material, dot_0(a.smooth_n, -d.unit_direction));
                 const SampleBSDF e = sampleBSDF(d.unit_direction, a.smooth_n, a.material, eta.x, eta.y,
