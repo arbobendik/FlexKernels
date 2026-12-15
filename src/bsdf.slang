@@ -1671,11 +1671,13 @@ public static const uint STREAM_WAVELENGTH = 512u;
 // the smooth coat's Fresnel in place of the refracted lobe's E_VNDF[f_c]
 [CudaDeviceExport] public func occluderTransmittance(toward: float3, n: float3, material: Material, coverage: float) -> float3 {
     var through: float3 = float3(0.0f);
-    if (material.ior == 1.0f) through = straightThrough(material);
-    let coat_frame: CoatFrame = coatFrame(material, n);
-    if (coat_frame.ior > 0.0f) {
-        let F_c: float = fresnel(abs(dot(coat_frame.normal, toward)), 1.0f, coat_frame.ior);
-        through *= mix(float3(1.0f), (1.0f - F_c) * material.coat_tint, material.coat);
+    if (material.ior == 1.0f) {
+        through = straightThrough(material);
+        let coat_frame: CoatFrame = coatFrame(material, n);
+        if (coat_frame.ior > 0.0f) {
+            let F_c: float = fresnel(abs(dot(coat_frame.normal, toward)), 1.0f, coat_frame.ior);
+            through *= mix(float3(1.0f), (1.0f - F_c) * material.coat_tint, material.coat);
+        }
     }
     return through * coverage + (1.0f - coverage);
 }
@@ -1723,7 +1725,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
 // lobes as BSDF weighs them by the microfacets sampleBSDF draws for it from random_state, as a material's light sample
 // weighs its own, so a light sample's terms match what sampling the closure reaches
 // => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
-[ForceInline] func closuresLobes(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
+[ForceInline] func closuresLobes<let TERMS: bool = true>(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
     wavelength: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint, out terms: float3[6],
     out pdfs: float[6], out density: float) {
     terms = {};
@@ -1745,9 +1747,9 @@ public func closureWeight(offset: uint, k: uint) -> float {
         let weight: float = closureWeight(offset, k);
         for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
-                terms[i] += weight * throughputs[i] * lp[i];
+                if (TERMS) terms[i] += weight * throughputs[i] * lp[i];
                 let p: float = weight / total * lp[i];
-                pdfs[i] += p;
+                if (TERMS) pdfs[i] += p;
                 density += p;
             }
         }
@@ -1774,7 +1776,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
     var terms: float3[6];
     var pdfs: float[6];
     var density: float;
-    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, eta_i, eta_o, refracted, random_state, terms, pdfs,
+    closuresLobes<false>(in_dir, out_dir, n, offset, count, wavelength, eta_i, eta_o, refracted, random_state, terms, pdfs,
         density);
     return density;
 }
