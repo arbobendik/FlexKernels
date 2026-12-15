@@ -366,6 +366,9 @@ void HookScene_waveSave_0(uint32_t path, WaveState_0 s, uint32_t key) {
     wave_keys[path] = key;
 }
 void HookScene_waveLoad_0(uint32_t path, WaveState_0* s) { *s = wave_states[path]; }
+static WaveRestir_0 wave_restirs[RP];
+void HookScene_waveSaveRestir_0(uint32_t path, WaveRestir_0 s) { wave_restirs[path] = s; }
+void HookScene_waveLoadRestir_0(uint32_t path, WaveRestir_0* s) { *s = wave_restirs[path]; }
 uint32_t HookScene_waveKey_0(Hit hit) { return hit.instance_index == 0xFFFFFFFFu ? 1000u : hit.instance_index; }
 // Each pixel's colour by restir_initial, then by the wave split at every loop head (stop 1, 2, ...: one launch per
 // vertex, paths resumed in reverse order), compared bit for bit
