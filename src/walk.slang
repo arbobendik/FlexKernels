@@ -541,15 +541,16 @@ float interpolate(float a, float b, float t) {
     }
     let total: float = shares.x + shares.y;
     let child: uint = uint(shares.y > 0.0f && pick * total >= shares.x);
-    pick = min((pick * total - float(child) * shares.x) / shares[child], 0.99999994f);
-    probability *= shares[child] / total;
+    pick = min((pick * total - float(child) * shares.x) / select(shares.x, shares.y, child == 1u), 0.99999994f);
+    probability *= select(shares.x, shares.y, child == 1u) / total;
     return child;
 }
 
 // Probability of one step down to child
 [CudaDeviceExport] public func childShare(first: LightBounds, second: LightBounds, p: float3, normal: float3, child: uint) -> float {
     let shares: float2 = float2(importance(first, p, normal), importance(second, p, normal));
-    return select(0.0f, shares[child] / (shares.x + shares.y), shares[child] > 0.0f);
+    let share: float = select(shares.x, shares.y, child == 1u);
+    return select(0.0f, share / (shares.x + shares.y), share > 0.0f);
 }
 
 // w = a^2 / (a^2 + b^2) = 1 / (1 + (b / a)^2), the power heuristic
@@ -1115,7 +1116,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         } else if (shape >= 2u) {
             uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
         }
-        let point: float3 = mul(float3(select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u), uv), t);
+        let point: float3 = select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
         if (lamp && !(dot(normal, point - origin) > 0.0f)) {
             return sample;
@@ -1552,7 +1553,7 @@ uint extractBits(uint e, uint offset, uint count) {
                     u / shares.x, past < 0.0f);
             }
             let c: uint = min(uint(u), 2u);
-            along = - log(1.0f - (u - float(c))) / scatter_in[c];
+            along = - log(1.0f - (u - float(c))) / select(select(scatter_in.x, scatter_in.y, c == 1u), scatter_in.z, c == 2u);
         }
         if (!(along < hit.distance)) {
             break;
@@ -2004,7 +2005,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
             if (layersUsed()) {
                 surface.material.emissive = select(surface.material.emissive, float3(0.0f), passed);
             }
-            if (coverageUsed()) {
+            if (coverageUsed() && coverageOf(surface) < 1.0f) {
                 surface = uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
             }
             front_n = surface.smooth_n;
@@ -2053,14 +2054,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
         // The vertex's eta and facets, drawn once for its light, its sky and its bounce; hair's facets for its sky
         // alone
         var eta: float2 = wavelengthEta(material, n_dot_v, wavelength); // A mix's: its picked closure's for its bounce
-        var facets: Facets;
-        if (hair) facets = Facets(float3(0.0f), float3(0.0f)); else
-        facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
         let mixed: bool = closuresActive(surfaceClosureCount(surface) >= 2u);
         // Within the bounces: light and a bounce; past them: emission and transparent passes; past those: emission
         let live: bool = b <= last_b && withinLimits(counts, limits);
         let passing: bool = !live && b < LAST_VERTEX + spared
             && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u);
+        var facets: Facets = Facets(float3(0.0f), float3(0.0f));
+        if (!hair && !mixed && scatter && (live || passing)) facets = drawFacets(ray.unit_direction, surface.smooth_n,
+            material, surface.random_state);
         var nee: bool = scatter && live;
         if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
             n_dot_v);
@@ -2093,12 +2094,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
         let chain_found: bool = extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE;
         // Reconnection at this vertex for paths ending here
         var here: Reservoir = chain;
-        here.path = insertBits(insertBits(insertBits(insertBits(strata, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
-        here.path = insertBits(here.path, select(0u, 1u, wavelength > 0.0f), PATH_SPECTRAL, 1u);
-        here.jac = prev.pdf * geometry_density;
-        // The sky stored there came past shadows that may read the passes before it
-        if (scene.passesSeen()) here.bounces = counts & ~BOUNCE_GUARDS;
-        withReservoirHit(here, hit);
+        if (RESAMPLE && !replay && !sel.sums && !chain_found && footprint) {
+            here.path = insertBits(insertBits(insertBits(insertBits(strata, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
+            here.path = insertBits(here.path, select(0u, 1u, wavelength > 0.0f), PATH_SPECTRAL, 1u);
+            here.jac = prev.pdf * geometry_density;
+            // The sky stored there came past shadows that may read the passes before it
+            if (scene.passesSeen()) here.bounces = counts & ~BOUNCE_GUARDS;
+            withReservoirHit(here, hit);
+        }
         let arrived: bool = replay && rc == RC_SURFACE && b == k;
         // Light sampled once: for the replayed sample at the reconnection vertex, the forced reconnection, or the walk
         let forced: bool = b == stop && (!scatter || (rc != RC_SURFACE && rc != RC_ENV)) && rc == RC_LIGHT && !footprint
@@ -2192,7 +2195,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
             return fail;
         } else if (!replay && scatter) {
             // Emission seen directly carries no randomness to resample, shading adds it
-            if (b > 0u) {
+            if (b > 0u && any(emission != float3(0.0f))) {
                 var candidate: Reservoir = chain;
                 if (chain_found) {
                     candidate.radiance = safeDivide(throughput * emission, chain_throughput);
@@ -2202,10 +2205,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
                 offerEnd(scene, sel, candidate, END_EMIT, b, f, scale, density);
             }
-            else {
+            else if (b == 0u) {
                 addGlow(sel, pathColor(throughput * emission, spectral_weight, wavelength));
             }
-            if (nee) {
+            if (nee && any(lit != float3(0.0f))) {
                 offerLit(scene, sel, chain_found, chain, here, footprint, strata, b, counts, chain_throughput, light.dir,
                     light.radiance, pathColor(throughput * lit, spectral_weight, wavelength), END_NEE, scale, density);
             }
@@ -2213,9 +2216,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
                     b < last_b , context
                     );
-                offerLit(scene, sel, chain_found, chain, here, footprint, strata, b, counts, chain_throughput, sky.dir,
-                    sky.radiance, pathColor(throughput * sky.color, spectral_weight, wavelength), END_SKY, scale,
-                    density);
+                if (any(sky.color != float3(0.0f))) offerLit(scene, sel, chain_found, chain, here, footprint, strata, b,
+                    counts, chain_throughput, sky.dir, sky.radiance, pathColor(throughput * sky.color, spectral_weight,
+                    wavelength), END_SKY, scale, density);
             }
         }
         if (scatter && (live || passing)) {
@@ -2403,7 +2406,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
             } else {
                 throughput *= max(lobe.throughput, float3(0.0f));
             }
-            if (RESAMPLE && !replay && !chain_found && footprint && inverse_footprint) {
+            if (RESAMPLE && !replay && !sel.sums && !chain_found && footprint && inverse_footprint) {
                 chain = here;
                 chain.path = insertBits(insertBits(chain.path, lobe_index, PATH_LOBE, 3u), select(0u, 1u, nee), PATH_NEE, 1u);
                 chain.jac *= lobe.pdf;
@@ -2471,7 +2474,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
             return fail;
         }
         if (!replay) {
-            if (point_light_lighting) {
+            if (point_light_lighting && any(emission != float3(0.0f))) {
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
                 var candidate: Reservoir = chain;
                 if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
