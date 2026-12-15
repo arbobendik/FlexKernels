@@ -169,8 +169,8 @@ float walkOver(Domain dom, Reservoir r) {
 void queueRound(uint3 id, uint local, uint3 group, uint3 local3) {
     TestScene scene;
     const uint[3] bins = spatialBins(scene, int2(id.xy));
-    countShifts(scene, bins, local);
-    queueShifts(scene, int2(id.xy), bins, id, local);
+    queueShifts<TestScene, true>(scene, int2(id.xy), bins, id, local);
+    queueShifts<TestScene, false>(scene, int2(id.xy), bins, id, local);
     queue[3u + id.x] = queuedShift(scene, group, local);
     restir_initial(scene, id);
     restir_temporal(scene, id);
