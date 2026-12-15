@@ -35,7 +35,8 @@ int main() {
     for (int i = 0; i < N; i++) {
         const uint32_t seed = hash(i), b = i % 8;
         const float u = draw(noiseAddress(seed, b), COVERAGE_V).value, v = draw(noiseAddress(seed, b), SKY_V).value;
-        const Surface s = uncovered_0(&surface, u);
+        Surface s = surface;
+        uncovered_0(&s, u);
         uncovered += s.material.transmission == 1 && s.material.ior == 1;
         c1 += u, s1 += v, cc += u * u, ss += v * v, cs += u * v;
         same += u == draw(noiseAddress(seed, b), COVERAGE_V).value;
@@ -45,7 +46,8 @@ int main() {
     const double corr = (cs / N - c1 / N * s1 / N) / sqrt((cc / N - c1 / N * c1 / N) * (ss / N - s1 / N * s1 / N));
     const bool streams_ok = fabs(corr) < 4 / sqrt(double(N)) && same == N && COVERAGE_V != SKY_V;
     surface.coverage = 0;
-    const Surface through = uncovered_0(&surface, 0.5f);
+    Surface through = surface;
+    uncovered_0(&through, 0.5f);
     Material passing = through.material, covered = WHITE;
     const Vector<float, 2> eta = vertexEta(passing, -in.z), eta_covered = vertexEta(covered, -in.z);
     int straight = 0, bent = 0;
