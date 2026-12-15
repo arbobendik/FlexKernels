@@ -828,6 +828,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define SCENE_WAVE(XC) \
     XC(void, waveSave, (uint path, WaveState s, uint key), "fcptWaveSave($0, $1, $2)") \
     XC(void, waveLoad, (uint path, out WaveState s), "fcptWaveLoad($0, $1)") \
+    XC(void, waveSaveRestir, (uint path, WaveRestir s), "fcptWaveSaveRestir($0, $1)") \
+    XC(void, waveLoadRestir, (uint path, out WaveRestir s), "fcptWaveLoadRestir($0, $1)") \
     XC(uint, waveKey, (Hit hit), "fcptWaveKey($0)")
 #define SCENE_LIST_5(X) \
     X(uint, queueCountAdd, (uint bin, uint jobs), "atomicAdd(&shift_queue.counts[$0], $1)", \
@@ -1630,20 +1632,21 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
 }
 
 #ifdef FK_WAVE
-#define WAVE_LOCALS(X) X(Ray, ray) X(Hit, hit) X(float, spread) X(float, width) X(uint, layer) X(bool, passed) \
-    X(bool, passes) X(float3, scatter_in) X(float3, weight) X(float3, glowed) X(float3, extinction_in) X(float, g_in) \
-    X(uint, filling) X(bool, turned) X(float3, throughput) X(float, density) X(bool, is_inside) X(float, wavelength) \
-    X(float3, spectral_weight) X(NEEVertex, nee_vertex) X(float, threshold) X(float3, reconnection) X(Vertex, prev) \
-    X(float, sky_pdf) X(Reservoir, chain) X(uint, strata) X(float3, chain_throughput)
+#define WAVE_LOCALS(X) X(Ray, ray) X(Hit, hit) X(float, spread) X(float, width) X(uint, layer) \
+    X(float3, scatter_in) X(float3, extinction_in) X(float, g_in) X(uint, filling) X(float3, throughput) \
+    X(float, density) X(float, wavelength) X(float3, spectral_weight) X(NEEVertex, nee_vertex) X(Vertex, prev) \
+    X(float, sky_pdf) X(bool, passed) X(bool, is_inside)
+#define WAVE_RESTIR(X) X(Reservoir, chain) X(float3, chain_throughput) X(float, threshold) X(uint, strata)
 #define WAVE_FIELD(T, n) T n;
 public struct WaveState {
     WAVE_LOCALS(WAVE_FIELD)
     bool viewed; uint camera_b; float2 raster; uint b; float3 color; float3 glow; uint seed; uint rpath;
-    uint last_b; uint counts; bool layered;
-    Reservoir sel_r; float sel_w_sum; uint sel_random_state; Hit dom_hit; Hit path_hit;
+    uint last_b; uint counts;
 };
+// What ReSTIR keeps of a path beside its state: its reconnection, its selection and the hits its reservoir is stored at
+public struct WaveRestir { WAVE_RESTIR(WAVE_FIELD) float sel_w_sum; Reservoir sel_r; Hit dom_hit; Hit path_hit; uint sel_random_state; bool layered; };
 // The launch's walk: the vertex to suspend at, whether resumed, whether suspended, not kept
-public struct WaveWalk { WaveState s; uint stop; bool resume; bool suspended; };
+public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool suspended; };
 func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false; w.suspended = false; return w; }
 #endif
 [ForceInline] func pathStart(dom: Domain, r: Reservoir, out ray: Ray, out hit: Hit, out spread: float, out width: float,
@@ -1728,31 +1731,32 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var width: float;
     var layer: uint;
     var passed: bool;
-    var passes: bool;
+    var passes: bool = false;
     var scatter_in: float3;
-    var weight: float3;
-    var glowed: float3;
+    var weight: float3 = float3(0.0f);
+    var glowed: float3 = float3(0.0f);
     var extinction_in: float3;
     var g_in: float;
     var filling: uint;
-    var turned: bool;
+    var turned: bool = false;
     var throughput: float3;
     var density: float;
     var is_inside: bool;
     var wavelength: float;
     var spectral_weight: float3;
     var nee_vertex: NEEVertex;
-    var threshold: float;
-    var reconnection: float3;
+    var threshold: float = 0.0f;
+    var reconnection: float3 = float3(0.0f);
     var prev: Vertex;
     var sky_pdf: float;
-    var chain: Reservoir;
-    var strata: uint;
-    var chain_throughput: float3;
+    var chain: Reservoir = emptyReservoir();
+    var strata: uint = 0u;
+    var chain_throughput: float3 = float3(0.0f);
 #ifdef FK_WAVE
     if (wave.resume) {
 #define WAVE_LOAD(T, n) n = wave.s.n;
-        WAVE_LOCALS(WAVE_LOAD)
+#define WAVE_KEEP(T, n) if (RESAMPLE) n = wave.x.n;
+        WAVE_LOCALS(WAVE_LOAD) WAVE_RESTIR(WAVE_KEEP)
     } else
 #endif
     pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, weight, glowed, extinction_in, g_in,
@@ -1774,7 +1778,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var camera_pending: bool = mediaUsed();
 #ifdef FK_WAVE
     if (wave.resume) {
-        last_b = wave.s.last_b; counts = wave.s.counts; layered = wave.s.layered;
+        last_b = wave.s.last_b; counts = wave.s.counts; if (RESAMPLE) layered = wave.x.layered;
         camera_pending = false;
     }
 #endif
@@ -1859,9 +1863,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #ifdef FK_WAVE
         if (b >= wave.stop) {
 #define WAVE_SAVE(T, n) wave.s.n = n;
-            WAVE_LOCALS(WAVE_SAVE)
+#define WAVE_KEPT(T, n) if (RESAMPLE) wave.x.n = n;
+            WAVE_LOCALS(WAVE_SAVE) WAVE_RESTIR(WAVE_KEPT)
             wave.s.viewed = viewed; wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
-            wave.s.last_b = last_b; wave.s.counts = counts; wave.s.layered = layered;
+            wave.s.last_b = last_b; wave.s.counts = counts; if (RESAMPLE) wave.x.layered = layered;
             wave.suspended = true;
             return fail;
         }
@@ -3133,7 +3138,8 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
         scene.waveLoad(path, wave.s);
         sel.color = wave.s.color; sel.glow = wave.s.glow; r.seed = wave.s.seed; r.path = wave.s.rpath;
         if (!sel.sums) {
-            sel.r = wave.s.sel_r; sel.w_sum = wave.s.sel_w_sum; sel.random_state = wave.s.sel_random_state;
+            scene.waveLoadRestir(path, wave.x);
+            sel.r = wave.x.sel_r; sel.w_sum = wave.x.sel_w_sum; sel.random_state = wave.x.sel_random_state;
         }
     } else {
         if (!scene.currentDomain(p, dom)) {
@@ -3144,15 +3150,15 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
         let pixel_seed: uint = stream(hash(scene.frame()), path);
         sel.random_state = stream(pixel_seed, STREAM_SELECT);
         sel.r.seed = stream(pixel_seed, 0u);
-        wave.s.dom_hit = dom.hit;
+        wave.x.dom_hit = dom.hit;
         var seen: float3 = float3(0.0f);
         if (!beginPath(scene, p, path, scene.frame() * scene.samples(), dom, scale, r, dom, seen)) {
             scene.addColor(p, float4(seen, 1.0f));
-            if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), wave.s.dom_hit);
+            if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), wave.x.dom_hit);
             scene.waveSave(path, wave.s, UINT_MAX);
             return;
         }
-        wave.s.path_hit = dom.hit;
+        wave.x.path_hit = dom.hit;
     }
     wave.stop = select(resume, max(stop, wave.s.b + 1u), stop);
     wave.resume = resume;
@@ -3162,7 +3168,8 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     if (wave.suspended) {
         wave.s.color = sel.color; wave.s.glow = sel.glow; wave.s.seed = r.seed; wave.s.rpath = r.path;
         if (!sel.sums) {
-            wave.s.sel_r = sel.r; wave.s.sel_w_sum = sel.w_sum; wave.s.sel_random_state = sel.random_state;
+            wave.x.sel_r = sel.r; wave.x.sel_w_sum = sel.w_sum; wave.x.sel_random_state = sel.random_state;
+            scene.waveSaveRestir(path, wave.x);
         }
         scene.waveSave(path, wave.s, scene.waveKey(wave.s.hit));
         return;
@@ -3170,8 +3177,8 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     let seen: float3 = sel.glow / float(scene.samples());
     scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
     if (!sel.sums) {
-        var hit: Hit = wave.s.dom_hit;
-        if (sel.r.seed == r.seed) hit = wave.s.path_hit;
+        var hit: Hit = wave.x.dom_hit;
+        if (sel.r.seed == r.seed) hit = wave.x.path_hit;
         scene.storeReservoirInitial(p, finalize(sel, 1.0f), hit);
     }
     scene.waveSave(path, wave.s, UINT_MAX);
