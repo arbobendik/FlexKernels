@@ -486,24 +486,28 @@ float interpolate(float a, float b, float t) {
 [CudaDeviceExport] public func importance(node: LightBounds, p: float3, normal: float3) -> float {
     let center: float3 = (node.low + node.high) * 0.5f;
     let diagonal: float3 = node.high - node.low;
-    let wi: float3 = normalize(p - center);
-    let d2: float = dot(p - center, p - center);
+    let diff: float3 = p - center;
+    let d2: float = dot(diff, diff);
+    let inv_d: float = rsqrt(max(d2, LEAST_NORMAL));
+    let wi: float3 = diff * inv_d;
     let r2: float = dot(diagonal, diagonal) / 4.0f;
     let cos_theta_w: float = abs(dot(node.w, wi));
+    let sin_theta_w: float = sine(cos_theta_w);
     let sin_theta_o: float = sine(node.cos_theta_o);
     // sin(theta_b) = r / d of the bounding sphere, all directions from inside it
-    let cos_theta_b: float = select(sqrt(max(1.0f - r2 / d2, 0.0f)), -1.0f, d2 < r2);
-    let sin_theta_b: float = sine(cos_theta_b);
-    let cos_theta_x: float = cosSubClamped(sine(cos_theta_w), cos_theta_w, sin_theta_o, node.cos_theta_o);
-    let sin_theta_x: float = select(sine(cos_theta_w) * node.cos_theta_o - cos_theta_w * sin_theta_o, 0.0f, cos_theta_w > node.cos_theta_o);
+    let cos_theta_b: float = select(sqrt(max(1.0f - r2 * (inv_d * inv_d), 0.0f)), -1.0f, d2 < r2);
+    let sin_theta_b: float = select(sqrt(r2) * inv_d, 0.0f, d2 < r2);
+    let cos_theta_x: float = cosSubClamped(sin_theta_w, cos_theta_w, sin_theta_o, node.cos_theta_o);
+    let sin_theta_x: float = select(sin_theta_w * node.cos_theta_o - cos_theta_w * sin_theta_o, 0.0f, cos_theta_w > node.cos_theta_o);
     let cos_theta_p: float = cosSubClamped(sin_theta_x, cos_theta_x, sin_theta_b, cos_theta_b);
     // theta_p >= theta_e = PI / 2 => no light
     if (cos_theta_p <= 0.0f) {
         return 0.0f;
     }
     let cos_theta_i: float = - dot(wi, normal);
-    return max(node.phi * cos_theta_p / max(d2, r2)
-        * select(cosSubClamped(sine(cos_theta_i), cos_theta_i, sin_theta_b, cos_theta_b), 1.0f, dot(normal, normal) == 0.0f), 0.0f);
+    var facing: float = 1.0f;
+    if (dot(normal, normal) != 0.0f) facing = cosSubClamped(sine(cos_theta_i), cos_theta_i, sin_theta_b, cos_theta_b);
+    return max(node.phi * cos_theta_p / max(d2, r2) * facing, 0.0f);
 }
 
 // Uniform point on the triangle: PDF_area = probability / area, area = |normal| / 2
@@ -980,18 +984,19 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     var pick: float = random_pick.value;
     var probability: float = 1.0f;
     var n: uint = 0u;
-    while (scene.lightNode(n).x == 0u) {
+    var leaf: uint4 = scene.lightNode(0u);
+    while (leaf.x == 0u) {
         let second: uint = scene.lightSecond(n);
         let child: uint = pickChild(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, normal, pick, probability);
         if (child > 1u) {
             return sample;
         }
         n = select(n + 1u, second, child == 1u);
+        leaf = scene.lightNode(n);
     }
     if (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f)) {
         return sample;
     }
-    let leaf: uint4 = scene.lightNode(n);
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
     var shadow: float3;
@@ -1083,16 +1088,17 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     var trail: uint2 = trail_texel.xy;
     var probability: float = 1.0f;
     var n: uint = 0u;
-    while (scene.lightNode(n).x == 0u) {
+    var leaf: uint4 = scene.lightNode(0u);
+    while (leaf.x == 0u) {
         let second: uint = scene.lightSecond(n);
         probability *= childShare(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, smooth_n, trail.x & 1u);
         n = select(n + 1u, second, (trail.x & 1u) == 1u);
         trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
+        leaf = scene.lightNode(n);
     }
     if (!scene.slotLeaf(n, j, trail_texel) || !(importance(scene.lightBounds(n), origin, smooth_n) > 0.0f) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
         return 0.0f;
     }
-    let leaf: uint4 = scene.lightNode(n);
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
     if (lamp && shape == 0u) {
