@@ -642,26 +642,27 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
 // before the ray's origin, where it was last bent, an ellipse; else its sphere
 [CudaDeviceExport] public func rayLight(light: Light, a_row: float4, b_row: float4, ray: Ray, max_len: float,
     gone: float = 0.0f) -> float {
-    var a: float3 = a_row.xyz;
-    var b: float3 = b_row.xyz;
-    if (!(dot(a, a) > 0.0f) && a_row.w > 0.0f) {
-        let disk: float3x3 = softDisk(light.position, light.variance, ray.origin - gone * ray.unit_direction);
-        a = disk[1] - disk[0];
-        b = disk[2] - disk[0];
-    }
-    if (!(dot(a, a) > 0.0f)) {
+    let a: float3 = a_row.xyz;
+    let b: float3 = b_row.xyz;
+    let to_light: float3 = light.position - ray.origin;
+    let soft: bool = !(dot(a, a) > 0.0f) && a_row.w > 0.0f && light.variance > 0.0f;
+    if (!(dot(a, a) > 0.0f) && !soft) {
         return raySphere(light.position, light.variance, ray, max_len);
     }
-    let n: float3 = cross(a, b);
+    var n: float3 = to_light + gone * ray.unit_direction;
+    if (!soft) n = cross(a, b);
     let facing: float = dot(ray.unit_direction, n);
     if (!(facing > 0.0f)) {
         return POW32;
     }
-    let to_light: float3 = light.position - ray.origin;
     let inv_facing: float = 1.0f / facing;
     let t: float = dot(to_light, n) * inv_facing;
     if (!(t > BIAS && t < max_len)) {
         return POW32;
+    }
+    if (soft) {
+        let p: float3 = ray.origin + t * ray.unit_direction - light.position;
+        return select(POW32, t, dot(p, p) <= light.variance * light.variance);
     }
     let q: float3 = cross(to_light, ray.unit_direction);
     let uv: float2 = float2(dot(q, b), -dot(q, a)) * inv_facing;
