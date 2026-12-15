@@ -1199,13 +1199,13 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
         if (pdfs[i] > 0.0f) {
             if (weigh) {
                 let ratio: float = pdfs[i] / light.density;
-                f += throughputs[i] * pdfs[i] / (light.density * (1.0f + ratio * ratio));
+                f += throughputs[i] * pdfs[i] / (1.0f + ratio * ratio);
             } else {
                 f += throughputs[i] * pdfs[i];
             }
         }
     }
-    return select(f * light.radiance, f * light.radiance * light.density, weigh);
+    return f * light.radiance;
 }
 
 // Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met; 0 past a last
