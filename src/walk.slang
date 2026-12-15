@@ -671,9 +671,9 @@ func isTranslucent(material: Material) -> bool {
 }
 
 // Uncovered: straight through at IOR 1, no closure or hair of its own, emission and absorption kept
-func uncovered(surface: Surface, u: float) -> Surface {
+func uncovered(inout surface: Surface, u: float) {
     if (!coverageUsed() || u < coverageOf(surface)) {
-        return surface;
+        return;
     }
     var material: Material = {};
     material.albedo = float3(1.0f);
@@ -681,24 +681,27 @@ func uncovered(surface: Surface, u: float) -> Surface {
     material.transmission = 1.0f;
     material.ior = 1.0f;
     material.absorption = surface.material.absorption;
-    var through: Surface = surface;
-    through.material = material;
+    surface.material = material;
     __target_switch {
     case wgsl: break;
     default:
-        through.closure_count = 0u;
-        through.hair = float3(0.0f);
+        surface.closure_count = 0u;
+        surface.hair = float3(0.0f);
     }
-    return through;
 }
 
-// Opaque surfaces face the ray with both normals
-func facingRay(surface: Surface, dir: float3) -> Surface {
+// Opaque surfaces face the ray with both normals. A smooth normal painted into an opaque face, n.g < 0, and away from the
+// ray becomes its opposite, by which the BSDF shades there, so that lights are sampled by it too; the lift offset * n
+// leaves the face on the side the ray comes from: offset * n.g > 0
+func facingRay(inout surface: Surface, dir: float3) {
     let facing: float = facingSign(surface.material.transmission, surface.geometry_n, dir);
-    var faced: Surface = surface;
-    faced.smooth_n = surface.smooth_n * facing;
-    faced.geometry_n = surface.geometry_n * facing;
-    return faced;
+    surface.smooth_n *= facing;
+    surface.geometry_n *= facing;
+    if (!(surface.material.transmission > 0.0f) && dot(surface.smooth_n, surface.geometry_n) < 0.0f) {
+        let away: bool = dot(surface.smooth_n, dir) > 0.0f;
+        surface.smooth_n = select(surface.smooth_n, - surface.smooth_n, away);
+        surface.geometry_offset = select(- abs(surface.geometry_offset), abs(surface.geometry_offset), away);
+    }
 }
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
@@ -2022,7 +2025,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 surface.material.emissive = select(surface.material.emissive, float3(0.0f), passed);
             }
             if (coverageUsed() && coverageOf(surface) < 1.0f) {
-                surface = uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
+                uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
             }
             front_n = surface.smooth_n;
             if (mediaUsed()) {
@@ -2034,7 +2037,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 spared++;
                 last_b++;
             }
-            surface = facingRay(surface, ray.unit_direction);
+            facingRay(surface, ray.unit_direction);
             if (layersUsed() && passed) {
                 is_inside = arrivesBehind(ray.unit_direction, surface.geometry_n);
             }
