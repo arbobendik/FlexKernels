@@ -2561,23 +2561,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
             viewed = viewed && b == unscattered;
         }
         if (hit.instance_index == UINT_MAX) {
-            if (!REGEN) {
-                if (b > last_b && !straight) {
-                    return fail;
-                }
-                return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
-                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, spared, sel);
-            }
-            if (replay && b > last_b && !straight) {
-                return fail;
-            }
-            if (replay) {
-                return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
-                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, spared, sel);
-            }
+            var escaped: Shift = fail;
             if (b <= last_b || straight) {
-                escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
-                    throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, spared, sel);
+                escaped = escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
+                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, spared, sel);
+            }
+            if (!REGEN || replay) {
+                return escaped;
             }
             path_done = true;
             continue;
