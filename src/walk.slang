@@ -1384,7 +1384,7 @@ uint extractBits(uint e, uint offset, uint count) {
     return select(kind, BOUNCE_TRANSMISSION, lobe == LOBE_REFRACT || through);
 }
 
-[ForceInline] func crossMedium<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
+[ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
     chain: Reservoir, chain_throughput: float3, is_inside: bool, filling: uint, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
@@ -1472,7 +1472,7 @@ uint extractBits(uint e, uint offset, uint count) {
         }
         if (!replay) {
             let strata: uint = insertBits(0u, extractBits(chain.path, PATH_STRATIFIED, 8u), PATH_STRATIFIED, 8u);
-            offerLit(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, strata, b, counts,
+            offerLit<RESAMPLE>(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, strata, b, counts,
                 chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
             let survival_probability: float = survivalProbability(abs(throughput), density);
             if (b >= last_b || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
@@ -1492,24 +1492,34 @@ uint extractBits(uint e, uint offset, uint count) {
     return false;
 }
 
-[ForceInline] func offerLit(inout sel: Selection, chain_found: bool, chain: Reservoir, here: Reservoir, footprint: bool,
-    strata: uint, b: uint, counts: uint, chain_throughput: float3, dir: float3, radiance: float3, f: float3,
-    end_type: uint, scale: float, density: float) {
+// A candidate ending at b offered, or without resampling its weight summed alone, rejected as offer rejects it
+[ForceInline] func offerEnd<let RESAMPLE: bool>(inout sel: Selection, candidate: Reservoir, end_type: uint, b: uint,
+    f: float3, weight: float3) {
+    if (RESAMPLE) {
+        offer(sel, withEnd(candidate, end_type, b, f), weight);
+    } else {
+        let w: float = resamplingTarget(weight);
+        if (w > 0.0f && w < 3.0e38f) sel.color += weight;
+    }
+}
+[ForceInline] func offerLit<let RESAMPLE: bool>(inout sel: Selection, chain_found: bool, chain: Reservoir,
+    here: Reservoir, footprint: bool, strata: uint, b: uint, counts: uint, chain_throughput: float3, dir: float3,
+    radiance: float3, f: float3, end_type: uint, scale: float, density: float) {
     var candidate: Reservoir = chain;
-    if (chain_found) {
+    if (RESAMPLE && chain_found) {
         candidate.radiance = safeDivide(f, chain_throughput);
         candidate.bounces = suffixBounces(counts, chain.bounces, false);
-    } else if (footprint) {
+    } else if (RESAMPLE && footprint) {
         candidate = here;
         candidate.path = insertBits(candidate.path, 1u, PATH_NEE, 1u);
         candidate.dir = dir;
         candidate.radiance = radiance;
-    } else {
+    } else if (RESAMPLE) {
         // Forced reconnection to the light vertex (Sec. 6.2.3)
         // Forced reconnection to the environment direction
         candidate.path = insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
     }
-    offer(sel, withEnd(candidate, end_type, b, f), f * scale / density);
+    offerEnd<RESAMPLE>(sel, candidate, end_type, b, f, f * scale / density);
 }
 
 [ForceInline] func toHit<S: IScene>(scene: S, hit: Hit, replay: bool, filling: uint, scatter_in: float3,
@@ -1535,7 +1545,7 @@ uint extractBits(uint e, uint offset, uint count) {
 
 // An escape along ray, which ends the walk: its environment weighed against the sky's light sampling, returned
 // replaying, else offered into sel
-func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
+func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
     scale: float, strata: uint, chain: Reservoir, chain_throughput: float3, b: uint, ray: Ray, throughput: float3,
     density: float, prev: Vertex, nee_vertex: NEEVertex, sky_pdf: float, spectral_weight: float3, wavelength: float,
     counts: uint, inout sel: Selection) -> Shift {
@@ -1555,17 +1565,17 @@ func escape<S: IScene>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uin
         return fail;
     }
     var candidate: Reservoir = chain;
-    if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
+    if (RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
         // Escaping right after x_k, the shift evaluates the weight with the new incoming direction
         candidate.radiance = safeDivide(f * select(weight, 1.0f, extractBits(chain.path, PATH_K, 5u) == b), chain_throughput);
         candidate.bounces = suffixBounces(counts, chain.bounces, true);
-    } else if (prev.rough) {
+    } else if (RESAMPLE && prev.rough) {
         // Reconnection to the environment direction, guarded by the roughness threshold only (Sec. 4.2)
         candidate.path = insertBits(insertBits(insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_ENV, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
         candidate.jac = prev.pdf;
         candidate.dir = ray.unit_direction;
     }
-    offer(sel, withEnd(candidate, END_ENV, b, f * weight), f * weight * scale / density);
+    offerEnd<RESAMPLE>(sel, candidate, END_ENV, b, f * weight, f * weight * scale / density);
     return fail;
 }
 
@@ -1644,13 +1654,13 @@ func noWave() -> WaveState { var w: WaveState; w.stop = UINT_MAX; w.resume = fal
 #endif
 }
 
-func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, first: Domain, first_r: Reservoir,
-    replay: bool, scale: float, inout sel: Selection
+func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY: bool = RESAMPLE>(scene: S,
+    first: Domain, first_r: Reservoir, replay: bool, scale: float, inout sel: Selection
 #ifdef FK_WAVE
     , inout wave: WaveState
 #endif
     ) -> Shift {
-    let replay: bool = RESAMPLE && replay;
+    let replay: bool = REPLAY && replay;
     var dom: Domain = first;
     var r: Reservoir = first_r;
     let fail: Shift = Shift(float3(0.0f), 0.0f);
@@ -1731,14 +1741,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
         }
         var ended: Shift = {};
         let unscattered: uint = b;
-        if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
+        if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
             throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev, nee_vertex,
             sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
             return ended;
         }
         viewed = viewed && b == unscattered;
         if (hit.instance_index == UINT_MAX) {
-            return escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
+            return escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
                 throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
         }
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density, spectral_weight,
@@ -1903,7 +1913,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
             }
             return Shift(pathColor(throughput * emission, spectral_weight, wavelength) / r.jac, density / r.jac);
         }
-        let chain_found: bool = extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE;
+        let chain_found: bool = RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE;
         // Reconnection at this vertex for paths ending here
         var here: Reservoir = chain;
         if (RESAMPLE && !replay && !sel.sums && !chain_found && footprint) {
@@ -2012,22 +2022,22 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
                     candidate = here;
                 }
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
-                offer(sel, withEnd(candidate, END_EMIT, b, f), f * scale / density);
+                offerEnd<RESAMPLE>(sel, candidate, END_EMIT, b, f, f * scale / density);
             }
             else if (b == 0u) {
                 addGlow(sel, pathColor(throughput * emission, spectral_weight, wavelength));
             }
             if (nee && any(lit != float3(0.0f))) {
-                offerLit(sel, chain_found, chain, here, footprint, strata, b, counts, chain_throughput, light.dir,
+                offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint, strata, b, counts, chain_throughput, light.dir,
                     light.radiance, pathColor(throughput * lit, spectral_weight, wavelength), END_NEE, scale, density);
             }
             if (nee && !hair && environmentMapped(scene)) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
                     b < last_b , context
                     );
-                if (any(sky.color != float3(0.0f))) offerLit(sel, chain_found, chain, here, footprint, strata, b,
-                    counts, chain_throughput, sky.dir, sky.radiance, pathColor(throughput * sky.color, spectral_weight,
-                    wavelength), END_SKY, scale, density);
+                if (any(sky.color != float3(0.0f))) offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint,
+                    strata, b, counts, chain_throughput, sky.dir, sky.radiance, pathColor(throughput * sky.color,
+                    spectral_weight, wavelength), END_SKY, scale, density);
             }
         }
         if (scatter && (live || passing)) {
@@ -2280,10 +2290,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
             if (point_light_lighting && any(emission != float3(0.0f))) {
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
                 var candidate: Reservoir = chain;
-                if (extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
+                if (RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
                     candidate.radiance = safeDivide(f, chain_throughput);
                 }
-                offer(sel, withEnd(candidate, END_POINT, b, f), f * scale / density);
+                offerEnd<RESAMPLE>(sel, candidate, END_POINT, b, f, f * scale / density);
             }
             var survival_probability: float = 1.0f;
             if (point_light_lighting || scatter) {
@@ -2324,7 +2334,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
         if (mediaUsed()) {
             var ended: Shift = {};
             let unscattered: uint = b;
-            if (crossMedium(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
+            if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
                 if (!REGEN || replay) {
@@ -2338,7 +2348,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true>(scene: S, 
         if (hit.instance_index == UINT_MAX) {
             var escaped: Shift = fail;
             if (b <= last_b || straight) {
-                escaped = escape(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
+                escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
             }
             if (!REGEN || replay) {
@@ -2758,9 +2768,9 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
         __target_switch {
         case cuda: case cpp: scene.walkRegenCallable(path, r, scale, initial); break;
 #ifdef FK_WAVE
-        default: { var wave: WaveState = noWave(); walkPaths<S, true>(scene, path, r, false, scale, initial, wave); }
+        default: { var wave: WaveState = noWave(); walkPaths<S, true, false>(scene, path, r, false, scale, initial, wave); }
 #else
-        default: walkPaths<S, true>(scene, path, r, false, scale, initial);
+        default: walkPaths<S, true, false>(scene, path, r, false, scale, initial);
 #endif
         }
     }
@@ -3064,7 +3074,8 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     wave.stop = select(resume, max(stop, wave.b + 1u), stop);
     wave.resume = resume;
     wave.suspended = false;
-    walkPaths<S, false>(scene, dom, r, false, scale, sel, wave);
+    if (sel.sums) walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave);
+    else walkPaths<S, false, true, false>(scene, dom, r, false, scale, sel, wave);
     if (wave.suspended) {
         wave.color = sel.color; wave.glow = sel.glow; wave.seed = r.seed; wave.rpath = r.path;
         if (!sel.sums) {
