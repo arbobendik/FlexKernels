@@ -1120,7 +1120,6 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
             let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
             sample.dir = sampleSphere(light.position, light.variance, start, random_uv.x, random_uv.y);
             sample.density = probability * sphereDensity(light.position, light.variance, start);
-            sample.radiance = pointLightRadiance(light.color, light.intensity, light.variance) / sample.density;
             shadow = sample.dir * raySphere(light.position, light.variance, Ray(start, sample.dir), POW32);
             emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
             emitter_point = start + shadow;
@@ -1438,16 +1437,10 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
     // The world toward dir as the ray leaving by each lobe reached at depth sees it, the same for every lobe where the
     // world doesn't read Light Path
     var color: float3 = float3(0.0f);
-    var world: float3 = float3(0.0f);
-    var shaded: bool = false;
     for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) {
-            if (scene.worldReadsPath() || !shaded) {
-                world = scene.env_map_sample(dir, depth,
-                    select(select(select(i, LOBE_COAT, i == 5u), LOBE_TOON, i == 4u), LOBE_SHEEN_VELVET, i == 3u));
-                shaded = true;
-            }
-            color += terms[i] * world;
+        if (pdfs[i] > 0.0f && any(terms[i] != float3(0.0f))) {
+            color += terms[i] * scene.env_map_sample(dir, depth,
+                select(select(select(i, LOBE_COAT, i == 5u), LOBE_TOON, i == 4u), LOBE_SHEEN_VELVET, i == 3u));
         }
     }
     return color;
