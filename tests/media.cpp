@@ -43,7 +43,8 @@ int main() {
                 {ZERO, ZERO}, NONE};
             const V in(cosf(a), 0, sinf(a));
             const bool turned = facingSign(s.material.transmission, s.geometry_n, in) < 0;
-            const V g = facingRay_0(&s, in).geometry_n, back = turned ? V(-g.x, -g.y, -g.z) : g;
+            facingRay_0(&s, in);
+            const V g = s.geometry_n, back = turned ? V(-g.x, -g.y, -g.z) : g;
             turns += back.z != up.z;
         }
     printf("media: %d of %d sides left into differ from flex-cuda-pt's, %d of 32 faces rebuilt wrong%s\n", differ,
