@@ -765,6 +765,10 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(Medium, mediumAt, (uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow), "Medium()", \
         "fcptMediumAt($0, $1, $2, $3, $4)") \
     X(void, scattered, (float3 scatter, float3 extinction), "", "fcptScattered($0, $1)") \
+    /* A varying medium's point p in units of its majorant cells, w their count per axis, 0 for none; a cell's */ \
+    /* bound, ever above the extinction within it, its index x fastest */ \
+    X(float4, majorantCells, (uint filling, float3 p), "vec4<f32>(0.0)", "fcptMajorantCells($0, $1)") \
+    X(float, majorantCell, (uint filling, uint cell), "0.0", "fcptMajorantCell($0, $1)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
     X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
         "fcptWorldTriangle($0, $1)") \
@@ -946,19 +950,38 @@ float track<S: IScene>(S scene, inout Medium medium, uint material, float3 origi
         glowed = glowed + weight * glow / majorant, weight = weight * at.scatter / majorant, medium = at;
         return along;
     }
-    for (float along = 0;;) {
-        along -= log(1 - random(state)) / majorant;
+    // Of a medium with majorant cells, each cell's own bound along the ray's walk through them (Amanatides-Woo), the
+    // whole's past them; a free flight's optical depth carried across cells
+    const float4 c = scene.majorantCells(material, origin);
+    const float3 d = scene.majorantCells(material, origin + direction).xyz - c.xyz, delta = abs(1 / d);
+    const int n = int(c.w);
+    const int3 step = int3(sign(d));
+    int3 cell = clamp(int3(floor(c.xyz)), int3(0), int3(n - 1));
+    float3 next = select(d != 0, (float3(cell) + float3(d > 0) - c.xyz) / d, delta);
+    for (float along = 0, depth = -log(1 - random(state));;) {
+        const bool within = n > 0 && all(cell >= 0) && all(cell < n);
+        const float first = min(next.x, min(next.y, next.z));
+        float bound = majorant;
+        if (within) bound = scene.majorantCell(material, uint((cell.z * n + cell.y) * n + cell.x));
+        if (within && !(bound * (max(first, along) - along) > depth)) {  // Through the cell, no collision
+            depth -= bound * (max(first, along) - along), along = max(first, along);
+            if (!(along < distance)) return along;
+            cell += select(next == first, step, int3(0)), next += select(next == first, delta, float3(0));
+            continue;
+        }
+        along += depth / bound;
         if (!(along < distance)) return along;
         float3 glow;
         const Medium at = scene.mediumAt(material, origin + direction * along, direction, ray, glow);
-        glowed = glowed + weight * glow / majorant;
+        glowed = glowed + weight * glow / bound;
         const float mean = select((at.scatter.x + at.scatter.y + at.scatter.z) / 3, 0.0f, passing);
-        if (random(state) * majorant < mean) {
+        if (random(state) * bound < mean) {
             weight = weight * at.scatter / mean, medium = at;
             return along;
         }
-        weight = weight * (float3(1, 1, 1) * majorant - at.extinction + select(float3(0, 0, 0), at.scatter, absorbing))
-            / (majorant - mean);
+        weight = weight * (float3(1, 1, 1) * bound - at.extinction + select(float3(0, 0, 0), at.scatter, absorbing))
+            / (bound - mean);
+        depth = -log(1 - random(state));
     }
 }
 // T = exp(-extinction * (to - from)), absorbing alone exp(-(extinction - scatter) * (to - from))
