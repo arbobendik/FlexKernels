@@ -59,7 +59,7 @@ int main() {
     for (const V dir : {V(0, 0, 1), V(0, 0, -1), V(1, 0, 0)}) {
         double sum = 0, sum2 = 0;
         for (int i = 0; i < N; i++) {
-            ShadowContext context = {V(0.1f, 0.1f, 0.1f), V(0.1f, 0.1f, 0.1f), Vector<uint32_t, 2>(9, 9), dir, 3, 0, false,
+            ShadowContext context = {V(0.1f, 0.1f, 0.1f), V(0.1f, 0.1f, 0.1f), Vector<uint32_t, 4>(9, 0xFFFFFFFFu, 9, 0xFFFFFFFFu), dir, 3, 0, false,
                 0, 0, {}, false};
             const TreeSample s = sampleLightTree_0(V(0, 0, 0), dir, dir, 0, true, hash(i), &context);
             sum += s.radiance.x, sum2 += double(s.radiance.x) * s.radiance.x;
@@ -79,7 +79,7 @@ int main() {
             + dotd(a, c) * len(b) + dotd(b, c) * len(a));
         double sum = 0, sum2 = 0;
         for (int i = 0; i < N; i++) {
-            ShadowContext context = {V(0.1f, 0.1f, 0.1f), V(0.1f, 0.1f, 0.1f), Vector<uint32_t, 2>(9, 9), DOWN, 3, 0,
+            ShadowContext context = {V(0.1f, 0.1f, 0.1f), V(0.1f, 0.1f, 0.1f), Vector<uint32_t, 4>(9, 0xFFFFFFFFu, 9, 0xFFFFFFFFu), DOWN, 3, 0,
                 false, 0, 0, {}, false};
             const TreeSample s = sampleLightTree_0(from, DOWN, DOWN, 0, true, hash(i), &context);
             sum += s.radiance.x, sum2 += double(s.radiance.x) * s.radiance.x;
@@ -92,7 +92,7 @@ int main() {
     }
     int unlike = 0;
     for (int i = 0; i < 4096; i++) {
-        ShadowContext context = {V(0.1f, 0.1f, 0.1f), V(0.1f, 0.1f, 0.1f), Vector<uint32_t, 2>(9, 9), DOWN, 3, 0, false,
+        ShadowContext context = {V(0.1f, 0.1f, 0.1f), V(0.1f, 0.1f, 0.1f), Vector<uint32_t, 4>(9, 0xFFFFFFFFu, 9, 0xFFFFFFFFu), DOWN, 3, 0, false,
             0, 0, {}, false};
         blocked = i % 3 == 0;
         shadow_first = true;
