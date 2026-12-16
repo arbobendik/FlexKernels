@@ -72,7 +72,7 @@ V HookScene_hitPosition_0(Hit hit) {
     return s.center + scaled(V(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x)),
         s.radius);
 }
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V, uint32_t, uint32_t, uint32_t, uint32_t, bool sf, float, float,
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V, Vector<uint32_t, 2>, uint32_t, uint32_t, uint32_t, bool sf, float, float,
     Hit left, Hit) {
     if (!(l < 4294967296.0f)) SKY_SHADOWS++;
     if (HookScene_traverseInstanceBVH_0(ray, false, l, sf, left, false).instance_index != 0xFFFFFFFFu) return ZERO;
@@ -90,7 +90,7 @@ F4 HookScene_environmentCdf_0(U2 c) {
     if (c.x == 4) return F4((c.y + 1) / 2.0f, 0.5f, 0, 0);
     return F4((c.x + 1) / 4.0f, 0.25f, 0, 0);
 }
-Medium HookScene_cameraMedium_0(V, float, uint32_t* f) { *f = 0xFFFFFFFFu; return Medium{ZERO, ZERO}; }
+Medium HookScene_cameraMedium_0(V, float, Vector<uint32_t, 2>* f) { *f = Vector<uint32_t, 2>(0xFFFFFFFFu); return Medium{ZERO, ZERO}; }
 bool fcptVaryingUsed() { return false; }                  bool fcptHairUsed() { return false; }
 bool fcptLampsUsed() { return false; }                    bool fcptDispersionUsed() { return false; }
 bool fcptCameraMediaUsed() { return true; }
