@@ -46,6 +46,8 @@ public static const uint STREAM_MEDIUM = 320u;
 public static const uint STREAM_CAMERA = 384u;
 // Specular manifold sampling
 public static const uint STREAM_MANIFOLD = 448u;
+static const uint MANIFOLD_MAX_ITER = 20u;
+static const float MANIFOLD_EPS = 1e-5f;
 
 // No lobe: camera rays
 public static const uint LOBE_NONE = 3u;
@@ -1458,6 +1460,106 @@ uint extractBits(uint e, uint offset, uint count) {
     let spread_out: bool = lobe == LOBE_DIFFUSE || lobe == LOBE_SHEEN_VELVET || lobe == LOBE_TOON;
     let kind: uint = select(BOUNCE_GLOSSY, BOUNCE_DIFFUSE, spread_out);
     return select(kind, BOUNCE_TRANSMISSION, lobe == LOBE_REFRACT || through);
+}
+
+struct ManifoldStep {
+    float2 C, duv, eta;
+    float det_area, d1, d2;
+    float3 p, dp_du, dp_dv, n_s, n_g, n_i, v_p, wo_p, h;
+    bool ok;
+}
+
+// Continuous reference vector for the manifold tangent frame, fixed across a walk and its Bernoulli trials
+// per triangle: ref or ref.yxz (manifoldFrameRef)
+func manifoldRef(axis: float3) -> float3 {
+    return select(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), abs(axis.x) > 0.7f);
+}
+
+// ref_t in {ref, ref.yxz}: min max_j |ref_t . n_j| over the triangle's vertex normals, constant per triangle
+func manifoldFrameRef(ref: float3, vn: float3x3) -> float3 {
+    let a: float3 = abs(float3(dot(ref, normalize(vn[0])), dot(ref, normalize(vn[1])), dot(ref, normalize(vn[2]))));
+    let b: float3 = abs(float3(dot(ref.yxz, normalize(vn[0])), dot(ref.yxz, normalize(vn[1])), dot(ref.yxz, normalize(vn[2]))));
+    return select(ref, ref.yxz, max(a.x, max(a.y, a.z)) > max(b.x, max(b.y, b.z)));
+}
+
+// Local microfacet normal offset m from isotropic GGX NDF D(m) * m.z (delta (0, 0, 1) when smooth)
+func sampleManifoldFacet(alpha: float, u: float2) -> float3 {
+    if (!(alpha > 0.0f)) return float3(0.0f, 0.0f, 1.0f);
+    let tan2: float = alpha * alpha * u.x / max(1.0f - u.x, 1e-7f);
+    let cos_t: float = rsqrt(1.0f + tan2);
+    let sin_t: float = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
+    let phi: float = 2.0f * PI * u.y;
+    return float3(sin_t * cos(phi), sin_t * sin(phi), cos_t);
+}
+
+// Derivative of a normalized vector u = raw * inv_l with respect to a surface parameter
+func unitDeriv(u: float3, d_raw: float3, inv_l: float) -> float3 {
+    return inv_l * (d_raw - u * dot(u, d_raw));
+}
+
+// Half-vector constraint C(p) = (s.h - m.x, t.h - m.y) and exact 2x2 Jacobian dC/d(u, v) on a triangle hit
+func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_distant: bool, refracting: bool,
+    ior: float, ref: float3, m_local: float3) -> ManifoldStep {
+    var r: ManifoldStep = {};
+    let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
+    let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
+    r.dp_du = tri[1] - tri[0]; r.dp_dv = tri[2] - tri[0];
+    let ng_raw: float3 = cross(r.dp_du, r.dp_dv);
+    let area2: float = dot(ng_raw, ng_raw);
+    if (!(area2 > 1e-20f)) return r;
+    let area_scale: float = sqrt(area2);
+    r.n_g = ng_raw / area_scale;
+    r.p = tri[0] + hit.uv.x * r.dp_du + hit.uv.y * r.dp_dv;
+    let dn_raw_du: float3 = vn[1] - vn[0]; let dn_raw_dv: float3 = vn[2] - vn[0];
+    let n_raw: float3 = vn[0] + hit.uv.x * dn_raw_du + hit.uv.y * dn_raw_dv;
+    let n_len2: float = dot(n_raw, n_raw);
+    if (!(n_len2 > 1e-12f)) return r;
+    let inv_nl: float = rsqrt(n_len2); r.n_s = n_raw * inv_nl;
+    let to_x: float3 = x - r.p; let d1_2: float = dot(to_x, to_x);
+    if (!(d1_2 > 1e-12f)) return r;
+    r.d1 = sqrt(d1_2); let inv_d1: float = 1.0f / r.d1; r.v_p = to_x * inv_d1;
+    let n_dot_v: float = dot(r.n_s, r.v_p); let side: float = select(-1.0f, 1.0f, n_dot_v >= 0.0f);
+    r.n_i = r.n_s * side;
+    r.eta = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
+    let dni_du: float3 = unitDeriv(r.n_s, dn_raw_du, inv_nl) * side;
+    let dni_dv: float3 = unitDeriv(r.n_s, dn_raw_dv, inv_nl) * side;
+    let dv_du: float3 = unitDeriv(r.v_p, -r.dp_du, inv_d1); let dv_dv: float3 = unitDeriv(r.v_p, -r.dp_dv, inv_d1);
+    var dwo_du: float3 = float3(0.0f); var dwo_dv: float3 = float3(0.0f);
+    if (is_distant) {
+        r.wo_p = L_vec;
+    } else {
+        let to_l: float3 = L_vec - r.p; let d2_2: float = dot(to_l, to_l);
+        if (!(d2_2 > 1e-12f)) return r;
+        r.d2 = sqrt(d2_2); let inv_d2: float = 1.0f / r.d2; r.wo_p = to_l * inv_d2;
+        dwo_du = unitDeriv(r.wo_p, -r.dp_du, inv_d2); dwo_dv = unitDeriv(r.wo_p, -r.dp_dv, inv_d2);
+    }
+    let sgn: float = select(-1.0f, 1.0f, r.eta.x > r.eta.y);
+    let h_raw: float3 = select(r.v_p + r.wo_p, sgn * (r.eta.x * r.v_p + r.eta.y * r.wo_p), refracting);
+    let dh_raw_du: float3 = select(dv_du + dwo_du, sgn * (r.eta.x * dv_du + r.eta.y * dwo_du), refracting);
+    let dh_raw_dv: float3 = select(dv_dv + dwo_dv, sgn * (r.eta.x * dv_dv + r.eta.y * dwo_dv), refracting);
+    let h_len2: float = dot(h_raw, h_raw);
+    if (!(h_len2 > 1e-12f)) return r;
+    let inv_hl: float = rsqrt(h_len2); r.h = h_raw * inv_hl;
+    let dh_du: float3 = unitDeriv(r.h, dh_raw_du, inv_hl); let dh_dv: float3 = unitDeriv(r.h, dh_raw_dv, inv_hl);
+    let ref_t: float3 = manifoldFrameRef(ref, vn);
+    let r_dot_n: float = dot(ref_t, r.n_i); let s_raw: float3 = ref_t - r.n_i * r_dot_n;
+    let s_len2: float = dot(s_raw, s_raw);
+    if (!(s_len2 > 1e-8f)) return r;
+    let inv_sl: float = rsqrt(s_len2); let s: float3 = s_raw * inv_sl; let t: float3 = cross(r.n_i, s);
+    let ds_du: float3 = unitDeriv(s, -dni_du * r_dot_n - r.n_i * dot(ref_t, dni_du), inv_sl);
+    let ds_dv: float3 = unitDeriv(s, -dni_dv * r_dot_n - r.n_i * dot(ref_t, dni_dv), inv_sl);
+    let dt_du: float3 = cross(dni_du, s) + cross(r.n_i, ds_du);
+    let dt_dv: float3 = cross(dni_dv, s) + cross(r.n_i, ds_dv);
+    r.C = float2(dot(s, r.h) - m_local.x, dot(t, r.h) - m_local.y);
+    let dC_du: float2 = float2(dot(ds_du, r.h) + dot(s, dh_du), dot(dt_du, r.h) + dot(t, dh_du));
+    let dC_dv: float2 = float2(dot(ds_dv, r.h) + dot(s, dh_dv), dot(dt_dv, r.h) + dot(t, dh_dv));
+    let det_uv: float = dC_du.x * dC_dv.y - dC_dv.x * dC_du.y;
+    r.det_area = abs(det_uv) / area_scale;
+    if (det_uv != 0.0f) {
+        r.duv = float2(-(dC_dv.y * r.C.x - dC_dv.x * r.C.y), -(-dC_du.y * r.C.x + dC_du.x * r.C.y)) / det_uv;
+        r.ok = true;
+    }
+    return r;
 }
 
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
