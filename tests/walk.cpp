@@ -201,6 +201,12 @@ bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
+bool fcptManifoldUsed() { return false; }
+bool fcptManifoldUnbiased() { return true; }
+Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
+bool HookScene_isManifoldCaster_0(Hit) { return false; }
+Hit HookScene_sampleManifoldCaster_0(V, V, V) { return NO_HIT; }
+V HookScene_manifoldSegment_0(Ray, float, V*, Vector<uint32_t, 2>*, uint32_t, uint32_t, uint32_t, bool, float, float, Hit, Hit) { return ONE; }
 static Medium world = {ZERO, ZERO};
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
