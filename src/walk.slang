@@ -61,6 +61,8 @@ public static const uint STREAM_MANIFOLD = 448u;
 // Whether a reflection the facets stop meets them again
 public static const uint STREAM_ONWARD = 576u;
 static const uint MANIFOLD_MAX_ITER = 20u;
+// Converged: |C| < MANIFOLD_EPS + MANIFOLD_ULPS r / d1, r = |p| + |dp/du| + |dp/dv| >= |corners|
+static const float MANIFOLD_ULPS = 9.5367432e-7f;
 static const float MANIFOLD_EPS = 1e-5f;
 
 // No lobe: camera rays
@@ -1732,6 +1734,135 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
         r.ok = true;
     }
     return r;
+}
+
+// Trace past transparent cutouts and IOR=1 volume boundaries to reach a manifold caster
+func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool) -> Hit {
+    var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = noHit();
+    for (var hop: uint = 0u; hop < 32u; hop++) { // Past all LAST_VERTEX lets a path cross
+        let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), false, rem, surf, left, false, select(0.0f,
+            distance(origin, pos), scene.lampsUsed()));
+        if (h.instance_index == UINT_MAX || h.is_point_light != 0u) return noHit();
+        if (scene.isManifoldCaster(h)) return h;
+        let hp: float3 = pos + dir * h.distance; let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u);
+        if (!(s.skip || s.alone || surfaceCoverage(s) == 0.0f || (s.material.transmission >= 1.0f && s.material.ior == 1.0f))) return noHit();
+        rem -= h.distance; if (!(rem > 0.0f)) return noHit();
+        pos = hp; surf = true; left = h;
+    }
+    return noHit();
+}
+
+// Newton manifold walk across a curved triangle mesh with backtracking and BVH reprojection across triangle edges
+[noinline] func manifoldWalk<S: IScene>(scene: S, x: float3, x_proj: float3, x_is_surface: bool, seed: Hit, L_vec: float3,
+    is_distant: bool, refracting: bool, ior: float, ref: float3, m_local: float3, out hit_out: Hit,
+    out step_out: ManifoldStep) -> bool {
+    hit_out = seed; step_out = {};
+    var st: ManifoldStep = manifoldEval(scene, x, hit_out, L_vec, is_distant, refracting, ior, ref, m_local);
+    if (!st.ok) return false;
+    var err2: float = dot(st.C, st.C); var beta: float = 1.0f;
+    for (var iter: uint = 0u; iter < MANIFOLD_MAX_ITER; iter++) {
+        if (manifoldDone(scene, x, L_vec, is_distant, refracting, ior, ref, m_local, err2, hit_out, st)) {
+            step_out = st; return true;
+        }
+        let raw_step: float3 = st.duv.x * st.dp_du + st.duv.y * st.dp_dv; let step_len: float = length(raw_step);
+        let scale: float = beta * select(1.0f, st.d1 / step_len, step_len > st.d1);
+        let next_uv: float2 = hit_out.uv + st.duv * scale; var cand: Hit = hit_out;
+        var projected: bool = next_uv.x >= 0.0f && next_uv.y >= 0.0f && next_uv.x + next_uv.y <= 1.0f;
+        if (projected) cand.uv = next_uv; else {
+            let to_t: float3 = st.p + raw_step * scale - x_proj; let tl2: float = dot(to_t, to_t);
+            if (tl2 > 1e-12f) {
+                let proj: Hit = manifoldTraceCaster(scene, x_proj, to_t * rsqrt(tl2), POW32, x_is_surface);
+                if (proj.instance_index == hit_out.instance_index) { cand = proj; projected = true; }
+            }
+        }
+        if (projected) {
+            let next_st: ManifoldStep = manifoldEval(scene, x, cand, L_vec, is_distant, refracting, ior, ref, m_local);
+            let next_err2: float = dot(next_st.C, next_st.C);
+            if (next_st.ok && next_err2 < err2) { hit_out = cand; st = next_st; err2 = next_err2; beta = min(1.0f, 2.0f * beta); continue; }
+        }
+        beta *= 0.5f; if (beta < 1e-3f) return false;
+    }
+    if (manifoldDone(scene, x, L_vec, is_distant, refracting, ior, ref, m_local, err2, hit_out, st)) {
+        step_out = st; return true;
+    }
+    return false;
+}
+
+// |p| + |dp/du| + |dp/dv|: float32 rounding scale at p
+func manifoldRadius(st: ManifoldStep) -> float {
+    return length(st.p) + length(st.dp_du) + length(st.dp_dv);
+}
+
+// Converged: |C| < MANIFOLD_EPS + MANIFOLD_ULPS r / d1; then one more full step, |p - p*| << MANIFOLD_SAME d1
+func manifoldDone<S: IScene>(scene: S, x: float3, L_vec: float3, is_distant: bool, refracting: bool, ior: float,
+    ref: float3, m_local: float3, err2: float, inout hit: Hit, inout st: ManifoldStep) -> bool {
+    let tol: float = MANIFOLD_EPS + MANIFOLD_ULPS * manifoldRadius(st) / st.d1;
+    if (!(err2 < tol * tol && dot(st.n_i, st.h) > 0.0f)) return false;
+    var polished: Hit = hit; polished.uv += st.duv;
+    if (st.ok && polished.uv.x >= 0.0f && polished.uv.y >= 0.0f && polished.uv.x + polished.uv.y <= 1.0f) {
+        let next_st: ManifoldStep = manifoldEval(scene, x, polished, L_vec, is_distant, refracting, ior, ref, m_local);
+        if (next_st.ok && dot(next_st.C, next_st.C) < err2 && dot(next_st.n_i, next_st.h) > 0.0f) {
+            hit = polished; st = next_st;
+        }
+    }
+    return true;
+}
+
+// BSDF * |cos| / D(h) at caster vertex p*, matching bsdf.slang for smooth and rough refraction/reflection
+func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> float3 {
+    let n_i_dot_v: float = dot(st.n_i, st.v_p); let v_dot_h: float = dot(st.v_p, st.h);
+    let n_i_dot_l: float = dot(st.n_i, st.wo_p); let l_dot_h: float = dot(st.wo_p, st.h);
+    if (!(n_i_dot_v > 0.0f) || !(v_dot_h > 0.0f)) return float3(0.0f);
+    let same_geom: bool = dot(st.n_g, st.v_p) * dot(st.n_g, st.wo_p) > 0.0f;
+    if (refracting && (same_geom || !(n_i_dot_l < 0.0f) || !(l_dot_h < 0.0f))) return float3(0.0f);
+    if (!refracting && (!same_geom || !(n_i_dot_l > 0.0f))) return float3(0.0f);
+    if (refracting && st.eta.x * st.eta.x * (1.0f - v_dot_h * v_dot_h) >= st.eta.y * st.eta.y) return float3(0.0f);
+    let alpha: float = mat.roughness * mat.roughness; let frame: AnisotropicFrame = anisotropicFrame(mat, st.n_i);
+    let coat_frame: CoatFrame = coatFrame(mat, st.n_i); let coat_h: float3 = select(float3(0.0f), coat_frame.normal, mat.coat > 0.0f);
+    let w: Weights = lobeWeights(-st.v_p, st.v_p, st.n_i, st.h, coat_h, st.h, coat_h, frame,
+        sheenProfile(st.v_p, st.n_i, mat), coat_frame, coatSeries(coat_frame, mat), mat, st.eta.x, st.eta.y);
+    let g1_v: float = maskingG1(st.v_p, st.n_i, 1.0f, alpha, frame);
+    let g1_l: float = maskingG1(st.wo_p, st.n_i, select(1.0f, -1.0f, refracting), alpha, frame);
+    if (refracting) {
+        let denom: float = st.eta.x * v_dot_h + st.eta.y * l_dot_h;
+        let jac_ho: float = st.eta.y * st.eta.y * abs(l_dot_h) / max(denom * denom, LEAST_NORMAL);
+        return w.refract_weight * sqrt(mat.albedo) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
+    }
+    return w.F * (g1_v * g1_l / (4.0f * n_i_dot_v));
+}
+
+struct ManifoldVertex {
+    float3 x, in_dir; bool is_surface, is_inside, mixed; float g_in, wavelength;
+    Surface surface; Material material; float2 eta; Facets facets; ShadowContext context; uint b;
+    // Bounce limits
+    uint last_b, counts, limits;
+}
+
+// Evaluate vertex F_x(wi_x) (phaseHG at volume scatter or BSDF * cos at surface) and segment-1 ray origin/medium
+func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, out ext_1: float3,
+    out fill_1: uint2, slots: uint) -> float3 {
+    if (!v.is_surface) {
+        x_start = v.x; ext_1 = v.context.extinction_front; fill_1 = v.context.fillings.zw;
+        return float3(phaseHG(v.g_in, dot(v.in_dir, wi_x)));
+    }
+    let front: bool = dot(v.context.side, wi_x) > 0.0f;
+    ext_1 = select(v.context.extinction_behind, v.context.extinction_front, front);
+    fill_1 = select(front, v.context.fillings.zw, v.context.fillings.xy);
+    let refracted_x: bool = wrongSide(v.is_inside, false, wi_x, v.surface.geometry_n);
+    x_start = v.x + v.surface.geometry_offset * select(v.surface.smooth_n, -v.surface.smooth_n, v.is_inside != refracted_x);
+    if (fullTarget() && v.mixed) {
+        var density_x: float; var terms: float3[6]; var lobes: float[6];
+        closuresLobes(v.in_dir, wi_x, v.surface.smooth_n, surfaceClosureOffset(v.surface), surfaceClosureCount(v.surface),
+            v.wavelength, refracted_x, v.surface.random_state, terms, lobes, density_x);
+        var f_mixed: float3 = float3(0.0f);
+        for (var i: uint = 0u; i < 6u; i++) { if ((slots >> i & 1u) != 0u) f_mixed += terms[i]; }
+        return f_mixed;
+    }
+    var throughputs: float3[6]; var pdfs: float[6];
+    BSDF(v.in_dir, wi_x, v.surface.smooth_n, v.material, v.eta.x, v.eta.y, refracted_x, v.facets, throughputs, pdfs);
+    var f_x: float3 = float3(0.0f);
+    for (var i: uint = 0u; i < 6u; i++) { if (pdfs[i] > 0.0f && (slots >> i & 1u) != 0u) f_x += throughputs[i] * pdfs[i]; }
+    return f_x;
 }
 
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
