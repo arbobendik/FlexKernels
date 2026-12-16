@@ -146,7 +146,7 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
 // A sky drawn from cell (1, 0) of its 4 x 2 alone, its draws' directions held to that cell, z up
 static bool one_cell = false;
 static int cell_draws = 0, cell_misses = 0;
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, uint32_t, uint32_t, uint32_t, uint32_t,
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2>, uint32_t, uint32_t, uint32_t,
     bool surface, float length, float, Hit left, Hit) {
     const V from = ray.origin - segment_start;
     if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
@@ -190,9 +190,9 @@ Vector<float, 4> HookScene_environmentCdf_0(Vector<uint32_t, 2> cell) {
         : Vector<float, 4>((cell.x + 1) / 4.0f, 0.25f, 0, 0);
 }
 static bool varying = false;
-Medium HookScene_cameraMedium_0(V direction, float distance, uint32_t* filling) {
+Medium HookScene_cameraMedium_0(V direction, float distance, Vector<uint32_t, 2>* filling) {
     handed_direction = direction, handed_distance = distance;
-    *filling = varying ? 0 : 0xFFFFFFFFu;
+    *filling = Vector<uint32_t, 2>(varying ? 0 : 0xFFFFFFFFu, 0xFFFFFFFFu);
     return camera_fog;
 }
 static int majorants_of_none = 0;
@@ -1222,8 +1222,8 @@ int main() {
         for (unsigned i = 0; i < N; i++) {
             uint32_t state = hash(i);
             V glow = ZERO;
-            passed += passing_hook(camera_fog, 0, ZERO, V(0, 0, 1), 0, d, &state, MediumRay{false, 0, 0, d, 0}, false,
-                &glow).x;
+            passed += passing_hook(camera_fog, Vector<uint32_t, 2>(0, 0xFFFFFFFFu), ZERO, V(0, 0, 1), 0, d, &state,
+                MediumRay{false, 0, 0, d, 0}, false, &glow).x;
             glowed += glow.x;
         }
         const double pass = passed / N, glow = glowed / N;
@@ -1244,18 +1244,19 @@ int main() {
             light += T * (1 - exp(-span[0] * span[1])) / span[1], T *= exp(-span[0] * span[1]);
         camera_fog = {ZERO, scaled(ONE, 1.5f)}, fog_glow = ONE, stepped = true;
         double pass[2], glow[2], met[2];
+        const Vector<uint32_t, 2> fog(0, 0xFFFFFFFFu);  // The fog's key, no volume alone
         for (int c = 0; c < 2; c++) {
             celled = c, pass[c] = glow[c] = met[c] = 0;
             for (unsigned i = 0; i < 1u << 18; i++) {
                 uint32_t state = hash(i);
                 V glowed = ZERO;
-                pass[c] += passing_hook(camera_fog, 0, ZERO, V(0.48f, 0.36f, 0.8f), 0, 2.5f, &state,
+                pass[c] += passing_hook(camera_fog, fog, ZERO, V(0.48f, 0.36f, 0.8f), 0, 2.5f, &state,
                     MediumRay{false, 0, 0, 2.5f, 0}, false, &glowed).x / (1 << 18);
                 glow[c] += glowed.x / (1 << 18);
                 Medium at = camera_fog;
                 V weight = ONE;
                 MediumRay ray = {false, 0, 0, 2.5f};
-                met[c] += (track_0(&at, 0, ZERO, V(0.48f, 0.36f, 0.8f), 2.5f, &state, &weight, &glowed, &ray, false,
+                met[c] += (track_0(&at, fog, ZERO, V(0.48f, 0.36f, 0.8f), 2.5f, &state, &weight, &glowed, &ray, false,
                     false) < 2.5f) * weight.x / (1 << 18);
             }
         }
