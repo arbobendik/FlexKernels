@@ -20,7 +20,7 @@ int main() {
                             encloses, volume, FILLS};
                         Medium medium = carried;
                         const MediumSides sides = mediumSides_0(&surface, surface.geometry_n, &medium,
-                            Vector<uint32_t, 2>(AIR, 0xFFFFFFFFu), in, &outside);
+                            Vector<uint32_t, 2>(AIR, 0xFFFFFFFFu), in, &outside, 0xFFFFFFFFu);
                         const bool front = (dot_0(dir, g) > 0.0f) == (dot_0(g, sides.face) > 0.0f);
                         const Medium left = front ? sides.front : sides.behind;
                         const unsigned filling = front ? sides.fillings.z : sides.fillings.x;
