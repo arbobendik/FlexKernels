@@ -31,7 +31,7 @@ int main() {
                         Surface faced = {up, g, 0, {ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 1}, false, 0, 1, encloses,
                             {ONE, extinct}, FILLS};
                         ShadowContext context = shadowContext_0(&faced, turned, carried, Vector<uint32_t, 2>(AIR, 0xFFFFFFFFu), in, 5, 2,
-                            0.75f, 0.125f, &none, false, &outside);
+                            0.75f, 0.125f, &none, false, &outside, 0xFFFFFFFFu);
                         lightTransmittance_0(ZERO, light, 0, light, &context, 77, &none);
                         V ext[2] = {carried, carried};
                         unsigned fill[2] = {AIR, AIR};
