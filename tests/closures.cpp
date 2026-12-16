@@ -95,6 +95,7 @@ bool fcptVaryingUsed() { return false; }                  bool fcptHairUsed() { 
 bool fcptLampsUsed() { return false; }                    bool fcptDispersionUsed() { return false; }
 bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
 Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
+uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }
 static Material material(Vector<float, 3> albedo, float roughness, float metallic, float transmission) {
     return Material{albedo, ZERO, roughness, metallic, transmission, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};

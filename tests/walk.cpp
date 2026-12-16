@@ -201,6 +201,7 @@ bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
+uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 static Medium world = {ZERO, ZERO};
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
