@@ -48,6 +48,8 @@ public static const uint STREAM_SELECT = 193u;
 public static const uint STREAM_MEDIUM = 320u;
 // Tracking from the camera
 public static const uint STREAM_CAMERA = 384u;
+// Specular manifold sampling
+public static const uint STREAM_MANIFOLD = 448u;
 
 // No lobe: camera rays
 public static const uint LOBE_NONE = 3u;
@@ -734,6 +736,18 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
     /* constant where it compiles */ \
     XB(bool, flagsEscapes, (), false, "fcptFlagsEscapes()") \
+    XB(bool, manifoldUsed, (), false, "fcptManifoldUsed()") \
+    /* A surface as SMS's walks read it: without a path's side effects (denoising guides, closure slots) */ \
+    X(Surface, manifoldSurfaceAt, (Hit hit, float3 origin, uint init_random_state), "Surface()", \
+        "fcptSurfaceAt($0, $1, $2)") \
+    X(float3x3, worldNormals, (uint instance_index, uint triangle_index), "mat3x3<f32>()", \
+        "fcptWorldNormals($0, $1)") \
+    X(bool, isManifoldCaster, (Hit hit), "false", "fcptIsManifoldCaster($0)") \
+    X(Hit, sampleManifoldCaster, (float3 origin, float3 axis, float3 u), "Hit()", \
+        "fcptSampleManifoldCaster($0, $1, $2)") \
+    X(float3, manifoldSegment, (Ray ray, float l, inout float3 extinction, inout uint2 filling, uint random_state, \
+        uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), "vec3<f32>(1.0)", \
+        "fcptManifoldSegment($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
     X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
     /* Of a volume alone's face, the volume alone a ray leaving it enters, else UINT_MAX */ \
     X(uint, outsideAlone, (Hit hit), "0xFFFFFFFFu", "fcptOutsideAlone($0)") \
