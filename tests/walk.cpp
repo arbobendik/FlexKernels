@@ -216,9 +216,13 @@ float HookScene_majorant_0(uint32_t filling) {
 }
 static int tracked = 0, tracked_misfits = 0;
 // The camera's fog alike at every point; the camera's own segment the one its rays leave by no lobe
-Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay ray, V* glow) {
+// Stepped: a white fog whose extinction 0.3 (1 + floor(z) + 2 floor(x)) steps from cell to cell of 2^3 unit cells, each
+// bound 1.25 times its own extinction where celled
+static bool stepped = false, celled = false;
+Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay ray, V* glow) {
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
-    return *glow = fog_glow, camera_fog;
+    const V step = scaled(ONE, 0.3f * (1 + floorf(p.z) + 2 * floorf(p.x)));
+    return *glow = fog_glow, stepped ? Medium{step, step} : camera_fog;
 }
 // A scattering vertex's medium as the walk hands it on, checked in the homogeneous fog of albedo 1
 static bool scatters_checked = false;
@@ -226,8 +230,8 @@ static int scatters = 0, scatter_misfits = 0;
 void HookScene_scattered_0(V scatter, V extinction) {
     if (scatters_checked) scatters++, scatter_misfits += scatter.x != 2 || extinction.x != 2;
 }
-Vector<float, 4> HookScene_majorantCells_0(uint32_t, V p) { return Vector<float, 4>(p.x, p.y, p.z, 0); }
-float HookScene_majorantCell_0(uint32_t, uint32_t) { return 0; }
+Vector<float, 4> HookScene_majorantCells_0(uint32_t, V p) { return Vector<float, 4>(p.x, p.y, p.z, celled ? 2 : 0); }
+float HookScene_majorantCell_0(uint32_t, uint32_t cell) { return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2)); }
 
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
@@ -1260,6 +1264,40 @@ int main() {
         printf("tracking: passed %.4f of %.4f, glow %.4f of %.4f%s\n", pass, T, glow, (1 - T) / sigma,
             off ? "  FAILED" : "");
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO;
+    }
+    {
+        // Ratio tracking through the stepped fog glowing 1, along (0.48, 0.36, 0.8) over d = 2.5 from 0, crossing z = 1
+        // at 1.25 and x = 1 at 1 / 0.48: under its majorant cells and under one majorant 1.5 alike, it passes
+        // T = exp(-tau) and gathers the glow, summed over the three spans of 0.3, 0.6 and 1.2; delta tracked, it
+        // scatters within d by 1 - T
+        const float spans[3][2] = {{1.25f, 0.3f}, {1 / 0.48f - 1.25f, 0.6f}, {2.5f - 1 / 0.48f, 1.2f}};
+        double T = 1, light = 0;
+        for (const auto& span : spans)
+            light += T * (1 - exp(-span[0] * span[1])) / span[1], T *= exp(-span[0] * span[1]);
+        camera_fog = {ZERO, scaled(ONE, 1.5f)}, fog_glow = ONE, stepped = true;
+        double pass[2], glow[2], met[2];
+        for (int c = 0; c < 2; c++) {
+            celled = c, pass[c] = glow[c] = met[c] = 0;
+            for (unsigned i = 0; i < 1u << 18; i++) {
+                uint32_t state = hash(i);
+                V glowed = ZERO;
+                pass[c] += passing_hook(camera_fog, 0, ZERO, V(0.48f, 0.36f, 0.8f), 0, 2.5f, &state,
+                    MediumRay{false, 0, 0, 2.5f, 0}, false, &glowed).x / (1 << 18);
+                glow[c] += glowed.x / (1 << 18);
+                Medium at = camera_fog;
+                V weight = ONE;
+                MediumRay ray = {false, 0, 0, 2.5f};
+                met[c] += (track_0(&at, 0, ZERO, V(0.48f, 0.36f, 0.8f), 2.5f, &state, &weight, &glowed, &ray, false,
+                    false, 0) < 2.5f) * weight.x / (1 << 18);
+            }
+        }
+        const bool off = fabs(pass[1] - T) > 0.005 || fabs(pass[0] - T) > 0.005 || fabs(glow[1] - light) > 0.01
+            || fabs(glow[0] - light) > 0.01 || fabs(met[1] - (1 - T)) > 0.005 || fabs(met[0] - (1 - T)) > 0.005;
+        failed += off;
+        printf("majorant cells: passed %.4f, one majorant %.4f, of %.4f; glow %.4f, %.4f of %.4f; scattered %.4f, "
+            "%.4f of %.4f%s\n", pass[1], pass[0], T, glow[1], glow[0], light, met[1], met[0], 1 - T,
+            off ? "  FAILED" : "");
+        camera_fog = {ZERO, ZERO}, fog_glow = ZERO, stepped = celled = false;
     }
     return failed;
 }
