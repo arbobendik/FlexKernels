@@ -18,9 +18,9 @@ struct TestScene : IScene {
         return Hit(ray.origin.xy, ray.unit_direction.x > 0.0f ? 0u : UINT_MAX, uint(consider_point_lights) + uint(surface) + left.triangle_index + uint(viewed), 0u, max_len * 0.5f);
     }
     float3 shadowTransmittance(Ray ray, float l) { return float3(l > ray.origin.x ? 0.0f : 1.0f, 1.0f, 0.5f); }
-    float3 shadowTransmittanceIn(Ray ray, float l, float3 extinction, uint filling, uint random_state, uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light) {
+    float3 shadowTransmittanceIn(Ray ray, float l, float3 extinction, uint2 filling, uint random_state, uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light) {
         return shadowTransmittance(ray, l) * exp(- extinction * l * length)
-            * float(filling + random_state + depth + lobe + uint(surface)) * width;
+            * float(filling.x + random_state + depth + lobe + uint(surface)) * width;
     }
     Surface surfaceAt(Hit hit, float3 origin, uint init_random_state) {
         return Surface(normalize(origin), float3(0.0f, 0.0f, 1.0f), 1e-4f, Material(origin, float3(hit.uv, 0.0f), 0.5f,
@@ -52,8 +52,8 @@ struct TestScene : IScene {
     bool passesSeen() { return false; }
     bool flagsEscapes() { return true; }
     Medium outsideMedium(Hit hit) { return Medium(float3(0.125f), float3(0.25f), 0.0f); }
-    Medium cameraMedium(float3 direction, float distance, out uint filling) {
-        filling = 7u;
+    Medium cameraMedium(float3 direction, float distance, out uint2 filling) {
+        filling = uint2(7u, 0xFFFFFFFFu);
         return Medium(float3(0.25f) * direction, float3(0.5f * distance), 0.5f);
     }
     Medium mediumAt(uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow) {
