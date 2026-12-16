@@ -1000,7 +1000,7 @@ public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 
 }
 public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 origin, float3 direction, float from,
     float to, inout uint state, MediumRay ray, bool absorbing, inout float3 glowed) {
-    if (!mediaUsed() || all(material == UINT_MAX))
+    if (!mediaUsed() || !scene.varyingUsed() || all(material == UINT_MAX))
         return exp(select(medium.extinction * (from - to), (medium.scatter - medium.extinction) * (to - from),
             absorbing));
     float3 passed = float3(1, 1, 1);
