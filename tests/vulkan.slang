@@ -49,6 +49,21 @@ struct TestScene : IScene {
     bool passesSeen() { return false; }
     float4 sceneSphere() { return float4(0.0f, 0.0f, 0.0f, 10.0f); }
     bool flagsEscapes() { return true; }
+    bool manifoldUsed() { return false; }
+    bool subsurfaceUsed() { return false; }
+    Surface manifoldSurfaceAt(Hit hit, float3 origin, uint init_random_state) {
+        return surfaceAt(hit, origin, init_random_state);
+    }
+    float3x3 worldNormals(uint instance_index, uint triangle_index) {
+        return float3x3(float3(0.0f, 0.0f, 1.0f), float3(0.0f, 0.0f, 1.0f), float3(0.0f, 0.0f, 1.0f));
+    }
+    bool isManifoldCaster(Hit hit) { return hit.instance_index == 0u; }
+    Hit sampleManifoldCaster(float3 origin, float3 axis, float3 u) { return Hit(u.yz, 0u, 0u, 0u, 0.0f); }
+    float3 manifoldSegment(Ray ray, float l, inout float3 extinction, inout uint2 filling, uint random_state,
+        uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light) {
+        return shadowTransmittanceIn(ray, l, extinction, filling, random_state, depth, lobe, surface, length, width,
+            left, light);
+    }
     Medium outsideMedium(Hit hit) { return Medium(float3(0.125f), float3(0.25f), 0.0f); }
     uint outsideAlone(Hit hit) { return 0xFFFFFFFFu; }
     Medium cameraMedium(float3 direction, float distance, out uint2 filling) {
