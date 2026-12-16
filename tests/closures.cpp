@@ -101,6 +101,12 @@ bool fcptCameraMediaUsed() { return true; }
 Vector<float, 4> HookScene_sceneSphere_0() { return Vector<float, 4>(0, 0, 0, 0); }
 bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
+bool fcptManifoldUsed() { return false; }
+Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
+Surface HookScene_manifoldSurfaceAt_0(Hit, V, uint32_t) { return Surface{}; }
+bool HookScene_isManifoldCaster_0(Hit) { return false; }
+Hit HookScene_sampleManifoldCaster_0(V, V, V) { return NO_HIT; }
+V HookScene_manifoldSegment_0(Ray, float, V*, U2*, uint32_t, uint32_t, uint32_t, bool, float, float, Hit, Hit) { return ONE; }
 Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
 uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }

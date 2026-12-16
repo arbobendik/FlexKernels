@@ -97,6 +97,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
 Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
     return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, ZERO, Vector<float, 2>(-1, -1));
 }
+Surface HookScene_manifoldSurfaceAt_0(Hit hit, V origin, uint32_t state) { return sceneSurfaceAt(hit, origin, state); }
 // Hair as an isotropic fiber: f = albedo * tint / (4 * PI), PDF = 1 / (4 * PI)
 static int hair_connects = 0, light_connects = 0;
 static bool hair_sampling = false;
@@ -230,6 +231,12 @@ Vector<float, 4> HookScene_sceneSphere_0() { return Vector<float, 4>(0, 0, 0, 0)
 bool fcptRoughGlassUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
+bool fcptManifoldUsed() { return false; }
+bool fcptManifoldUnbiased() { return true; }
+Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
+bool HookScene_isManifoldCaster_0(Hit) { return false; }
+Hit HookScene_sampleManifoldCaster_0(V, V, V) { return NO_HIT; }
+V HookScene_manifoldSegment_0(Ray, float, V*, Vector<uint32_t, 2>*, uint32_t, uint32_t, uint32_t, bool, float, float, Hit, Hit) { return ONE; }
 static Medium world = {ZERO, ZERO};
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
