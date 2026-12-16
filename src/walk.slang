@@ -205,6 +205,8 @@ __extern_cpp public struct Surface {
     // fkClosureWeight, read for count >= 2; else its material alone
     __extern_cpp public uint closure_offset = 0u;
     __extern_cpp public uint closure_count = 0u;
+    // Of a volume alone, no surface around it: its faces change the ray's second slot alone, the medium kept
+    __extern_cpp public bool alone = false;
 }
 
 // Media on either side of the vertex and the segment reaching it, for its shadow rays
@@ -321,9 +323,16 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
 func boundsVolume(surface: Surface) -> bool {
     return surfaceEncloses(surface);
 }
-func mediumSides(surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3, outside: Medium) -> MediumSides {
+// A volume alone's face: the second slot alone, leaving into the volume alone around it (outer)
+func mediumSides(surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3, outside: Medium,
+    outer: uint) -> MediumSides {
     var sides: MediumSides = MediumSides(medium, medium, uint4(filling, filling), n);
-    if (surfaceEncloses(surface)) {
+    // Its face is a vertex as any other's, spending one of the path's bounces (LAST_VERTEX)
+    if (surfaceEncloses(surface) && surface.alone) {
+        // One slot: a volume alone entered inside another replaces it, the outer's medium dropped inside the inner
+        sides.fillings.y = surfaceFills(surface);
+        if (dot(dir, n) > 0.0f) sides.fillings.w = outer;
+    } else if (surfaceEncloses(surface)) {
         sides.behind = surfaceVolume(surface);
         sides.fillings.x = surfaceFills(surface);
         if (dot(dir, n) > 0.0f) {
@@ -334,11 +343,11 @@ func mediumSides(surface: Surface, n: float3, medium: Medium, filling: uint2, di
     return sides;
 }
 
-func shadowContext(HELD surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, HELD own: Hit, fiber: bool, outside: Medium) -> ShadowContext {
+func shadowContext(HELD surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, HELD own: Hit, fiber: bool, outside: Medium, outer: uint) -> ShadowContext {
     var context: ShadowContext = ShadowContext(extinction, extinction, uint4(filling, filling), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
     if (surfaceEncloses(surface)) {
         let sides: MediumSides = mediumSides(surface, select(surface.geometry_n, - surface.geometry_n, turned),
-            Medium(float3(0.0f), extinction, 0.0f), filling, dir, outside);
+            Medium(float3(0.0f), extinction, 0.0f), filling, dir, outside, outer);
         context = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
         if (turned) {
             context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.zwxy, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
@@ -777,6 +786,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* constant where it compiles */ \
     XB(bool, flagsEscapes, (), false, "fcptFlagsEscapes()") \
     X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
+    /* Of a volume alone's face, the volume alone a ray leaving it enters, else UINT_MAX */ \
+    X(uint, outsideAlone, (Hit hit), "0xFFFFFFFFu", "fcptOutsideAlone($0)") \
     /* Medium the camera is in, its varying material key and its volume alone's, each else UINT_MAX */ \
     X(Medium, cameraMedium, (float3 direction, float distance, out uint2 filling), "Medium()", \
         "fcptCameraMedium($0, $1, $2)") \
@@ -956,14 +967,22 @@ float2 cellsSpan(float4 c, float3 d) {
 //    => weight * (majorant - at.extinction) / (majorant - mean)
 // passing: mean = 0, ratio tracking; absorbing alone: at.extinction - at.scatter
 // glowed += weight * glow / majorant at each tentative collision
+// materials.y, a volume alone's: added to the medium around it (materials.x's, else medium as it is), under both
+// majorants summed; scattering, the one of the two of it by its mean share, weight * its scatter / its share, its g
 float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 origin, float3 direction, float distance,
     inout uint state, inout float3 weight, inout float3 glowed, MediumRay ray, bool passing = false,
     bool absorbing = false) {
     const uint material = materials.x;
-    const float stored = scene.majorant(material), majorant = abs(stored);
+    const bool alone = materials.y != UINT_MAX;
+    const Medium around = medium;
+    float stored = max(around.extinction.x, max(around.extinction.y, around.extinction.z));
+    if (material != UINT_MAX) stored = scene.majorant(material);
+    float added = 0;  // The volume alone's majorant, added to the bound of each cell
+    if (alone) added = abs(scene.majorant(materials.y));
+    const float majorant = abs(stored) + added;
     // majorant = extinction, every collision real: weight *= at.scatter / majorant, glowed += weight * glow / majorant
     // passing => weight *= exp(-majorant * distance)
-    if (stored < 0 && !absorbing) {
+    if (stored < 0 && !alone && !absorbing) {
         if (passing) {
             weight = weight * exp(-majorant * distance);
             return distance;
@@ -977,34 +996,67 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     }
     // Of a medium with majorant cells, each cell's own bound along the ray's walk through them (Amanatides-Woo), the
     // whole's before and past them; a free flight's optical depth carried across cells
-    const float4 c = scene.majorantCells(material, origin);
-    const float3 d = scene.majorantCells(material, origin + direction).xyz - c.xyz, delta = abs(1 / d);
+    float4 c = float4(0, 0, 0, 0), e = c;  // Of no key (a volume alone in a medium of none), no cells asked
+    if (material != UINT_MAX) {
+        c = scene.majorantCells(material, origin);
+        e = scene.majorantCells(material, origin + direction);
+    }
+    const float3 d = e.xyz - c.xyz, delta = abs(1 / d);
     const int n = int(c.w);
     const int3 step = int3(sign(d));
     const float2 grid = cellsSpan(c, d);
     int3 cell = clamp(int3(floor(c.xyz + d * grid.x)), int3(0), int3(n - 1));
     float3 next = select(d != 0, (float3(cell) + float3(d > 0) - c.xyz) / d, delta);
+    // A varying volume alone adds only inside its own box, its cells' [0, w]: a face of it a ray misses (one within
+    // MARGIN of a vertex) leaves its slot set past the box, where it adds nothing
+    float enter = 0, leave = 1e30f;
+    if (alone) {
+        const float4 a = scene.majorantCells(materials.y, origin);
+        const float4 b = scene.majorantCells(materials.y, origin + direction);
+        if (a.w > 0) {
+            const float2 box = cellsSpan(a, b.xyz - a.xyz);
+            enter = box.x, leave = box.y;
+        }
+    }
     for (float along = 0, depth = -log(1 - random(state));;) {
         const bool within = along >= grid.x && grid.y > grid.x && all(cell >= 0) && all(cell < n);
+        const bool adds = along >= enter && along < leave;
         const float first = min(next.x, min(next.y, next.z));
-        float bound = majorant;
+        // Each cell's bound, and the whole's past them, with the volume alone's majorant added inside its box
+        float bound = abs(stored);
         if (within) bound = scene.majorantCell(material, uint((cell.z * n + cell.y) * n + cell.x));
-        const float end = select(within, first, grid.x);  // Where the bound changes
-        if ((within || along < grid.x) && !(bound * (max(end, along) - along) > depth)) {  // Through the cell or up to the first
+        if (adds) bound += added;
+        float end = select(along < enter, enter, select(along < leave, leave, 1e30f));  // Where the bound changes
+        if (within) end = min(end, first);
+        else if (along < grid.x) end = min(end, grid.x);
+        if (end < 1e30f && !(bound * (max(end, along) - along) > depth)) {  // Through the cell or box, no collision
             depth -= bound * (max(end, along) - along), along = max(end, along);
             if (!(along < distance)) return along;
-            if (!within) continue;
-            cell += select(next == first, step, int3(0)), next += select(next == first, delta, float3(0));
+            if (within && end == first)
+                cell += select(next == first, step, int3(0)), next += select(next == first, delta, float3(0));
             continue;
         }
         along += depth / bound;
         if (!(along < distance)) return along;
-        float3 glow;
-        Medium at = scene.mediumAt(material, origin + direction * along, direction, ray, glow);
-        glowed = glowed + weight * glow / bound;
-        const float mean = select((at.scatter.x + at.scatter.y + at.scatter.z) / 3, 0.0f, passing);
+        float3 glow = float3(0, 0, 0), lone = float3(0, 0, 0);
+        Medium at = around, part = {};
+        if (material != UINT_MAX) at = scene.mediumAt(material, origin + direction * along, direction, ray, glow);
+        if (alone && adds) part = scene.mediumAt(materials.y, origin + direction * along, direction, ray, lone);
+        const float own = (at.scatter.x + at.scatter.y + at.scatter.z) / 3, theirs = (part.scatter.x + part.scatter.y
+            + part.scatter.z) / 3;
+        at.scatter = at.scatter + part.scatter;
+        at.extinction = at.extinction + part.extinction;
+        glowed = glowed + weight * (glow + lone) / bound;
+        const float mean = select(own + theirs, 0.0f, passing);
         if (random(state) * bound < mean) {
-            weight = weight * at.scatter / mean, medium = at;
+            const bool chosen = random(state) * mean < theirs;  // The volume alone's scattering
+            weight = weight * select(at.scatter - part.scatter, part.scatter, chosen) / select(own, theirs, chosen);
+            // Its own medium alone, the volume alone summed anew each segment; scattered by the volume alone, its g,
+            // which a medium of no key (materials.x unset) keeps to its next face
+            medium = at;
+            medium.scatter = at.scatter - part.scatter;
+            medium.extinction = at.extinction - part.extinction;
+            medium.g = select(medium.g, part.g, chosen);
             return along;
         }
         weight = weight * (float3(1, 1, 1) * bound - at.extinction + select(float3(0, 0, 0), at.scatter, absorbing))
@@ -1497,10 +1549,11 @@ uint extractBits(uint e, uint offset, uint count) {
     // Tracking weight and emission up to the next collision
     weight = float3(1.0f);
     glowed = float3(0.0f);
+    let g_around: float = g_in;  // A volume alone scattering by its own g leaves the medium's around it as it is
     while (hit.instance_index != UINT_MAX) {
         var along: float = hit.distance;
         if (varying) {
-            var medium: Medium = Medium(scatter_in, extinction_in, g_in);
+            var medium: Medium = Medium(scatter_in, extinction_in, g_around);
             along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
                 glowed, MediumRay(prev.lobe == LOBE_NONE, lobeRead(prev.lobe),
                 select(b, 0u, b == UINT_MAX), hit.distance, 0.0f));
@@ -1583,6 +1636,7 @@ uint extractBits(uint e, uint offset, uint count) {
         }
         hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false, 0.0f);
     }
+    g_in = g_around;
     return false;
 }
 
@@ -2039,7 +2093,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             0.0f, 0.0f, noHit(), false);
         if (nee && used) {
             context = shadowContext(surface, turned, extinction_in, filling, ray.unit_direction, b,
-                arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair, scene.outsideMedium(hit));
+                arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair, scene.outsideMedium(hit),
+                scene.outsideAlone(hit));
         }
         if (samples_light) {
             var light_n: float3 = surface.smooth_n;
@@ -2359,7 +2414,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // Into the medium on the side the ray leaves by
                 let faced_n: float3 = select(surface.geometry_n, - surface.geometry_n, turned);
                 let sides: MediumSides = mediumSides(surface, faced_n, Medium(scatter_in, extinction_in, g_in), filling,
-                    ray.unit_direction, scene.outsideMedium(hit));
+                    ray.unit_direction, scene.outsideMedium(hit), scene.outsideAlone(hit));
                 let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced_n) > 0.0f);
                 scatter_in = select(sides.behind.scatter, sides.front.scatter, front);
                 extinction_in = select(sides.behind.extinction, sides.front.extinction, front);
