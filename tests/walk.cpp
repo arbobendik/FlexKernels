@@ -203,10 +203,10 @@ bool fcptRoughGlassUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
-uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 static Medium world = {ZERO, ZERO};
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
+uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_outsideMedium_0(Hit hit) {
     outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return world;
@@ -231,7 +231,11 @@ static int scatters = 0, scatter_misfits = 0;
 void HookScene_scattered_0(V scatter, V extinction) {
     if (scatters_checked) scatters++, scatter_misfits += scatter.x != 2 || extinction.x != 2;
 }
-Vector<float, 4> HookScene_majorantCells_0(uint32_t, V p) { return Vector<float, 4>(p.x, p.y, p.z, celled ? 2 : 0); }
+static unsigned keyless = 0;  // Cells asked of no key, which no medium has
+Vector<float, 4> HookScene_majorantCells_0(uint32_t filling, V p) {
+    keyless += filling == 0xFFFFFFFFu;
+    return Vector<float, 4>(p.x, p.y, p.z, celled ? 2 : 0);
+}
 float HookScene_majorantCell_0(uint32_t, uint32_t cell) { return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2)); }
 
 static bool summing = false, seen = false;
@@ -1264,6 +1268,42 @@ int main() {
         failed += off;
         printf("tracking: passed %.4f of %.4f, glow %.4f of %.4f%s\n", pass, T, glow, (1 - T) / sigma,
             off ? "  FAILED" : "");
+        // Half of it a volume alone (the second slot), half the constant medium around it: the same passing and glow
+        const Medium around = {scaled(ONE, sigma / 2), scaled(ONE, sigma / 2)};
+        camera_fog = around, passed = glowed = 0;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO;
+            passed += passing_hook(around, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), ZERO, V(0, 0, 1), 0, d, &state,
+                MediumRay{false, 0, 0, d, 0}, false, &glow).x;
+            glowed += glow.x;
+        }
+        // Scattered, the medium it hands on is the one around alone, the volume alone summed again on the next segment
+        Medium met = around;
+        V weight = ONE, glowing = ZERO;
+        uint32_t state = hash(N);
+        MediumRay ray = {false, 0, 0, 1e6f};
+        const float at = track_0(&met, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), ZERO, V(0, 0, 1), 1e6f, &state, &weight,
+            &glowing, &ray, false, false);
+        const bool apart = fabs(passed / N - T) > 0.005 || fabs(glowed / N - (1 - T) / sigma) > 0.01 || !(at < 1e6f)
+            || fabs(met.extinction.x - sigma / 2) > 1e-6f || keyless;
+        failed += apart;
+        printf("tracking two slots: passed %.4f of %.4f, glow %.4f of %.4f, handed on %.4f of %.4f, cells of no key %u"
+            "%s\n", passed / N, T, glowed / N, (1 - T) / sigma, met.extinction.x, sigma / 2, keyless,
+            apart ? "  FAILED" : "");
+        // A volume alone of cells adds inside its box alone, [0, 2]^3: from its middle up through its top and 49 on,
+        // its slot left set past the box (as a face missed leaves it), passing as through the 1 inside
+        camera_fog = {ZERO, scaled(ONE, sigma)}, celled = true, passed = 0;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO;
+            passed += passing_hook(Medium{ZERO, ZERO}, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), V(1, 1, 1), V(0, 0, 1), 0,
+                50, &state, MediumRay{false, 0, 0, 50, 0}, false, &glow).x;
+        }
+        const bool spilled = fabs(passed / N - expf(-sigma)) > 0.005;
+        failed += spilled, celled = false;
+        printf("tracking a volume alone in its box: passed %.4f of %.4f%s\n", passed / N, expf(-sigma),
+            spilled ? "  FAILED" : "");
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO;
     }
     {
