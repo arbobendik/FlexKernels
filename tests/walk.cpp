@@ -226,6 +226,8 @@ static int scatters = 0, scatter_misfits = 0;
 void HookScene_scattered_0(V scatter, V extinction) {
     if (scatters_checked) scatters++, scatter_misfits += scatter.x != 2 || extinction.x != 2;
 }
+Vector<float, 4> HookScene_majorantCells_0(uint32_t, V p) { return Vector<float, 4>(p.x, p.y, p.z, 0); }
+float HookScene_majorantCell_0(uint32_t, uint32_t) { return 0; }
 
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
