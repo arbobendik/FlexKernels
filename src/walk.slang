@@ -171,7 +171,8 @@ __extern_cpp public struct MediumRay {
 __extern_cpp public struct MediumSides {
     __extern_cpp public Medium behind;
     __extern_cpp public Medium front;
-    __extern_cpp public uint2 fillings;
+    // Behind: the varying medium's key and the volume alone's, then in front the same
+    __extern_cpp public uint4 fillings;
     __extern_cpp public float3 face;
 }
 
@@ -202,7 +203,7 @@ __extern_cpp public struct Surface {
 __extern_cpp public struct ShadowContext {
     __extern_cpp public float3 extinction_behind;
     __extern_cpp public float3 extinction_front;
-    __extern_cpp public uint2 fillings;
+    __extern_cpp public uint4 fillings;
     __extern_cpp public float3 side;
     __extern_cpp public uint depth;
     __extern_cpp public uint lobe;
@@ -311,26 +312,26 @@ func boundsVolume(surface: Surface) -> bool {
     return surfaceEncloses(surface);
 }
 func mediumSides(surface: Surface, n: float3, medium: Medium, filling: uint, dir: float3, outside: Medium) -> MediumSides {
-    var sides: MediumSides = MediumSides(medium, medium, uint2(filling), n);
+    var sides: MediumSides = MediumSides(medium, medium, uint4(filling, UINT_MAX, filling, UINT_MAX), n);
     if (surfaceEncloses(surface)) {
         sides.behind = surfaceVolume(surface);
         sides.fillings.x = surfaceFills(surface);
         if (dot(dir, n) > 0.0f) {
             sides.front = outside;
-            sides.fillings.y = UINT_MAX;
+            sides.fillings.z = UINT_MAX;
         }
     }
     return sides;
 }
 
 func shadowContext(surface: Surface, turned: bool, extinction: float3, filling: uint, dir: float3, depth: uint, lobe: uint, length: float, width: float, own: Hit, fiber: bool, outside: Medium) -> ShadowContext {
-    var context: ShadowContext = ShadowContext(extinction, extinction, uint2(filling), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
+    var context: ShadowContext = ShadowContext(extinction, extinction, uint4(filling, UINT_MAX, filling, UINT_MAX), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
     if (surfaceEncloses(surface)) {
         let sides: MediumSides = mediumSides(surface, select(surface.geometry_n, - surface.geometry_n, turned),
             Medium(float3(0.0f), extinction, 0.0f), filling, dir, outside);
         context = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
         if (turned) {
-            context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.yx, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
+            context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.zwxy, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
         }
     }
     return context;
@@ -1037,7 +1038,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     let front: bool = dot(context.side, light_dir + geometry_offset * smooth_n) > 0.0f;
     var left: Hit;
     if (context.fiber) left = context.own; else left = noHit();
-    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, left, light);
+    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), select(context.fillings.x, context.fillings.z, front), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, left, light);
 }
 
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
@@ -1299,7 +1300,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     if (scene.worldReadsPath()) world = float3(1.0f); else world = scene.env_map_sample(dir, 0u, LOBE_NONE);
     return world * scene.shadowTransmittanceIn(ray, POW32,
         select(context.extinction_behind, context.extinction_front, front),
-        select(context.fillings.x, context.fillings.y, front), random_state, context.depth, context.lobe,
+        select(context.fillings.x, context.fillings.z, front), random_state, context.depth, context.lobe,
         context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
 }
 
@@ -1533,7 +1534,7 @@ uint extractBits(uint e, uint offset, uint count) {
         var f: float3 = float3(0.0f);
         if (sampled) {
             light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b)
-                , ShadowContext(extinction_in, extinction_in, uint2(filling), ray.unit_direction, b,
+                , ShadowContext(extinction_in, extinction_in, uint4(filling, UINT_MAX, filling, UINT_MAX), ray.unit_direction, b,
                     arrivalLobe(b, prev.lobe), false, along, width,
                 noHit(), false)
                 );
@@ -1670,8 +1671,9 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
 #define WAVE_RESTIR(X) X(Reservoir, chain) X(float3, chain_throughput) X(float, threshold) X(uint, strata)
 #define WAVE_FIELD(T, n) T n;
 public struct WaveState {
+    float2 raster;  // First, its 8-byte alignment leaving no tail padding: room for a second media slot in 256 bytes
     WAVE_LOCALS(WAVE_FIELD)
-    bool viewed; uint camera_b; float2 raster; uint b; float3 color; float3 glow; uint seed; uint rpath;
+    bool viewed; uint camera_b; uint b; float3 color; float3 glow; uint seed; uint rpath;
     uint last_b; uint counts;
 };
 // What ReSTIR keeps of a path beside its state: its reconnection, its selection and the hits its reservoir is stored at
@@ -2027,7 +2029,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let samples_light: bool = nee && select(replay, replayed, scatter);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
         var lit: float3 = float3(0.0f);
-        var context: ShadowContext = ShadowContext(float3(0.0f), float3(0.0f), uint2(0u), float3(0.0f), 0u, 0u, false,
+        var context: ShadowContext = ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false,
             0.0f, 0.0f, noHit(), false);
         if (nee && used) {
             context = shadowContext(surface, turned, extinction_in, filling, ray.unit_direction, b,
@@ -2356,7 +2358,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 extinction_in = select(sides.behind.extinction, sides.front.extinction, front);
                 extinction_in = select(extinction_in, float3(upsample(extinction_in, wavelength)), wavelength > 0.0f);
                 g_in = select(sides.behind.g, sides.front.g, front);
-                filling = select(UINT_MAX, select(sides.fillings.x, sides.fillings.y, front), scene.varyingUsed());
+                filling = select(UINT_MAX, select(sides.fillings.x, sides.fillings.z, front), scene.varyingUsed());
             }
             ray.unit_direction = dir;
             if (!(layersUsed() && passes)) {
