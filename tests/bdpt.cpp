@@ -728,6 +728,13 @@ bool fcptFlagsEscapes() { return false; }
 bool fcptSceneUnchanged() { return false; }
 bool fcptPreviousScenes() { return false; }
 bool fcptCameraMediaUsed() { return true; }
+// SMS's hooks, none of which a bidirectional path takes
+bool fcptManifoldUsed() { return false; }
+Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
+Surface HookScene_manifoldSurfaceAt_0(Hit, V, uint32_t) { return Surface{}; }
+bool HookScene_isManifoldCaster_0(Hit) { return false; }
+Hit HookScene_sampleManifoldCaster_0(V, V, V) { return NO_HIT; }
+V HookScene_manifoldSegment_0(Ray, float, V*, U2*, uint32_t, uint32_t, uint32_t, bool, float, float, Hit, Hit) { return ONE; }
 bool fcptTemporalQueued() { return false; }
 bool fcptRegenerates() { return false; }
 
