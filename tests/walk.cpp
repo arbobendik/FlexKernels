@@ -3,6 +3,8 @@
 #include <string.h>
 #include <vector>
 #include <initializer_list>
+#include <time.h>
+#include <algorithm>
 #include "pathtracer.cpp"
 #include "terms.h"
 
@@ -1473,6 +1475,93 @@ int main() {
             "%.4f of %.4f%s\n", pass[1], pass[0], T, glow[1], glow[0], light, met[1], met[0], 1 - T,
             off ? "  FAILED" : "");
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO, stepped = celled = false;
+    }
+    {
+        auto buildSheet = [](int nx, int ny, float x0, float x1, float y0, float y1, auto hz, auto grad) {
+            mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+            auto vtx = [&](int ix, int iy, V& p, V& n) {
+                const float x = x0 + (x1 - x0) * ix / nx, y = y0 + (y1 - y0) * iy / ny;
+                p = V(x, y, hz(x, y)); auto g = grad(x, y); n = normv(V(-g.x, -g.y, 1.0f));
+                for (int a = 0; a < 3; a++) mesh_lo[a] = fminf(mesh_lo[a], p[a] - 1e-4f), mesh_hi[a] = fmaxf(mesh_hi[a], p[a] + 1e-4f);
+            };
+            for (int iy = 0; iy < ny; iy++) for (int ix = 0; ix < nx; ix++) {
+                V p00, n00, p10, n10, p01, n01, p11, n11;
+                vtx(ix, iy, p00, n00); vtx(ix + 1, iy, p10, n10); vtx(ix, iy + 1, p01, n01); vtx(ix + 1, iy + 1, p11, n11);
+                mesh.push_back({{p00, p10, p11}, {n00, n10, n11}}); mesh.push_back({{p00, p11, p01}, {n00, n11, n01}});
+            }
+        };
+        auto runRay = [](V cam, V dir, int N, double& se, double& sd) {
+            const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
+            Domain dom = {cam, cam + scaled(dir, h.distance), h};
+            double sum = 0, sum2 = 0;
+            for (int i = 0; i < N; i++) {
+                Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101));
+                Selection sel = {}; sel.random_state = hash(uint32_t(3 * i + 103)); sel.sums = true;
+                walk_hook(dom, path, false, 1, &sel);
+                const double y = sel.color.x;
+                sum += y; sum2 += y * y;
+            }
+            const double mean = sum / N, var = fmax(sum2 / N - mean * mean, 0.0);
+            sd = sqrt(var); se = sqrt(var / N); return mean;
+        };
+        // 1a. Smooth flat refractive sheet + finite delta point light: exact analytical check
+        bounces = 2, sky = 0, cdf = false, sun = true, sun_pos = V(0, 0, 2.0f), sun_intensity = 10.0f, sun_rad = 0;
+        camera_fog = none, world = none, mesh_encloses = false, mesh_vol = none;
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}}; mesh_mat = dielectric(1.5f);
+        buildSheet(3, 3, -1, 1, -1, 1, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+        const double pt_truth = (0.8 / 3.141592653589793) * 0.96 * 10.0 / (2.5 * 2.5);
+        double s_se = 0, s_sd = 0, p_se = 0, p_sd = 0;
+        manifold_on = true; const double f_sms = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, s_se, s_sd);
+        const Hit h1 = HookScene_traverseInstanceBVH_0(Ray{V(0, 0, 0.5f), V(0, 0, -1)}, true, 1e30f, true, NO_HIT, true);
+        Reservoir rp = {}; rp.seed = 77u; Selection rsel = {}; rsel.random_state = 99u; rsel.sums = false;
+        walk_hook(Domain{V(0, 0, 0.5f), V(0, 0, 0.5f) + scaled(V(0, 0, -1), h1.distance), h1}, rp, false, 1, &rsel);
+        const bool ok1a = fabs(f_sms - pt_truth) <= 2.0 * s_se && fabs(rsel.glow.x - pt_truth) < 0.001 && rsel.w_sum == 0.0f;
+        failed += !ok1a; printf("manifold flat point light: SMS %.5f +- %.5f, ReSTIR glow %.5f of %.5f%s\n", f_sms, s_se, rsel.glow.x, pt_truth, ok1a ? "" : "  FAILED");
+        // 1b. Smooth curved refractive lens + HDRI sun onto diffuse floor
+        sun = false, cdf = true, sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 0, sun_rad = 50.0f;
+        buildSheet(10, 10, -1.5f, 1.5f, -1.5f, 1.5f, [](float x, float y) { return 1.0f - 0.12f * (x * x + y * y); },
+            [](float x, float y) { return Vector<float, 2>(-0.24f * x, -0.24f * y); });
+        manifold_on = false; const double l_pt = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 19, p_se, p_sd);
+        manifold_on = true; const double l_sms = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, s_se, s_sd);
+        const double l_z = fabs(l_sms - l_pt) / sqrt(s_se * s_se + p_se * p_se);
+        const bool ok1b = l_z <= 2.0 && s_sd < 0.25 * p_sd;
+        failed += !ok1b;
+        printf("manifold smooth lens: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
+            l_pt, p_se, p_sd, l_sms, s_se, s_sd, l_z, ok1b ? "" : "  FAILED");
+        // 2 & 2b. Rough refractive water sheet (r=0.05, IOR=1.333) + HDRI sun + underwater volume (g=0.9):
+        // (2) sheet encloses seawater; (2b) reef.blend layout: separate seawater boundary below non-volume sheet
+        const Medium seawater = {scaled(ONE, 0.3f), scaled(ONE, 0.35f), 0.9f};
+        camera_fog = seawater, world = none; mesh_mat = dielectric(1.333f); mesh_mat.roughness = 0.05f; sun_row = 1;
+        buildSheet(10, 10, -2.0f, 2.0f, -0.5f, 4.5f, [](float x, float y) { return 1.0f + 0.04f * cosf(1.2f * x) * cosf(1.2f * y); },
+            [](float x, float y) { return Vector<float, 2>(-0.048f * sinf(1.2f * x) * cosf(1.2f * y), -0.048f * cosf(1.2f * x) * sinf(1.2f * y)); });
+        auto runVol = [&](const char* tag) {
+            double lp_se = 0, lp_sd = 0, ls_se = 0, ls_sd = 0;
+            manifold_on = false; const double v_pt = runRay(ZERO, V(0, 1, 0), 1 << 19, p_se, p_sd), v_pt_lo = runRay(ZERO, V(0, 1, 0), 64, lp_se, lp_sd);
+            // 2^16 SMS paths: the path tracer's own part of them, the last scattering vertex's phase ray to the lit sun,
+            // is heavy-tailed, and at 2^14 one sample of it can double their SD
+            manifold_on = true; const double v_sms = runRay(ZERO, V(0, 1, 0), 1 << 16, s_se, s_sd), v_sms_lo = runRay(ZERO, V(0, 1, 0), 64, ls_se, ls_sd);
+            const double v_z = fabs(v_sms - v_pt) / sqrt(s_se * s_se + p_se * p_se);
+            const bool ok = v_z <= 2.0 && s_sd < 0.5 * p_sd && v_sms_lo > 0.3 * v_pt;
+            failed += !ok; printf("manifold %s: PT %.5f +- %.5f (sd %.3f, 64spp %.4f), SMS %.5f +- %.5f (sd %.3f, z=%.2f, 64spp %.4f)%s\n",
+                tag, v_pt, p_se, p_sd, v_pt_lo, v_sms, s_se, s_sd, v_z, v_sms_lo, ok ? "" : "  FAILED");
+        };
+        mesh_encloses = true, mesh_vol = seawater; scene = {{V(0, 4, 0), 1, false, lambert(0, 0), 1, false, none}};
+        runVol("rough water vol");
+        mesh_encloses = false, mesh_vol = none;
+        scene = {{V(0, 4, 0), 1, false, lambert(0, 0), 1, false, none}, {V(0, 2, -10), 10.85f, false, dielectric(1.0f), 1, true, seawater}};
+        runVol("separate vol boundary");
+        // 3. Multi-solution wavy refractive surface: Bernoulli-trial multiplicity correction
+        camera_fog = none, world = none, mesh_encloses = false, mesh_vol = none; mesh_mat = dielectric(1.5f); sun_row = 0;
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        buildSheet(32, 4, -1.5f, 1.5f, -1.0f, 1.0f, [](float x, float) { return 1.0f + 0.10f * cosf(8.0f * x); },
+            [](float x, float) { return Vector<float, 2>(-0.80f * sinf(8.0f * x), 0.0f); });
+        manifold_on = false; const double w_pt = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 19, p_se, p_sd);
+        manifold_on = true; const double w_sms = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 15, s_se, s_sd);
+        const double w_z = fabs(w_sms - w_pt) / sqrt(s_se * s_se + p_se * p_se);
+        const bool ok3 = w_z <= 2.0;
+        failed += !ok3;
+        printf("manifold wavy multi-sol: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f)%s\n",
+            w_pt, p_se, w_sms, s_se, w_z, ok3 ? "" : "  FAILED");
     }
     return failed;
 }
