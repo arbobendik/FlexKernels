@@ -3,6 +3,8 @@
 #include <string.h>
 #include <vector>
 #include <initializer_list>
+#include <time.h>
+#include <algorithm>
 #include "pathtracer.cpp"
 #include "terms.h"
 
@@ -32,6 +34,11 @@ static Material lambert(float albedo, float emits) {
 static Material dielectric(float ior) {
     return Material{ONE, ZERO, 0, 0, 1, ior, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
+
+// Closures as Cycles mixes them: the first sphere a mix of closure_count of these, weighted, where closure_count >= 2
+static Material closure_mats[2]; static float closure_weights[2]; static uint32_t closure_count = 0;
+static Material closureMaterial(uint32_t offset, uint32_t k) { return closure_mats[offset + k]; }
+static float closureWeight(uint32_t offset, uint32_t k) { return closure_weights[offset + k]; }
 
 static Hit last_shaded = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static int skips = 0, skip_misfits = 0, own_skips = 0;
@@ -111,6 +118,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
     Surface surface = {smooth, n, 1e-4f, s.layer[layer], false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
+    if (hit.instance_index == 0) surface.closure_offset = 0, surface.closure_count = closure_count;
     return surface;
 }
 Surface HookScene_surfaceAt_0(Hit hit, V origin, uint32_t state) {
@@ -1400,6 +1408,264 @@ int main() {
             "%.4f of %.4f%s\n", pass[1], pass[0], T, glow[1], glow[0], light, met[1], met[0], 1 - T,
             off ? "  FAILED" : "");
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO, stepped = celled = false;
+    }
+    {
+        auto buildSheet = [](int nx, int ny, float x0, float x1, float y0, float y1, auto hz, auto grad) {
+            mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+            auto vtx = [&](int ix, int iy, V& p, V& n) {
+                const float x = x0 + (x1 - x0) * ix / nx, y = y0 + (y1 - y0) * iy / ny;
+                p = V(x, y, hz(x, y)); auto g = grad(x, y); n = normv(V(-g.x, -g.y, 1.0f));
+                for (int a = 0; a < 3; a++) mesh_lo[a] = fminf(mesh_lo[a], p[a] - 1e-4f), mesh_hi[a] = fmaxf(mesh_hi[a], p[a] + 1e-4f);
+            };
+            for (int iy = 0; iy < ny; iy++) for (int ix = 0; ix < nx; ix++) {
+                V p00, n00, p10, n10, p01, n01, p11, n11;
+                vtx(ix, iy, p00, n00); vtx(ix + 1, iy, p10, n10); vtx(ix, iy + 1, p01, n01); vtx(ix + 1, iy + 1, p11, n11);
+                mesh.push_back({{p00, p10, p11}, {n00, n10, n11}}); mesh.push_back({{p00, p11, p01}, {n00, n11, n01}});
+            }
+        };
+        auto runRay = [](V cam, V dir, int N, double& se, double& sd) {
+            const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
+            Domain dom = {cam, cam + scaled(dir, h.distance), h};
+            double sum = 0, sum2 = 0;
+            for (int i = 0; i < N; i++) {
+                Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101));
+                Selection sel = {}; sel.random_state = hash(uint32_t(3 * i + 103)); sel.sums = true;
+                walk_hook(dom, path, false, 1, &sel);
+                const double y = sel.color.x;
+                sum += y; sum2 += y * y;
+            }
+            const double mean = sum / N, var = fmax(sum2 / N - mean * mean, 0.0);
+            sd = sqrt(var); se = sqrt(var / N); return mean;
+        };
+        // 1a. Smooth flat refractive sheet + finite delta point light: exact analytical check
+        bounces = 2, sky = 0, cdf = false, sun = true, sun_pos = V(0, 0, 2.0f), sun_intensity = 10.0f, sun_rad = 0;
+        camera_fog = none, world = none, mesh_encloses = false, mesh_vol = none;
+        scene = {{V(0, 0, -100), 100, false, {lambert(0.8f, 0)}, 1, 1, false, none}}; mesh_mat = dielectric(1.5f);
+        buildSheet(3, 3, -1, 1, -1, 1, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+        const double pt_truth = (0.8 / 3.141592653589793) * 0.96 * 10.0 / (2.5 * 2.5);
+        double s_se = 0, s_sd = 0, p_se = 0, p_sd = 0;
+        manifold_on = true; const double f_sms = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, s_se, s_sd);
+        const Hit h1 = HookScene_traverseInstanceBVH_0(Ray{V(0, 0, 0.5f), V(0, 0, -1)}, true, 1e30f, true, NO_HIT, true);
+        Reservoir rp = {}; rp.seed = 77u; Selection rsel = {}; rsel.random_state = 99u; rsel.sums = false;
+        walk_hook(Domain{V(0, 0, 0.5f), V(0, 0, 0.5f) + scaled(V(0, 0, -1), h1.distance), h1}, rp, false, 1, &rsel);
+        const bool ok1a = fabs(f_sms - pt_truth) <= 2.0 * s_se && fabs(rsel.glow.x - pt_truth) < 0.001 && rsel.w_sum == 0.0f;
+        failed += !ok1a; printf("manifold flat point light: SMS %.5f +- %.5f, ReSTIR glow %.5f of %.5f%s\n", f_sms, s_se, rsel.glow.x, pt_truth, ok1a ? "" : "  FAILED");
+        // 1b. Smooth curved refractive lens + HDRI sun onto diffuse floor
+        sun = false, cdf = true, sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 0, sun_rad = 50.0f;
+        buildSheet(10, 10, -1.5f, 1.5f, -1.5f, 1.5f, [](float x, float y) { return 1.0f - 0.12f * (x * x + y * y); },
+            [](float x, float y) { return Vector<float, 2>(-0.24f * x, -0.24f * y); });
+        manifold_on = false; const double l_pt = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 19, p_se, p_sd);
+        manifold_on = true; const double l_sms = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, s_se, s_sd);
+        const double l_z = fabs(l_sms - l_pt) / sqrt(s_se * s_se + p_se * p_se);
+        const bool ok1b = l_z <= 2.0 && s_sd < 0.25 * p_sd;
+        failed += !ok1b;
+        printf("manifold smooth lens: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
+            l_pt, p_se, p_sd, l_sms, s_se, s_sd, l_z, ok1b ? "" : "  FAILED");
+        // 2 & 2b. Rough refractive water sheet (r=0.05, IOR=1.333) + HDRI sun + underwater volume (g=0.9):
+        // (2) sheet encloses seawater; (2b) reef.blend layout: separate seawater boundary below non-volume sheet
+        const Medium seawater = {scaled(ONE, 0.3f), scaled(ONE, 0.35f), 0.9f};
+        camera_fog = seawater, world = none; mesh_mat = dielectric(1.333f); mesh_mat.roughness = 0.05f; sun_row = 1;
+        buildSheet(10, 10, -2.0f, 2.0f, -0.5f, 4.5f, [](float x, float y) { return 1.0f + 0.04f * cosf(1.2f * x) * cosf(1.2f * y); },
+            [](float x, float y) { return Vector<float, 2>(-0.048f * sinf(1.2f * x) * cosf(1.2f * y), -0.048f * cosf(1.2f * x) * sinf(1.2f * y)); });
+        auto runVol = [&](const char* tag) {
+            double lp_se = 0, lp_sd = 0, ls_se = 0, ls_sd = 0;
+            manifold_on = false; const double v_pt = runRay(ZERO, V(0, 1, 0), 1 << 19, p_se, p_sd), v_pt_lo = runRay(ZERO, V(0, 1, 0), 64, lp_se, lp_sd);
+            manifold_on = true; const double v_sms = runRay(ZERO, V(0, 1, 0), 1 << 14, s_se, s_sd), v_sms_lo = runRay(ZERO, V(0, 1, 0), 64, ls_se, ls_sd);
+            const double v_z = fabs(v_sms - v_pt) / sqrt(s_se * s_se + p_se * p_se);
+            const bool ok = v_z <= 2.0 && s_sd < 0.5 * p_sd && v_sms_lo > 0.3 * v_pt;
+            failed += !ok; printf("manifold %s: PT %.5f +- %.5f (sd %.3f, 64spp %.4f), SMS %.5f +- %.5f (sd %.3f, z=%.2f, 64spp %.4f)%s\n",
+                tag, v_pt, p_se, p_sd, v_pt_lo, v_sms, s_se, s_sd, v_z, v_sms_lo, ok ? "" : "  FAILED");
+        };
+        mesh_encloses = true, mesh_vol = seawater; scene = {{V(0, 4, 0), 1, false, {lambert(0, 0)}, 1, 1, false, none}};
+        runVol("rough water vol");
+        mesh_encloses = false, mesh_vol = none;
+        scene = {{V(0, 4, 0), 1, false, {lambert(0, 0)}, 1, 1, false, none}, {V(0, 2, -10), 10.85f, false, {dielectric(1.0f)}, 1, 1, true, seawater}};
+        runVol("separate vol boundary");
+        // 3. Multi-solution wavy refractive surface: Bernoulli-trial multiplicity correction
+        camera_fog = none, world = none, mesh_encloses = false, mesh_vol = none; mesh_mat = dielectric(1.5f); sun_row = 0;
+        scene = {{V(0, 0, -100), 100, false, {lambert(0.8f, 0)}, 1, 1, false, none}};
+        buildSheet(32, 4, -1.5f, 1.5f, -1.0f, 1.0f, [](float x, float) { return 1.0f + 0.10f * cosf(8.0f * x); },
+            [](float x, float) { return Vector<float, 2>(-0.80f * sinf(8.0f * x), 0.0f); });
+        manifold_on = false; const double w_pt = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 19, p_se, p_sd);
+        manifold_on = true; const double w_sms = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 15, s_se, s_sd);
+        const double w_z = fabs(w_sms - w_pt) / sqrt(s_se * s_se + p_se * p_se);
+        const bool ok3 = w_z <= 2.0;
+        failed += !ok3;
+        printf("manifold wavy multi-sol: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f)%s\n",
+            w_pt, p_se, w_sms, s_se, w_z, ok3 ? "" : "  FAILED");
+        // Each channel's mean, standard error and SD over N paths from cam along dir, seeds offset by off
+        auto runRay3 = [](V cam, V dir, int N, double mean[3], double se[3], double sd[3], uint32_t off = 0) {
+            const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
+            const Domain dom = {cam, cam + scaled(dir, h.distance), h};
+            double sum[3] = {0, 0, 0}, sum2[3] = {0, 0, 0};
+            for (int i = 0; i < N; i++) {
+                const uint32_t k = uint32_t(i) + off;
+                Reservoir path = {}; path.seed = hash(3 * k + 101);
+                Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = true;
+                const long drawn = caster_draws;
+                walk_hook(dom, path, false, 1, &sel);
+                caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
+                sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
+                for (int c = 0; c < 3; c++) {
+                    const double y = sel.color[c];
+                    sum[c] += y, sum2[c] += y * y;
+                }
+            }
+            for (int c = 0; c < 3; c++) {
+                mean[c] = sum[c] / N;
+                const double var = fmax(sum2[c] / N - mean[c] * mean[c], 0.0);
+                sd[c] = sqrt(var), se[c] = sqrt(var / N);
+            }
+        };
+        auto zOf = [](double a, double sa, double b, double sb) {
+            const double d = fabs(a - b), s = sqrt(sa * sa + sb * sb);
+            return s > 0 ? d / s : (d == 0 ? 0.0 : INFINITY);
+        };
+        // PT of 2^19 paths against SMS of ns paths, seeds of its own, on channels 0 .. channels - 1: PT > 0 and z <= 3
+        // on each; where measured, printed alone
+        auto check = [&](const char* name, V cam, V dir, int channels = 1, int ns = 1 << 14, bool measured = false) {
+            const clock_t t0 = clock();
+            double pm[3], pse[3], psd[3], sm[3], sse[3], ssd[3];
+            manifold_on = false; runRay3(cam, dir, 1 << 19, pm, pse, psd);
+            manifold_on = true; runRay3(cam, dir, ns, sm, sse, ssd, 1u << 20);
+            bool ok = true;
+            printf("manifold %s:", name);
+            for (int c = 0; c < channels; c++) {
+                const double z = zOf(sm[c], sse[c], pm[c], pse[c]);
+                ok = ok && pm[c] > 0 && z <= 3;
+                printf("%s%s PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)", c ? ";" : "",
+                    channels > 1 ? (c == 0 ? " R" : c == 1 ? " G" : " B") : "", pm[c], pse[c], psd[c], sm[c], sse[c],
+                    ssd[c], z);
+            }
+            printf(" [%.1f s]%s\n", double(clock() - t0) / CLOCKS_PER_SEC, measured ? " (measured only)" : ok ? "" : "  FAILED");
+            failed += !ok && !measured;
+            return ok;
+        };
+        // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period
+        // seen by the floor below, each found by a few percent of seeds; SMS's variance finite, its SD alike at 2^12
+        // and 2^15 paths
+        {
+            const clock_t t0 = clock();
+            buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [](float x, float) { return 1.0f + 0.016f * cosf(60.0f * x); },
+                [](float x, float) { return Vector<float, 2>(-0.96f * sinf(60.0f * x), 0.0f); });
+            double pm[3], pse[3], psd[3], am[3], ase[3], asd[3], bm[3], bse[3], bsd[3];
+            manifold_on = false; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 19, pm, pse, psd);
+            manifold_on = true; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 12, am, ase, asd, 1u << 20);
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 15, bm, bse, bsd, 1u << 21);
+            const double za = zOf(am[0], ase[0], pm[0], pse[0]), zb = zOf(bm[0], bse[0], pm[0], pse[0]),
+                ratio = fmax(asd[0], bsd[0]) / fmin(asd[0], bsd[0]);
+            const bool ok = pm[0] > 0 && za <= 3 && zb <= 3 && ratio <= 1.5;
+            failed += !ok;
+            printf("manifold low-p wavy sheet: PT %.5f +- %.5f (sd %.3f), SMS 2^12 %.5f +- %.5f (sd %.3f, z=%.2f), "
+                "SMS 2^15 %.5f +- %.5f (sd %.3f, z=%.2f), SD ratio %.3f [%.1f s]%s\n", pm[0], pse[0], psd[0], am[0],
+                ase[0], asd[0], za, bm[0], bse[0], bsd[0], zb, ratio, double(clock() - t0) / CLOCKS_PER_SEC,
+                ok ? "" : "  FAILED");
+        }
+        // 5c. Delta arming: a floor of a smooth specular lobe (IOR 1.5, roughness 0), then of a smooth clear coat, over
+        // its diffuse one under the lens and the sun, seen obliquely so its mirror path refracts by the lens toward
+        // the sun pixel
+        buildSheet(10, 10, -1.5f, 1.5f, -1.5f, 1.5f, [](float x, float y) { return 1.0f - 0.12f * (x * x + y * y); },
+            [](float x, float y) { return Vector<float, 2>(-0.24f * x, -0.24f * y); });
+        const V glint_dir = normv(V(0.022f, 0.126f, -0.99f)), glint_cam = scaled(glint_dir, 0.5f / glint_dir.z);
+        Material glinting = lambert(0.8f, 0);
+        glinting.ior = 1.5f, glinting.roughness = 0;
+        scene[0].layer[0] = glinting;
+        check("delta arming, smooth specular floor", glint_cam, glint_dir);
+        // Its coat IOR and tint set: the C++ Material has none of Slang's defaults, lambert's leaving them 0
+        Material coated = lambert(0.8f, 0);
+        coated.coat = 1, coated.coat_roughness = 0, coated.coat_ior = 1.5f, coated.coat_tint = ONE;
+        scene[0].layer[0] = coated;
+        check("delta arming, smooth coat floor", glint_cam, glint_dir);
+        // A near-specular coat (roughness 0.01) left to the path tracer as the delta ones
+        coated.coat_roughness = 0.01f;
+        scene[0].layer[0] = coated;
+        check("near-specular coat floor (roughness 0.01)", glint_cam, glint_dir);
+        // A mixed x: closures, a 0.05 rough (then a smooth) glossy, a metal of albedo 0.9, and a diffuse 0.8, half each,
+        // the surface's material their average; SMS takes every closure's lobes but delta ones and the path tracer arms
+        // on any non-delta lobe
+        fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
+        closure_mats[1] = lambert(0.8f, 0), closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+        for (const float rough : {0.05f, 0.0f}) {
+            closure_mats[0] = Material{scaled(ONE, 0.9f), ZERO, rough, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+            Material averaged = lambert(0.85f, 0);
+            averaged.metallic = 0.5f, averaged.roughness = 0.5f * (rough + 1);
+            scene[0].layer[0] = averaged;
+            char name[80];
+            snprintf(name, sizeof name, "mixed floor, %g rough glossy + diffuse closures", rough);
+            check(name, glint_cam, glint_dir);
+        }
+        // The mixed floor (0.05 rough) under a binding limit by kind: glossy 0, then diffuse 0; SMS sums only the live
+        // kinds' slots of the closures. Glossy 0 leaves PT the diffuse caustic alone, heavy-tailed: PT 2^21, SMS 2^16
+        for (const uint32_t limit : {0x1F7DF01Fu, 0x1F7DF7C0u}) {
+            closure_mats[0] = Material{scaled(ONE, 0.9f), ZERO, 0.05f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+            Material averaged = lambert(0.85f, 0);
+            averaged.metallic = 0.5f, averaged.roughness = 0.525f;
+            scene[0].layer[0] = averaged;
+            fkBounceLimits = limit;
+            if (limit == 0x1F7DF7C0u) {
+                check("mixed floor, diffuse limit 0", glint_cam, glint_dir);
+                continue;
+            }
+            double pm[3], pse[3], psd[3], sm[3], sse[3], ssd[3];
+            manifold_on = false; runRay3(glint_cam, glint_dir, 1 << 21, pm, pse, psd, 1u << 24);
+            manifold_on = true; runRay3(glint_cam, glint_dir, 1 << 16, sm, sse, ssd, 3u << 23);
+            const double z = zOf(sm[0], sse[0], pm[0], pse[0]);
+            const bool ok = pm[0] > 0 && z <= 3;
+            failed += !ok;
+            printf("manifold mixed floor, glossy limit 0: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
+                pm[0], pse[0], psd[0], sm[0], sse[0], ssd[0], z, ok ? "" : "  FAILED");
+        }
+        fkBounceLimits = 0x1F7DF7DFu;
+        closure_count = 0;
+        scene[0].layer[0] = lambert(0.8f, 0);
+        // An axis-aligned box of flat faces, wound outward, each face split along its (lo, lo) - (hi, hi) diagonal
+        auto buildBox = [](V lo, V hi) {
+            mesh.clear(); mesh_lo = lo - V(1e-4f, 1e-4f, 1e-4f); mesh_hi = hi + V(1e-4f, 1e-4f, 1e-4f);
+            for (int a = 0; a < 3; a++) for (int s = 0; s < 2; s++) {
+                const int b = (a + 1) % 3, c = (a + 2) % 3;
+                auto corner = [&](int u, int v) { V p; p[a] = s ? hi[a] : lo[a], p[b] = u ? hi[b] : lo[b], p[c] = v ? hi[c] : lo[c]; return p; };
+                V n = ZERO; n[a] = s ? 1.0f : -1.0f;
+                const V p00 = corner(0, 0), p10 = corner(1, 0), p11 = corner(1, 1), p01 = corner(0, 1);
+                // (p10 - p00) x (p11 - p00) along +a
+                if (s) mesh.push_back({{p00, p10, p11}, {n, n, n}}), mesh.push_back({{p00, p11, p01}, {n, n, n}});
+                else mesh.push_back({{p00, p11, p10}, {n, n, n}}), mesh.push_back({{p00, p01, p11}, {n, n, n}});
+            }
+        };
+        // 5d. Light facing away: the harness has no one-sided area emitter (its light tree holds the point lamp alone,
+        // which no path meets), so the sun pixel behind the receiver's face: a diffuse ball's side facing +x under a
+        // sun toward -x (row 1, column 0), lit by way of a mirror slab at x = 1.5 alone
+        buildBox(V(1.5f, -1, 0.2f), V(1.55f, 1, 3.2f));
+        mesh_mat = Material{ONE, ZERO, 0, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        scene = {{ZERO, 0.5f, false, {lambert(0.8f, 0)}, 1, 1, false, none}};
+        sun_row = 1, sun_col = 0;
+        check("light facing away past a mirror", V(1.2f, 0, 0), V(-1, 0, 0));
+        // The mirror rough (glossy metal, roughness 0.1, gold-tinted): glossy SMS of a reflecting caster, by channel
+        mesh_mat.roughness = 0.1f, mesh_mat.albedo = V(1.0f, 0.78f, 0.34f);
+        check("light facing away past a rough gold mirror", V(1.2f, 0, 0), V(-1, 0, 0), 3);
+        mesh_mat.roughness = 0, mesh_mat.albedo = ONE;
+        // 5i. Contact caustics: x 1e-3 below a flat glass sheet at the origin, 1e-2 and 0.5 below it at (1000, 1000, 0)
+        // (|p| ~ 1.4e3, a float's ulp 6e-5 to 1.2e-4 there: a 1e-3 gap is 8-16 ulps, its directions quantized by ~10%
+        // in PT and SMS alike); the sun overhead. With the seeds SMS drew per path, its trials included, and the share
+        // of SMS paths lit
+        auto seeds = [] {
+            printf("  %.2f seeds drawn per SMS path (most %ld), %.4f of SMS paths lit\n", double(caster_draws) / (1 << 14),
+                caster_draws_max, double(sms_lit) / (1 << 14));
+        };
+        auto contact = [&](const char* name, V at, float gap, bool measured = false) {
+            buildSheet(4, 4, at.x - 1, at.x + 1, at.y - 1, at.y + 1, [gap](float, float) { return gap; },
+                [](float, float) { return Vector<float, 2>(0, 0); });
+            scene = {{V(at.x, at.y, -100), 100, false, {lambert(0.8f, 0)}, 1, 1, false, none}};
+            caster_draws = caster_draws_max = sms_lit = 0;
+            check(name, V(at.x, at.y, 0.5f * fminf(gap, 1e-3f)), V(0, 0, -1), 1, 1 << 14, measured);
+            seeds();
+        };
+        sun_row = 0, sun_col = 4, mesh_mat = dielectric(1.5f);
+        contact("contact 1e-3 below a sheet at the origin", ZERO, 1e-3f);
+        contact("contact 1e-2 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-2f);
+        contact("0.5 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 0.5f);
+        // The float32 geometry limit: 1e-3 below it there, 8-16 ulps, measured alone
+        contact("float32 geometry limit, contact 1e-3 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-3f, true);
+        mesh.clear(); manifold_on = false; sun_rad = 0; sun_pos = SUN; sun_intensity = 1e8f;
     }
     return failed;
 }
