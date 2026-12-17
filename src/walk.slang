@@ -760,6 +760,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(float3, manifoldSegment, (Ray ray, float l, inout float3 extinction, inout uint2 filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), "vec3<f32>(1.0)", \
         "fcptManifoldSegment($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
+    /* SMS at a vertex (manifoldSample), its one compiled copy: on CUDA a direct callable of the host's */ \
+    X(float3, manifoldCallable, (ManifoldVertex v, uint seed, float3 throughput, float3 spectral_weight), \
+        "vec3<f32>(0.0)", "fcptManifoldCallable($0, $1, $2, $3)") \
     X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
     /* Of a volume alone's face, the volume alone a ray leaving it enters, else UINT_MAX */ \
     X(uint, outsideAlone, (Hit hit), "0xFFFFFFFFu", "fcptOutsideAlone($0)") \
@@ -1319,11 +1322,12 @@ func closuresLight(in_dir: float3, light: TreeSample, surface: Surface, waveleng
         + density * density), weigh);
 }
 
-func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: float3, material: Material, eta_i: float, eta_o: float, competing: bool, facets: Facets) -> float3 {
+func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: float3, material: Material, eta_i: float, eta_o: float, competing: bool, facets: Facets, skip_slot: uint = 6u) -> float3 {
     let refracted: bool = dot(geometry_n, - in_dir) * dot(geometry_n, light.dir) <= 0.0f;
     var throughputs: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, light.dir, smooth_n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
+    if (skip_slot < 6u) pdfs[skip_slot] = 0.0f;
     let weigh: bool = competing && light.density != 0.0f;
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
@@ -1389,8 +1393,10 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
         context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
 }
 
-func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
-    is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint) -> float3 {
+// SKIP: the BSDF slot of the caster lobe SMS takes, none (6) where SMS is off; a constant, so that a walk without SMS
+// compiles skySeen as it was
+func skySeen<S: IScene, let SKIP: uint = 6u>(scene: S, in_dir: float3, dir: float3, surface: Surface, wavelength: float,
+    eta: float2, is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint) -> float3 {
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
         return closuresSky(scene, in_dir, dir, surface.smooth_n, surface.geometry_n, surfaceClosureOffset(surface),
             surfaceClosureCount(surface), wavelength, eta.x, eta.y, is_inside, surface.random_state, pdf, competing,
@@ -1400,7 +1406,8 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface,
     let material: Material = pathMaterial(surface.material, wavelength);
     var terms: float3[6];
     var pdfs: float[6];
-    let seen: float3 = skyLobes(in_dir, dir, surface, material, eta, is_inside, facets, pdf, competing, terms, pdfs);
+    let seen: float3 = skyLobes(in_dir, dir, surface, material, eta, is_inside, facets, pdf, competing, terms, pdfs,
+        SKIP);
     // Where the world reads Light Path, the world as each lobe's ray sees it, before the shadow ray
     if (scene.worldReadsPath() && !all(seen == float3(0.0f))) {
         return skyColor(scene, dir, terms, pdfs, depth);
@@ -1408,16 +1415,29 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface,
     return seen;
 }
 
+// skySeen past SMS's caster slot skip_slot (1 or 2; 6 none), each slot its own constant
+[ForceInline]
+func skySeenPast<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
+    is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint) -> float3 {
+    if (skip_slot == 1u) {
+        return skySeen<S, 1u>(scene, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth);
+    }
+    if (skip_slot == 2u) {
+        return skySeen<S, 2u>(scene, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth);
+    }
+    return skySeen<S, 6u>(scene, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth);
+}
+
 func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: float, eta: float2, is_inside: bool,
     init_random_state: uint, facets: Facets, competing: bool
-    , context: ShadowContext
+    , context: ShadowContext, skip_slot: uint = 6u
     ) -> SkySample {
     let dir: float3 = skyDirection(scene, init_random_state);
     let pdf: float = environmentPdf(scene, dir);
     var seen: float3 = float3(0.0f);
     if (pdf > 0.0f) {
-        seen = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
-            context.depth);
+        seen = skySeenPast(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
+            context.depth, skip_slot);
     }
     if (all(seen == float3(0.0f))) {
         return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
@@ -1444,9 +1464,13 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
 // competes (the last vertex, whose BSDF ray is not traced)
 // Each lobe reached toward dir by its term in terms, their sum returned
 func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material, eta: float2, is_inside: bool,
-    facets: Facets, pdf: float, competing: bool, out terms: float3[6], out pdfs: float[6]) -> float3 {
+    facets: Facets, pdf: float, competing: bool, out terms: float3[6], out pdfs: float[6], skip_slot: uint = 6u) -> float3 {
     let refracted: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
     BSDF(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets, terms, pdfs);
+    if (skip_slot < 6u) {
+        terms[skip_slot] = float3(0.0f);
+        pdfs[skip_slot] = 0.0f;
+    }
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
@@ -1759,11 +1783,12 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> fl
     return w.F * (g1_v * g1_l / (4.0f * n_i_dot_v));
 }
 
-struct ManifoldVertex {
-    float3 x, in_dir; bool is_surface, is_inside, mixed; float g_in, wavelength;
-    Surface surface; Material material; float2 eta; Facets facets; ShadowContext context; uint b;
+public struct ManifoldVertex {
+    public float3 x, in_dir; public bool is_surface, is_inside, mixed; public float g_in, wavelength;
+    public Surface surface; public Material material; public float2 eta; public Facets facets;
+    public ShadowContext context; public uint b;
     // Bounce limits
-    uint last_b, counts, limits;
+    public uint last_b, counts, limits;
 }
 
 // Evaluate vertex F_x(wi_x) (phaseHG at volume scatter or BSDF * cos at surface) and segment-1 ray origin/medium
@@ -1951,7 +1976,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 }
 
 // Sample one light-tree emitter and one HDRI sky direction, connecting each via unbiased SMS
-[noinline] func manifoldSample<S: IScene>(scene: S, v: ManifoldVertex, rng_seed: uint, throughput: float3,
+[noinline] public func manifoldSample<S: IScene>(scene: S, v: ManifoldVertex, rng_seed: uint, throughput: float3,
     spectral_weight: float3) -> float3 {
     var rng: uint = rng_seed; var sum: float3 = float3(0.0f);
     for (var pass: uint = 0u; pass < 2u; pass++) {
@@ -2022,7 +2047,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
     inout prev: Vertex, inout nee_vertex: NEEVertex, inout sky_pdf: float, inout sel: Selection, wavelength: float,
-    spectral_weight: float3, last_b: uint, limits: uint, inout counts: uint,
+    spectral_weight: float3, last_b: uint, limits: uint, inout counts: uint, inout manifold_state: uint,
     out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
     let varying: bool = scene.varyingUsed() && any(filling != UINT_MAX);
@@ -2098,10 +2123,30 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
             return true;
         }
+        let manifolds: bool = b < last_b && withinLimits(taken(counts, BOUNCE_VOLUME), limits);
+        if (scene.manifoldUsed()) manifold_state = select(0u, 1u, manifolds);
         if (!replay) {
             let strata: uint = insertBits(0u, extractBits(chain.path, PATH_STRATIFIED, 8u), PATH_STRATIFIED, 8u);
             offerLit<RESAMPLE>(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, strata, b, counts,
                 chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
+            if (scene.manifoldUsed()) {
+                if (manifolds) {
+                    var mv: ManifoldVertex = {};
+                    mv.x = ray.origin; mv.in_dir = ray.unit_direction;
+                    mv.g_in = g_in; mv.wavelength = wavelength; mv.b = b; mv.last_b = last_b; mv.counts = counts;
+                    mv.limits = limits;
+                    mv.context = ShadowContext(extinction_in, extinction_in, uint4(filling, filling),
+                        ray.unit_direction, b, arrivalLobe(b, prev.lobe), false, along, width, noHit(), false);
+                    let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
+                        spectral_weight);
+                    if (any(mf != float3(0.0f))) {
+                        if (RESAMPLE && !sel.sums) sel.glow += mf / density;
+                        else offerLit<RESAMPLE>(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain,
+                            false, strata, b, counts, chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale,
+                            density);
+                    }
+                }
+            }
             let survival_probability: float = survivalProbability(abs(throughput), density);
             if (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value) {
                 return true;
@@ -2338,6 +2383,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
     var counts: uint = 0u;
+    var manifold_state: uint = 0u;
     var limits: uint = scene.bounceLimits();
     if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u) {
         limits -= 1u << BOUNCE_TRANSPARENT;
@@ -2348,6 +2394,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     if (wave.resume) {
         last_b = wave.s.last_b; counts = wave.s.counts;
         camera_pending = false;
+        if (scene.manifoldUsed()) { manifold_state = last_b >> 30u; last_b &= 0x3FFFFFFFu; }
     }
 #endif
     var raster: float2 = dom.raster;
@@ -2378,6 +2425,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             last_b = scene.maxBounces();
             if (RESAMPLE && !sel.sums) last_b = min(last_b, LAST_VERTEX);
             counts = 0u;
+            manifold_state = 0u;
             path_done = false;
 #else
             break;
@@ -2405,7 +2453,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
                 width, spread, prev, nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts,
-                ended)) {
+                manifold_state, ended)) {
                 if (!REGEN || replay) {
                     return ended;
                 }
@@ -2434,7 +2482,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #define WAVE_KEPT(T, n) if (RESAMPLE) wave.x.n = n;
             WAVE_LOCALS(WAVE_SAVE) WAVE_RESTIR(WAVE_KEPT)
             wave.s.viewed = viewed; wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
-            wave.s.last_b = last_b; wave.s.counts = counts;
+            wave.s.last_b = select(last_b, last_b | (manifold_state << 30u), scene.manifoldUsed());
+            wave.s.counts = counts;
             wave.suspended = true;
             return fail;
         }
@@ -2480,7 +2529,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 threshold = RESTIR_FOOTPRINT / geometry_density;
             }
         }
-        let footprint: bool = scatter && prev.rough && prev.pdf * geometry_density * threshold <= 1.0f;
+        let footprint: bool = scatter && prev.rough && prev.pdf * geometry_density * threshold <= 1.0f
+            && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
         // First dispersive hit: λ from the seed and the path's stratum, which every replay draws again
         // f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ)
@@ -2515,11 +2565,18 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, n_dot_v, eta.x,
             eta.y);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
+        let at_caster: bool = scene.manifoldUsed() && !point_light_lighting && scatter && scene.isManifoldCaster(hit);
+        let manifold_from_x: bool = at_caster && manifold_state == 1u;
+        let caster_refracting: bool = material.transmission > 0.0f && material.ior != 1.0f;
+        let skip_slot: uint = select(6u, select(2u, 1u, caster_refracting), manifold_from_x);
         // Emission met, of the surface or a point light, weighted against light sampling at the vertex the ray left
         var emission: float3 = emitted(scene, material.emissive, ray.unit_direction, front_n);
         if (point_light_lighting) {
             emission = scene.calculatePointLightContrib(hit.instance_index, ray.unit_direction, b,
                 arrivalLobe(b, prev.lobe), hit.distance);
+        }
+        if (scene.manifoldUsed() && manifold_state == 2u && (point_light_lighting || scene.lightSlot(hit) != UINT_MAX)) {
+            emission = float3(0.0f);
         }
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
@@ -2570,7 +2627,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (hair) lit = hairLight(scene, surface, ray.unit_direction, light, competing); else
                 if (mixed) lit = closuresLight(ray.unit_direction, light, surface, wavelength, eta, competing);
                 else lit = lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y,
-                    competing, facets);
+                    competing, facets, skip_slot);
             }
         }
         if (arrived) {
@@ -2599,8 +2656,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     return fail;
                 }
                 if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
-                let sky_f: float3 = skySeen(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
-                    facets, environmentPdf(scene, r.dir), b < last_b, b);
+                let sky_f: float3 = skySeenPast(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
+                    facets, environmentPdf(scene, r.dir), b < last_b, b, skip_slot);
                 return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
                     density / r.jac);
             }
@@ -2614,7 +2671,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
                 // Forced reconnection to the environment direction, drawn independently of the vertex (unit Jacobian)
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
-                    b < last_b , context
+                    b < last_b , context, skip_slot
                     );
                 return Shift(pathColor(throughput * sky.color, spectral_weight, wavelength), 1.0f);
             }
@@ -2652,11 +2709,25 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (nee && !hair && environmentMapped(scene)) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
-                    b < last_b , context
-                    );
+                    b < last_b, context, skip_slot);
                 if (any(sky.color != float3(0.0f))) offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint,
                     strata, b, counts, chain_throughput, sky.dir, sky.radiance, pathColor(throughput * sky.color,
                     spectral_weight, wavelength), END_SKY, scale, density);
+            }
+            if (scene.manifoldUsed() && nee && !hair && !at_caster && b < last_b) {
+                var mv: ManifoldVertex = {};
+                mv.x = ray.origin; mv.in_dir = ray.unit_direction;
+                mv.is_surface = true; mv.is_inside = is_inside; mv.mixed = mixed;
+                mv.wavelength = wavelength; mv.surface = surface; mv.material = material;
+                mv.eta = eta; mv.facets = facets; mv.context = context; mv.b = b; mv.last_b = last_b; mv.counts = counts;
+                mv.limits = limits;
+                let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
+                    spectral_weight);
+                if (any(mf != float3(0.0f))) {
+                    if (RESAMPLE && !sel.sums) sel.glow += mf / density;
+                    else offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint, strata, b, counts,
+                        chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale, density);
+                }
             }
         }
         if (scatter && (live || passing)) {
@@ -2866,6 +2937,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             ray.unit_direction = dir;
             ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
+            if (scene.manifoldUsed() && !straight) {
+                if (manifold_from_x) manifold_state = select(0u, 2u, lobe_index == select(LOBE_REFLECT, LOBE_REFRACT, caster_refracting));
+                // mixed x: SMS over every non-delta closure lobe (manifoldVertexWeight)
+                else manifold_state = select(0u, 1u, nee && !hair && !at_caster && b < last_b
+                    && ((mixed && !delta) || (!mixed && (spread_out || roughness >= MANIFOLD_ROUGH))));
+            }
         } else {
             prev.rough = false;
             // Environment next event estimation never passes texels, escapes through them take the full weight
@@ -2927,7 +3004,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let unscattered: uint = b;
             if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
-                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
+                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, ended)) {
                 if (!REGEN || replay) {
                     return ended;
                 }
@@ -2938,7 +3015,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (hit.instance_index == UINT_MAX) {
             var escaped: Shift = fail;
-            if (b <= last_b || straight) {
+            if ((b <= last_b || straight) && !(scene.manifoldUsed() && manifold_state == 2u
+                && environmentMapped(scene))) {
                 escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
             }
@@ -3566,6 +3644,17 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
     from: float, to: float, inout state: uint, ray: MediumRay, absorbing: bool, inout glowed: float3) -> float3 {
     HookScene scene;
     return passing(scene, medium, material, origin, direction, from, to, state, ray, absorbing, glowed);
+}
+// SMS at vertex v, the scene's manifoldCallable on HookScene: CUDA's direct callable runs it
+[CudaDeviceExport] public func manifold_hook(v: ManifoldVertex, seed: uint, throughput: float3, spectral_weight: float3)
+    -> float3 {
+    __target_switch {
+    case cuda:
+    case cpp:
+        HookScene scene;
+        return manifoldSample(scene, v, seed, throughput, spectral_weight);
+    default: return float3(0.0f);
+    }
 }
 #ifndef FK_REGEN_ALONE
 [CudaDeviceExport] public func walk_hook(dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection) -> Shift {
