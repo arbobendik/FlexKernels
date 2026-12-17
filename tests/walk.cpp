@@ -10,6 +10,11 @@ using V = Vector<float, 3>;
 static const V ZERO(0, 0, 0), ONE(1, 1, 1);
 static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
+static V crossv(V a, V b) { return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
+static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
+struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
+static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
+static bool mesh_encloses = false, manifold_on = false;
 struct Shape { V center; float radius; bool inward; Material layer[2]; unsigned layers; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
 static std::vector<Shape> scene;
@@ -33,7 +38,7 @@ static int skips = 0, skip_misfits = 0, own_skips = 0;
 static V last_point;
 static float last_ior = 1;
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool viewed) {
-    if (left.instance_index != 0xFFFFFFFFu)
+    if (left.instance_index != 0xFFFFFFFFu && !manifold_on)
         skips++, skip_misfits += left.instance_index != last_shaded.instance_index
             || left.distance != last_shaded.distance
             || ray.origin.x != last_point.x || ray.origin.y != last_point.y || ray.origin.z != last_point.z
@@ -61,6 +66,24 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
             break;
         }
     }
+    if (!mesh.empty()) {
+        float tmin = near, tmax = hit.distance;
+        for (int a = 0; a < 3; a++) {
+            const float inv = 1.0f / ray.unit_direction[a], t0 = (mesh_lo[a] - ray.origin[a]) * inv, t1 = (mesh_hi[a] - ray.origin[a]) * inv;
+            tmin = fmaxf(tmin, fminf(t0, t1)); tmax = fminf(tmax, fmaxf(t0, t1));
+        }
+        if (tmin <= tmax) for (uint32_t i = 0; i < mesh.size(); i++) {
+            if (left.instance_index == MESH_INST && left.triangle_index == i) continue;
+            const Tri& tr = mesh[i]; const V e1 = tr.p[1] - tr.p[0], e2 = tr.p[2] - tr.p[0], h = crossv(ray.unit_direction, e2);
+            const float det = dotv(e1, h); if (fabsf(det) < 1e-12f) continue;
+            const float inv = 1.0f / det; const V s = ray.origin - tr.p[0]; const float u = inv * dotv(s, h);
+            if (u < -1e-6f || u > 1.0f + 1e-6f) continue;
+            const V q = crossv(s, e1); const float v = inv * dotv(ray.unit_direction, q);
+            if (v < -1e-6f || u + v > 1.0f + 1e-6f) continue;
+            const float t = inv * dotv(e2, q);
+            if (t > near && t < hit.distance) hit = {Vector<float, 2>(fmaxf(0, u), fmaxf(0, v)), MESH_INST, i, 0, t};
+        }
+    }
     return hit;
 }
 static V handed_direction;
@@ -68,6 +91,12 @@ static int shaded_misfits = 0;
 static bool unit_normals = true;
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t depth, uint32_t,
     V dir, Vector<float, 2>) {
+    if (hit.instance_index == MESH_INST) {
+        const Tri& tr = mesh[hit.triangle_index];
+        const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
+        const V ns = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
+        return Surface{ns, ng, 0.0f, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+    }
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[layer].ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
         && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
@@ -107,23 +136,23 @@ SampleBSDF HookScene_sampleHair_0(V hair, V albedo, V tint, V in_dir, uint32_t s
 Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V, uint32_t, float) {
     return HookScene_surfaceAt_0(hit, point, state);
 }
-uint32_t HookScene_layers_0(Hit hit) { return scene[hit.instance_index].layers; }
+uint32_t HookScene_layers_0(Hit hit) { return hit.instance_index == MESH_INST ? 1u : scene[hit.instance_index].layers; }
 // Sun: irradiance 1 along -x, a delta light 1e4 along +x of intensity 1e8
-static bool sun = false;
-static const V SUN(1e4f, 0, 0);
+static bool sun = false; static const V SUN(1e4f, 0, 0); static V sun_pos = SUN; static float sun_intensity = 1e8f;
 static int light_reads = 0;
 Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return light_reads++, Vector<uint32_t, 4>(sun ? 2 : 1, 0, 0, 0); }
 uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
-    return sun ? LightBounds{SUN, SUN, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
+    return sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
 Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit) { return 0; }
 static bool slot_leaf = false;
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf; }
-Light HookScene_light_0(uint32_t) { return Light{SUN, 0, ONE, 1e8f, 0}; }
+Light HookScene_light_0(uint32_t) { return Light{sun_pos, 0, ONE, sun_intensity, 0}; }
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
-Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
+static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
+Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
 V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return ZERO; }
 V HookScene_hitPosition_0(Hit hit) {
     const Shape& s = scene[hit.instance_index];
@@ -136,6 +165,7 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
     for (float along = 0;; surface = true, left = NO_HIT) {
         const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false);
         if (hit.instance_index == 0xFFFFFFFFu) return scaled(ONE, share);
+        if (hit.instance_index == MESH_INST) return ZERO;
         const Material& m = scene[hit.instance_index].layer[0];
         if (!(m.transmission == 1 && m.ior == 1 && scene[hit.instance_index].layers == 1))
             share *= 1 - scene[hit.instance_index].coverage;
@@ -157,7 +187,8 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint3
     }
     const Hit first = HookScene_traverseInstanceBVH_0(ray, false, l, surface, left, false);
     // A ray toward the sky past every surface leaves its medium at once, as the walk's escapes do
-    const float inside = first.instance_index == 0xFFFFFFFFu && !(l < 4294967296.0f) ? 0 : fminf(first.distance, l);
+    const float inside = first.instance_index == 0xFFFFFFFFu && !(l < 4294967296.0f)
+        ? (left.instance_index == MESH_INST ? 100.0f : 0.0f) : fminf(first.distance, l);
     const V through = shadowThrough(ray, l, surface, left);
     return V(through.x * expf(-extinction.x * inside), through.y * expf(-extinction.y * inside),
         through.z * expf(-extinction.z * inside));
@@ -172,18 +203,28 @@ static V below(0, 0, 0);
 static bool lobe_world = false;
 bool fcptWorldReadsPath() { return lobe_world; }
 bool fcptFlagsEscapes() { return true; }
+static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
+    if (sun_rad > 0) {
+        const float s = atan2f(-dir.y, dir.x) / 6.283185307f + 0.5f, t = acosf(fmaxf(-1.0f, fminf(1.0f, dir.z))) / 3.141592654f;
+        const uint32_t c = uint32_t(fminf(fmaxf(s * sun_w, 0.0f), float(sun_w - 1u))), r = uint32_t(fminf(fmaxf(t * sun_h, 0.0f), float(sun_h - 1u)));
+        return scaled(ONE, c == sun_col && r == sun_row ? sun_rad : 0.0f);
+    }
     lobe &= ~8u;  // An escape's flag, bsdf.slang's LOBE_ESCAPE
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
     return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 ? 0.5f : 1));
 }
 V HookScene_ambient_0() { return ONE; }
-Vector<uint32_t, 2> HookScene_environmentMapSize_0() { return Vector<uint32_t, 2>(4, 2); }
-static bool cdf = true;
-static int cdf_reads = 0;
-Vector<uint32_t, 2> HookScene_environmentCdfSize_0() { return Vector<uint32_t, 2>(cdf ? 5 : 1, cdf ? 2 : 1); }
+Vector<uint32_t, 2> HookScene_environmentMapSize_0() { return sun_rad > 0 ? Vector<uint32_t, 2>(sun_w, sun_h) : Vector<uint32_t, 2>(4, 2); }
+static bool cdf = true; static int cdf_reads = 0;
+Vector<uint32_t, 2> HookScene_environmentCdfSize_0() {
+    return sun_rad > 0 ? Vector<uint32_t, 2>(cdf ? sun_w + 1u : 1u, cdf ? sun_h : 1u) : Vector<uint32_t, 2>(cdf ? 5 : 1, cdf ? 2 : 1);
+}
 Vector<float, 4> HookScene_environmentCdf_0(Vector<uint32_t, 2> cell) {
     cdf_reads++;
+    if (sun_rad > 0)
+        return cell.x == sun_w ? Vector<float, 4>(cell.y >= sun_row ? 1.0f : 0.0f, cell.y == sun_row ? 1.0f : 0.0f, 0, 0)
+            : Vector<float, 4>(cell.x >= sun_col ? 1.0f : 0.0f, cell.x == sun_col ? 1.0f : 0.0f, 0, 0);
     if (one_cell)
         return cell.x == 4 ? Vector<float, 4>(1, cell.y == 0, 0, 0) : Vector<float, 4>(cell.x >= 1, cell.x == 1, 0, 0);
     return cell.x == 4 ? Vector<float, 4>((cell.y + 1) / 2.0f, 0.5f, 0, 0)
@@ -201,22 +242,63 @@ bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
-bool fcptManifoldUsed() { return false; }
-bool fcptManifoldUnbiased() { return true; }
-Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
-bool HookScene_isManifoldCaster_0(Hit) { return false; }
-Hit HookScene_sampleManifoldCaster_0(V, V, V) { return NO_HIT; }
+bool fcptManifoldUsed() { return manifold_on; }
+Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
+bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instance_index == MESH_INST; }
+// FCPT's seeding (adapter.cuh's fcptSampleManifoldCaster): a direction from origin in a cone about axis, of cosine
+// 0.94, 0.57 or -1 (the sphere) for u.x < 0.5, < 0.85, else; the first caster along it, past up to 16 clear surfaces.
+// Seeds drawn, the reference and the trials one each, and the most of one path's; SMS paths lit
+static long caster_draws = 0, caster_draws_max = 0, sms_lit = 0;
+Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
+    caster_draws++;
+    if (mesh.empty()) return NO_HIT;
+    const V up = fabsf(axis.z) < 0.999f ? V(0, 0, 1) : V(1, 0, 0);
+    const V t1 = normv(crossv(up, axis)), t2 = crossv(axis, t1);
+    const float cos_max = u.x < 0.5f ? 0.94f : u.x < 0.85f ? 0.57f : -1.0f;
+    const float cos_t = 1 - u.y * (1 - cos_max), sin_t = sqrtf(fmaxf(0, 1 - cos_t * cos_t)), phi = 6.2831853f * u.z;
+    const V dir = scaled(t1, cosf(phi) * sin_t) + scaled(t2, sinf(phi) * sin_t) + scaled(axis, cos_t);
+    V pos = origin;
+    float total = 0;
+    Hit left = NO_HIT;
+    for (int hop = 0; hop < 16; hop++) {
+        const Hit h = HookScene_traverseInstanceBVH_0(Ray{pos, dir}, false, 4294967296.0f, true, left, false);
+        if (h.instance_index == 0xFFFFFFFFu) return NO_HIT;
+        total += h.distance;
+        if (h.instance_index == MESH_INST) return Hit{h.uv, MESH_INST, h.triangle_index, 0, total};
+        const Shape& s = scene[h.instance_index];
+        if (!(s.layer[0].transmission == 1 && s.layer[0].ior == 1 && s.layers == 1)) return NO_HIT;
+        pos = pos + scaled(dir, h.distance), left = h;
+    }
+    return NO_HIT;
+}
+static Medium world = {ZERO, ZERO};
 // SMS at a vertex: FK's own, as the host's direct callable runs it on CUDA
 V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, V spectral_weight) {
     return manifold_hook(v, seed, throughput, spectral_weight);
 }
-V HookScene_manifoldSegment_0(Ray, float, V*, Vector<uint32_t, 2>*, uint32_t, uint32_t, uint32_t, bool, float, float, Hit, Hit) { return ONE; }
-static Medium world = {ZERO, ZERO};
+V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fill, uint32_t, uint32_t, uint32_t,
+    bool surface, float, float, Hit left, Hit) {
+    V tr = ONE;
+    for (float along = 0;; surface = true, left = NO_HIT) {
+        const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false);
+        const float seg = hit.instance_index == 0xFFFFFFFFu ? l - along : hit.distance;
+        tr = V(tr.x * expf(-ext->x * seg), tr.y * expf(-ext->y * seg), tr.z * expf(-ext->z * seg));
+        if (hit.instance_index == 0xFFFFFFFFu) return tr;
+        if (hit.instance_index == MESH_INST) return ZERO;
+        const Shape& s = scene[hit.instance_index]; const Material& m = s.layer[0];
+        if (!(m.transmission == 1 && m.ior == 1 && s.layers == 1)) { tr = scaled(tr, 1 - s.coverage); if (!(tr.x > 0 || tr.y > 0 || tr.z > 0)) return ZERO; }
+        else if (s.encloses) {
+            const V n = scaled(ray.origin + scaled(ray.unit_direction, hit.distance) - s.center, (s.inward ? -1 : 1) / s.radius);
+            *ext = dotv(ray.unit_direction, n) > 0 ? world.extinction : s.volume.extinction; *fill = Vector<uint32_t, 2>(0xFFFFFFFFu, 0xFFFFFFFFu);
+        }
+        along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
+    }
+}
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
 uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_outsideMedium_0(Hit hit) {
-    outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
+    if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return world;
 }
 float HookScene_majorant_0(uint32_t filling) {
