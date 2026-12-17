@@ -1947,6 +1947,80 @@ func manifoldSameCaster(material: Material, refracting: bool, ior: float, alpha:
         wavelength), wavelength > 0.0f);
 }
 
+// cos_theta_o = -1: no cone culling, casters bend light from any side
+func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
+    var bounds: LightBounds = scene.lightBounds(n);
+    bounds.cos_theta_o = -1.0f;
+    return bounds;
+}
+
+// Sample one light-tree emitter and one HDRI sky direction, connecting each via unbiased SMS
+[noinline] func manifoldSample<S: IScene>(scene: S, v: ManifoldVertex, rng_seed: uint, throughput: float3,
+    spectral_weight: float3) -> float3 {
+    var rng: uint = rng_seed; var sum: float3 = float3(0.0f);
+    for (var pass: uint = 0u; pass < 2u; pass++) {
+        var L_vec: float3 = float3(0.0f); var L_rad: float3 = float3(0.0f); var L_n: float3 = float3(0.0f);
+        var L_hit: Hit = noHit(); var is_distant: bool = false; var one_sided: bool = false; var ok: bool = false;
+        var soft: bool = false;
+        if (pass == 0u && scene.lightBounds(0u).phi > 0.0f) {
+            var pick: float = random(rng); var prob: float = 1.0f; var n: uint = 0u;
+            var leaf: uint4 = scene.lightNode(0u);
+            while (leaf.x == 0u) {
+                let second: uint = scene.lightSecond(n);
+                let child: uint = pickChild(manifoldBounds(scene, n + 1u), manifoldBounds(scene, second), v.x,
+                    float3(0.0f), pick, prob);
+                if (child > 1u) { prob = 0.0f; break; }
+                n = select(n + 1u, second, child == 1u); leaf = scene.lightNode(n);
+            }
+            if (prob > 0.0f && (n > 0u || importance(manifoldBounds(scene, 0u), v.x, float3(0.0f)) > 0.0f)) {
+                let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
+                let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+                // Soft lamp (3): y ~ its sphere, kept iff rayLight(p*, wo) meets its disk
+                if (lamp && (shape == 0u || shape == 3u)) {
+                    let light: Light = scene.light(leaf.y);
+                    soft = shape == 3u && light.variance > 0.0f;
+                    if (light.variance == 0.0f) {
+                        L_vec = light.position; L_rad = light.color * light.intensity / prob; ok = true;
+                    } else {
+                        let z: float = 1.0f - 2.0f * random(rng); let r: float = sqrt(max(1.0f - z * z, 0.0f));
+                        let a: float = 2.0f * PI * random(rng); let sn: float3 = float3(r * cos(a), r * sin(a), z);
+                        L_vec = light.position + light.variance * sn; L_n = -sn; one_sided = true; ok = true;
+                        L_rad = float3(4.0f * PI * light.variance * light.variance / prob);
+                        L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
+                    }
+                } else {
+                    var tri_idx: uint = UINT_MAX;
+                    if (!lamp) tri_idx = scene.triangleOffset(leaf.y) + leaf.z;
+                    let t: float3x3 = lightShape(scene, leaf, tri_idx, shape, v.x);
+                    let u1: float = random(rng); let u2: float = random(rng); let side: float = sqrt(u1);
+                    var uv: float2 = float2(side * (1.0f - u2), side * u2);
+                    if (shape == 1u) uv = float2(2.0f * u1 - 1.0f, 2.0f * u2 - 1.0f);
+                    else if (shape >= 2u) uv = side * float2(cos(2.0f * PI * u2), sin(2.0f * PI * u2));
+                    L_vec = select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
+                    let nm: float3 = cross(t[1] - t[0], t[2] - t[0]); let nlen: float = length(nm);
+                    if (nlen > 0.0f) {
+                        L_rad = float3(0.5f * nlen * areaOver(shape) / prob); L_n = nm / nlen;
+                        L_hit = Hit(uv, leaf.y, tri_idx, uint(lamp), 0.0f); one_sided = lamp; ok = true;
+                    }
+                }
+            }
+        } else if (pass == 1u && environmentMapped(scene)) {
+            let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
+            let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random(rng));
+            let col: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random(rng));
+            let angles: float2 = (float2(float(col), float(row)) + float2(random(rng), random(rng))) / float2(size)
+                * float2(2.0f * PI, PI);
+            let dir: float3 = skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y),
+                sin(angles.y) * sin(angles.x)));
+            let pdf: float = environmentPdf(scene, dir);
+            if (pdf > 0.0f) { L_vec = dir; is_distant = true; L_rad = float3(1.0f / pdf); ok = true; }
+        }
+        if (ok) sum += manifoldSolve(scene, v, L_vec, is_distant, L_rad, L_n, L_hit, one_sided, rng, throughput,
+            spectral_weight, soft);
+    }
+    return sum;
+}
+
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
     chain: Reservoir, chain_throughput: float3, is_inside: bool, filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
