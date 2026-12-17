@@ -58,6 +58,9 @@ struct TestScene : IScene {
     }
     bool isManifoldCaster(Hit hit) { return hit.instance_index == 0u; }
     Hit sampleManifoldCaster(float3 origin, float3 axis, float3 u) { return Hit(u.yz, 0u, 0u, 0u, 0.0f); }
+    float3 manifoldCallable(ManifoldVertex v, uint seed, float3 throughput, float3 spectral_weight) {
+        return manifoldSample(this, v, seed, throughput, spectral_weight);
+    }
     float3 manifoldSegment(Ray ray, float l, inout float3 extinction, inout uint2 filling, uint random_state,
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light) {
         return shadowTransmittanceIn(ray, l, extinction, filling, random_state, depth, lobe, surface, length, width,
