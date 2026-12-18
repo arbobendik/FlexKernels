@@ -35,6 +35,7 @@ struct TestScene : IScene {
     Surface lightSurfaceAt(Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length) {
         return surfaceAt(hit, point + dir * length, init_random_state + depth);
     }
+    float3 lightEmission(uint light, float2 uv, bool back) { return float3(uv, back ? 1.0f : 0.0f); }
     Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint depth, uint lobe,
         float3 dir, float2 raster) {
         return surfaceAt(hit, origin + width + dir, init_random_state + depth * 4u + lobe);
@@ -156,7 +157,8 @@ float walkOver(Domain dom, Reservoir r) {
     passes = float(q.x * q.y) + float(bins[0] + bins[1] + spatial[2] + shiftBin(r));
 #endif
     return shifted.f.x * shifted.jac + sel.w_sum
-        + walk(scene, dom, r, true, 0.0f, sel).jac * float(sameDomain(dom, dom)) + passes;
+        + walk(scene, dom, r, true, 0.0f, sel).jac * float(sameDomain(dom, dom)) + passes
+        + meanEmission(scene, r.seed, r.c);
 }
 
 #endif
