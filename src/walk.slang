@@ -2139,7 +2139,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var lobe_index: uint = select(extractBits(r.path, PATH_LOBE_PREV, 3u), extractBits(r.path, PATH_LOBE, 3u), arrived);
             var dir: float3 = r.dir;
             var refracted: bool = lobe_index == LOBE_REFRACT;
-            var wrong_side: bool = false;
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
             var closure_total: float = 1.0f;
@@ -2164,7 +2163,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (rc == RC_SURFACE) {
                     dir = normalize(reconnection - (ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != refracted)));
                 }
-                // The path tracer samples again or mirrors directions sampled to the wrong side of the face, which no density reaches
+                // Directions on the wrong side of the face carry no BSDF
                 if (!hair && wrongSide(is_inside, refracted, dir, surface.geometry_n)) {
                     return fail;
                 }
@@ -2194,16 +2193,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     path_done = true;
                     continue;
                 }
-                // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
-                wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
-                if (wrong_side && material.transmission > 0.0f && material.roughness > 0.0f) {
-                    let geometry_bsdf_sampled: SampleBSDF = sampleBSDF(bsdf_sampled.unit_direction, surface.geometry_n, material, eta.x, eta.y, drawFacets(bsdf_sampled.unit_direction, surface.geometry_n, material, bsdf_sampled.random_state), bsdf_sampled.random_state, float2(0.0f));
-                    bsdf_sampled.unit_direction = geometry_bsdf_sampled.unit_direction;
-                    bsdf_sampled.refracted = geometry_bsdf_sampled.refracted;
-                    bsdf_sampled.throughput = geometry_bsdf_sampled.throughput;
-                    bsdf_sampled.lobe = geometry_bsdf_sampled.lobe;
-                } else if (wrong_side) {
-                    bsdf_sampled.unit_direction -= 2.0f * dot(bsdf_sampled.unit_direction, surface.geometry_n) * surface.geometry_n;
+                // Rays sampled to the wrong side of the face end the path: f = 0 there, as for light samples
+                if (!hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n)) {
+                    if (replay) {
+                        return fail;
+                    }
+                    if (!REGEN) {
+                        break;
+                    }
+                    path_done = true;
+                    continue;
                 }
                 if (mixed && !hair) {
                     bsdf_sampled.throughput *= closure_total;
@@ -2212,7 +2211,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 dir = bsdf_sampled.unit_direction;
                 refracted = bsdf_sampled.refracted;
                 lobe = bsdf_sampled;
-                lobe.pdf = select(bsdf_sampled.pdf, 0.0f, wrong_side);
+                lobe.pdf = bsdf_sampled.pdf;
             }
             // Connections evaluate the given direction
             if (connect || arrived) {
@@ -2264,7 +2263,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let rough: bool = lobe.pdf > 0.0f && (spread_out || roughness >= RESTIR_ROUGHNESS);
             let emit_end: bool = end_type == END_EMIT || end_type == END_POINT;
             let mapped: bool = environmentMapped(scene);
-            let mis_live: bool = nee && !delta && !wrong_side && lobe.pdf > 0.0f && (
+            let mis_live: bool = nee && !delta && lobe.pdf > 0.0f && (
                 (arrived && inverse_footprint && (emit_end || (k == end && end_type == END_ENV && mapped)))
                 || (!arrived && b < last_b
                     && (!connect || (rough && (emit_end || (rc == RC_ENV && mapped))))));
@@ -2275,7 +2274,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
                     surfaceClosureCount(surface), wavelength, eta.x, eta.y, mis_refracted, surface.random_state);
             }
-            if (nee && !delta && !wrong_side) {
+            if (nee && !delta) {
                 let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, through);
                 nee_vertex = NEEVertex(false, mis_pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided),
                     ray.origin + surface.geometry_offset * offset_n);
