@@ -199,8 +199,8 @@ static int majorants_of_none = 0;
 bool fcptVaryingUsed() { return true; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
+bool fcptRoughGlassUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 static Medium world = {ZERO, ZERO};
@@ -1209,6 +1209,12 @@ int main() {
     failed += majorants_of_none != 0;
     printf("majorants asked of no medium: %d%s\n", majorants_of_none, majorants_of_none != 0 ? "  FAILED" : "");
     failed += regenerated(center, none);
+    // and with the camera in fog, homogeneous and tracked: every regenerated path starts in it, as its own launch does
+    camera_fog = {scaled(ONE, 0.1f), scaled(ONE, 0.1f)};
+    failed += regenerated(center, none, " with the camera in fog");
+    varying = true;
+    failed += regenerated(center, none, " with the camera in tracked fog");
+    varying = false, camera_fog = none;
     const Material metal = {scaled(ONE, 0.9f), ZERO, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
     const std::vector<Shape> mixed = {{center, 1, false, {metal}, 1, 0.6f, false, none},
         {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
