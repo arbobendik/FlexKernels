@@ -1203,7 +1203,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         if (context.fiber) left = context.own; else left = noHit();
         transmitted = scene.shadowTransmittanceIn(light_ray, length(shadow),
             select(context.extinction_behind, context.extinction_front, front),
-            (front ? context.fillings.zw : context.fillings.xy), init_random_state, context.depth, context.lobe,
+            select(context.fillings.xy, context.fillings.zw, front), init_random_state, context.depth, context.lobe,
             context.surface && !context.fiber, context.length, context.width, left, emitter);
     }
     if (emitter.instance_index != UINT_MAX && (!scene.shadowFirst() || !all(transmitted == float3(0.0f)))) {
@@ -1365,7 +1365,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     if (scene.worldReadsPath()) world = float3(1.0f); else world = scene.env_map_sample(dir, 0u, LOBE_NONE);
     return world * scene.shadowTransmittanceIn(ray, POW32,
         select(context.extinction_behind, context.extinction_front, front),
-        (front ? context.fillings.zw : context.fillings.xy), random_state, context.depth, context.lobe,
+        select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe,
         context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
 }
 
@@ -2504,7 +2504,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 scatter_in = select(sides.behind.scatter, sides.front.scatter, front);
                 extinction_in = select(sides.behind.extinction, sides.front.extinction, front);
                 g_in = select(sides.behind.g, sides.front.g, front);
-                filling = front ? sides.fillings.zw : sides.fillings.xy;
+                filling = select(sides.fillings.xy, sides.fillings.zw, front);
                 if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
             }
             ray.unit_direction = dir;
