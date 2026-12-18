@@ -10,7 +10,7 @@ using V = Vector<float, 3>;
 static const V ZERO(0, 0, 0), ONE(1, 1, 1);
 static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
-struct Shape { V center; float radius; bool inward; Material layer[2]; unsigned layers; float coverage; bool encloses;
+struct Shape { V center; float radius; bool inward; Material material; unsigned layers; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
@@ -78,7 +78,7 @@ static int shaded_misfits = 0;
 static bool unit_normals = true;
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t, V dir,
     Vector<float, 2>) {
-    last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[0].ior;
+    last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].material.ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
         && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
     const Shape& s = scene[hit.instance_index];
@@ -90,7 +90,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
-    Surface surface = {smooth, n, 1e-4f, s.layer[0], false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
+    Surface surface = {smooth, n, 1e-4f, s.material, false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     return surface;
 }
@@ -151,7 +151,7 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
         const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false);
         if (hit.instance_index == 0xFFFFFFFFu) return scaled(passed, share);
         const Shape& s = scene[hit.instance_index];
-        const Material& m = s.layer[0];
+        const Material& m = s.material;
         // The normal HookScene_surfaceAtPath_0 shades it by
         const V o = ray.origin + scaled(ray.unit_direction, hit.distance) - s.center;
         const V n = scaled(o, (s.inward ? -1 : 1) / s.radius), x = V(1, 0, 0) - scaled(n, n.x);
@@ -545,19 +545,19 @@ int main() {
         printf("sky at the last bounce, replayed: %d, %d differ%s\n", replayed, bad,
             replayed == 0 || bad > 0 ? "  FAILED" : "");
     }
-    scene[0].layer[0] = mirror;
+    scene[0].material = mirror;
     furnace("mirror at the last bounce, sky", camera, center, 0.3f, 1, failed);
     // A last vertex sampling no sky, under an unmapped sky or of hair, takes it by its BSDF ray: hair's isotropic
     // fiber sends half its rays into its own sphere
     std::vector<std::pair<Domain, Reservoir>> skyward;
-    scene[0].layer[0] = lambert(1, 0), cdf = false, keeping = &skyward;
+    scene[0].material = lambert(1, 0), cdf = false, keeping = &skyward;
     furnace("white sphere at the last bounce, sky unsampled", camera, center, 0.3f, 1, failed);
     keeping = nullptr;
     escapesReplayed("sky unsampled past the last bounce", skyward, failed);
     cdf = true, scene[0].hair = true;
     furnace("white hair at the last bounce", camera, center, 0.3f, 0.5, failed);
     scene[0].hair = false;
-    bounces = 64, scene[0].layer[0] = lambert(1, 0);
+    bounces = 64, scene[0].material = lambert(1, 0);
     {
         // A clear shell is a transparent pass, which counts no bounce: one bounce lights the sphere behind it, and
         // each kept path replays onto its own domain to its own f
@@ -660,7 +660,7 @@ int main() {
         fkBounceLimits = 0x1F7DF7DFu;
         furnace("bowl past a clear sphere", inside, center, 0.5f, NAN, failed);
         keeping = nullptr;
-        scene[1].layer[0] = dielectric(1.5f);
+        scene[1].material = dielectric(1.5f);
         int past = 0, shifted = 0;
         for (const auto& [dom, r] : paths) {
             const uint32_t type = r.path >> 12 & 7;
@@ -709,7 +709,7 @@ int main() {
             {center, 4, true, {lambert(0, 1)}, 1, 1, false, none}};
         furnace("diffuse limit 0, past a clear shell", camera, center, 0.3f, 1, failed);
         // Translucency is transmission: a translucent sphere's two passes light it under transmission limit 1 alone
-        scene[0].layer[0] = Material{ZERO, ZERO, 1, 0, 0, 1, ONE, ONE, 1, ONE, ZERO, 0.5f, 0, 0, ZERO};
+        scene[0].material = Material{ZERO, ZERO, 1, 0, 0, 1, ONE, ONE, 1, ONE, ZERO, 0.5f, 0, 0, ZERO};
         scene.erase(scene.begin() + 1);
         fkBounceLimits = 0x1F7C17C0u;
         furnace("translucent, transmission limit 1", camera, center, 0.3f, 1, failed);
@@ -781,7 +781,7 @@ int main() {
     {
         // A world reading the ray's kind lights a glossy sphere alike through its sky samples and its escapes
         lobe_world = true;
-        scene[0].layer[0] = Material{ONE, ZERO, 0.4f, 0, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        scene[0].material = Material{ONE, ZERO, 0.4f, 0, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
         const double sampled = furnace("glossy sphere, world by ray kind, sky sampled", camera, center, 0.3f, NAN, failed),
             sampled_se = furnace_se;
         cdf = false;
@@ -792,7 +792,7 @@ int main() {
         // A world reading no Light Path keeps main's walk bit for bit, its stored sky radiance the world times the
         // transmittance: two diffuse spheres side by side under a sky of 0.7, sampled
         cdf = true, lobe_world = false, sky = 0.7f, digest = 1469598103934665603ull, unit_normals = false;
-        scene[0].layer[0] = lambert(0.8f, 0);
+        scene[0].material = lambert(0.8f, 0);
         scene.push_back({V(1.5f, 0, 0), 0.6f, false, {lambert(0.8f, 0)}, 1, 1, false, none});
         furnace("two diffuse spheres, sky 0.7", camera, center, 0.3f, NAN, failed);
         scene.pop_back();
@@ -800,7 +800,7 @@ int main() {
         failed += !kept_main;
         printf("world reading no Light Path: walk %s main's (digest %016llx)%s\n", kept_main ? "equals" : "differs from",
             (unsigned long long)digest, kept_main ? "" : "  FAILED");
-        sky = 1, scene[0].layer[0] = lambert(1, 0);
+        sky = 1, scene[0].material = lambert(1, 0);
     }
     {
         // Paths ending at the sky from a glossy sphere, replayed with it as hair under a world reading the ray's kind
@@ -855,7 +855,7 @@ int main() {
         int off = 0;
         for (int k = 0; k < 3; k++) for (int c = 0; c < 4; c++) {
             const V albedo = c == 0 ? ONE : V(COLOR[0], COLOR[1], COLOR[2]);
-            scene[0].layer[0] = Material{albedo, ZERO, ROUGHNESS[k], 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0,
+            scene[0].material = Material{albedo, ZERO, ROUGHNESS[k], 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0,
                 ZERO};
             furnace_channel = c == 0 ? 0 : c - 1;
             char name[64];
@@ -864,30 +864,30 @@ int main() {
             const double mean = furnace(name, camera, center, 0.3f, NAN, failed);
             off += mean > 1 + 4 * furnace_se || mean < LOWER[k][c] - 0.002 - 4 * furnace_se;
         }
-        furnace_channel = 0, scene[0].layer[0] = lambert(1, 0);
+        furnace_channel = 0, scene[0].material = lambert(1, 0);
         failed += off > 0;
         printf("metal rebounces: %d of 12 rows above 1 or below their measured value%s\n", off, off > 0 ? "  FAILED" : "");
     }
     // A white sheen over it drawn as its own lobe, reconnected and replayed by ReSTIR
-    scene[0].layer[0].sheen = ONE, scene[0].layer[0].sheen_roughness = 0.5f;
+    scene[0].material.sheen = ONE, scene[0].material.sheen_roughness = 0.5f;
     furnace("white sheen, ReSTIR off", camera, center, 0.3f, 1, failed);
     summing = false;
     furnace("white sheen", camera, center, 0.3f, 1, failed);
     // Shadows by flex-cuda-pt's rule, the sky sampled: a white diffuse half over clear IOR 1, 1, and a white sheen over
     // clear IOR 1, which passes straight only what the sheen leaves: as with the sky unsampled
     occluder_rule = true;
-    scene[0].layer[0] = Material{ONE, ZERO, 0.5f, 0, 0.5f, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    scene[0].material = Material{ONE, ZERO, 0.5f, 0, 0.5f, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
     furnace("half clear IOR 1, occluders", camera, center, 0.3f, 1, failed);
-    scene[0].layer[0] = Material{ONE, ZERO, 0.5f, 0, 1, 1, ONE, ONE, 1, ZERO, ONE, 0.5f, 0, 0, ZERO};
+    scene[0].material = Material{ONE, ZERO, 0.5f, 0, 1, 1, ONE, ONE, 1, ZERO, ONE, 0.5f, 0, 0, ZERO};
     cdf = false;
     const double unsampled = furnace("sheen over clear IOR 1", camera, center, 0.3f, NAN, failed);
     cdf = true;
     furnace("  sky sampled, occluders", camera, center, 0.3f, unsampled, failed);
     occluder_rule = false;
-    scene[0].layer[0] = lambert(1, 0);
+    scene[0].material = lambert(1, 0);
     scene[0].coverage = 0.3f;
     furnace("white sphere covered at 0.3", camera, center, 0.3f, 1, failed);
-    scene[0].layer[0] = lambert(0, 0);
+    scene[0].material = lambert(0, 0);
     furnace("black sphere covered at 0.3", camera, center, 0.3f, 0.49, failed);
     {
         // A rough 2.0 coat over 1.5 glass returns all it receives once the light it traps inside has the bounces to
@@ -911,7 +911,7 @@ int main() {
     furnace("dispersive glass, ReSTIR off", camera, center, 0.3f, 1, failed);
     summing = false;
     // Rough over a red ball, offers of different colours along a path: the resampled f * W against the summed offers
-    scene[0].layer[0].roughness = 0.3f;
+    scene[0].material.roughness = 0.3f;
     Material red = lambert(1, 0);
     red.albedo = V(0.8f, 0.2f, 0.05f);
     scene.push_back({center, 0.5f, false, {red}, 1, 1, false, none});
