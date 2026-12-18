@@ -1368,6 +1368,13 @@ func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
     return scene.ambient();
 }
 
+// Whether the sky an escape toward dir meets after vertex b is lit
+[noinline] func skyLit<S: IScene>(scene: S, dir: float3, b: uint, lobe: uint) -> bool {
+    return any(environment(scene, dir
+        , b, lobe | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)
+        ) != float3(0.0f));
+}
+
 uint extractBits(uint e, uint offset, uint count) {
     __target_switch {
     case wgsl: __intrinsic_asm "extractBits($0, $1, $2)";
@@ -1937,10 +1944,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
-        // Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met
+        // Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met; 0 past a
+        // last vertex, whose light sample took all light at weight 1, its PDF 0
         if (used && !nee_vertex.none && rgb_to_greyscale(emission) > 0.0f) {
-            emission *= powerHeuristic(nee_vertex.pdf, lightPdf<S, REGEN>(scene, nee_vertex.origin, nee_vertex.smooth_n,
-                nee_vertex.start, scene.lightSlot(hit), ray.origin));
+            emission *= select(powerHeuristic(nee_vertex.pdf, lightPdf<S, REGEN>(scene, nee_vertex.origin,
+                nee_vertex.smooth_n, nee_vertex.start, scene.lightSlot(hit), ray.origin)), 0.0f,
+                nee_vertex.pdf == 0.0f);
         }
         // Replaying the suffix after the reconnection vertex up to the emission it ends at
         if (replay && rc == RC_SURFACE && b > k && b == end && (end_type == END_EMIT || end_type == END_POINT)) {
@@ -2205,8 +2214,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (nee && !delta && !wrong_side) {
                 let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, through);
-                nee_vertex = NEEVertex(false, mis_pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided),
-                    ray.origin + surface.geometry_offset * offset_n);
+                nee_vertex = NEEVertex(false, select(mis_pdf, 0.0f, b >= last_b), ray.origin,
+                    select(surface.smooth_n, float3(0.0f), sided), ray.origin + surface.geometry_offset * offset_n);
             } else if (hair || wrong_side || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
                 nee_vertex.none = true;
             }
@@ -2301,8 +2310,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         layered = layered || passes;
         // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
-        // a vertex or medium collision ends it
-        let last: bool = (live && b >= last_b && (nee || !scatter)) || (!live && !passing);
+        // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
+        var last: bool = (live && b >= last_b && (nee || !scatter)) || (!live && !passing);
+        if (live && last && scatter && (hair || !environmentMapped(scene))) {
+            last = !skyLit(scene, ray.unit_direction, b, prev.lobe);
+        }
         if (replay && last) {
             return fail;
         }
