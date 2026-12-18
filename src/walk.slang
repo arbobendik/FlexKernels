@@ -2815,14 +2815,12 @@ public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJo
     return true;
 }
 
-func shiftBinPath(path: uint) -> uint {
-    let rc: uint = extractBits(path, PATH_RC, 2u);
-    let kind: uint = select(rc, 4u, rc == RC_LIGHT && extractBits(path, PATH_TYPE, 3u) == END_SKY);
-    let depth: uint = select(extractBits(path, PATH_K, 5u), extractBits(path, PATH_END, 5u) + 1u, rc == RC_NONE);
+public func shiftBin(r: Reservoir) -> uint {
+    let rc: uint = extractBits(r.path, PATH_RC, 2u);
+    let kind: uint = select(rc, 4u, rc == RC_LIGHT && extractBits(r.path, PATH_TYPE, 3u) == END_SKY);
+    let depth: uint = select(extractBits(r.path, PATH_K, 5u), extractBits(r.path, PATH_END, 5u) + 1u, rc == RC_NONE);
     return kind * SHIFT_DEPTHS + clamp(depth, 1u, SHIFT_DEPTHS) - 1u;
 }
-
-public func shiftBin(r: Reservoir) -> uint { return shiftBinPath(r.path); }
 
 public func temporalBins<S: IScene>(scene: S, p: int2) -> uint[3] {
     var bins: uint[3] = { SHIFT_BINS, SHIFT_BINS, SHIFT_BINS };
