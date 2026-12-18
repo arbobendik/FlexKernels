@@ -1669,10 +1669,22 @@ public static const uint STREAM_WAVELENGTH = 512u;
 // Covered share straight through at IOR 1, else blocked; the uncovered rest passes
 // A coat crossed once: through *= mix(1, (1 - F(|n_c . toward|, 1, n)) * coat_tint, coat), n = max(coat_ior, 1.01),
 // the smooth coat's Fresnel in place of the refracted lobe's E_VNDF[f_c]
+// The sheen and the toon over it take lobeWeights' scale off it, as off the refraction the walk passes straight:
+// through *= 1 - sheen * min(albedo(v), 1), v = -toward; through *= 1 - min(|w|, 1)
 [CudaDeviceExport] public func occluderTransmittance(toward: float3, n: float3, material: Material, coverage: float) -> float3 {
     var through: float3 = float3(0.0f);
     if (material.ior == 1.0f) {
         through = straightThrough(material);
+        let v: float3 = negate(toward);
+        let sheen_profile: SheenProfile = sheenProfile(v, n * sign(dot(n, v)), material);
+        if (sheen_profile.on) {
+            through *= 1.0f - material.sheen * min(sheen_profile.albedo, 1.0f);
+        }
+#ifdef FK_TOON
+        if (isToon(material)) {
+            through *= 1.0f - min(abs(material.toon.x), 1.0f);
+        }
+#endif
         let coat_frame: CoatFrame = coatFrame(material, n);
         if (coat_frame.ior > 0.0f) {
             let F_c: float = fresnel(abs(dot(coat_frame.normal, toward)), 1.0f, coat_frame.ior);
