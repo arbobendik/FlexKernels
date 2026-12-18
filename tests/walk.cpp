@@ -141,13 +141,22 @@ V HookScene_hitPosition_0(Hit hit) {
     return s.center + scaled(on, s.radius);
 }
 // Shadows pass index-matched clear surfaces and the uncovered share of others, media by exp(-extinction * d)
+// Or, where asked, single IOR 1 layers by the share their refraction passes straight
+static bool refracted_share = false;
 static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
     float share = 1;
     for (float along = 0;; surface = true, left = NO_HIT) {
         const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false);
         if (hit.instance_index == 0xFFFFFFFFu) return scaled(ONE, share);
         const Material& m = scene[hit.instance_index].layer[0];
-        if (!(m.transmission == 1 && m.ior == 1 && scene[hit.instance_index].layers == 1))
+        if (refracted_share && m.ior == 1 && scene[hit.instance_index].layers == 1) {
+            // The share its refraction carries straight on, about the smooth normal as surfaceAtPath tilts it
+            const Shape& s = scene[hit.instance_index];
+            const V o = ray.origin + scaled(ray.unit_direction, hit.distance) - s.center;
+            const V n = scaled(o, (s.inward ? -1 : 1) / sqrtf(dotv(o, o))), x = V(1, 0, 0) - scaled(n, n.x);
+            const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
+            share *= normalWeights(ray.unit_direction, smooth, m, 1, 1).refract_weight.x;
+        } else if (!(m.transmission == 1 && m.ior == 1 && scene[hit.instance_index].layers == 1))
             share *= 1 - scene[hit.instance_index].coverage;
         if (!(share > 0)) return ZERO;
         along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
@@ -251,6 +260,8 @@ static bool summing = false, seen = false;
 static bool resampled = false;
 // Standard error of the last furnace's mean
 static double furnace_se = 0;
+// Each path's value of the next furnaces, where asked
+static std::vector<double>* furnace_ys = nullptr;
 // Channel the furnace reads
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7
@@ -301,6 +312,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
             : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0);
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
+        if (furnace_ys) furnace_ys->push_back(y);
     }
     const double mean = sum / N, se = sqrt(fmax(sum2 / N - mean * mean, 0) / N);
     furnace_se = se;
@@ -1098,6 +1110,35 @@ int main() {
     failed += sides == 0 || side_misfits > 0;
     printf("rays leaving a face: %d, %d from its other side%s\n", sides, side_misfits,
         sides == 0 || side_misfits > 0 ? "  FAILED" : "");
+    {
+        // Sheen over clear IOR 1 under smooth normals tilted 30, 57 and 72 deg, its shadows passing what its refraction
+        // carries straight: a sheen sample to the wrong side of the face samples again about it, and a refraction there
+        // bends the path, which no light sample before it makes, so no light sample's weight darkens the sky past it:
+        // sky sampled as unsampled, path by path
+        Material sheened = {ONE, ZERO, 0.5f, 0, 1, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        sheened.sheen = ONE;
+        bounces = 64, sky = 1, sun = false, one_cell = false, refracted_share = true;
+        double d = 0, d2 = 0;
+        size_t n = 0;
+        for (const float tilt : {0.5235988f, 1.0f, 1.2566371f}) {
+            scene = {{center, 1, false, {sheened}, 1, 1, false, none}};
+            scene[0].tilt = tilt;
+            std::vector<double> escaped, sampled;
+            furnace_ys = &escaped, cdf = false;
+            furnace("sheen over clear IOR 1, sky unsampled", camera, center, 0.3f, NAN, failed);
+            furnace_ys = &sampled, cdf = true;
+            furnace("  sky sampled", camera, center, 0.3f, NAN, failed);
+            for (size_t i = 0; i < escaped.size(); i++)
+                d += sampled[i] - escaped[i], d2 += (sampled[i] - escaped[i]) * (sampled[i] - escaped[i]);
+            n += escaped.size();
+        }
+        furnace_ys = nullptr, refracted_share = false;
+        d /= n;
+        const double se = sqrt(fmax(d2 / n - d * d, 0) / n);
+        const bool alike = fabs(d) < 4 * se;
+        failed += !alike;
+        printf("sheen over clear IOR 1, tilted: sampled - unsampled %.5f +- %.5f%s\n", d, se, alike ? "" : "  FAILED");
+    }
     bounces = 64, sky = 1, sun = false, camera_fog = none, seen = false, own_skips = 0, hair_connects = 0, cdf = false;
     scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
     scene[0].hair = true;
