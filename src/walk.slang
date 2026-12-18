@@ -2268,7 +2268,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, through);
                 nee_vertex = NEEVertex(false, mis_pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided),
                     ray.origin + surface.geometry_offset * offset_n);
-            } else if (hair || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
+            } else if (hair || wrong_side || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
                 nee_vertex.none = true;
             }
             if (arrived) {
@@ -2320,7 +2320,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (!straight && !passes) {
                 counts = taken(counts, bounceKind(lobe_index, through));
             }
-            sky_pdf = select(mis_pdf, sky_pdf, lobe_index == LOBE_REFRACT && eta.x == eta.y);
+            sky_pdf = select(mis_pdf, sky_pdf, !wrong_side && lobe_index == LOBE_REFRACT && eta.x == eta.y);
             sky_pdf = select(sky_pdf, 0.0f, hair);
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
