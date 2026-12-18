@@ -677,6 +677,70 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
 }
 
+// n bent toward g until v's mirror R leaves at R.g >= t = min(0.9 g.v, 0.01), g toward v, n's own side kept
+// n(theta) = sin(theta) x + cos(theta) g => R.g = 2 (n.v) (n.g) - g.v = A cos(2 theta - phi)
+// A = |(v.x, g.v)|, phi = atan2(v.x, g.v) => theta = (phi + acos(t / A)) / 2
+func bentNormal(smooth_n: float3, geometry_n: float3, v: float3) -> float3 {
+    let g: float3 = geometry_n * select(-1.0f, 1.0f, dot(geometry_n, v) >= 0.0f);
+    let side: float = select(-1.0f, 1.0f, dot(smooth_n, g) >= 0.0f);
+    let n: float3 = smooth_n * side;
+    let g_v: float = dot(g, v);
+    let t: float = min(0.9f * g_v, 0.01f);
+    let r_g: float = 2.0f * dot(n, v) * dot(n, g) - g_v;
+    let along: float3 = n - dot(n, g) * g;
+    let x: float3 = along / max(length(along), 1e-12f);
+    let v_x: float = dot(v, x);
+    let a: float = sqrt(v_x * v_x + g_v * g_v);
+    let theta: float = 0.5f * (atan2(v_x, g_v) + acos(clamp(t / max(a, 1e-12f), -1.0f, 1.0f)));
+    return select(smooth_n, (sin(theta) * x + cos(theta) * g) * side, r_g < t && dot(along, along) > 0.0f);
+}
+
+// M l = l - 2 (l.g) g, the mirror of l at the face
+func mirrored(dir: float3, geometry_n: float3) -> float3 {
+    return dir - 2.0f * dot(dir, geometry_n) * geometry_n;
+}
+
+// M l in the wedge between n's and g's planes: the lobes reaching it fold onto l
+func folds(dir: float3, smooth_n: float3, geometry_n: float3) -> bool {
+    let m: float3 = mirrored(dir, geometry_n);
+    return (dot(m, smooth_n) > 0.0f) != (dot(m, geometry_n) > 0.0f);
+}
+
+// BSDF with the wrong side folded onto the right one, per lobe
+// f' |n.l| = f(l) |n.l| + f(M l) |n.M l|, PDF' = PDF(l) + PDF(M l)
+// => throughput' = (throughput(l) PDF(l) + throughput(M l) PDF(M l)) / PDF'
+func foldedBSDF(in_dir: float3, out_dir: float3, n: float3, geometry_n: float3, material: Material, eta_i: float,
+    eta_o: float, refracted: bool, facets: Facets, out throughputs: float3[6], out pdfs: float[6]) {
+    BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
+    if (!folds(out_dir, n, geometry_n)) {
+        return;
+    }
+    var throughputs_m: float3[6];
+    var pdfs_m: float[6];
+    BSDF(in_dir, mirrored(out_dir, geometry_n), n, material, eta_i, eta_o, refracted, facets, throughputs_m, pdfs_m);
+    for (var i: uint = 0u; i < 6u; i++) {
+        let own: bool = pdfs[i] > 0.0f;
+        let pdf: float = select(0.0f, pdfs[i], own) + pdfs_m[i];
+        let term: float3 = select(float3(0.0f), throughputs[i] * pdfs[i], own) + throughputs_m[i] * pdfs_m[i];
+        throughputs[i] = select(throughputs[i], term / pdf, pdfs_m[i] > 0.0f);
+        pdfs[i] = select(pdfs[i], pdf, pdfs_m[i] > 0.0f);
+    }
+}
+
+// closuresBSDF folded alike: f' = f(l) + f(M l), density' = density(l) + density(M l)
+func foldedClosures(in_dir: float3, out_dir: float3, n: float3, geometry_n: float3, offset: uint, count: uint,
+    wavelength: float, eta_i: float, eta_o: float, refracted: bool, random_state: uint, out density: float) -> float3 {
+    var f: float3 = closuresBSDF(in_dir, out_dir, n, offset, count, wavelength, eta_i, eta_o, refracted, random_state,
+        density);
+    if (folds(out_dir, n, geometry_n)) {
+        var density_m: float;
+        f += closuresBSDF(in_dir, mirrored(out_dir, geometry_n), n, offset, count, wavelength, eta_i, eta_o, refracted,
+            random_state, density_m);
+        density += density_m;
+    }
+    return f;
+}
+
 // The zero Surface
 [ForceInline] func emptySurface() -> Surface {
     __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
@@ -1202,8 +1266,8 @@ func closuresLight(in_dir: float3, light: TreeSample, surface: Surface, waveleng
     competing: bool) -> float3 {
     let refracted: bool = dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, light.dir) <= 0.0f;
     var density: float;
-    let f: float3 = closuresBSDF(in_dir, light.dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
-        wavelength, eta.x, eta.y, refracted, surface.random_state, density);
+    let f: float3 = foldedClosures(in_dir, light.dir, surface.smooth_n, surface.geometry_n, surfaceClosureOffset(surface),
+        surfaceClosureCount(surface), wavelength, eta.x, eta.y, refracted, surface.random_state, density);
     let weigh: bool = competing && light.density != 0.0f;
     return f * light.radiance * select(1.0f, light.density * light.density / (light.density * light.density
         + density * density), weigh);
@@ -1213,7 +1277,7 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
     let refracted: bool = dot(geometry_n, - in_dir) * dot(geometry_n, light.dir) <= 0.0f;
     var throughputs: float3[6];
     var pdfs: float[6];
-    BSDF(in_dir, light.dir, smooth_n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
+    foldedBSDF(in_dir, light.dir, smooth_n, geometry_n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
     let weigh: bool = competing && light.density != 0.0f;
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
@@ -1343,7 +1407,7 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
 func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material, eta: float2, is_inside: bool,
     facets: Facets, pdf: float, competing: bool, out terms: float3[6], out pdfs: float[6]) -> float3 {
     let refracted: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
-    BSDF(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets, terms, pdfs);
+    foldedBSDF(in_dir, dir, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y, refracted, facets, terms, pdfs);
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
@@ -1361,8 +1425,21 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
     var terms: float3[6];
     var pdfs: float[6];
     var density: float;
-    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, eta_i, eta_o,
-        wrongSide(is_inside, false, dir, geometry_n), random_state, terms, pdfs, density);
+    let refracted: bool = wrongSide(is_inside, false, dir, geometry_n);
+    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, eta_i, eta_o, refracted, random_state, terms, pdfs,
+        density);
+    if (folds(dir, smooth_n, geometry_n)) {
+        var terms_m: float3[6];
+        var pdfs_m: float[6];
+        var density_m: float;
+        closuresLobes(in_dir, mirrored(dir, geometry_n), smooth_n, offset, count, wavelength, eta_i, eta_o, refracted,
+            random_state, terms_m, pdfs_m, density_m);
+        for (var i: uint = 0u; i < 6u; i++) {
+            terms[i] += terms_m[i];
+            pdfs[i] += pdfs_m[i];
+        }
+        density += density_m;
+    }
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
@@ -1915,6 +1992,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (layersUsed() && passed) {
                 is_inside = arrivesBehind(ray.unit_direction, surface.geometry_n);
             }
+            if (!(scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f)) {
+                surface.smooth_n = bentNormal(surface.smooth_n, surface.geometry_n, - ray.unit_direction);
+            }
             if (is_inside) {
                 throughput *= beerLambert(hit.distance, select(surface.material.absorption,
                     float3(upsample(surface.material.absorption, wavelength)), wavelength > 0.0f));
@@ -2118,7 +2198,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var lobe_index: uint = select(extractBits(r.path, PATH_LOBE_PREV, 3u), extractBits(r.path, PATH_LOBE, 3u), arrived);
             var dir: float3 = r.dir;
             var refracted: bool = lobe_index == LOBE_REFRACT;
-            var wrong_side: bool = false;
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
             var closure_total: float = 1.0f;
@@ -2143,7 +2222,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (rc == RC_SURFACE) {
                     dir = normalize(reconnection - (ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != refracted)));
                 }
-                // The path tracer samples again or mirrors directions sampled to the wrong side of the face, which no density reaches
+                // Directions on the wrong side of the face carry no BSDF, folded onto the right one
                 if (!hair && wrongSide(is_inside, refracted, dir, surface.geometry_n)) {
                     return fail;
                 }
@@ -2173,16 +2252,23 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     path_done = true;
                     continue;
                 }
-                // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
-                wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
-                if (wrong_side && material.transmission > 0.0f && material.roughness > 0.0f) {
-                    let geometry_bsdf_sampled: SampleBSDF = sampleBSDF(bsdf_sampled.unit_direction, surface.geometry_n, material, eta.x, eta.y, drawFacets(bsdf_sampled.unit_direction, surface.geometry_n, material, bsdf_sampled.random_state), bsdf_sampled.random_state, float2(0.0f));
-                    bsdf_sampled.unit_direction = geometry_bsdf_sampled.unit_direction;
-                    bsdf_sampled.refracted = geometry_bsdf_sampled.refracted;
-                    bsdf_sampled.throughput = geometry_bsdf_sampled.throughput;
-                    bsdf_sampled.lobe = geometry_bsdf_sampled.lobe;
-                } else if (wrong_side) {
-                    bsdf_sampled.unit_direction -= 2.0f * dot(bsdf_sampled.unit_direction, surface.geometry_n) * surface.geometry_n;
+                // Rays sampled to the wrong side of the face mirrored onto the right one: the fold's
+                if (!hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n)) {
+                    bsdf_sampled.unit_direction = mirrored(bsdf_sampled.unit_direction, surface.geometry_n);
+                }
+                // Reached by the fold too: the lobe's folded throughput and PDF, l and M l its two ways
+                if (!hair && bsdf_sampled.pdf > 0.0f && folds(bsdf_sampled.unit_direction, surface.smooth_n, surface.geometry_n)) {
+                    var throughputs: float3[6];
+                    var pdfs: float[6];
+                    foldedBSDF(ray.unit_direction, bsdf_sampled.unit_direction, surface.smooth_n, surface.geometry_n,
+                        material, eta.x, eta.y, dot(surface.geometry_n, ray.unit_direction)
+                        * dot(surface.geometry_n, bsdf_sampled.unit_direction) >= 0.0f, facets, throughputs, pdfs);
+                    let slot: uint = bsdf_sampled.lobe - select(0u, 1u, bsdf_sampled.lobe == LOBE_SHEEN_VELVET)
+                        - select(0u, 2u, bsdf_sampled.lobe == LOBE_TOON);
+                    if (pdfs[slot] > 0.0f) {
+                        bsdf_sampled.throughput = throughputs[slot];
+                        bsdf_sampled.pdf = pdfs[slot];
+                    }
                 }
                 if (mixed && !hair) {
                     bsdf_sampled.throughput *= closure_total;
@@ -2191,7 +2277,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 dir = bsdf_sampled.unit_direction;
                 refracted = bsdf_sampled.refracted;
                 lobe = bsdf_sampled;
-                lobe.pdf = select(bsdf_sampled.pdf, 0.0f, wrong_side);
+                lobe.pdf = bsdf_sampled.pdf;
             }
             // Connections evaluate the given direction
             if (connect || arrived) {
@@ -2204,8 +2290,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     var pdfs: float[6];
                     let crossing: bool = lobe_index == LOBE_REFRACT || (lobe_index == LOBE_DIFFUSE
                         && isTranslucent(material) && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
-                    BSDF(ray.unit_direction, dir, surface.smooth_n, material, eta.x, eta.y, crossing, facets,
-                        throughputs, pdfs);
+                    foldedBSDF(ray.unit_direction, dir, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y,
+                        crossing, facets, throughputs, pdfs);
                     let slot: uint = lobe_index - select(0u, 1u, lobe_index == LOBE_SHEEN_VELVET)
                         - select(0u, 2u, lobe_index == LOBE_TOON);
                     // Directions the lobe can't sample carry no throughput
@@ -2243,7 +2329,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let rough: bool = lobe.pdf > 0.0f && (spread_out || roughness >= RESTIR_ROUGHNESS);
             let emit_end: bool = end_type == END_EMIT || end_type == END_POINT;
             let mapped: bool = environmentMapped(scene);
-            let mis_live: bool = nee && !delta && !wrong_side && lobe.pdf > 0.0f && (
+            let mis_live: bool = nee && !delta && lobe.pdf > 0.0f && (
                 (arrived && inverse_footprint && (emit_end || (k == end && end_type == END_ENV && mapped)))
                 || (!arrived && b < last_b
                     && (!connect || (rough && (emit_end || (rc == RC_ENV && mapped))))));
@@ -2253,8 +2339,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
                 mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
                     surfaceClosureCount(surface), wavelength, eta.x, eta.y, mis_refracted, surface.random_state);
+                if (folds(dir, surface.smooth_n, surface.geometry_n)) {
+                    mis_pdf += closuresDensity(ray.unit_direction, mirrored(dir, surface.geometry_n), surface.smooth_n,
+                        surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, eta.x, eta.y,
+                        mis_refracted, surface.random_state);
+                }
             }
-            if (nee && !delta && !wrong_side) {
+            if (nee && !delta) {
                 let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, through);
                 nee_vertex = NEEVertex(false, mis_pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided),
                     ray.origin + surface.geometry_offset * offset_n);
