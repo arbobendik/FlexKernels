@@ -35,11 +35,10 @@ struct TestScene : IScene {
     Surface lightSurfaceAt(Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length) {
         return surfaceAt(hit, point + dir * length, init_random_state + depth);
     }
-    Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe,
+    Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint depth, uint lobe,
         float3 dir, float2 raster) {
-        return surfaceAt(hit, origin + width + dir, init_random_state + layer + depth * 4u + lobe);
+        return surfaceAt(hit, origin + width + dir, init_random_state + depth * 4u + lobe);
     }
-    uint layers(Hit hit) { return hit.triangle_index % 3u; }
     float majorant(uint filling) { return float(filling) * 0.5f; }
     bool varyingUsed() { return true; }
     bool hairUsed() { return true; }
