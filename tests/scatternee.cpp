@@ -15,7 +15,7 @@ uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) {
     return Matrix<float, 3, 3>(A.x, A.y, A.z, B.x, B.y, B.z, C.x, C.y, C.z);
 }
-Surface HookScene_surfaceAt_0(Hit, V, uint32_t state) {
+Surface sceneSurfaceAt(Hit, V, uint32_t state) {
     const V ONE(1, 1, 1), ZERO(0, 0, 0);
     return Surface{DOWN, DOWN, 0, {ONE, ONE, 1, 0, 0, 1, ZERO, ONE, 1}, false, state, 1, false, {ZERO, ZERO},
         0xFFFFFFFFu};
@@ -27,7 +27,7 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
     const float distance = sqrtf(to.x * to.x + to.y * to.y + to.z * to.z);
     emission_misfits += depth != 3 || fabsf(length - distance) > 1e-6f * distance
         || (dir.x * to.x + dir.y * to.y + dir.z * to.z) < (1 - 1e-6f) * distance;
-    return HookScene_surfaceAt_0(hit, point, state);
+    return sceneSurfaceAt(hit, point, state);
 }
 static bool shadow_first = true, blocked = false;
 bool fcptShadowFirst() { return shadow_first; }
