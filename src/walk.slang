@@ -2165,10 +2165,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         let arrived: bool = replay && rc == RC_SURFACE && b == k;
         // Light sampled once: for the replayed sample at the reconnection vertex, the forced reconnection, or the walk
-        let forced: bool = b == stop && (!scatter || (rc != RC_SURFACE && rc != RC_ENV)) && rc == RC_LIGHT && !footprint
-            && end_type != END_SKY;
-        let replayed: bool = select(arrived, k == end && end_type == END_NEE && hit.instance_index == rc_hit.instance_index
-            && hit.triangle_index == rc_hit.triangle_index && footprint, forced);
+        let forced: bool = b == stop && rc == RC_LIGHT && !footprint && end_type != END_SKY;
+        let replayed: bool = select(arrived, k == end && end_type == END_NEE && footprint, forced);
         let samples_light: bool = nee && select(replay, replayed, scatter);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
         var lit: float3 = float3(0.0f);
