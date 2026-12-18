@@ -84,7 +84,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     return surface;
 }
-Surface HookScene_surfaceAt_0(Hit hit, V origin, uint32_t state) {
+Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
     return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, ZERO, Vector<float, 2>(-1, -1));
 }
 // Hair as an isotropic fiber: f = albedo * tint / (4 * PI), PDF = 1 / (4 * PI)
@@ -105,7 +105,7 @@ SampleBSDF HookScene_sampleHair_0(V hair, V albedo, V tint, V in_dir, uint32_t s
     return sampled;
 }
 Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V, uint32_t, float) {
-    return HookScene_surfaceAt_0(hit, point, state);
+    return sceneSurfaceAt(hit, point, state);
 }
 // Sun: irradiance 1 along -x, a delta light 1e4 along +x of intensity 1e8
 static bool sun = false;
