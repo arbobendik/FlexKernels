@@ -1315,13 +1315,7 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     init_random_state: uint, facets: Facets, competing: bool
     , context: ShadowContext
     ) -> SkySample {
-    let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
-    let random_cell: float2 = drawPair(init_random_state, NOISE_SKY_ROW);
-    let random_uv: float2 = drawPair(init_random_state, NOISE_SKY_U);
-    let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random_cell.x);
-    let column: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random_cell.y);
-    let angles: float2 = (float2(float(column), float(row)) + random_uv) / float2(size) * float2(2.0f * PI, PI);
-    let dir: float3 = skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
+    let dir: float3 = skyDirection(scene, init_random_state);
     let pdf: float = environmentPdf(scene, dir);
     if (!(pdf > 0.0f)) {
         return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
@@ -1335,6 +1329,17 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
         , context, init_random_state
         );
     return SkySample(dir, radiance, seen * radiance, init_random_state);
+}
+
+// A direction by the environment's CDF: its row by the marginal, its column by the row's, uniform in the cell
+[ForceInline] func skyDirection<S: IScene>(scene: S, init_random_state: uint) -> float3 {
+    let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
+    let random_cell: float2 = drawPair(init_random_state, NOISE_SKY_ROW);
+    let random_uv: float2 = drawPair(init_random_state, NOISE_SKY_U);
+    let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random_cell.x);
+    let column: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random_cell.y);
+    let angles: float2 = (float2(float(column), float(row)) + random_uv) / float2(size) * float2(2.0f * PI, PI);
+    return skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
 }
 
 // Per lobe against the BSDF sampled escape of PDF pdf: w_balance = pdf / (pdf + PDF_lobe)
@@ -1529,6 +1534,19 @@ uint extractBits(uint e, uint offset, uint count) {
             let competing: float = select(0.0f, phase, b < last_b && light.density > 0.0f);
             f = pathColor(throughput * light.radiance * (phase * powerHeuristic(light.density, competing)),
                 spectral_weight, wavelength);
+            // The sky sampled too, against the escape of the phase ray every scattering vertex traces:
+            // f += throughput * p(mu) * L * T / (PDF_sky + p(mu))
+            var sky_density: float = 0.0f;
+            var sky_dir: float3 = float3(0.0f);
+            if (environmentMapped(scene)) {
+                sky_dir = skyDirection(scene, noiseAddress(r.seed, b));
+                sky_density = environmentPdf(scene, sky_dir);
+            }
+            let sky_phase: float = phaseHG(g_in, dot(ray.unit_direction, sky_dir));
+            if (sky_density > 0.0f) f += pathColor(throughput * environment(scene, sky_dir, b, LOBE_DIFFUSE)
+                * scene.shadowTransmittanceIn(Ray(ray.origin, sky_dir), POW32, extinction_in, filling,
+                noiseAddress(r.seed, b), b, arrivalLobe(b, prev.lobe), false, along, width, noHit(), noHit())
+                * (sky_phase / (sky_density + sky_phase)), spectral_weight, wavelength);
         }
         if (replay && b == stop) {
             if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
@@ -1551,7 +1569,8 @@ uint extractBits(uint e, uint offset, uint count) {
         nee_vertex = NEEVertex(false, select(phase_pdf, 0.0f, b >= last_b), ray.origin, float3(0.0f), ray.origin);
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
-        sky_pdf = prev.pdf;
+        // its phase ray's escape weighed against its sky sample by its phase PDF
+        sky_pdf = phase_pdf;
         if (b >= last_b && all(environment(scene, ray.unit_direction
             , b, prev.lobe | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)
             ) == float3(0.0f))) {
