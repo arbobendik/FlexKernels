@@ -1800,7 +1800,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #endif
         if (REGEN && path_done) {
 #ifdef FK_RESTIR_PASSES
-            if (replay || !regenerating(scene, sel.sums) || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
+            if (replay || !sel.sums || !scene.regenerates() || scene.samples() != 1u
+                || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
                 break;
             }
             pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, weight, glowed, extinction_in,
@@ -2683,10 +2684,6 @@ func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, 
     }
     seen += scene.missed(p, path, scale);
     return false;
-}
-
-func regenerating<S: IScene>(scene: S, sums: bool) -> bool {
-    return sums && scene.regenerates() && scene.samples() == 1u;
 }
 
 func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: float3, out r: Reservoir,
