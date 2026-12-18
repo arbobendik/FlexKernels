@@ -1573,7 +1573,6 @@ uint extractBits(uint e, uint offset, uint count) {
         return true;
     }
     prev.rough = prev.rough && !collides;
-    var tracking: uint = stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA, b == UINT_MAX));
     // Tracking weight and emission up to the next collision
     weight = float3(1.0f);
     glowed = float3(0.0f);
@@ -1582,6 +1581,7 @@ uint extractBits(uint e, uint offset, uint count) {
         var along: float = hit.distance;
         let shares: float3 = flightShares(subsurface, throughput);
         if (varying) {
+            var tracking: uint = stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA, b == UINT_MAX));
             var medium: Medium = Medium(scatter_in, extinction_in, g_around);
             along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
                 glowed, MediumRay(prev.lobe == LOBE_NONE, lobeRead(prev.lobe),
@@ -1627,7 +1627,6 @@ uint extractBits(uint e, uint offset, uint count) {
         } else {
             throughput *= weight;
         }
-        tracking = stream(r.seed, b + STREAM_MEDIUM);
         weight = float3(1.0f);
         if (coneUsed()) {
             width += spread * along;
