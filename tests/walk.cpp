@@ -934,6 +934,14 @@ int main() {
     scatters_checked = true;
     furnace("medium of albedo 1", camera, center, 0.3f, 1, failed);
     scatters_checked = false;
+    // Its scattering vertices sample the sky too (one cell's alone here, every draw within it), weighed against their
+    // phase rays' escapes: still 1
+    one_cell = true, cell_draws = cell_misses = 0;
+    furnace("  sky sampled at its scattering vertices", camera, center, 0.3f, 1, failed);
+    const bool drawn = cell_draws > 0 && cell_misses == 0;
+    failed += !drawn, one_cell = false;
+    printf("  sky draws at scattering vertices: %d, %d outside the cell%s\n", cell_draws, cell_misses,
+        drawn ? "" : "  FAILED");
     // A scattering vertex samples no sky: the last one's phase ray takes it, bounces 0 as volume limit 0
     bounces = 0, skyward.clear(), keeping = &skyward;
     const double once = furnace("  bounces 0", camera, center, 0.3f, NAN, failed);
