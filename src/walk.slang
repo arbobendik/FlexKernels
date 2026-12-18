@@ -156,8 +156,7 @@ __extern_cpp public struct Ray {
     __extern_cpp public float3 unit_direction;
 }
 
-// The consumer's own on WGSL; on CUDA its FKHit, named apart from the renderer's own Hit
-__target_intrinsic(wgsl, "Hit")
+// On CUDA the consumer's FKHit, named apart from the renderer's own Hit
 __target_intrinsic(cuda, "FKHit")
 __extern_cpp public struct Hit {
     __extern_cpp public float2 uv;
@@ -213,9 +212,8 @@ __extern_cpp public struct MediumSides {
     __extern_cpp public float3 face;
 }
 
-// The consumer's own on WGSL; on CUDA its FKSurface, whose fields a native build folds to constants where its scene
-// lacks their features
-__target_intrinsic(wgsl, "Surface")
+// On CUDA the consumer's FKSurface, whose fields a native build folds to constants where its scene lacks their
+// features
 __target_intrinsic(cuda, "FKSurface")
 __extern_cpp public struct Surface {
     __extern_cpp public float3 smooth_n;
