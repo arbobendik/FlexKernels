@@ -732,11 +732,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint2 filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
         "shadowTransmittance($0, $1)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
-    /* Hair's baked far field: throughput, PDF and a sampled direction */ \
-    X(SampleBSDF, connectHair, (float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir), \
-        "SampleBSDF()", "fcptConnectHair($0, $1, $2, $3, $4)") \
-    X(SampleBSDF, sampleHair, (float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state), \
-        "SampleBSDF()", "fcptSampleHair($0, $1, $2, $3, $4)") \
+    /* Hair's tables: a record texel by index, and a texel of baked sums by image at uv */ \
+    X(float4, hairRecord, (uint index), "vec4<f32>(0.0)", "fcptHairRecord($0)") \
+    X(float4, hairTexel, (uint image, float2 uv), "vec4<f32>(0.0)", "fcptHairTexel($0, $1)") \
     X(Surface, lightSurfaceAt, (Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length), \
         "surfaceAt($0, $1, $2)", "fcptLightSurfaceAt($0, $1, $2, $3, $4, $5)") \
     /* A light triangle's emission at uv toward its front, or its back, for its mean */ \
@@ -867,6 +865,21 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
     public uint bounceLimits();
+    // Hair's baked far field: throughput, PDF and a sampled direction; none where FK_HAIR leaves hair out
+    public SampleBSDF connectHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir) {
+#ifdef FK_HAIR
+        return connectBakedHair(this, hair, albedo, tint, in_dir, out_dir);
+#else
+        return SampleBSDF();
+#endif
+    }
+    public SampleBSDF sampleHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state) {
+#ifdef FK_HAIR
+        return sampleBakedHair(this, hair, albedo, tint, in_dir, random_state);
+#else
+        return SampleBSDF();
+#endif
+    }
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_DECL, SCENE_DECL_CUDA, SCENE_DECL)
     public bool regenerates() { return false; }
@@ -898,6 +911,13 @@ public struct HookScene : IScene {
         default: return NO_BOUNCE_LIMITS;
         }
     }
+#ifdef FK_CPU
+    // The CPU tests' own hair: declared without a body, its intrinsic making Slang call the tests' C++ symbol
+    __target_intrinsic(wgsl, "SampleBSDF()")
+    override public SampleBSDF connectHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir);
+    __target_intrinsic(wgsl, "SampleBSDF()")
+    override public SampleBSDF sampleHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state);
+#endif
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_HOOK, SCENE_CUDA, SCENE_BOOL)
     SCENE_BOOL(bool, regenerates, (), false, "fcptRegenerates()", override)
