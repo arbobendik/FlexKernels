@@ -26,20 +26,16 @@ struct TestScene : IScene {
         return Surface(normalize(origin), float3(0.0f, 0.0f, 1.0f), 1e-4f, Material(origin, float3(hit.uv, 0.0f), 0.5f,
             0.0f, hit.distance, 1.5f, origin), hit.is_point_light != 0u, init_random_state + 1u);
     }
-    SampleBSDF connectHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir) {
-        return SampleBSDF(out_dir, albedo * tint, 0u, false, 0u, dot(hair, in_dir));
-    }
-    SampleBSDF sampleHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state) {
-        return SampleBSDF(normalize(hair + in_dir), albedo * tint, random_state, false, 1u, 0.5f);
-    }
+    float4 hairRecord(uint index) { return float4(float(index % 7u) + 2.0f, 8.0f, 16.0f, 0.5f); }
+    float4 hairTexel(uint image, float2 uv) { return float4(uv, float(image), 1.0f); }
     Surface lightSurfaceAt(Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length) {
         return surfaceAt(hit, point + dir * length, init_random_state + depth);
     }
-    Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint layer, uint depth, uint lobe,
+    float3 lightEmission(uint light, float2 uv, bool back) { return float3(uv, back ? 1.0f : 0.0f); }
+    Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint depth, uint lobe,
         float3 dir, float2 raster) {
-        return surfaceAt(hit, origin + width + dir, init_random_state + layer + depth * 4u + lobe);
+        return surfaceAt(hit, origin + width + dir, init_random_state + depth * 4u + lobe);
     }
-    uint layers(Hit hit) { return hit.triangle_index % 3u; }
     float majorant(uint filling) { return float(filling) * 0.5f; }
     bool varyingUsed() { return true; }
     bool hairUsed() { return true; }
@@ -87,10 +83,6 @@ struct TestScene : IScene {
     uint bounceLimits() { return 0x1F7DF7C2u; }
     uint2 renderSize() { return uint2(64u, 48u); }
     uint frame() { return 7u; }
-    float3x3 viewMatrix() { return float3x3(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), float3(0.0f, 0.0f, 1.0f)); }
-    float3 cameraPosition() { return float3(0.0f, 0.0f, -2.0f); }
-    float3x3 prevViewMatrix() { return viewMatrix(); }
-    float3 prevCameraPosition() { return float3(0.1f, 0.0f, -2.0f); }
     int4 pairing(int2 texel, uint t) { return int4(texel.yx - int2(int(t)), 0, 0); }
     uint4 reservoirPrevious(int2 q, uint layer) { return uint4(uint(q.x), layer, 0u, asuint(float(q.y))); }
     Domain previousDomain(int2 q) { return Domain(float3(0.0f), float3(float2(q), 1.0f), Hit(float2(0.5f), uint(q.x), uint(q.y), 0u, 1.0f)); }
@@ -158,7 +150,8 @@ float walkOver(Domain dom, Reservoir r) {
     passes = float(q.x * q.y) + float(bins[0] + bins[1] + spatial[2] + shiftBin(r));
 #endif
     return shifted.f.x * shifted.jac + sel.w_sum
-        + walk(scene, dom, r, true, 0.0f, sel).jac * float(sameDomain(dom, dom)) + passes;
+        + walk(scene, dom, r, true, 0.0f, sel).jac * float(sameDomain(dom, dom)) + passes
+        + meanEmission(scene, r.seed, r.c);
 }
 
 #endif
