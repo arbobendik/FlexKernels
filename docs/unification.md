@@ -271,11 +271,14 @@ compute shader compiled to SPIR-V, calling what the renderer calls.
 
 ## WebGL2
 
-WebGL2 has no compute passes, so it takes the shared functions alone, not ReSTIR. Slang's GLSL target emits every
-exported function through `src/glsl.slang`, an entry point that calls none, and the `Makefile` strips the version and
-layout lines and that entry from `build/glsl/pathtracer.glsl`, which is valid GLSL ES 3.00. FlexLight's
-`common.glsl` declares `Material` before it (`__target_intrinsic(glsl, "Material")`) and `pcg` takes FlexLight's
-generator, as for WGSL. A consumer generates it beside the WGSL.
+WebGL2 has no compute passes, so it takes the walk without ReSTIR. Slang's GLSL target emits every exported function
+through `src/glsl.slang`, an entry point that calls none, and the `Makefile` strips the version and layout lines and
+that entry: `build/glsl/pathtracer.glsl` holds the shared functions alone, for FlexLight's rasterizer,
+`build/glsl-restir/pathtracer.glsl` the walk too, a fragment shader calling `pt_initial_hook` per pixel, its hooks bound
+by their WGSL strings. Its structs come apart into `types.glsl`, as GLSL declares a type before the hooks taking it: a
+consumer lays out its switches, `types.glsl`, its hooks and uniforms, `pathtracer.glsl` and its `main`, as
+`tests/pathtracer.frag` does, which `make test-glsl` compiles. Both are valid GLSL ES 3.00, and `pcg` takes FlexLight's
+generator, as for WGSL. A consumer generates them beside the WGSL.
 
 ## `walk` behind `ITracer` (sketch, not implemented)
 

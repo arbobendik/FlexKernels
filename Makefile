@@ -16,7 +16,7 @@ WGSL_REFERENCE ?= $(FLEXLIGHT)/src/flexlight/webgpu/shaders/pathtracer-compute.w
 all: build/cuda-restir/noise.cuh build/cuda-restir/noise.cpp \
 	build/cuda-restir/noise-start.spv build/cuda-restir/noise-sweep.spv \
 	build/wgsl/pathtracer.wgsl build/glsl/pathtracer.glsl \
-	build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl \
+	build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl build/glsl-restir/pathtracer.glsl \
 	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
 	build/cuda-restir/wave.cuh
 
@@ -68,11 +68,16 @@ build/wgsl/pathtracer.wgsl build/wgsl-restir/pathtracer.wgsl: $(SOURCE) $(SLANGC
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) $< -target wgsl -o $@
 
-# GLSL ES 3.00 without the version and layout lines and the entry point
-build/glsl/pathtracer.glsl: src/glsl.slang $(SOURCE) $(SLANGC)
-	mkdir -p build/glsl
-	$(SLANGC) $(SLANGFLAGS) -DFK_NO_CLOSURES=1 $< -entry main -stage fragment -target glsl -o $@
+# GLSL ES 3.00 without the version and layout lines and the entry point; glsl-restir's walk with its structs ahead in
+# types.glsl, which the consumer's hooks follow
+build/glsl/pathtracer.glsl: SLANGFLAGS += -DFK_NO_CLOSURES=1
+build/glsl-restir/pathtracer.glsl: SLANGFLAGS += -DFK_RESTIR=1
+build/glsl/pathtracer.glsl build/glsl-restir/pathtracer.glsl: src/glsl.slang $(SOURCE) $(SLANGC)
+	mkdir -p $(@D)
+	$(SLANGC) $(SLANGFLAGS) $< -entry main -stage fragment -target glsl -o $@
 	sed -i -e '/^#version/d' -e '/^layout(row_major)/d' -e '/^layout(location = 0)$$/,/^}$$/d' $@
+	case $@ in *-restir/*) awk '/^struct /{t=1} {print > (t ? "$(@D)/types.glsl" : "$@.tmp")} /^};$$/{t=0}' $@ \
+		&& mv $@.tmp $@;; esac
 
 # The blue-noise tensor's generation, its own compute shaders: noise.cuh and noise.cpp beside the CUDA kernels, the
 # CPU's for building it ahead, and SPIR-V of each pass, the tensor at set 0 binding 0,
@@ -180,11 +185,11 @@ $(ACTIONLINT):
 	curl -sSfL https://github.com/rhysd/actionlint/releases/download/v$(ACTIONLINT_VERSION)/actionlint_$(ACTIONLINT_VERSION)_linux_amd64.tar.gz \
 		| tar -xz -C .deps actionlint
 
-.PHONY: all lint test test-cpu test-wgsl test-cuda test-vulkan golden-wgsl clean
+.PHONY: all lint test test-cpu test-wgsl test-glsl test-cuda test-vulkan golden-wgsl clean
 lint: $(ACTIONLINT)
 	$(ACTIONLINT)
 
-test: test-cpu test-wgsl test-vulkan
+test: test-cpu test-wgsl test-glsl test-vulkan
 
 test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/coverage-cpu build/noise-cpu \
 		build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
@@ -218,6 +223,11 @@ test-cuda: build/parity-cuda
 	$< < tests/golden-cuda.txt > build/cuda.txt
 	node tests/compare.mjs tests/golden-cuda.txt build/cuda.txt
 	node tests/compare.mjs tests/golden-wgsl.txt build/cuda.txt 58
+
+# glsl-restir laid out as tests/pathtracer.frag includes it, against its stub hooks: compile only
+test-glsl: build/glsl-restir/pathtracer.glsl tests/pathtracer.frag
+	awk '/^#include/ { system("cat $(<D)/" substr($$2, 2, length($$2) - 2)); next } 1' tests/pathtracer.frag \
+		| glslangValidator --stdin -S frag
 
 test-vulkan: tests/vulkan.slang build/cuda/pathtracer.slang-module build/cuda-restir/pathtracer.slang-module \
 		build/restir-passes/pathtracer.slang-module  # Compile and validate only

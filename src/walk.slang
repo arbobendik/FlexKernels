@@ -213,7 +213,7 @@ __extern_cpp public struct ShadowContext {
     __extern_cpp public uint depth;
     __extern_cpp public uint lobe;
     __extern_cpp public bool surface;
-    __extern_cpp public float length;
+    __extern_cpp public float segment;
     __extern_cpp public float width;
     __extern_cpp public Hit own;
     __extern_cpp public bool fiber;
@@ -686,11 +686,11 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
 }
 #define SURFACE_FIELD(T, field, F, none) [ForceInline] func F(surface: Surface) -> T { \
-    __target_switch { case wgsl: return none; default: return surface.field; } }
-SURFACE_FIELD(float, coverage, surfaceCoverage, 1.0f)  // coverage of a surface; on wgsl one without it
-SURFACE_FIELD(bool, encloses, surfaceEncloses, false)  // encloses of a surface; on wgsl one without it
-SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; on wgsl one without it
-SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
+    __target_switch { case wgsl: case glsl: return none; default: return surface.field; } }
+SURFACE_FIELD(float, coverage, surfaceCoverage, 1.0f)  // coverage of a surface; on WGSL and GLSL one without it
+SURFACE_FIELD(bool, encloses, surfaceEncloses, false)  // encloses of a surface; on WGSL and GLSL one without it
+SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; on WGSL and GLSL one without it
+SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on WGSL and GLSL one without it
 SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
 SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
@@ -1048,7 +1048,7 @@ func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, g
     let front: bool = dot(context.side, light_dir + geometry_offset * smooth_n) > 0.0f;
     var left: Hit;
     if (context.fiber) left = context.own; else left = noHit();
-    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), (front ? context.fillings.zw : context.fillings.xy), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, left, light);
+    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), (front ? context.fillings.zw : context.fillings.xy), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.segment, context.width, left, light);
 }
 
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
@@ -1320,7 +1320,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     return world * scene.shadowTransmittanceIn(ray, POW32,
         select(context.extinction_behind, context.extinction_front, front),
         (front ? context.fillings.zw : context.fillings.xy), random_state, context.depth, context.lobe,
-        context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
+        context.surface && !context.fiber, context.segment, context.width, noHit(), noHit());
 }
 
 func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
@@ -2509,7 +2509,7 @@ func passWalk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Re
 
 func seedDomain<S: IScene>(scene: S, p: int2, seed: uint, inout dom: Domain) -> bool {
     __target_switch {
-    case wgsl: return dom.hit.instance_index != UINT_MAX;
+    case wgsl: case glsl: return dom.hit.instance_index != UINT_MAX;
     default: return scene.storedDomainInitial(p, seed, dom);
     }
 }
