@@ -4,32 +4,6 @@ import { create, globals } from "webgpu";
 
 const FLEXLIGHT = process.argv.includes("--flexlight");
 const OUTPUTS = 156;
-const MATERIAL = /* wgsl */ `
-struct Material {
-    albedo: vec3<f32>,
-    emissive: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    transmission: f32,
-    ior: f32,
-    absorption: vec3<f32>,
-    specular_tint: vec3<f32>,
-    specular_level: f32,
-    translucent: vec3<f32>,
-    sheen: vec3<f32>,
-    sheen_roughness: f32,
-    anisotropy: f32,
-    anisotropic_rotation: f32,
-    tangent: vec3<f32>,
-    velvet: f32,
-    dispersion: f32,
-    coat: f32,
-    coat_roughness: f32,
-    coat_ior: f32,
-    coat_tint: vec3<f32>,
-    coat_normal: vec3<f32>
-};
-`;
 // No blue-noise tensor bound
 const NOISE = /* wgsl */ `
 fn fkBlueNoise(x: u32, y: u32, t: u32) -> u32 { return 0xFFFFFFFFu; }
@@ -452,7 +426,7 @@ if (FLEXLIGHT) {
     .replace("instance_index: u32", "absorption: vec3<f32>")
     .replace("instance_material[instance_index].albedo", "absorption");
 }
-const module = device.createShaderModule({ code: (FLEXLIGHT ? LIGHT_TREE : MATERIAL + LOBES + NOISE + CLOSURES) + source
+const module = device.createShaderModule({ code: (FLEXLIGHT ? LIGHT_TREE : LOBES + NOISE + CLOSURES) + source
     + KERNEL });
 const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "parity" } });
 const bindGroup = device.createBindGroup({
