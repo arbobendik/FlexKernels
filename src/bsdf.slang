@@ -494,8 +494,6 @@ public float sign(float e) {
 }
 // n on w's side of the face, n itself where w runs along it
 [ForceInline] public func facing(n: float3, w: float3) -> float3 { return select(n, negate(n), dot(n, w) < 0.0f); }
-// A half vector of the sum of its two directions, 0 where they cancel, to which no lobe has a density
-[ForceInline] func halfOf(sum: float3) -> float3 { return sum * rsqrt(max(dot(sum, sum), LEAST_NORMAL)); }
 public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     __target_switch {
     case wgsl: __intrinsic_asm "insertBits($0, $1, $2, $3)";
@@ -712,7 +710,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // out_dir's half vector, facing n_i: refractive half-vector (eq. 16) refracted, else reflective half-vector
     var ggx_n: float3 = float3(0.0f);
     if (refracted) {
-        ggx_n = facing(halfOf(negate(eta_i * v + eta_o * out_dir)), n_i);
+        ggx_n = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
     } else {
         ggx_n = reflectedHalf(in_dir, out_dir);
     }
@@ -1030,7 +1028,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [noinline] public func meetAgain(in_dir: float3, n: float3, material: Material, eta: float2, facets: Facets,
     refracted: bool, out rest: float3) -> float4 {
     let v: float3 = negate(in_dir);
-    let n_i: float3 = facing(n, v);
+    let n_i: float3 = n * sign(dot(n, v));
     let coat_frame: CoatFrame = coatFrame(material, n_i);
     let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
         anisotropicFrame(material, n_i), sheenProfile(v, n_i, material), coat_frame,
@@ -1837,7 +1835,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     // Basic dot products
     let v: float3 = negate(in_dir);
     let n_dot_v: float = dot(n, v);
-    var n_i: float3 = facing(n, v);
+    let n_i: float3 = facing(n, v);
     let n_i_dot_v: float = abs(n_dot_v);
     // Material constants
     let alpha: float = material.roughness * material.roughness;
@@ -1907,17 +1905,18 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 }
 
 // The reflection's and the sheen's half vector of out_dir
+// A half vector of the sum of its two directions, 0 where they cancel, to which no lobe has a density
+[ForceInline] func halfOf(sum: float3) -> float3 { return sum * rsqrt(max(dot(sum, sum), LEAST_NORMAL)); }
 [CudaDeviceExport] public func reflectedHalf(in_dir: float3, out_dir: float3) -> float3 {
     // Reflective half-vector
     return halfOf(negate(in_dir) + out_dir);
 }
 
 // The refraction's half vector of out_dir, facing n_i
-[CudaDeviceExport] public func refractedHalf(in_dir: float3, out_dir: float3, n: float3, eta_i: float, eta_o: float)
+[CudaDeviceExport] public func refractedHalf(v: float3, out_dir: float3, n_i: float3, eta_i: float, eta_o: float)
     -> float3 {
-    let v: float3 = negate(in_dir);
     // Refractive half-vector (eq. 16)
-    return facing(halfOf(negate(eta_i * v + eta_o * out_dir)), facing(n, v));
+    return facing(halfOf(negate(eta_i * v + eta_o * out_dir)), n_i);
 }
 
 // I = L * PI * radius^2, the sphere's projected area
