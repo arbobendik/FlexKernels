@@ -3221,12 +3221,11 @@ groupshared uint duplication_seeds[576];
 
 // Seed of last frame's reservoir at q, 0 for none or outside the image
 uint previousSeed<S: IScene>(S scene, int2 q) {
-    var seed: uint = 0u;
-    if (all(q >= int2(0)) && all(q < int2(scene.renderSize()))) {
-        let l0: uint4 = scene.reservoirPrevious(q, 0u);
-        seed = select(0u, l0.x, asfloat(l0.z) > 0.0f);
+    if (!(all(q >= int2(0)) && all(q < int2(scene.renderSize())))) {
+        return 0u;
     }
-    return seed;
+    let l0: uint4 = scene.reservoirPrevious(q, 0u);
+    return select(0u, l0.x, asfloat(l0.z) > 0.0f);
 }
 
 public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_id: uint3, local_invocation_index: uint) {
@@ -3329,7 +3328,6 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     }
     wave.stop = select(resume, max(stop, wave.s.b + 1u), stop);
     wave.resume = resume;
-    wave.suspended = false;
     if (sel.sums) walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave);
     else walkPaths<S, false, true, false>(scene, dom, r, false, scale, sel, wave);
     if (wave.suspended) {
