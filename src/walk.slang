@@ -917,29 +917,43 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     int3 cell = clamp(int3(floor(c.xyz)), int3(0), int3(n - 1));
     float3 next = select(d != 0, (float3(cell) + float3(d > 0) - c.xyz) / d, delta);
     // A varying volume alone adds only inside its own box, its cells' [0, w]: a face of it a ray misses (one within
-    // MARGIN of a vertex) leaves its slot set past the box, where it adds nothing
+    // MARGIN of a vertex) leaves its slot set past the box, where it adds nothing; inside, a varying one's each of its
+    // cells' own bound along its own walk through them from where the ray enters the box, its whole majorant in none of
+    // them; a constant one's (its majorant exact, negative) its whole, its cells its box alone
     float enter = 0, leave = 1e30f;
+    int m = 0;
+    int3 held = int3(0), stride = held;
+    float3 ahead = float3(0, 0, 0), span = ahead;
     if (alone) {
         const float4 a = scene.majorantCells(materials.y, origin);
         const float4 b = scene.majorantCells(materials.y, origin + direction);
         const float3 v = select(b.xyz != a.xyz, b.xyz - a.xyz, float3(1e-30f)), lo = -a.xyz / v, hi = (a.w - a.xyz) / v;
         if (a.w > 0) enter = max(0.0f, max(min(lo.x, hi.x), max(min(lo.y, hi.y), min(lo.z, hi.z))));
         if (a.w > 0) leave = max(enter, min(max(lo.x, hi.x), min(max(lo.y, hi.y), max(lo.z, hi.z))));
+        m = select(scene.majorant(materials.y) > 0, int(a.w), 0), stride = int3(sign(b.xyz - a.xyz));
+        span = abs(1 / (b.xyz - a.xyz));
+        held = clamp(int3(floor(a.xyz + v * enter)), int3(0), int3(m - 1));
+        ahead = select(b.xyz != a.xyz, (float3(held) + float3(b.xyz > a.xyz) - a.xyz) / v, span);
     }
     for (float along = 0, depth = -log(1 - random(state));;) {
         const bool within = n > 0 && all(cell >= 0) && all(cell < n), adds = along >= enter && along < leave;
-        const float first = min(next.x, min(next.y, next.z));
-        // Each cell's bound, and the whole's past them, with the volume alone's majorant added inside its box
+        const bool walked = adds && all(held >= 0) && all(held < m);
+        const float first = min(next.x, min(next.y, next.z)), nearest = min(ahead.x, min(ahead.y, ahead.z));
+        // Each cell's bound, and the whole's past them, with the volume alone's cell's added inside its box
         float bound = abs(stored);
         if (within) bound = scene.majorantCell(material, uint((cell.z * n + cell.y) * n + cell.x));
-        if (adds) bound += added;
+        if (walked) bound += scene.majorantCell(materials.y, uint((held.z * m + held.y) * m + held.x));
+        else if (adds) bound += added;
         float end = select(along < enter, enter, select(along < leave, leave, 1e30f));  // Where the bound changes
         if (within) end = min(end, first);
+        if (walked) end = min(end, nearest);
         if (end < 1e30f && !(bound * (max(end, along) - along) > depth)) {  // Through the cell or box, no collision
             depth -= bound * (max(end, along) - along), along = max(end, along);
             if (!(along < distance)) return along;
             if (within && end == first)
                 cell += select(next == first, step, int3(0)), next += select(next == first, delta, float3(0));
+            if (walked && end == nearest)
+                held += select(ahead == nearest, stride, int3(0)), ahead += select(ahead == nearest, span, float3(0));
             continue;
         }
         along += depth / bound;
