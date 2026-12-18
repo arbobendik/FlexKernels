@@ -858,12 +858,17 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptReservoirTemporal($0, $1)")
 #ifdef FK_BDPT
 // The bidirectional walk's camera and film: light tracing's splat, the camera seen from a point, its ray densities,
-// and the sphere bounding the scene a light subpath from the sky starts on
+// the sphere bounding the scene a light subpath from the sky or the sun starts on, and the starts' lights: the sun lamp
+// (UINT_MAX none), the shares of light subpaths starting from the sky and from the sun (asuint); the light slot the rest
+// start from by u, by power past the sun and soft lamps, and its share of them
 #define SCENE_BDPT(X) \
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
     X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
-    X(float4, sceneSphere, (), "uniforms_float.scene_sphere", "fcptSceneSphere()")
+    X(float4, sceneSphere, (), "uniforms_float.scene_sphere", "fcptSceneSphere()") \
+    X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
+    X(uint, bdptPick, (float u), "bdptPick($0)", "fcptBdptPick($0)") \
+    X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)")
 #endif
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)

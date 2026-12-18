@@ -335,6 +335,7 @@ void HookScene_splat_0(V2 raster, V value) {
     const size_t i = size_t(floorf(raster.y)) * W + size_t(floorf(raster.x));
     frame_splat[3 * i] += value.x, frame_splat[3 * i + 1] += value.y, frame_splat[3 * i + 2] += value.z;
 }
+Vector<uint32_t, 4> HookScene_bdptLights_0() { return Vector<uint32_t, 4>(NONE, 0, 0, 0); }
 Vector<float, 4> HookScene_sceneSphere_0() {
     V low = scaled(ONE, 1e30f), high = scaled(ONE, -1e30f);
     for (const Tri& t : tris) low = minv(minv(minv(low, t.a), t.b), t.c), high = maxv(maxv(maxv(high, t.a), t.b), t.c);
