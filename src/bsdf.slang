@@ -19,6 +19,8 @@ public static const uint LOBE_METAL = 7u;
 // Flagging the lobe an escape leaves by where the scene asks, for a renderer's denoising guides, which take its sky
 public static const uint LOBE_ESCAPE = 8u;
 
+// The consumer's own on WGSL and GLSL; on CUDA its BSDFMaterial, whose fields a native build folds to constants where
+// its scene lacks their features
 __target_intrinsic(wgsl, "Material")
 __target_intrinsic(glsl, "Material")
 __target_intrinsic(cuda, "BSDFMaterial")
