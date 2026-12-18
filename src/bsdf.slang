@@ -787,9 +787,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let v_dot_h: float = dot(ggx_n, v);
     // F_dielectric = specular_tint * F0 + (1 - specular_tint * F0) * (F(eta_level) - F0) / (1 - F0)
     // F_dielectric = 1 past total internal reflection: eta_i^2 * (1 - v_dot_h^2) >= eta_o^2
-    let F_level: float = fresnel(abs(v_dot_h), select(1.0f, eta_level, eta_i > eta_o),
-        select(eta_level, 1.0f, eta_i > eta_o));
+    // F(eta_level) at the rarer side's cosine of the pair through ggx_n, Snell's of the true etas from the denser side:
+    // one F both ways across, so the refraction stays reciprocal at any specular_level, the same F at level 1
     let total: bool = eta_i * eta_i * (1.0f - v_dot_h * v_dot_h) >= eta_o * eta_o;
+    let mu_rare: float = select(abs(v_dot_h), sqrt(max(1.0f - eta_i * eta_i / (eta_o * eta_o)
+        * (1.0f - v_dot_h * v_dot_h), 0.0f)), eta_i > eta_o);
+    let F_level: float = fresnel(mu_rare, 1.0f, eta_level);
     let F_dielectric: float3 = select(material.specular_tint * f0 + (1.0f - material.specular_tint * f0)
         * (F_level - f0) / (1.0f - f0), float3(1.0f), total);
     // Try refraction through the properly oriented half vector, where the material transmits short of total internal
@@ -824,6 +827,25 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             mix(float3(1.0f), (1.0f - f_c) * material.coat_tint, material.coat));
     }
     return layer;
+}
+
+// The coat seen from behind, eta_i > eta_o, where the half vector refracts out: the light crossing the base meets the
+// coat at the direction it leaves to, f_c taken there as seen from outside, the rough coat's microfacet the one drawn
+// from behind mirrored to face out
+// => coat = material.coat * f_c * coat_tint^2, up = mix(1, 1 - f_c, material.coat), through = mix(1, (1 - f_c) *
+//    coat_tint, material.coat): the refraction's term the one the refraction entering from that direction takes, so
+//    the pair stays reciprocal, and coat + up + through sum to 1 (white tint) as from outside
+[ForceInline] func coatBehind(layer: CoatLayer, half: HalfTerms, coat_h: float3, coat_frame: CoatFrame,
+    material: Material, eta_i: float, eta_o: float) -> CoatLayer {
+    var crossed: CoatLayer = layer;
+    if (dot(coat_h, coat_h) > 0.0f && eta_i > eta_o && dot(half.refracted, half.refracted) > 0.0f) {
+        let outer: CoatFrame = CoatFrame(negate(coat_frame.normal), coat_frame.alpha, coat_frame.ior);
+        let f_c: float = coatFresnel(negate(half.refracted), half.refracted, negate(coat_h), outer, eta_o, false);
+        crossed = CoatLayer(material.coat * f_c * material.coat_tint * material.coat_tint,
+            float3(mix(1.0f, 1.0f - f_c, material.coat)), mix(float3(1.0f), (1.0f - f_c) * material.coat_tint,
+            material.coat));
+    }
+    return crossed;
 }
 
 // The lobes' weights and shares of one half vector's terms under one coat layer, over lobeWeights' terms free of both
@@ -964,18 +986,20 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level);
     let drawn_layer: CoatLayer = coatLayer(in_dir, v, coat_h, coat_frame, coat_series, material, eta_i, eta_o);
-    let drawn: Weights = facetWeights(drawn_half, drawn_layer, material, scale, sheen_component, toon_component,
-        rebounce, sheen, toon);
+    let drawn: Weights = facetWeights(drawn_half, coatBehind(drawn_layer, drawn_half, coat_h, coat_frame, material,
+        eta_i, eta_o), material, scale, sheen_component, toon_component, rebounce, sheen, toon);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
     var leaving: Weights = drawn;
     if (any(ggx_n != h)) {
-        leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level),
-            drawn_layer, material, scale, sheen_component, toon_component, rebounce, sheen, toon);
+        let leaving_half: HalfTerms = halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level);
+        leaving = facetWeights(leaving_half, coatBehind(drawn_layer, leaving_half, coat_h, coat_frame, material,
+            eta_i, eta_o), material, scale, sheen_component, toon_component, rebounce, sheen, toon);
     }
     var coated: Weights = drawn;
     if (any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
-        coated = facetWeights(drawn_half, coatLayer(in_dir, v, coat_n, coat_frame, coat_series, material, eta_i,
-            eta_o), material, scale, sheen_component, toon_component, rebounce, sheen, toon);
+        coated = facetWeights(drawn_half, coatBehind(coatLayer(in_dir, v, coat_n, coat_frame, coat_series, material,
+            eta_i, eta_o), drawn_half, coat_n, coat_frame, material, eta_i, eta_o), material, scale, sheen_component,
+            toon_component, rebounce, sheen, toon);
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
