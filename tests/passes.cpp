@@ -134,10 +134,6 @@ Vector<float, 2> HookScene_pixelOf_0(Vector<float, 3> x, bool previous) {
 bool HookScene_currentDomain_0(Vector<int32_t, 2> p, Domain* dom) { return *dom = domainOf(p, 0), inside(p); }
 bool fcptSceneUnchanged() { return unchanged; }
 bool fcptPreviousScenes() { return scenes; }
-Matrix<float, 3, 3> HookScene_viewMatrix_0() { return Matrix<float, 3, 3>(1, 0, 0, 0, 1, 0, 0, 0, 1); }
-Matrix<float, 3, 3> HookScene_prevViewMatrix_0() { return HookScene_viewMatrix_0(); }
-Vector<float, 3> HookScene_cameraPosition_0() { return Vector<float, 3>(0, 0, 0); }
-Vector<float, 3> HookScene_prevCameraPosition_0() { return Vector<float, 3>(0, 0, 0); }
 // Slots written this frame, their shifts, and reads of slots not written
 static bool written[2][W * H];
 static Vector<uint32_t, 4> slots[2][W * H];
