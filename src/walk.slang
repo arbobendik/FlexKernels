@@ -2787,7 +2787,8 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
         }
     }
     seen += initial.glow / float(scene.samples());
-    storeImage(scene, p, dom, initial, seen, true);
+    // p's layer: sel.color + seen + primary emission (none where sel.sums); not by initial under ReSTIR
+    scene.addColor(p, float4(select(seen, seen + initial.color, initial.sums), 1.0f));
     if (STORE) scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
@@ -2949,7 +2950,8 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
     var dom: Domain = {};
     if (!scene.currentDomain(p, dom)) {
-        storeSky(scene, p, dom);
+        // p's layer: sky
+        scene.storeReservoirPrevious(p, emptyReservoir(), dom.hit);
         return;
     }
     let r: Reservoir = scene.loadReservoirTemporal(p);
@@ -2997,21 +2999,9 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     offerShifted(sel, r, Shift(r.f, 1.0f), canonical_mis);
     scene.storeReservoirPrevious(p, finalize(sel, c_sum), dom.hit);
     scene.storePreviousLayer(p, 5u, uint4(asuint(dom.hit.uv), 0u, 0u));
-    storeImage(scene, p, dom, sel, sel.glow, false);
+    scene.addColor(p, float4(sel.color, 0.0f));
 }
 
-// p's layers: sky, or sel.color + seen + primary emission (none where sel.sums); not by initial under ReSTIR
-[ForceInline] void storeSky<S: IScene>(S scene, int2 p, inout Domain dom) {
-    scene.storeReservoirPrevious(p, emptyReservoir(), dom.hit);
-}
-[ForceInline] void storeImage<S: IScene>(S scene, int2 p, inout Domain dom, inout Selection sel, inout float3 seen,
-    bool initial) {
-    if (initial) scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
-    else scene.addColor(p, float4(sel.color, 0.0f));
-}
-#endif
-
-#ifdef FK_RESTIR_PASSES
 groupshared uint duplication_seeds[576];
 
 // Seed of last frame's reservoir at q, 0 for none or outside the image
