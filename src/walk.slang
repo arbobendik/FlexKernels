@@ -2321,11 +2321,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
             } else if (!arrived) {
                 if (mixed && !hair && !(closure_total > 0.0f)) {
-                    if (replay) {
+                    if (!REGEN || replay) {
                         return fail;
-                    }
-                    if (!REGEN) {
-                        break;
                     }
                     path_done = true;
                     continue;
@@ -2336,11 +2333,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 bsdf_sampled = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
                     surface.random_state, float2(0.0f));
                 if (hair && !(bsdf_sampled.pdf > 0.0f)) {
-                    if (replay) {
+                    if (!REGEN || replay) {
                         return fail;
-                    }
-                    if (!REGEN) {
-                        break;
                     }
                     path_done = true;
                     continue;
@@ -2392,11 +2386,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             straight = !hair && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
             viewed = viewed && !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             if (!live && !straight) {
-                if (replay) {
+                if (!REGEN || replay) {
                     return fail;
-                }
-                if (!REGEN) {
-                    break;
                 }
                 path_done = true;
                 continue;
