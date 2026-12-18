@@ -90,6 +90,8 @@ static const float RESTIR_CAP = 20.0;
 static const float RESTIR_CAP_MIN = 1.0;
 static const float RESTIR_DUPLICATION_ALPHA = 0.1;
 
+// On CUDA the consumer's Reservoir, its reconnection a hit of its own: a uint4's alignment of 16 would pad the wave
+// path's ReSTIR state it is in past its stride
 __target_intrinsic(cuda, "Reservoir")
 __extern_cpp public struct Reservoir {
     __extern_cpp public uint seed;
@@ -109,7 +111,6 @@ __extern_cpp public struct Reservoir {
     __extern_cpp public uint bounces;
 }
 
-__target_intrinsic(cuda, "Shift")
 __extern_cpp public struct Shift {
     __extern_cpp public float3 f;
     __extern_cpp public float jac;
@@ -129,7 +130,6 @@ __extern_cpp public struct Selection {
 }
 
 // Bounds, normal cone (w, cos_theta_o) and power phi of a node's emitters
-__target_intrinsic(cuda, "LightNode")
 __extern_cpp public struct LightBounds {
     __extern_cpp public float3 low;
     __extern_cpp public float3 high;
@@ -139,6 +139,7 @@ __extern_cpp public struct LightBounds {
 };
 
 #ifdef FK_RESTIR
+// The consumer's own on WGSL; on CUDA its FKRay, named apart from the renderer's own Ray
 __target_intrinsic(wgsl, "Ray")
 __target_intrinsic(cuda, "FKRay")
 __extern_cpp public struct Ray {
@@ -146,6 +147,7 @@ __extern_cpp public struct Ray {
     __extern_cpp public float3 unit_direction;
 }
 
+// The consumer's own on WGSL; on CUDA its FKHit, named apart from the renderer's own Hit
 __target_intrinsic(wgsl, "Hit")
 __target_intrinsic(cuda, "FKHit")
 __extern_cpp public struct Hit {
@@ -175,6 +177,7 @@ __extern_cpp public struct Vertex {
 }
 
 // Homogeneous medium: scattering, extinction, Henyey-Greenstein g
+// On CUDA the consumer's FKMedium, which its own FKSurface holds
 __target_intrinsic(cuda, "FKMedium")
 __extern_cpp public struct Medium {
     __extern_cpp public float3 scatter = float3(0.0f);
@@ -201,6 +204,8 @@ __extern_cpp public struct MediumSides {
     __extern_cpp public float3 face;
 }
 
+// The consumer's own on WGSL; on CUDA its FKSurface, whose fields a native build folds to constants where its scene
+// lacks their features
 __target_intrinsic(wgsl, "Surface")
 __target_intrinsic(cuda, "FKSurface")
 __extern_cpp public struct Surface {
@@ -241,6 +246,7 @@ __extern_cpp public struct ShadowContext {
     __extern_cpp public bool fiber;
 }
 
+// The consumer's own on WGSL; on CUDA its FKLight, named apart from the renderer's own types
 __target_intrinsic(wgsl, "Light")
 __target_intrinsic(cuda, "FKLight")
 __extern_cpp public struct Light {
