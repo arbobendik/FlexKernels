@@ -236,9 +236,11 @@ Medium HookScene_outsideMedium_0(Hit hit) {
     outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return world;
 }
+// Exact: a constant volume alone's majorant, its extinction negated, its cells 0, which bound its box alone
+static bool exact = false;
 float HookScene_majorant_0(uint32_t filling) {
     majorants_of_none += filling == 0xFFFFFFFFu;
-    return camera_fog.extinction.x;
+    return exact ? -camera_fog.extinction.x : camera_fog.extinction.x;
 }
 static int tracked = 0, tracked_misfits = 0;
 // The camera's fog alike at every point; the camera's own segment the one its rays leave by no lobe
@@ -261,7 +263,9 @@ Vector<float, 4> HookScene_majorantCells_0(uint32_t filling, V p) {
     keyless += filling == 0xFFFFFFFFu;
     return Vector<float, 4>(p.x, p.y, p.z, celled ? 2 : 0);
 }
-float HookScene_majorantCell_0(uint32_t, uint32_t cell) { return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2)); }
+float HookScene_majorantCell_0(uint32_t, uint32_t cell) {
+    return exact ? 0 : 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2));
+}
 
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
@@ -1359,6 +1363,34 @@ int main() {
         failed += spilled, celled = false;
         printf("tracking a volume alone in its box: passed %.4f of %.4f%s\n", passed / N, expf(-sigma),
             spilled ? "  FAILED" : "");
+        // and under its cells' own bounds, not its whole majorant (10 here): through the stepped fog's 1.2 in cell 7,
+        // bound 1.5, it passes exp(-1.2) and gathers its glow of 1, (1 - exp(-1.2)) / 1.2, about 1.5 points shaded a
+        // ray, not 10
+        camera_fog = {ZERO, scaled(ONE, 10)}, celled = stepped = true, passed = glowed = 0, tracked = 0;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO;
+            passed += passing_hook(Medium{ZERO, ZERO}, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), V(1, 1, 1), V(0, 0, 1), 0,
+                50, &state, MediumRay{false, 0, 0, 50, 0}, false, &glow).x;
+            glowed += glow.x;
+        }
+        const double lit = (1 - exp(-1.2)) / 1.2;
+        const bool loose = fabs(passed / N - expf(-1.2f)) > 0.005 || fabs(glowed / N - lit) > 0.01 || tracked > 2.0 * N;
+        failed += loose, celled = stepped = false;
+        printf("tracking a volume alone by its cells: passed %.4f of %.4f, glow %.4f of %.4f, %.2f points shaded a "
+            "ray%s\n", passed / N, expf(-1.2f), glowed / N, lit, double(tracked) / N, loose ? "  FAILED" : "");
+        // and a constant one by its whole majorant, its cells (all 0) its box alone: passing as through the 1 inside
+        camera_fog = {ZERO, scaled(ONE, sigma)}, celled = exact = true, passed = 0;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO;
+            passed += passing_hook(Medium{ZERO, ZERO}, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), V(1, 1, 1), V(0, 0, 1), 0,
+                50, &state, MediumRay{false, 0, 0, 50, 0}, false, &glow).x;
+        }
+        const bool lost = fabs(passed / N - expf(-sigma)) > 0.005;
+        failed += lost, celled = exact = false;
+        printf("tracking a constant volume alone in its box: passed %.4f of %.4f%s\n", passed / N, expf(-sigma),
+            lost ? "  FAILED" : "");
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO;
     }
     {
