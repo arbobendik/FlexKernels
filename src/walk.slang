@@ -1272,19 +1272,6 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
     return f * light.radiance;
 }
 
-// Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met; 0 past a last
-// vertex, whose light sample took all light at weight 1, its PDF 0
-func emissionWeight<S: IScene, let REGEN: bool>(scene: S, vertex: NEEVertex, hit: Hit, light_point: float3) -> float {
-    if (vertex.none) {
-        return 1.0f;
-    }
-    if (vertex.pdf == 0.0f) {
-        return 0.0f;
-    }
-    return powerHeuristic(vertex.pdf, lightPdf<S, REGEN>(scene, vertex.origin, vertex.smooth_n, vertex.start,
-        scene.lightSlot(hit), light_point));
-}
-
 func environmentMapped<S: IScene>(scene: S) -> bool {
     if (!all(scene.environmentCdfSize() > 1u)) {
         return false;
@@ -2035,8 +2022,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
-        if (used && rgb_to_greyscale(emission) > 0.0f) {
-            emission *= emissionWeight<S, REGEN>(scene, nee_vertex, hit, ray.origin);
+        // Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met; 0 past a
+        // last vertex, whose light sample took all light at weight 1, its PDF 0
+        if (used && !nee_vertex.none && rgb_to_greyscale(emission) > 0.0f) {
+            emission *= select(powerHeuristic(nee_vertex.pdf, lightPdf<S, REGEN>(scene, nee_vertex.origin,
+                nee_vertex.smooth_n, nee_vertex.start, scene.lightSlot(hit), ray.origin)), 0.0f,
+                nee_vertex.pdf == 0.0f);
         }
         // Replaying the suffix after the reconnection vertex up to the emission it ends at
         if (replay && rc == RC_SURFACE && b > k && b == end && (end_type == END_EMIT || end_type == END_POINT)) {
