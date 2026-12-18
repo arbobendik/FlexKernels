@@ -157,12 +157,20 @@ static uint32_t buildNode(std::vector<uint32_t> ids, int depth, uint64_t trail) 
         alike ? 1.0f : -1.0f}, U4(0, 0, 0, 0), second};
     return n;
 }
+// BDPT's light subpath starts: a float CDF over the emissive triangles' slots by their leaves' power, as FCPT's host
+static std::vector<float> start_cdf;
+static std::vector<uint32_t> start_slots;
 static void buildLightTree() {
     nodes.clear(), trails.assign(tris.size(), 0), leaf_nodes.assign(tris.size(), NONE);
     std::vector<uint32_t> ids;
     for (uint32_t i = 0; i < tris.size(); i++) if (emissive(tris[i])) ids.push_back(i);
     if (ids.empty()) nodes.push_back({LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1}, U4(1, 0, 0, 0), 0});
     else buildNode(ids, 0, 0);
+    start_cdf.clear(), start_slots.clear();
+    double total = 0, sum = 0;
+    for (uint32_t i : ids) total += nodes[leaf_nodes[i]].b.phi;
+    for (uint32_t i : ids) sum += nodes[leaf_nodes[i]].b.phi, start_cdf.push_back(float(sum / total)), start_slots.push_back(i);
+    if (!start_cdf.empty()) start_cdf.back() = 1;
 }
 
 // ---- Traversal: brute force in double, nearest t in (near, max_len); uv the barycentrics of b and c
@@ -336,6 +344,15 @@ void HookScene_splat_0(V2 raster, V value) {
     frame_splat[3 * i] += value.x, frame_splat[3 * i + 1] += value.y, frame_splat[3 * i + 2] += value.z;
 }
 Vector<uint32_t, 4> HookScene_bdptLights_0() { return Vector<uint32_t, 4>(NONE, 0, 0, 0); }
+uint32_t HookScene_bdptPick_0(float u) {
+    const size_t k = std::upper_bound(start_cdf.begin(), start_cdf.end(), u) - start_cdf.begin();
+    return k < start_slots.size() ? start_slots[k] : NONE;
+}
+float HookScene_bdptShare_0(uint32_t j) {
+    for (size_t k = 0; k < start_slots.size(); k++)
+        if (start_slots[k] == j) return start_cdf[k] - (k > 0 ? start_cdf[k - 1] : 0.0f);
+    return 0;
+}
 Vector<float, 4> HookScene_sceneSphere_0() {
     V low = scaled(ONE, 1e30f), high = scaled(ONE, -1e30f);
     for (const Tri& t : tris) low = minv(minv(minv(low, t.a), t.b), t.c), high = maxv(maxv(maxv(high, t.a), t.b), t.c);

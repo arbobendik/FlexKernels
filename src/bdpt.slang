@@ -52,11 +52,14 @@ struct BdptVertex {
     uint index;
 }
 
-// The light subpath's start y_0: its point, slot and cosine toward y_1
+// The light subpath's start y_0: its point, slot and cosine toward y_1, or the light at infinity it comes from
 struct BdptStart {
     float3 p;
     uint slot;
     float cos;
+    // 0 an emitter, 1 the sky, 2 the sun, the last two at infinity toward omega
+    uint kind;
+    float3 omega;
 }
 
 // A light vertex's surface seen from origin, its neighbour toward the camera
@@ -79,26 +82,17 @@ func bdptSided<S: IScene>(scene: S, surface: Surface, hit: Hit) -> bool {
     return isTranslucent(surface.material) || (surface.material.transmission > 0.0f && scene.layers(hit) == 1u);
 }
 
-// f(v, l) * |ns.l| toward out_dir of v = -in_dir, the facets drawn from v by the surface's random_state, as the path
-// tracer's light sample weighs it
+// f(v, l) * |ns.l| toward out_dir of v = -in_dir, the facets drawn from v by the surface's random_state: the path
+// tracer's light sample of unit radiance, unweighted
 func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3 {
     var eta: float2;
     let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
-    let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
+    let unit: TreeSample = TreeSample(out_dir, float3(1.0f), 0.0f, faced.random_state);
     if (closuresActive(surfaceClosureCount(faced) >= 2u)) {
-        var density: float;
-        return closuresBSDF(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
-            wavelength, eta.x, eta.y, refracted, faced.random_state, density);
+        return closuresLight(in_dir, unit, faced, wavelength, eta, false);
     }
-    var throughputs: float3[6];
-    var pdfs: float[6];
-    BSDF(in_dir, out_dir, faced.smooth_n, faced.material, eta.x, eta.y, refracted,
-        drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state), throughputs, pdfs);
-    var f: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) f += throughputs[i] * pdfs[i];
-    }
-    return f;
+    return lightBSDF(in_dir, unit, faced.smooth_n, faced.geometry_n, faced.material, eta.x, eta.y, false,
+        drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state));
 }
 
 // A material's MIS density toward out_dir: its lobes' with the pair's own half vector as the facets, the coat's the
@@ -148,30 +142,52 @@ func bdptNeePdf<S: IScene>(scene: S, surface: Surface, p: float3, sided: bool, j
         light_point);
 }
 
-// The power descent's probability of slot j, its leaf out, 0 where absent: P = product of phi_child / phi_node
-func bdptPowerShare<S: IScene>(scene: S, j: uint, out leaf: uint4) -> float {
+// The share of light subpaths starting from slot j of the light tree, its leaf out, 0 where none: of the starts past
+// the sky's and the sun's, the host's by power
+func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4) -> float {
     leaf = uint4(0u);
     if (j == UINT_MAX) {
         return 0.0f;
     }
+    let share: float = scene.bdptShare(j);
+    if (!(share > 0.0f)) {
+        return 0.0f;
+    }
     let trail_texel: uint4 = scene.lightTrail(j);
     var trail: uint2 = trail_texel.xy;
-    var probability: float = 1.0f;
     var n: uint = 0u;
     leaf = scene.lightNode(0u);
     while (leaf.x == 0u) {
-        let second: uint = scene.lightSecond(n);
-        let first_phi: float = scene.lightBounds(n + 1u).phi;
-        let second_phi: float = scene.lightBounds(second).phi;
-        probability *= select(first_phi, second_phi, (trail.x & 1u) == 1u) / (first_phi + second_phi);
-        n = select(n + 1u, second, (trail.x & 1u) == 1u);
+        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
         trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
         leaf = scene.lightNode(n);
     }
-    if (!scene.slotLeaf(n, j, trail_texel) || !(probability > 0.0f)) {
+    if (!scene.slotLeaf(n, j, trail_texel)) {
         return 0.0f;
     }
-    return probability;
+    let lights: uint4 = scene.bdptLights();
+    return (1.0f - asfloat(lights.y) - asfloat(lights.z)) * share;
+}
+
+// The sun's density of a light subpath's direction omega toward it: uniform in the cone it subtends from the scene's
+// centre, 0 outside it
+func bdptSunDensity<S: IScene>(scene: S, sun: uint, omega: float3) -> float {
+    let light: Light = scene.light(sun);
+    let centre: float3 = scene.sceneSphere().xyz;
+    let to_sun: float3 = light.position - centre;
+    let cos_max: float = sqrt(max(1.0f - light.variance * light.variance / dot(to_sun, to_sun), 0.0f));
+    return select(0.0f, sphereDensity(light.position, light.variance, centre), dot(omega, normalize(to_sun)) >= cos_max);
+}
+
+// Density of a light subpath from the sky toward omega: P_sky * PDF_environment(omega) / (PI R^2), its origin on the
+// disk of the scene's bounding sphere across omega
+func bdptSkyEmission<S: IScene>(scene: S, omega: float3) -> float {
+    let share: float = asfloat(scene.bdptLights().y);
+    if (!(share > 0.0f)) {
+        return 0.0f;
+    }
+    let radius: float = scene.sceneSphere().w;
+    return share * environmentPdf(scene, omega) / (PI * radius * radius);
 }
 
 // An emitter's shape: a lamp's (c, c + a, c + b), a triangle's corners
@@ -184,11 +200,18 @@ func bdptShape<S: IScene>(scene: S, leaf: uint4, lamp: bool) -> float3x3 {
 
 // Density of a light subpath starting at the light point of the emitter hit leaving along out_dir: PDF_area *
 // PDF_direction, cosine-distributed about the emitting side's normal, either side of a two-sided triangle by half;
-// cos_light out, the emitting normal's; 0 for the emitters starting none (soft disks, the sun)
+// cos_light out, the emitting normal's, 1 at infinity; 0 for the emitters starting none (soft disks)
 func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: float3, out cos_light: float) -> float {
     cos_light = 0.0f;
+    let sun: uint = scene.bdptLights().x;
+    if (scene.lampsUsed() && hit.is_point_light == 1u && hit.instance_index == sun) {
+        // The sun at infinity: P_sun * PDF_cone(omega) / (PI R^2), the disk across omega
+        let radius: float = scene.sceneSphere().w;
+        cos_light = 1.0f;
+        return asfloat(scene.bdptLights().z) * bdptSunDensity(scene, sun, - out_dir) / (PI * radius * radius);
+    }
     var leaf: uint4;
-    let probability: float = bdptPowerShare(scene, scene.lightSlot(hit), leaf);
+    let probability: float = bdptTreeShare(scene, scene.lightSlot(hit), leaf);
     if (!(probability > 0.0f)) {
         return 0.0f;
     }
@@ -222,13 +245,22 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: f
 }
 
 // A light vertex's dVCM: y_1's times the light tree's area density of y_0 as sampled from y_1, shaded as connected
+// y_0 at infinity: the solid-angle density of the sky's or the sun's light sample toward omega
 func bdptFirst<S: IScene>(scene: S, vertex: BdptVertex, surface: Surface, start: BdptStart) -> float {
     if (vertex.index != 1u) {
         return vertex.dvcm;
     }
+    if (start.kind == 1u) {
+        return vertex.dvcm * bdptMis(environmentPdf(scene, start.omega));
+    }
+    let sided: bool = bdptSided(scene, surface, vertex.hit);
+    if (start.kind == 2u) {
+        return vertex.dvcm * bdptMis(bdptNeePdf(scene, surface, vertex.p, sided, start.slot,
+            vertex.p + start.omega));
+    }
     let to_start: float3 = start.p - vertex.p;
-    return vertex.dvcm * bdptMis(bdptNeePdf(scene, surface, vertex.p, bdptSided(scene, surface, vertex.hit),
-        start.slot, start.p) * start.cos / dot(to_start, to_start));
+    return vertex.dvcm * bdptMis(bdptNeePdf(scene, surface, vertex.p, sided, start.slot, start.p) * start.cos
+        / dot(to_start, to_start));
 }
 
 // Light tracing, t = 1: the light vertex seen through a lens point, splatted at its raster position
@@ -269,39 +301,61 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
     scene.splat(seen.raster, contribution * scale * bdptStrategy(1.0f / (1.0f + w_light), 3u));
 }
 
-// A light subpath's start: the power descent's emitter, a uniform point on it and a cosine direction about its
-// emitting side, PDF_area and PDF_direction; false where none starts
+// A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares. An emitter's uniform
+// point and a cosine direction about its emitting side; at infinity a direction toward the sky by its CDF or into the
+// sun's cone, from a uniform point of the disk of the scene's bounding sphere across it. PDF_area and PDF_direction
+// carry the share; false where none starts
 func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir: float3, out pdf_area: float,
     out pdf_dir: float, out radiance: float3, out emitter: Hit) -> bool {
-    start = BdptStart(float3(0.0f), UINT_MAX, 0.0f);
+    start = BdptStart(float3(0.0f), UINT_MAX, 0.0f, 0u, float3(0.0f));
     dir = float3(0.0f);
     pdf_area = 0.0f;
     pdf_dir = 0.0f;
     radiance = float3(0.0f);
     emitter = noHit();
-    if (!(scene.lightBounds(0u).phi > 0.0f)) {
-        return false;
+    let lights: uint4 = scene.bdptLights();
+    let sky: float = asfloat(lights.y);
+    let sun: float = asfloat(lights.z);
+    let pick: float = draw(address, NOISE_LIGHT_PICK).value;
+    let random_uv: float2 = drawPair(address, NOISE_LIGHT_U);
+    let random_dir: float2 = drawPair(address, NOISE_DIR_1);
+    if (pick < sky + sun) {
+        let sphere: float4 = scene.sceneSphere();
+        if (pick < sky) {
+            start.kind = 1u;
+            start.omega = skyDirection(scene, address);
+            pdf_dir = sky * environmentPdf(scene, start.omega);
+            radiance = scene.env_map_sample(start.omega, 0u, LOBE_NONE);
+        } else {
+            let light: Light = scene.light(lights.x);
+            start.kind = 2u;
+            start.omega = sampleSphere(light.position, light.variance, sphere.xyz, random_dir.x, random_dir.y);
+            pdf_dir = sun * bdptSunDensity(scene, lights.x, start.omega);
+            emitter = Hit(float2(0.0f), lights.x, 0u, 1u, 0.0f);
+            start.slot = scene.lightSlot(emitter);
+            start.p = light.position - start.omega * light.variance;
+            let surface: Surface = scene.lightSurfaceAt(emitter, start.p, address, start.omega, 0u,
+                distance(start.p, sphere.xyz));
+            radiance = select(emitted(scene, surface.material.emissive, start.omega, surface.smooth_n), float3(0.0f),
+                surface.skip);
+        }
+        // Uniform on the disk across omega outside the sphere: r = R sqrt(u), PDF_area = 1 / (PI R^2)
+        let r: float = sphere.w * sqrt(random_uv.x);
+        start.p = sphere.xyz + sphere.w * start.omega + tangentToWorld(float3(r * cos(2.0f * PI * random_uv.y), 0.0f,
+            r * sin(2.0f * PI * random_uv.y)), start.omega);
+        start.cos = 1.0f;
+        pdf_area = 1.0f / (PI * sphere.w * sphere.w);
+        dir = - start.omega;
+        return pdf_area > 0.0f && pdf_dir > 0.0f && any(radiance > float3(0.0f));
     }
-    var pick: float = draw(address, NOISE_LIGHT_PICK).value;
-    var probability: float = 1.0f;
-    var n: uint = 0u;
-    var leaf: uint4 = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        let second: uint = scene.lightSecond(n);
-        let first_phi: float = scene.lightBounds(n + 1u).phi;
-        let second_phi: float = scene.lightBounds(second).phi;
-        let total: float = first_phi + second_phi;
-        let child: uint = uint(second_phi > 0.0f && pick * total >= first_phi);
-        let share: float = select(first_phi, second_phi, child == 1u);
-        pick = min((pick * total - float(child) * first_phi) / share, 0.99999994f);
-        probability *= share / total;
-        n = select(n + 1u, second, child == 1u);
-        leaf = scene.lightNode(n);
+    let j: uint = scene.bdptPick((pick - sky - sun) / (1.0f - sky - sun));
+    var leaf: uint4;
+    let probability: float = bdptTreeShare(scene, j, leaf);
+    if (!(probability > 0.0f)) {
+        return false;
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-    let random_uv: float2 = drawPair(address, NOISE_LIGHT_U);
-    let random_dir: float2 = drawPair(address, NOISE_DIR_1);
     // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / PI
     let cos_light: float = sqrt(1.0f - random_dir.x);
     let local: float3 = float3(sqrt(random_dir.x) * cos(2.0f * PI * random_dir.y), cos_light,
@@ -310,9 +364,6 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
     var normal: float3;
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
-        if (!(light.variance > 0.0f && light.variance < BDPT_SUN)) {
-            return false;
-        }
         // Uniform on the sphere: z = 1 - 2 u, phi = 2 PI v
         let z: float = 1.0f - 2.0f * random_uv.x;
         let r: float = sqrt(max(1.0f - z * z, 0.0f));
@@ -321,9 +372,6 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
         pdf_area = probability / (4.0f * PI * light.variance * light.variance);
         emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
     } else {
-        if (lamp && shape == 3u) {
-            return false;
-        }
         let t: float3x3 = bdptShape(scene, leaf, lamp);
         var uv: float2;
         start.p = shapePoint(t, shape, random_uv, uv);
@@ -341,7 +389,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
     }
     dir = tangentToWorld(local, normal);
-    start.slot = scene.lightSlot(emitter);
+    start.slot = j;
     start.cos = cos_light;
     let surface: Surface = scene.lightSurfaceAt(emitter, start.p, address, - dir, 0u, 1.0f);
     radiance = select(emitted(scene, surface.material.emissive, - dir, surface.smooth_n), float3(0.0f), surface.skip);
@@ -369,12 +417,12 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, wa
     var dvc: float = bdptMis(start.cos / emission);
     var ray: Ray = Ray(start.p, dir);
     var left: Hit = emitter;
-    if (emitter.is_point_light == 1u) left = noHit();
     var prev_p: float3 = start.p;
     // The last vertex's sample, its throughput and weights awaiting its neighbour toward the camera
     var pending: bool = false;
     var sampled: SampleBSDF = SampleBSDF();
     var picked: uint = 0u;
+    var picked_weight: float = 1.0f;
     var total: float = 1.0f;
     var delta_eta: float2 = float2(1.0f);
     let most: uint = min(last - 1u, BDPT_VERTICES);
@@ -396,13 +444,16 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, wa
             let cos_out: float = abs(dot(surface.geometry_n, o));
             let cos_l: float = abs(dot(surface.geometry_n, y.l));
             var factor: float3;
+            var eta: float2;
+            let camera: Surface = bdptFaced(surface, - o, wavelength, eta);
+            // A closure picked by the light side's weights: w_k(camera) / w_k(light) * W(light) f_k / PDF_k
+            var material: Material = camera.material;
+            var reweigh: float = 1.0f;
+            if (closuresActive(surfaceClosureCount(camera) >= 2u)) {
+                material = pathMaterial(closureMaterial(surfaceClosureOffset(camera), picked), wavelength);
+                reweigh = closureWeight(surfaceClosureOffset(camera), picked) / picked_weight;
+            }
             if (sampled.pdf > 0.0f) {
-                var eta: float2;
-                let camera: Surface = bdptFaced(surface, - o, wavelength, eta);
-                var material: Material = camera.material;
-                if (closuresActive(surfaceClosureCount(camera) >= 2u)) {
-                    material = pathMaterial(closureMaterial(surfaceClosureOffset(camera), picked), wavelength);
-                }
                 var throughputs: float3[6];
                 var pdfs: float[6];
                 BSDF(- o, y.l, camera.smooth_n, material, eta.x, eta.y,
@@ -410,8 +461,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, wa
                     drawFacets(- o, camera.smooth_n, material, camera.random_state), throughputs, pdfs);
                 let slot: uint = sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
                     - select(0u, 2u, sampled.lobe == LOBE_TOON);
-                factor = select(float3(0.0f), throughputs[slot] * pdfs[slot], pdfs[slot] > 0.0f) * total / sampled.pdf
-                    * cos_out / cos_l;
+                factor = select(float3(0.0f), throughputs[slot] * pdfs[slot], pdfs[slot] > 0.0f) * total * reweigh
+                    / sampled.pdf * cos_out / cos_l;
                 let forward: float = bdptDensity(surface, - y.l, o, wavelength);
                 if (!(forward > 0.0f)) {
                     break;
@@ -423,7 +474,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, wa
             } else {
                 // A delta lobe's weight, the same from either side but for the shading normal's cosines and, through a
                 // refraction, the projected solid angle: eta_camera^2 dsigma_camera = eta_light^2 dsigma_light
-                factor = sampled.throughput * total * cos_out / cos_l * abs(dot(surface.smooth_n, y.l))
+                factor = sampled.throughput * total * reweigh * cos_out / cos_l * abs(dot(surface.smooth_n, y.l))
                     / abs(dot(surface.smooth_n, o)) * (delta_eta.x * delta_eta.x) / (delta_eta.y * delta_eta.y);
                 // Its pick's density taken as the same from either side, the delta's cancelling: dVC *= Mis(cos_out)
                 dvcm = 0.0f;
@@ -437,6 +488,12 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, wa
                 break;
             }
             beta /= survival;
+        }
+        if (scene.lampsUsed() && hit.is_point_light == 1u) {
+            // Lamps occlude nothing, passed through as the path tracer's rays pass them
+            ray.origin = p;
+            left = hit;
+            continue;
         }
         let state: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 1u + 2u * step);
         var surface: Surface = scene.surfaceAt(hit, prev_p, state);
@@ -465,6 +522,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, wa
             material = pick.material;
             facets = pick.facets;
             picked = pick.index;
+            picked_weight = closureWeight(surfaceClosureOffset(faced), pick.index);
         } else {
             facets = drawFacets(in_dir, faced.smooth_n, material, state);
         }
@@ -481,8 +539,10 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, wa
         if (!(cos_in > 0.0f)) {
             break;
         }
+        // y_1 of a light at infinity without the first edge's distance
         let to_prev: float3 = p - prev_p;
-        dvcm *= bdptMis(dot(to_prev, to_prev)) / bdptMis(cos_in);
+        if (count > 0u || start.kind == 0u) dvcm *= bdptMis(dot(to_prev, to_prev));
+        dvcm /= bdptMis(cos_in);
         dvc /= bdptMis(cos_in);
         var vertex: BdptVertex;
         vertex.hit = hit;
@@ -565,7 +625,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, inou
                         prev_p, prev_sided, prev_delta);
                 }
             }
-            hit = scene.traverseInstanceBVH(ray, false, POW32, false, hit, viewed);
+            hit = scene.traverseInstanceBVH(ray, false, POW32, true, hit, viewed);
         } else {
             let address: uint = noiseAddress(seed, b);
             var surface: Surface = scene.surfaceAtPath(hit, ray.origin, address, 0.0f, 0u, b, lobe, in_dir,
@@ -661,7 +721,11 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, inou
                         if (pdf > 0.0f && any(sky.radiance > float3(0.0f))) {
                             let f: float3 = bdptTerms(surface, in_dir, sky.dir, wavelength);
                             let w_light: float = bdptMis(bdptDensity(surface, in_dir, sky.dir, wavelength) / pdf);
-                            color += beta * f * sky.radiance / pdf * bdptStrategy(1.0f / (w_light + 1.0f), 2u);
+                            let w_camera: float = bdptMis(bdptSkyEmission(scene, sky.dir)
+                                * abs(dot(surface.geometry_n, sky.dir)) / pdf) * (dvcm + dvc
+                                * bdptMis(bdptDensity(surface, - sky.dir, - in_dir, wavelength)));
+                            color += beta * f * sky.radiance / pdf * bdptStrategy(1.0f / (w_light + 1.0f + w_camera),
+                                2u);
                         }
                     }
                     // s >= 2: every light vertex within the path's length, shaded as seen from z_t
@@ -746,9 +810,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, inou
         if (hit.instance_index == UINT_MAX) {
             // Escaped after z_t-1: s = 0 against the sky's sample from it
             if (t <= last) {
-                var w_camera: float = 0.0f;
+                var w_camera: float = bdptMis(bdptSkyEmission(scene, ray.unit_direction)) * dvc;
                 if (!prev_delta && environmentMapped(scene)) {
-                    w_camera = bdptMis(environmentPdf(scene, ray.unit_direction)) * dvcm;
+                    w_camera += bdptMis(environmentPdf(scene, ray.unit_direction)) * dvcm;
                 }
                 color += beta * environment(scene, ray.unit_direction, b, prev_lobe
                     | select(0u, LOBE_ESCAPE, scene.flagsEscapes())) * bdptStrategy(1.0f / (1.0f + w_camera), 1u);
