@@ -2319,19 +2319,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     return fail;
                 }
             } else if (!arrived) {
-                if (mixed && !hair && !(closure_total > 0.0f)) {
-                    if (!REGEN || replay) {
-                        return fail;
-                    }
-                    path_done = true;
-                    continue;
-                }
                 var bsdf_sampled: SampleBSDF;
                 if (hair) bsdf_sampled = scene.sampleHair(surfaceHair(surface), material.albedo,
                     material.specular_tint, ray.unit_direction, surface.random_state); else
                 bsdf_sampled = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
                     surface.random_state, float2(0.0f));
-                if (hair && !(bsdf_sampled.pdf > 0.0f)) {
+                // No closure of any weight, or a hair sample of no density: the path ends
+                if (!(select(closure_total, bsdf_sampled.pdf, hair) > 0.0f)) {
                     if (!REGEN || replay) {
                         return fail;
                     }
