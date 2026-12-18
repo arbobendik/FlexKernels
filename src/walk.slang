@@ -83,6 +83,8 @@ public static const float POW32 = 4294967296.0;
 static const float RESTIR_ROUGHNESS = 0.2;
 // Dual ray footprint constant c / 100 * 4 PI of Eq. 5 with c = 0.02
 static const float RESTIR_FOOTPRINT = 0.0025132741228718345;
+// Samples of a light's mean emission over its triangle
+static const uint LIGHT_SAMPLES = 256u;
 // Temporal confidence cap and its duplication-driven reduction (Sec. 5)
 static const float RESTIR_CAP = 20.0;
 static const float RESTIR_CAP_MIN = 1.0;
@@ -774,6 +776,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "SampleBSDF()", "fcptSampleHair($0, $1, $2, $3, $4)") \
     X(Surface, lightSurfaceAt, (Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length), \
         "surfaceAt($0, $1, $2)", "fcptLightSurfaceAt($0, $1, $2, $3, $4, $5)") \
+    /* A light triangle's emission at uv toward its front, or its back, for its mean */ \
+    X(float3, lightEmission, (uint light, float2 uv, bool back), "lightEmission($0, $1, $2)", \
+        "fcptLightEmission($0, $1, $2)") \
     /* At a path's hit; origin the hit's point, where passesSeen the last bounce's or the camera's, its ray's length off */ \
     X(Surface, surfaceAtPath, (Hit hit, float3 origin, uint init_random_state, float width, uint depth, uint lobe, \
         float3 dir, float2 raster), "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6, $7)") \
@@ -1232,6 +1237,30 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
 func emitted<S: IScene>(scene: S, emissive: float3, dir: float3, n: float3) -> float3 {
     return select(emissive * max(sign(dot(- dir, n)), 0.0f), emissive, scene.twoSided());
 }
+
+// Light power: a triangle's mean emission over its area by stratified samples, its back's where its front emits
+// nothing, as a portal's, at least a thousandth of emitted, so that the light tree still reaches it
+public func meanEmission<S: IScene>(scene: S, light: uint, emitted: float) -> float {
+    var state: uint = hash(light);
+    var mean: float = 0.0f;
+    for (var i: uint = 0u; i < LIGHT_SAMPLES; ++i) {
+        let side: float = sqrt((float(i) + random(state)) / float(LIGHT_SAMPLES));
+        let along: float = random(state);
+        let uv: float2 = float2(side * (1.0f - along), side * along);
+        var emission: float3 = scene.lightEmission(light, uv, false);
+        if (!(emission.x + emission.y + emission.z > 0.0f)) {
+            emission = scene.lightEmission(light, uv, true);
+        }
+        mean += max(emission.x + emission.y + emission.z, 0.0f) / float(LIGHT_SAMPLES);
+    }
+    return max(mean, emitted * 0.001f);
+}
+#ifndef FK_PASS_KERNELS
+[CudaDeviceExport] public func meanEmission_hook(light: uint, emitted: float) -> float {
+    HookScene scene;
+    return meanEmission(scene, light, emitted);
+}
+#endif
 
 // PDF = solidAngle(P(light)) or P(light) * sphereDensity, P(light) the product of child shares down the trail
 // of slot j; with no smooth_n, all around
