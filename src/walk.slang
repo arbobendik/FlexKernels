@@ -1789,42 +1789,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u) {
         limits -= 1u << BOUNCE_TRANSPARENT;
     }
+    // The camera's segment through its medium is still to cross, at each path's start
+    var camera_pending: bool = mediaUsed();
 #ifdef FK_WAVE
     if (wave.resume) {
         last_b = wave.s.last_b; counts = wave.s.counts; if (RESAMPLE) layered = wave.x.layered;
+        camera_pending = false;
     }
-    if (mediaUsed() && !wave.resume) {
-#else
-    if (mediaUsed()) {
 #endif
-        // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
-        var b: uint = UINT_MAX;
-        ray.origin = dom.x0;
-        hit.distance = length(dom.x1 - dom.x0);
-        let camera: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
-        if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
-        scatter_in = camera.scatter;
-        extinction_in = camera.extinction;
-        g_in = camera.g;
-        if (coneUsed()) {
-            width = coneOf(dom).x;
-        }
-        var ended: Shift = {};
-        let unscattered: uint = b;
-        if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray, hit,
-            throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev, nee_vertex,
-            sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
-            return ended;
-        }
-        viewed = viewed && b == unscattered;
-        if (hit.instance_index == UINT_MAX) {
-            return escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b, ray,
-                throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
-        }
-        toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density, spectral_weight,
-            wavelength, ray, throughput, width, sel);
-        camera_b = b;
-    }
     var raster: float2 = dom.raster;
     var path_done: bool = false;
 #ifdef FK_WAVE
@@ -1846,15 +1818,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 g_in, filling, turned, throughput, density, is_inside, wavelength, spectral_weight, nee_vertex,
                 threshold, reconnection, prev, sky_pdf, chain, strata, chain_throughput);
             viewed = true;
-            if (mediaUsed()) {
-                ray.origin = dom.x0;
-                hit.distance = length(dom.x1 - dom.x0);
-                if (coneUsed()) {
-                    width = coneOf(dom).x;
-                }
-                toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density,
-                    spectral_weight, wavelength, ray, throughput, width, sel);
-            }
+            camera_pending = mediaUsed();
             raster = dom.raster;
             b = 0u;
             last_b = scene.maxBounces();
@@ -1865,6 +1829,47 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #else
             break;
 #endif
+        }
+        if (camera_pending) {
+            camera_pending = false;
+            // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
+            b = UINT_MAX;
+            ray.origin = dom.x0;
+            hit.distance = length(dom.x1 - dom.x0);
+            let camera: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
+            if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+            scatter_in = camera.scatter;
+            extinction_in = camera.extinction;
+            g_in = camera.g;
+            if (coneUsed()) {
+                width = coneOf(dom).x;
+            }
+            var ended: Shift = {};
+            let unscattered: uint = b;
+            if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling,
+                b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
+                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
+                if (!REGEN || replay) {
+                    return ended;
+                }
+                path_done = true;
+                continue;
+            }
+            viewed = viewed && b == unscattered;
+            if (hit.instance_index == UINT_MAX) {
+                let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata,
+                    chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight,
+                    wavelength, counts, sel);
+                if (!REGEN || replay) {
+                    return escaped;
+                }
+                path_done = true;
+                continue;
+            }
+            toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density,
+                spectral_weight, wavelength, ray, throughput, width, sel);
+            camera_b = b;
+            b++;
         }
 #ifdef FK_WAVE
         if (b >= wave.stop) {
