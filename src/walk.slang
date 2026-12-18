@@ -1034,12 +1034,13 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     var shadow: float3;
     var emitter: Hit = noHit();
     var emitter_point: float3 = float3(0.0f);
+    // A lamp's sphere or a soft lamp's disk facing the shadow ray's start: the start lifted toward the lamp's centre
+    if (sided && ((lamp && shape == 0u) || shape == 3u)) {
+        lift_n = smooth_n * sign(dot(geometry_n, scene.light(leaf.y).position - origin));
+        start = origin + geometry_offset * lift_n;
+    }
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
-        if (sided) {
-            lift_n = smooth_n * sign(dot(geometry_n, light.position - origin));
-            start = origin + geometry_offset * lift_n;
-        }
         if (light.variance == 0.0f) {
             // Delta light at the center: radiance / PDF = I / (d^2 * P(light))
             shadow = light.position - start;
@@ -1057,11 +1058,6 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         var triangle_index: uint = UINT_MAX;
         if (!lamp) {
             triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-        }
-        // A soft lamp's disk facing the shadow ray's start: the start lifted toward the lamp's centre
-        if (shape == 3u && sided) {
-            lift_n = smooth_n * sign(dot(geometry_n, scene.light(leaf.y).position - origin));
-            start = origin + geometry_offset * lift_n;
         }
         let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v); about t[0] on a rectangle at
