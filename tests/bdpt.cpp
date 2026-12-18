@@ -1,16 +1,19 @@
 // Bidirectional path tracing against the unidirectional walk on a small Cornell box of triangles, on the CPU
-// build/bdpt-cpu [scene=abc..o|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8] [out=DIR]
+// build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8]
+//     [rows=all|default] [out=DIR]
 // Scenes: a the empty box, b a rough metal block in it, c a smooth glass block, d the light 10 times smaller across at
 // 100 times the emission, e a smooth glass ball of flat triangles, f..i a block of smooth glass, mirror, rough glass
 // and glass of IOR 1.0001; j the ceiling open to a mapped sky alone, bright above; k lamps besides the ceiling's light:
-// a sphere, a rectangle facing down and an ellipse facing the camera; l the ceiling open to the sun 1e9 away under a dim
-// sky, a small emitter on the right wall; m the back wall a mix of closures, Lambert and rough metal; n smooth normals
-// on a diffuse and a glossy ball; o a half covered Lambert and a tinted pane of IOR 1. Each frame renders every pixel
+// a sphere, a rectangle facing down and an ellipse facing the camera; l the ceiling open to the sun 1e9 away under a
+// dim sky, a small emitter on the right wall; m the back wall a mix of closures, Lambert and rough metal; n smooth normals
+// on a diffuse and a glossy ball; o a half covered Lambert and a tinted pane of IOR 1; p a grey medium of g 0.3 filling
+// the box and the camera, q one of coloured extinction and g -0.5, each also run with Cycles' volume bounces limited
+// to 0 and 1 and with 3 transparent passes (fkBounceLimits); r f's glass dispersive. Each frame renders every pixel
 // once by pt_initial_hook (restir_initial with ReSTIR off, the walk through walkCallable) or bdpt_hook at paths()
 // samples per pixel; a pixel's frame value is its addColor plus the splats landing on it, so that per pixel, per 4 x 4
 // block and over the image the frames give means and standard errors, splats' correlations between pixels included.
-// Built with -DBDPT_STRATEGY=1 or 3 beside the walk's FK_BDPT_STRATEGY, BDPT is s = 0 or t = 1 alone, unweighted:
-// each alone complete on the diffuse scene a. mode=ref (scenes a..i) checks both against a tracer of the test's own
+// Built with -DBDPT_STRATEGY=1, 2 or 3 beside the walk's FK_BDPT_STRATEGY, BDPT is s = 0, s = 1 or t = 1 alone,
+// unweighted: each alone complete on the diffuse scene a. mode=ref (scenes a..i) checks both against a tracer of the test's own
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +28,8 @@
 #ifndef BDPT_STRATEGY
 #define BDPT_STRATEGY 0
 #endif
-static const char* const BDPT_NAME = BDPT_STRATEGY == 1 ? "bdpt s=0" : BDPT_STRATEGY == 3 ? "bdpt t=1" : "bdpt";
+static const char* const BDPT_NAME = BDPT_STRATEGY == 1 ? "bdpt s=0" : BDPT_STRATEGY == 2 ? "bdpt s=1"
+    : BDPT_STRATEGY == 3 ? "bdpt t=1" : "bdpt";
 
 using V = Vector<float, 3>;
 using V2 = Vector<float, 2>;
@@ -55,12 +59,25 @@ static Material glass(float ior, V albedo = ONE) {
     return Material{albedo, ZERO, 0, 0, 1, ior, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
 // Corners a, b, c, unit face normal n (cross(b - a, c - a)), instance and its triangle within it; corner normals,
-// coverage and a count of closures (fkClosureMaterial(0, k), 0 for its material alone)
-struct Tri { V a, b, c, n; uint32_t instance, local; Material m; V na, nb, nc; float coverage; uint32_t closures; };
+// coverage and a count of closures (fkClosureMaterial(0, k), 0 for its material alone); a volume's face, its medium
+// behind it (against n)
+struct Tri {
+    V a, b, c, n;
+    uint32_t instance, local;
+    Material m;
+    V na, nb, nc;
+    float coverage;
+    uint32_t closures;
+    bool encloses = false;
+    Medium volume = Medium{ZERO, ZERO};
+};
 static std::vector<Tri> tris;
 static std::vector<uint32_t> offsets;  // First global triangle of each instance
 static std::vector<std::array<V, 2>> boxes;  // Each instance's bounds
 static V environment_color = ZERO;     // Black world: ambient and missed rays
+static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is in
+static bool volumes = false;        // Whether the scene has volumes (p, q)
+static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
 static void addTri(uint32_t instance, V a, V b, V c, const Material& m, V hint, const V* normals = nullptr) {
@@ -166,8 +183,8 @@ static void buildSkyCdf() {
         }
         double sum = 0;
         for (uint32_t x = 0; x < sky_w; x++)
-            sum += cell[x], sky_cdf[y * (sky_w + 1) + x] = Vector<float, 4>(x + 1 == sky_w ? 1.0f : float(sum / rows[y]),
-                float(cell[x] / rows[y]), 0, 0);
+            sum += cell[x], sky_cdf[y * (sky_w + 1) + x] = Vector<float, 4>(x + 1 == sky_w ? 1.0f
+                : float(sum / rows[y]), float(cell[x] / rows[y]), 0, 0);
         total += rows[y];
     }
     double sum = 0;
@@ -187,9 +204,16 @@ static float mixWeight(uint32_t offset, uint32_t k) { return closure_weights[off
 // past i open the ceiling to a sky (j, l), add lamps (k), mix closures (m), smooth normals (n) or alpha passes (o)
 static void buildScene(char id) {
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    environment_color = ZERO;
-    const Material white = lambert(V(0.7f, 0.7f, 0.7f)), red = lambert(V(0.6f, 0.06f, 0.06f)),
-        green = lambert(V(0.1f, 0.5f, 0.1f));
+    volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
+    environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
+    // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
+    const auto wall = [&](V albedo) {
+        Material m = lambert(albedo);
+        if (id == 's') m.roughness = 0.5f, m.ior = 1.5f;
+        return m;
+    };
+    const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
+        green = wall(V(0.1f, 0.5f, 0.1f));
     const bool open = id == 'j' || id == 'l';
     addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
     if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
@@ -202,9 +226,20 @@ static void buildScene(char id) {
     addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
     addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
     const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
-    if (!open) addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits), V(0, -1, 0));
+    if (!open && id != 's') addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits),
+        V(0, -1, 0));
+    if (id == 's') {
+        // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
+        lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.25f), V(0.25f, 0, 0), 0, 1, V(15, 15, 15)});
+        addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, wall(V(0.7f, 0.7f, 0.7f)));
+    }
     if (id == 'b') addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, metal(V(0.9f, 0.7f, 0.5f), 0.3f));
     if (id == 'c') addBox(2, V(0.3f, -0.65f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
+    if (id == 'r') {
+        Material m = glass(1.5f);
+        m.dispersion = 0.5f;
+        addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+    }
     if (id == 'f') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
     if (id == 'g') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.0f));
     if (id == 'h') { Material m = glass(1.5f); m.roughness = 0.3f; addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m); }
@@ -213,8 +248,8 @@ static void buildScene(char id) {
     if (id == 'j') {
         // The sky alone, bright about +y above the open ceiling
         setSky(16, 8, V(0.25f, 0.3f, 0.45f));
-        sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8), sky_texels[4 * 16 + 4] = V(10, 9, 8),
-            sky_texels[4 * 16 + 3] = V(6, 6, 6);
+        sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
+            sky_texels[4 * 16 + 4] = V(10, 9, 8), sky_texels[4 * 16 + 3] = V(6, 6, 6);
         p_sky = 1;
     }
     if (id == 'k') {
@@ -246,6 +281,17 @@ static void buildScene(char id) {
         addQuad(3, V(0.05f, -1, 0.3f), V(0.75f, -1, 0.3f), V(0.75f, 0.4f, 0.3f), V(0.05f, 0.4f, 0.3f),
             glass(1.0f, V(0.3f, 0.8f, 0.9f)), V(0, 0, 1));
     }
+    if (id == 'p' || id == 'q') {
+        // A homogeneous medium filling the box and the camera: a closed volume of IOR 1 faces just inside the walls,
+        // the light within it, reaching past the camera at z = 3.5; past its faces no medium
+        const V extinction = id == 'p' ? V(0.4f, 0.4f, 0.4f) : V(0.2f, 0.4f, 0.6f);
+        Medium medium = Medium{id == 'p' ? V(0.3f, 0.3f, 0.3f) : scaled(extinction, 0.5f), extinction};
+        medium.g = id == 'p' ? 0.3f : -0.5f;
+        const uint32_t first = uint32_t(tris.size());
+        addBox(2, V(0, 0, 1.501f), V(0.998f, 0.998f, 2.499f), 0, glass(1.0f));
+        for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = medium;
+        camera_medium = medium;
+    }
     offsets.push_back(uint32_t(tris.size()));
     boxes.clear();
     for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
@@ -254,7 +300,8 @@ static void buildScene(char id) {
     buildLightTree();
 }
 
-// ---- Light tree over the emitters, emissive triangles and lamps, depth first: first child n + 1, second lightSecond(n)
+// ---- Light tree over the emitters, emissive triangles and lamps, depth first: first child n + 1, second
+// lightSecond(n)
 // Slots: a triangle's its global number, lamp k's tris.size() + 1 + k (FCPT's count + 1 + k)
 struct Node { LightBounds b; U4 leaf; uint32_t second, slot; };
 static std::vector<Node> nodes;
@@ -265,7 +312,8 @@ static V maxv(V a, V b) { return V(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, 
 static std::array<V, 2> boundsOf(uint32_t first, uint32_t end) {
     V low = scaled(ONE, 1e30f), high = scaled(ONE, -1e30f);
     for (uint32_t i = first; i < end; i++)
-        low = minv(minv(minv(low, tris[i].a), tris[i].b), tris[i].c), high = maxv(maxv(maxv(high, tris[i].a), tris[i].b), tris[i].c);
+        low = minv(minv(minv(low, tris[i].a), tris[i].b), tris[i].c),
+            high = maxv(maxv(maxv(high, tris[i].a), tris[i].b), tris[i].c);
     return {low, high};
 }
 static uint32_t lampSlot(uint32_t k) { return uint32_t(tris.size()) + 1 + k; }
@@ -438,12 +486,19 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
         0x40000000u | hit.instance_index : hit.triangle_index);
     return hit;
 }
-// Every occluder within l, lamps none: the product of their occluderTransmittance, as FCPT's occluded
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V, U2, uint32_t, uint32_t, uint32_t, bool surface, float, float,
-    Hit left, Hit) {
+// Every occluder within l, lamps none, in order: the product of their occluderTransmittance and of exp(-extinction d)
+// over each segment between them, from the extinction given, switched at a volume's faces to its medium entering, to
+// none leaving, as FCPT's occluded
+static V attenuated(V through, V extinction, double d) {
+    return V(through.x * float(exp(-extinction.x * d)), through.y * float(exp(-extinction.y * d)),
+        through.z * float(exp(-extinction.z * d)));
+}
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t, uint32_t, uint32_t, bool surface,
+    float, float, Hit left, Hit) {
     const double near = surface ? 1e-4 : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
         d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
-    V through = ONE;
+    static std::vector<std::pair<double, uint32_t>> crossed;
+    crossed.clear();
     for (uint32_t instance = 0; instance < offsets.size(); instance++) {
         if (!slab(o, d, boxes[instance], l)) continue;
         const uint32_t end = instance + 1 < offsets.size() ? offsets[instance + 1] : uint32_t(tris.size());
@@ -451,11 +506,21 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V, U2, uint32_t, uint32_t,
             double along, u, v;
             if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v) || !(along > near) || !(along < l)) continue;
             const V t = occluder(tris[i]);
-            through = V(through.x * t.x, through.y * t.y, through.z * t.z);
-            if (through.x == 0 && through.y == 0 && through.z == 0) return ZERO;
+            if (t.x == 0 && t.y == 0 && t.z == 0) return ZERO;
+            crossed.push_back({along, i});
         }
     }
-    return through;
+    std::sort(crossed.begin(), crossed.end());
+    V through = ONE;
+    double before = 0;
+    for (const auto& [at, i] : crossed) {
+        through = attenuated(through, extinction, at - before);
+        const V t = occluder(tris[i]);
+        through = V(through.x * t.x, through.y * t.y, through.z * t.z);
+        if (tris[i].encloses) extinction = dotv(tris[i].n, ray.unit_direction) > 0 ? ZERO : tris[i].volume.extinction;
+        before = at;
+    }
+    return attenuated(through, extinction, l - before);
 }
 Surface HookScene_surfaceAtPath_0(Hit hit, V, uint32_t state, float, uint32_t, uint32_t, uint32_t, V, V2) {
     if (hit.is_point_light) {
@@ -470,6 +535,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V, uint32_t state, float, uint32_t, u
     Surface s = Surface{smooth, t.n, 1e-4f, t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
     s.coverage = t.coverage;
     s.closure_offset = 0, s.closure_count = t.closures;
+    s.encloses = t.encloses, s.volume = t.volume;
     return s;
 }
 Surface HookScene_surfaceAt_0(Hit hit, V origin, uint32_t state) {
@@ -497,7 +563,7 @@ Vector<float, 4> HookScene_majorantCells_0(uint32_t, V) { return Vector<float, 4
 float HookScene_majorantCell_0(uint32_t, uint32_t) { return 0; }
 Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
 uint32_t HookScene_outsideAlone_0(Hit) { return NONE; }
-Medium HookScene_cameraMedium_0(V, float, U2* filling) { *filling = U2(NONE, NONE); return Medium{ZERO, ZERO}; }
+Medium HookScene_cameraMedium_0(V, float, U2* filling) { *filling = U2(NONE, NONE); return camera_medium; }
 Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }
 void HookScene_scattered_0(V, V) {}
 V HookScene_hitPosition_0(Hit hit) {
@@ -541,7 +607,7 @@ static uint32_t bounces = 8;
 uint32_t HookScene_maxBounces_0() { return bounces; }
 bool fcptVaryingUsed() { return false; }
 bool fcptHairUsed() { return false; }
-bool fcptDispersionUsed() { return false; }
+bool fcptDispersionUsed() { return dispersion_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
 bool fcptShadowFirst() { return true; }
 bool fcptWorldReadsPath() { return false; }
@@ -617,7 +683,10 @@ void HookScene_splat_0(V2 raster, V value) {
     frame_splat[3 * i] += value.x, frame_splat[3 * i + 1] += value.y, frame_splat[3 * i + 2] += value.z;
 }
 static uint32_t asuint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
-Vector<uint32_t, 4> HookScene_bdptLights_0() { return Vector<uint32_t, 4>(sun, asuint(p_sky), asuint(p_sun), 0); }
+// w: whether the scene has volumes, where light subpaths may start in a medium
+Vector<uint32_t, 4> HookScene_bdptLights_0() {
+    return Vector<uint32_t, 4>(sun, asuint(p_sky), asuint(p_sun), volumes ? 1 : 0);
+}
 uint32_t HookScene_bdptPick_0(float u) {
     const size_t k = std::upper_bound(start_cdf.begin(), start_cdf.end(), u) - start_cdf.begin();
     return k < start_slots.size() ? start_slots[k] : NONE;
@@ -817,17 +886,19 @@ static int line(const char* name, double mean, double se, double truth, bool ok)
     return !ok;
 }
 // One image alone: finite, lit
+// The row of a scene's runs, its bounce limits': "" for none
+static std::string row = "";
 static int report(const char* what, char scene, const Image& image) {
     char name[64];
     int failed = 0;
     const char* channel[4] = {"", " r", " g", " b"};
     for (int c = 0; c < 4; c++) {
-        snprintf(name, sizeof name, "%s %c mean%s", what, scene, channel[c]);
+        snprintf(name, sizeof name, "%s %c%s mean%s", what, scene, row.c_str(), channel[c]);
         failed += line(name, image.whole[c].mean(), image.whole[c].se(), NAN,
             c > 0 || (image.whole[0].mean() > 0 && image.nonfinite == 0));
     }
-    printf("%s %c: %ld frames of %u paths at %ux%u in %.2f s, %ld non-finite, %ld splats (%ld off the image)\n", what,
-        scene, image.frames, paths, W, H, image.seconds, image.nonfinite, splats, splats_off);
+    printf("%s %c%s: %ld frames of %u paths at %ux%u in %.2f s, %ld non-finite, %ld splats (%ld off the image)\n", what,
+        scene, row.c_str(), image.frames, paths, W, H, image.seconds, image.nonfinite, splats, splats_off);
     if (lamp_surfaces) printf("%s %c: surfaceAt asked of a lamp's hit %ld times\n", what, scene, lamp_surfaces);
     lamp_surfaces = 0;
     return failed;
@@ -843,7 +914,7 @@ static int compare(char scene, const Image& a, const Image& b) {
     const char* channel[4] = {"", " r", " g", " b"};
     for (int c = 0; c < 4; c++) {
         const double se = sqrt(a.whole[c].se() * a.whole[c].se() + b.whole[c].se() * b.whole[c].se());
-        snprintf(name, sizeof name, "%s vs pt %c%s", BDPT_NAME, scene, channel[c]);
+        snprintf(name, sizeof name, "%s vs pt %c%s%s", BDPT_NAME, scene, row.c_str(), channel[c]);
         failed += line(name, b.whole[c].mean(), se, a.whole[c].mean(), fabs(z(a.whole[c], b.whole[c])) <= 4);
     }
     int blocks = 0, pixels = 0;
@@ -865,88 +936,108 @@ static int compare(char scene, const Image& a, const Image& b) {
     // pixels' standard errors far too small at a test's sample counts
     const bool ok = blocks <= std::max(2, int(0.02 * a.block.size()))
         && (BDPT_STRATEGY != 0 || pixels <= 3 + int(0.02 * a.pixel.size()));
-    printf("%s vs pt %c: %d of %zu blocks beyond 3 SE (worst %.2f), %d of %zu pixels%s\n", BDPT_NAME, scene, blocks,
+    printf("%s vs pt %c%s: %d of %zu blocks beyond 3 SE (worst %.2f), %d of %zu pixels%s\n", BDPT_NAME, scene,
+        row.c_str(), blocks,
         a.block.size(), worst, pixels, a.pixel.size(), ok ? "" : "  FAILED");
     return failed + !ok;
 }
 
 int main(int argc, char** argv) {
-    std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images";
+    std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmno" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrs" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
         else if (key == "paths") paths = std::max(1, atoi(value.c_str()));
         else if (key == "bounces") bounces = uint32_t(atoi(value.c_str()));
         else if (key == "out") out = value;
-        else { printf("usage: %s [scene=abc..o|all] [spp=N] [mode=compare|pt|bdpt] [size=N] [paths=N] [bounces=N] "
-            "[out=DIR]\n", argv[0]); return 1; }
+        else if (key == "rows") rows = value;
+        else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
+            "[bounces=N] [rows=all|default] [out=DIR]\n", argv[0]); return 1; }
     }
     if (!out.empty()) mkdir(out.c_str(), 0755);
-    closure_materials = {lambert(V(0.7f, 0.1f, 0.1f)), metal(V(0.9f, 0.9f, 0.9f), 0.3f)}, closure_weights = {0.5f, 0.5f};
+    closure_materials = {lambert(V(0.7f, 0.1f, 0.1f)), metal(V(0.9f, 0.9f, 0.9f), 0.3f)};
+    closure_weights = {0.5f, 0.5f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if (scene < 'a' || scene > 'o') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
+        if (scene < 'a' || scene > 's') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
         buildScene(scene);
         printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
             lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);
-        const std::string stem = out + "/" + scene + "-";
-        Image pt, bd;
-        if (mode == "trace") {
-            // PT and BDPT's camera subpath (BDPT_DEBUG=1) meet the same surfaces with the same random numbers
-            int differ = 0;
-            frame_color.assign(3 * W * H, 0), frame_splat.assign(3 * W * H, 0);
-            for (frame_index = 0; frame_index < spp; frame_index++)
-                for (uint32_t y = 0; y < H; y++)
-                    for (uint32_t x = 0; x < W; x++) {
-                        trace_on = true, trace_log.clear();
-                        pt_initial_hook(Vector<uint32_t, 3>(x, y, 0));
-                        const std::vector<uint32_t> pt_log = trace_log;
-                        trace_log.clear();
-                        bdpt_hook(Vector<uint32_t, 3>(x, y, 0));
-                        trace_on = false;
-                        if (pt_log != trace_log && differ++ < 10) {
-                            printf("pixel %u %u frame %u: pt", x, y, frame_index);
-                            for (uint32_t h : pt_log) printf(" %x", h);
-                            printf(" | bdpt");
-                            for (uint32_t h : trace_log) printf(" %x", h);
-                            printf("\n");
+        // The media scenes' rows: Cycles' volume bounces 0 and 1, 3 transparent passes, besides no limits; Blender's
+        // default limits by kind and a tight one (diffuse 1, glossy 2) on scenes of several kinds
+        std::vector<std::pair<std::string, uint32_t>> limits = {{"", 0x1F7DF7DFu}};
+        if ((scene == 'p' || scene == 'q') && rows == "all")
+            limits.push_back({" v0", 0x1F7DF7DFu & ~(0x1Fu << 18)}),
+                limits.push_back({" v1", (0x1F7DF7DFu & ~(0x1Fu << 18)) | 1u << 18}),
+                limits.push_back({" t3", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 3u << 24});
+        // Blender's default limits by kind: diffuse 4, glossy 4, transmission 12, volume 0, transparent 8
+        if (std::string("abcmnps").find(scene) != std::string::npos && rows == "all")
+            limits.push_back({" bl", 4u | 4u << 6 | 12u << 12 | 0u << 18 | 8u << 24}),
+                limits.push_back({" d1", 1u | 2u << 6 | 31u << 12 | 31u << 18 | 31u << 24});
+        for (const auto& [tag, limit] : limits) {
+            row = tag, fkBounceLimits = limit;
+            if (!tag.empty()) printf("scene %c%s: fkBounceLimits 0x%08X\n", scene, tag.c_str(), limit);
+            std::string stem = out + "/" + scene + tag + "-";
+            std::replace(stem.begin(), stem.end(), ' ', '-');
+            Image pt, bd;
+            if (mode == "trace") {
+                // PT and BDPT's camera subpath (BDPT_DEBUG=1) meet the same surfaces with the same random numbers
+                int differ = 0;
+                frame_color.assign(3 * W * H, 0), frame_splat.assign(3 * W * H, 0);
+                for (frame_index = 0; frame_index < spp; frame_index++)
+                    for (uint32_t y = 0; y < H; y++)
+                        for (uint32_t x = 0; x < W; x++) {
+                            trace_on = true, trace_log.clear();
+                            pt_initial_hook(Vector<uint32_t, 3>(x, y, 0));
+                            const std::vector<uint32_t> pt_log = trace_log;
+                            trace_log.clear();
+                            bdpt_hook(Vector<uint32_t, 3>(x, y, 0));
+                            trace_on = false;
+                            if (pt_log != trace_log && differ++ < 10) {
+                                printf("pixel %u %u frame %u: pt", x, y, frame_index);
+                                for (uint32_t h : pt_log) printf(" %x", h);
+                                printf(" | bdpt");
+                                for (uint32_t h : trace_log) printf(" %x", h);
+                                printf("\n");
+                            }
                         }
-                    }
-            printf("trace %c: %d of %u samples differ\n", scene, differ, spp * W * H);
-            continue;
+                printf("trace %c%s: %d of %u samples differ\n", scene, row.c_str(), differ, spp * W * H);
+                continue;
+            }
+            if (mode == "ref") {
+                // The reference against both: "bdpt vs pt" lines read "pt vs ref" and "bdpt vs ref"
+                const Image ref = render(2, spp);
+                failed += report("ref", scene, ref);
+                pt = render(0, spp);
+                printf("-- pt vs ref\n");
+                failed += compare(scene, ref, pt);
+                bd = render(1, spp);
+                printf("-- bdpt vs ref\n");
+                failed += compare(scene, ref, bd);
+                continue;
+            }
+            if (mode != "bdpt") {
+                pt = render(0, spp);
+                failed += report("pt", scene, pt);
+                if (mode == "pt") ascii(pt);
+                if (!out.empty()) writePFM(stem + "pt.pfm", pt);
+            }
+            if (mode != "pt") {
+                bd = render(1, spp);
+                failed += report(BDPT_NAME, scene, bd);
+                if (mode == "bdpt") ascii(bd);
+                if (!out.empty()) writePFM(stem + "bdpt.pfm", bd), writePFM(stem + "bdpt-splat.pfm", bd, true);
+            }
+            if (mode == "compare") failed += compare(scene, pt, bd);
         }
-        if (mode == "ref") {
-            // The reference against both: "bdpt vs pt" lines read "pt vs ref" and "bdpt vs ref"
-            const Image ref = render(2, spp);
-            failed += report("ref", scene, ref);
-            pt = render(0, spp);
-            printf("-- pt vs ref\n");
-            failed += compare(scene, ref, pt);
-            bd = render(1, spp);
-            printf("-- bdpt vs ref\n");
-            failed += compare(scene, ref, bd);
-            continue;
-        }
-        if (mode != "bdpt") {
-            pt = render(0, spp);
-            failed += report("pt", scene, pt);
-            if (mode == "pt") ascii(pt);
-            if (!out.empty()) writePFM(stem + "pt.pfm", pt);
-        }
-        if (mode != "pt") {
-            bd = render(1, spp);
-            failed += report(BDPT_NAME, scene, bd);
-            if (mode == "bdpt") ascii(bd);
-            if (!out.empty()) writePFM(stem + "bdpt.pfm", bd), writePFM(stem + "bdpt-splat.pfm", bd, true);
-        }
-        if (mode == "compare") failed += compare(scene, pt, bd);
+        row = "", fkBounceLimits = 0x1F7DF7DFu;
     }
     return failed;
 }

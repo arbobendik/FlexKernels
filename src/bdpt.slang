@@ -39,14 +39,13 @@ static const float BDPT_SUN = 1.0e4f;
     return select(0.0f, 1.0f, kind == uint(FK_BDPT_STRATEGY));
 }
 
-// The path tracer's volume and transparent limits, the transparent's T - 1 (T = 0 as 1): a path scatters at its medium
-// vertices but its last scattering vertex, next to the light, as many times as the volume limit at most, which every
-// strategy checks on its own: a medium vertex is the last scattering vertex only next to the light, y_1 or the camera
-// subpath's last; straight passes on its sampled edges count against the transparent limit
-func bdptLimits<S: IScene>(scene: S) -> uint2 {
+// The path tracer's limits of bounces by kind, the transparent's T - 1 (T = 0 as 1): it scatters at a vertex as the
+// kinds of the lobes sampled at the vertices before it allow, the last scattering vertex, next to the light, by every
+// lobe. A path's kinds labelling its vertices but the last scattering one, and its transparent passes on every edge but
+// the last, the light's, are within the limits for every strategy sampling it or for none
+func bdptLimits<S: IScene>(scene: S) -> uint {
     let limits: uint = scene.bounceLimits();
-    let transparent: uint = extractBits(limits, BOUNCE_TRANSPARENT, 5u);
-    return uint2(extractBits(limits, BOUNCE_VOLUME, 5u), transparent - select(0u, 1u, transparent > 0u));
+    return limits - select(0u, 1u << BOUNCE_TRANSPARENT, extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u);
 }
 
 // A light subpath's vertex y_index: its hit and point, the unit direction toward y_index-1, the throughput reaching it,
@@ -70,9 +69,8 @@ struct BdptVertex {
     bool split;
     float3 part;
     float held;
-    // Medium vertices past y_1 and straight passes on its subpath, against the path's volume and transparent limits
-    uint volumes;
-    uint passes;
+    // The bounces by kind of y_2 .. y_index-1 and the transparent passes on the edges from y_1 on
+    uint counts;
 }
 
 // A vertex as the light tree samples from it: its point, its smooth and geometry normals and lift (all 0 in a medium),
@@ -113,40 +111,58 @@ func bdptSided<S: IScene>(scene: S, surface: Surface, hit: Hit) -> bool {
     return isTranslucent(surface.material) || (surface.material.transmission > 0.0f && scene.layers(hit) == 1u);
 }
 
-// f(v, l) * |ns.l| toward out_dir of v = -in_dir at the wavelength, the facets drawn from v by the surface's
-// random_state: the path tracer's light sample of unit radiance, unweighted
-func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3 {
-    var eta: float2;
-    let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
-    let unit: TreeSample = TreeSample(out_dir, float3(1.0f), 0.0f, faced.random_state);
-    if (closuresActive(surfaceClosureCount(faced) >= 2u)) {
-        return closuresLight(in_dir, unit, faced, wavelength, eta, false);
-    }
-    let material: Material = pathMaterial(faced.material, wavelength);
-    return lightBSDF(in_dir, unit, faced.smooth_n, faced.geometry_n, material, eta.x, eta.y, false,
-        drawFacets(in_dir, faced.smooth_n, material, faced.random_state));
+// The kind of bounce a BSDF slot's lobe makes toward a direction across the face or not, the path tracer's bounceKind:
+// 0 diffuse (the diffuse reflected, sheen, toon), 1 glossy (reflection, coat), 2 transmission (refraction, the diffuse
+// through); 6 times it the kind's count's bits
+func bdptSlotKind(i: uint, refracted: bool) -> uint {
+    return select(select(0u, 1u, i == 2u || i == 5u), 2u, i == 1u || (i == 0u && refracted));
 }
 
-// A material's MIS density toward out_dir: its lobes' with the pair's own half vector as the facets, the coat's the
-// reflective one, 0 for delta lobes
+// f(v, l) * |ns.l| toward out_dir of v = -in_dir at the wavelength by the kind of bounce (rows), the facets drawn from v
+// by the surface's random_state: the path tracer's light sample of unit radiance lobe by lobe, unweighted
+func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3x3 {
+    var eta: float2;
+    let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
+    let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
+    var terms: float3[6];
+    var pdfs: float[6];
+    if (closuresActive(surfaceClosureCount(faced) >= 2u)) {
+        var density: float;
+        closuresLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
+            wavelength, eta.x, eta.y, refracted, faced.random_state, terms, pdfs, density);
+    } else {
+        let material: Material = pathMaterial(faced.material, wavelength);
+        BSDF(in_dir, out_dir, faced.smooth_n, material, eta.x, eta.y, refracted,
+            drawFacets(in_dir, faced.smooth_n, material, faced.random_state), terms, pdfs);
+        for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
+    }
+    var f: float3x3 = float3x3(0.0f);
+    for (var i: uint = 0u; i < 6u; i++) {
+        if (pdfs[i] > 0.0f) f[bdptSlotKind(i, refracted)] += terms[i];
+    }
+    return f;
+}
+
+// A material's MIS densities toward out_dir by the kind of bounce: its lobes' with the pair's own half vector as the
+// facets, the coat's the reflective one, 0 for delta lobes
 func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Material, eta: float2, refracted: bool)
-    -> float {
+    -> float3 {
     let n_i: float3 = n * sign(dot(n, - in_dir));
     let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(in_dir, out_dir, n, eta.x, eta.y), refracted);
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted), material.coat > 0.0f);
     var throughputs: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), throughputs, pdfs);
-    var density: float = 0.0f;
+    var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) density += pdfs[i];
+        if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += pdfs[i];
     }
     return density;
 }
 
-// The MIS density of sampling out_dir from v = -in_dir, closures by their weights' shares, a dispersive material's at
-// the sample's wavelength hero whichever subpath holds it, the rest in RGB
-func bdptDensity(surface: Surface, in_dir: float3, out_dir: float3, hero: float) -> float {
+// The MIS densities of sampling out_dir from v = -in_dir by the kind of bounce, closures by their weights' shares, a
+// dispersive material's at the sample's wavelength hero whichever subpath holds it, the rest in RGB
+func bdptDensity(surface: Surface, in_dir: float3, out_dir: float3, hero: float) -> float3 {
     let wavelength: float = select(0.0f, hero, dispersive(surface.material));
     var eta: float2;
     let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
@@ -158,14 +174,44 @@ func bdptDensity(surface: Surface, in_dir: float3, out_dir: float3, hero: float)
     }
     let offset: uint = surfaceClosureOffset(faced);
     var total: float = 0.0f;
-    var density: float = 0.0f;
+    var density: float3 = float3(0.0f);
     for (var k: uint = 0u; k < count; k++) {
         let weight: float = closureWeight(offset, k);
         total += weight;
         density += weight * bdptLobesDensity(in_dir, out_dir, faced.smooth_n,
             pathMaterial(closureMaterial(offset, k), wavelength), eta, refracted);
     }
-    return select(0.0f, density / total, total > 0.0f);
+    return select(float3(0.0f), density / total, total > 0.0f);
+}
+
+// Counts of bounces by kind summed field by field, each at most 31 as counted keeps it
+func bdptAdd(a: uint, b: uint) -> uint {
+    var sum: uint = 0u;
+    for (var bits: uint = 0u; bits <= BOUNCE_TRANSPARENT; bits += 6u) {
+        sum |= min(extractBits(a, bits, 5u) + extractBits(b, bits, 5u), 31u) << bits;
+    }
+    return sum;
+}
+
+// The surfaces a connection edge crosses short of its end, each a transparent pass of the path tracer's sampled edges:
+// lamps and straight passes
+func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3) -> uint {
+    let toward: float3 = target - origin;
+    let reach: float = shadowLength(toward);
+    var ray: Ray = Ray(origin, normalize(toward));
+    var along: float = 0.0f;
+    var left: Hit = noHit();
+    var passes: uint = 0u;
+    for (; passes < 32u; passes++) {
+        let hit: Hit = scene.traverseInstanceBVH(ray, true, reach - along, true, left, false);
+        if (hit.instance_index == UINT_MAX || !(hit.distance < reach - along)) {
+            break;
+        }
+        along += hit.distance;
+        ray.origin += hit.distance * ray.unit_direction;
+        left = hit;
+    }
+    return passes;
 }
 
 // The light tree's solid-angle density at the light point of slot j as sampled from the surface at p, its smooth
@@ -299,23 +345,28 @@ func bdptFirst<S: IScene>(scene: S, vertex: BdptVertex, nee: BdptNee, start: Bdp
     return vertex.dvcm * bdptMis(bdptNeePdf(scene, nee, start.slot, start.p) * start.cos / dot(to_start, to_start));
 }
 
-// A light vertex seen from origin, its neighbour toward the camera along in_dir: f(v, l) |ns.l| / |ng.l| toward the
-// light at the wavelength, the MIS densities of in_dir's continuation from the light (forward) and of the light's from in_dir (reverse),
-// and the vertex's light sampling; a phase function in a medium
+// A light vertex seen from origin, its neighbour toward the camera along in_dir, by the kind of bounce (rows, one of a
+// phase function in a medium): f(v, l) |ns.l| / |ng.l| toward the light at the wavelength, the MIS densities of
+// in_dir's continuation from the light (forward) and of the light's from in_dir (reverse); its light sampling
 func bdptLightTerms<S: IScene>(scene: S, vertex: BdptVertex, origin: float3, in_dir: float3, wavelength: float,
-    hero: float, out forward: float, out reverse: float, out nee: BdptNee) -> float3 {
+    hero: float, out forward: float3, out reverse: float3, out nee: BdptNee) -> float3x3 {
     if (vertex.medium) {
         let phase: float = phaseHG(vertex.g, dot(in_dir, vertex.l));
-        forward = phase;
-        reverse = phase;
+        forward = float3(phase, 0.0f, 0.0f);
+        reverse = forward;
         nee = BdptNee(vertex.p, float3(0.0f), float3(0.0f), 0.0f, true);
-        return float3(phase);
+        return float3x3(float3(phase), float3(0.0f), float3(0.0f));
     }
     let surface: Surface = bdptShade(scene, vertex, origin);
     forward = bdptDensity(surface, - vertex.l, - in_dir, hero);
     reverse = bdptDensity(surface, in_dir, vertex.l, hero);
     nee = bdptSurfaceNee(scene, surface, vertex.p, vertex.hit);
     return bdptTerms(surface, in_dir, vertex.l, wavelength) / abs(dot(surface.geometry_n, vertex.l));
+}
+
+// A vertex's count bits of the kind of bounce of row k: in a medium the volume's
+[ForceInline] func bdptKindBits(k: uint, medium: bool) -> uint {
+    return select(6u * k, BOUNCE_VOLUME, medium);
 }
 
 // Free flight over the ray's segment to distance in the medium and its slots: the distance of the collision sampled,
@@ -333,6 +384,15 @@ func bdptFlight<S: IScene>(scene: S, ray: Ray, distance: float, inout medium: Me
     if (any(medium.scatter > 0.0f)) collision = scatterDistance(medium.scatter, flight);
     weight = flightWeight(medium.scatter, medium.extinction, min(collision, distance), collision < distance);
     return collision;
+}
+
+// A homogeneous medium's free flight weight at the wavelength, its RGB coefficients sampled: scatter(hero) T(hero) /
+// PDF(t) scattered at distance, T(hero) / P(t > distance) else, flightWeight's terms
+func bdptFlightHero(medium: Medium, distance: float, scattered: bool, hero: float) -> float {
+    let survived: float3 = exp(- medium.scatter * distance);
+    let passed: float = 3.0f * exp(- upsample(medium.extinction, hero) * distance);
+    return select(passed / (survived.x + survived.y + survived.z),
+        upsample(medium.scatter, hero) * passed / dot(medium.scatter, survived), scattered);
 }
 
 // The medium past a face the ray leaves along out_dir, arriving along in_dir: the side mediumSides gives it, as the path
@@ -411,11 +471,12 @@ func bdptThrough(camera: float3, y: BdptVertex, f_y: float3, hero: float, spectr
     return camera * f_y * y.beta;
 }
 
-// Light tracing, t = 1: the light vertex seen through a lens point, splatted at its raster position
+// Light tracing, t = 1: the light vertex seen through a lens point, splatted at its raster position, each kind of
+// bounce of y_j (j >= 2) within the limits
 // C = beta * f(e, l) |ns.l| / |ng.l| * |ng.e| * We / PDF_lens, PDF_lens the lens point's solid-angle density at y
 // w = 1 / (1 + Mis(PDF_camera_area) * (dVCM + dVC * Mis(PDF_reverse)))
 func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale: float, hero: float,
-    spectral_weight: float3) {
+    spectral_weight: float3, limits: uint) {
     let seen: CameraSample = scene.sampleCamera(vertex.p, drawPair(vertex.state, NOISE_LENS_X));
     if (!(seen.importance > 0.0f && seen.pdf > 0.0f)) {
         return;
@@ -423,12 +484,12 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
     let to_camera: float3 = seen.origin - vertex.p;
     let d2: float = dot(to_camera, to_camera);
     let e: float3 = to_camera * rsqrt(d2);
-    var forward: float;
-    var reverse: float;
+    var forward: float3;
+    var reverse: float3;
     var nee: BdptNee;
-    let f: float3 = bdptLightTerms(scene, vertex, seen.origin, - e, select(0.0f, hero, vertex.dispersive), hero,
+    let f: float3x3 = bdptLightTerms(scene, vertex, seen.origin, - e, select(0.0f, hero, vertex.dispersive), hero,
         forward, reverse, nee);
-    if (all(f == float3(0.0f))) {
+    if (all(f[0] == float3(0.0f)) && all(f[1] == float3(0.0f)) && all(f[2] == float3(0.0f))) {
         return;
     }
     let cos_y: float = select(abs(dot(nee.geometry_n, e)), 1.0f, vertex.medium);
@@ -444,11 +505,24 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
     if (all(transmitted == float3(0.0f))) {
         return;
     }
+    var counts: uint = vertex.counts;
+    for (var passes: uint = select(0u, bdptPasses(scene, seen.start, lifted),
+        extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u); passes > 0u; passes--) {
+        counts = counted(counts, BOUNCE_TRANSPARENT);
+    }
     let camera_area: float = scene.cameraPdf(seen.start, - e).pdf_dir * cos_y / d2;
-    let w_light: float = bdptMis(camera_area) * (bdptFirst(scene, vertex, nee, start) + vertex.dvc * bdptMis(reverse));
-    let contribution: float3 = bdptThrough(cos_y * seen.importance / seen.pdf * transmitted, vertex, f, hero,
-        spectral_weight);
-    scene.splat(seen.raster, contribution * scale * bdptStrategy(1.0f / (1.0f + w_light), 3u));
+    let first: float = bdptFirst(scene, vertex, nee, start);
+    var color: float3 = float3(0.0f);
+    for (var k: uint = 0u; k < select(3u, 1u, vertex.medium); k++) {
+        if (all(f[k] == float3(0.0f)) || !withinLimits(select(counts, counted(counts, bdptKindBits(k, vertex.medium)),
+            vertex.index >= 2u), limits)) {
+            continue;
+        }
+        let w_light: float = bdptMis(camera_area) * (first + vertex.dvc * bdptMis(reverse[k]));
+        color += bdptThrough(cos_y * seen.importance / seen.pdf * transmitted, vertex, f[k], hero, spectral_weight)
+            * bdptStrategy(1.0f / (1.0f + w_light), 3u);
+    }
+    scene.splat(seen.raster, color * scale);
 }
 
 // A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares. An emitter's uniform
@@ -625,9 +699,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
     var total: float = 1.0f;
     var delta_eta: float2 = float2(1.0f);
     let most: uint = min(last - 1u, BDPT_VERTICES);
-    let limits: uint2 = bdptLimits(scene);
-    var volumes: uint = 0u;
-    var passes: uint = 0u;
+    // The bounces by kind of the vertices past y_1 and the passes from y_1 on, labelled by the lobes sampled
+    let limits: uint = bdptLimits(scene);
+    var counts: uint = 0u;
     var count: uint = 0u;
     for (var step: uint = 0u; step < BDPT_SURFACES; step++) {
         let hit: Hit = scene.traverseInstanceBVH(ray, false, POW32, on_surface, left, false);
@@ -656,6 +730,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
                 dvc = (dvc * bdptMis(sampled.pdf) + bdptFirst(scene, y, BdptNee(y.p, float3(0.0f), float3(0.0f), 0.0f,
                     true), start)) / bdptMis(sampled.pdf);
                 dvcm = 1.0f / bdptMis(sampled.pdf);
+                if (y.index >= 2u) counts = counted(counts, BOUNCE_VOLUME);
             } else {
                 let surface: Surface = bdptShade(scene, y, p);
                 factor = bdptFactor(surface, y, o, sampled, picked, picked_weight, total, delta_eta,
@@ -665,13 +740,19 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
                     factor_hero = bdptFactor(surface, y, o, sampled, picked, picked_weight, total, delta_eta, hero).x;
                 }
                 let cos_out: float = abs(dot(surface.geometry_n, o));
+                // y's label: the kind of bounce of the lobe sampled, across the face or not between its camera's side
+                // and its light's
+                let kind: uint = bdptSlotKind(sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
+                    - select(0u, 2u, sampled.lobe == LOBE_TOON), dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l)
+                    <= 0.0f);
+                if (y.index >= 2u) counts = counted(counts, 6u * kind);
                 if (sampled.pdf > 0.0f) {
-                    let forward: float = bdptDensity(surface, - y.l, o, hero);
+                    let forward: float = bdptDensity(surface, - y.l, o, hero)[kind];
                     if (!(forward > 0.0f)) {
                         break;
                     }
                     // dVC = Mis(cos_out / PDF_forward) * (dVC * Mis(PDF_reverse) + dVCM), dVCM = Mis(1 / PDF_forward)
-                    dvc = bdptMis(cos_out / forward) * (dvc * bdptMis(bdptDensity(surface, - o, y.l, hero))
+                    dvc = bdptMis(cos_out / forward) * (dvc * bdptMis(bdptDensity(surface, - o, y.l, hero)[kind])
                         + bdptFirst(scene, y, bdptSurfaceNee(scene, surface, y.p, y.hit), start));
                     dvcm = 1.0f / bdptMis(forward);
                 } else {
@@ -701,10 +782,14 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
             beta /= survival;
             spectral /= survival;
             part /= survival;
+            if (!withinLimits(counts, limits)) {
+                break;
+            }
         }
-        // The edge's free flight, on the camera's side of the vertex left
+        // The edge's free flight, on the camera's side of the vertex left; at hero by the sampled RGB coefficients
         beta *= weight;
-        spectral *= upsample(weight, hero);
+        if (hero > 0.0f) spectral *= select(bdptFlightHero(medium, min(collision, hit.distance), scattered, hero),
+            upsample(weight, hero), scene.varyingUsed() && any(filling != UINT_MAX));
         part *= weight;
         let to_prev: float3 = p - prev_p;
         var vertex: BdptVertex;
@@ -712,15 +797,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
         vertex.state = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 2u + 2u * step);
         vertex.split = split;
         vertex.held = held;
-        vertex.passes = passes;
+        vertex.counts = counts;
         if (scattered) {
-            // y_count+1 in the medium: dVCM * Mis(d^2), its distance density outside the weights; past y_1 one of
-            // the path's volume bounces
-            if (count > 0u) volumes++;
-            if (volumes > limits.x || passes > limits.y) {
-                break;
-            }
-            vertex.volumes = volumes;
+            // y_count+1 in the medium: dVCM * Mis(d^2), its distance density outside the weights
             if (count > 0u || start.kind == 0u) dvcm *= bdptMis(dot(to_prev, to_prev));
             vertex.hit = noHit();
             vertex.l = - ray.unit_direction;
@@ -735,7 +814,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
             count++;
             vertex.index = count;
             lights[count - 1u] = vertex;
-            bdptSplat(scene, vertex, start, scale, hero, spectral_weight);
+            bdptSplat(scene, vertex, start, scale, hero, spectral_weight, limits);
             if (count >= most) {
                 break;
             }
@@ -750,7 +829,11 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
             continue;
         }
         if (scene.lampsUsed() && hit.is_point_light == 1u) {
-            // Lamps occlude nothing, passed through as the path tracer's rays pass them
+            // Lamps occlude nothing, passed through as the path tracer's rays pass them, a transparent pass from y_1 on
+            if (count > 0u) counts = counted(counts, BOUNCE_TRANSPARENT);
+            if (!withinLimits(counts, limits)) {
+                break;
+            }
             ray.origin = p;
             left = hit;
             on_surface = true;
@@ -794,7 +877,10 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
         if (sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass is no vertex: the shadow rays' transmittance over the edge through it
             let passed: float3 = sampled.throughput * total;
-            passes++;
+            if (count > 0u) counts = counted(counts, BOUNCE_TRANSPARENT);
+            if (!withinLimits(counts, limits)) {
+                break;
+            }
             beta *= passed;
             spectral *= upsample(passed, hero);
             part *= passed;
@@ -810,13 +896,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
         if (!(cos_in > 0.0f)) {
             break;
         }
-        if (passes > limits.y) {
-            break;
-        }
         if (count > 0u || start.kind == 0u) dvcm *= bdptMis(dot(to_prev, to_prev));
         dvcm /= bdptMis(cos_in);
         dvc /= bdptMis(cos_in);
-        vertex.volumes = volumes;
         vertex.hit = hit;
         vertex.l = - in_dir;
         vertex.beta = beta;
@@ -830,7 +912,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
         count++;
         vertex.index = count;
         lights[count - 1u] = vertex;
-        bdptSplat(scene, vertex, start, scale, hero, spectral_weight);
+        bdptSplat(scene, vertex, start, scale, hero, spectral_weight, limits);
         let out_dir: float3 = sampled.unit_direction;
         if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
             break;
@@ -860,66 +942,69 @@ func bdptEmitted<S: IScene>(scene: S, hit: Hit, light_point: float3, in_dir: flo
     return bdptStrategy(1.0f / (1.0f + w_camera), 1u);
 }
 
-// A camera vertex's BSDF or phase function toward out_dir: f(v, l) |ns.l| at the wavelength, the phase
+// A camera vertex's BSDF or phase function toward out_dir by the kind of bounce: f(v, l) |ns.l| at the wavelength, the
+// phase
 func bdptVertexTerms(surface: Surface, medium: bool, g: float, in_dir: float3, out_dir: float3, wavelength: float)
-    -> float3 {
+    -> float3x3 {
     if (medium) {
-        return float3(phaseHG(g, dot(in_dir, out_dir)));
+        return float3x3(float3(phaseHG(g, dot(in_dir, out_dir))), float3(0.0f), float3(0.0f));
     }
     return bdptTerms(surface, in_dir, out_dir, wavelength);
 }
 
-// A vertex's MIS density toward out_dir from v = -in_dir, a phase function's its own
+// A vertex's MIS densities toward out_dir from v = -in_dir by the kind of bounce, a phase function's its own
 func bdptVertexDensity(surface: Surface, medium: bool, g: float, in_dir: float3, out_dir: float3, hero: float)
-    -> float {
+    -> float3 {
     if (medium) {
-        return phaseHG(g, dot(in_dir, out_dir));
+        return float3(phaseHG(g, dot(in_dir, out_dir)), 0.0f, 0.0f);
     }
     return bdptDensity(surface, in_dir, out_dir, hero);
 }
 
-// The strategies through the camera vertex z_t of the given light sampling, f the BSDF or phase toward a direction at
-// the camera's wavelength (0 while RGB): s = 1 from the light tree and the sky, s >= 2 to every light vertex within the
-// path's length
-// s = 1: w = 1 / (Mis(PDF_bsdf / PDF_direct) + 1 + Mis(PDF_emission cos_z / (PDF_direct cos_light))
+// s = 1 at the camera vertex z_t, the last scattering vertex: the light tree's sample and the sky's, each kind of
+// bounce of z_t by its own densities; f the BSDF or phase toward a direction at the camera's wavelength (0 while RGB)
+// w = 1 / (Mis(PDF_bsdf / PDF_direct) + 1 + Mis(PDF_emission cos_z / (PDF_direct cos_light))
 //     * (dVCM + dVC * Mis(PDF_reverse)))
-// s >= 2: w = 1 / (Mis(PDF_camera_area) * (dVCM_y + dVC_y * Mis(PDF_y_reverse)) + 1
-//     + Mis(PDF_light_area) * (dVCM_z + dVC_z * Mis(PDF_z_reverse)))
-func bdptConnect<S: IScene>(scene: S, surface: Surface, medium: bool, g: float, nee: BdptNee, in_dir: float3,
-    context: ShadowContext, address: uint, b: uint, lobe: uint, t: uint, last: uint, beta: float3, dvcm: float,
-    dvc: float, lights: BdptVertex[BDPT_VERTICES], count: uint, start: BdptStart, wavelength: float, hero: float,
-    spectral_weight: float3, eta: float2, is_inside: bool, facets: Facets, filling: uint2, extinction: float3,
-    limits: uint2, volumes: uint, volumes_left: uint, passes: uint) -> float3 {
+func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: float, nee: BdptNee, in_dir: float3,
+    context: ShadowContext, address: uint, b: uint, lobe: uint, beta: float3, dvcm: float, dvc: float,
+    wavelength: float, hero: float, spectral_weight: float3, eta: float2, is_inside: bool, facets: Facets,
+    filling: uint2, extinction: float3) -> float3 {
     var color: float3 = float3(0.0f);
     let p: float3 = nee.p;
-    // s = 1 with z_t the last scattering vertex: the volume bounces before it
-    let sampling: bool = volumes_left <= limits.x && passes <= limits.y;
+    let kinds: uint = select(3u, 1u, medium);
     // The light tree's sample
     let light: TreeSample = sampleLightTree(scene, p, select(nee.smooth_n, in_dir, medium),
         select(nee.geometry_n, in_dir, medium), nee.offset, nee.sided, address, context);
-    if (sampling && any(light.radiance > float3(0.0f))) {
-        let f: float3 = bdptVertexTerms(surface, medium, g, in_dir, light.dir, wavelength);
+    if (any(light.radiance > float3(0.0f))) {
+        let f: float3x3 = bdptVertexTerms(surface, medium, g, in_dir, light.dir, wavelength);
         if (!(light.density > 0.0f)) {
             // A point light of no radius, no other strategy reaching it
-            color += bdptColor(beta * f * light.radiance, wavelength, spectral_weight) * bdptStrategy(1.0f, 2u);
-        } else if (any(f > float3(0.0f))) {
+            color += bdptColor(beta * (f[0] + f[1] + f[2]) * light.radiance, wavelength, spectral_weight)
+                * bdptStrategy(1.0f, 2u);
+        } else {
             let l: float3 = normalize(light.emitter_point - p);
             let direct: float = bdptNeePdf(scene, nee, scene.lightSlot(light.emitter), light.emitter_point);
             if (direct > 0.0f) {
                 var cos_light: float;
                 let emission: float = bdptEmission(scene, light.emitter, light.emitter_point, - l, cos_light);
                 let cos_z: float = select(abs(dot(nee.geometry_n, l)), 1.0f, medium);
-                let w_light: float = bdptMis(bdptVertexDensity(surface, medium, g, in_dir, l, hero) / direct);
-                var w_camera: float = 0.0f;
-                if (emission > 0.0f) w_camera = bdptMis(emission * cos_z / (direct * cos_light)) * (dvcm + dvc
-                    * bdptMis(bdptVertexDensity(surface, medium, g, - l, - in_dir, hero)));
-                color += bdptColor(beta * f * light.radiance, wavelength, spectral_weight)
-                    * bdptStrategy(1.0f / (w_light + 1.0f + w_camera), 2u);
+                let forward: float3 = bdptVertexDensity(surface, medium, g, in_dir, l, hero);
+                let reverse: float3 = bdptVertexDensity(surface, medium, g, - l, - in_dir, hero);
+                for (var k: uint = 0u; k < kinds; k++) {
+                    if (all(f[k] == float3(0.0f))) {
+                        continue;
+                    }
+                    var w_camera: float = 0.0f;
+                    if (emission > 0.0f) w_camera = bdptMis(emission * cos_z / (direct * cos_light)) * (dvcm + dvc
+                        * bdptMis(reverse[k]));
+                    color += bdptColor(beta * f[k] * light.radiance, wavelength, spectral_weight)
+                        * bdptStrategy(1.0f / (bdptMis(forward[k] / direct) + 1.0f + w_camera), 2u);
+                }
             }
         }
     }
     // The sky's sample by its CDF, the path tracer's at a surface
-    if (sampling && environmentMapped(scene)) {
+    if (environmentMapped(scene)) {
         var dir: float3;
         var radiance: float3 = float3(0.0f);
         if (medium) {
@@ -934,56 +1019,81 @@ func bdptConnect<S: IScene>(scene: S, surface: Surface, medium: bool, g: float, 
         }
         let pdf: float = environmentPdf(scene, dir);
         if (pdf > 0.0f && any(radiance > float3(0.0f))) {
-            let f: float3 = bdptVertexTerms(surface, medium, g, in_dir, dir, wavelength);
+            let f: float3x3 = bdptVertexTerms(surface, medium, g, in_dir, dir, wavelength);
             let cos_z: float = select(abs(dot(nee.geometry_n, dir)), 1.0f, medium);
-            let w_light: float = bdptMis(bdptVertexDensity(surface, medium, g, in_dir, dir, hero) / pdf);
-            let w_camera: float = bdptMis(bdptSkyEmission(scene, dir) * cos_z / pdf) * (dvcm + dvc
-                * bdptMis(bdptVertexDensity(surface, medium, g, - dir, - in_dir, hero)));
-            color += bdptColor(beta * f * radiance / pdf, wavelength, spectral_weight)
-                * bdptStrategy(1.0f / (w_light + 1.0f + w_camera), 2u);
+            let forward: float3 = bdptVertexDensity(surface, medium, g, in_dir, dir, hero);
+            let reverse: float3 = bdptVertexDensity(surface, medium, g, - dir, - in_dir, hero);
+            let emission: float = bdptSkyEmission(scene, dir);
+            for (var k: uint = 0u; k < kinds; k++) {
+                if (all(f[k] == float3(0.0f))) {
+                    continue;
+                }
+                let w_camera: float = bdptMis(emission * cos_z / pdf) * (dvcm + dvc * bdptMis(reverse[k]));
+                color += bdptColor(beta * f[k] * radiance / pdf, wavelength, spectral_weight)
+                    * bdptStrategy(1.0f / (bdptMis(forward[k] / pdf) + 1.0f + w_camera), 2u);
+            }
         }
     }
-    // Every light vertex within the path's length, shaded as seen from z_t
-    for (var j: uint = 0u; j < count && t + j + 2u <= last; j++) {
-        let y: BdptVertex = lights[j];
-        if (volumes + y.volumes > limits.x || passes + y.passes > limits.y) {
+    return color;
+}
+
+// s >= 2: the camera vertex z_t joined to light vertex y, shaded as seen from z_t, each pair of kinds of bounce of
+// theirs within the limits (y_1, the last scattering vertex, by every kind), counts the camera's bounces by kind up to
+// z_t-1 and passes up to z_t
+// w = 1 / (Mis(PDF_camera_area) * (dVCM_y + dVC_y * Mis(PDF_y_reverse)) + 1
+//     + Mis(PDF_light_area) * (dVCM_z + dVC_z * Mis(PDF_z_reverse)))
+func bdptJoin<S: IScene>(scene: S, surface: Surface, medium: bool, g: float, nee: BdptNee, in_dir: float3,
+    context: ShadowContext, y: BdptVertex, start: BdptStart, beta: float3, dvcm: float, dvc: float, wavelength: float,
+    hero: float, spectral_weight: float3, counts: uint, limits: uint) -> float3 {
+    let p: float3 = nee.p;
+    let to_y: float3 = y.p - p;
+    let d2: float = dot(to_y, to_y);
+    let e: float3 = to_y * rsqrt(d2);
+    let f_z: float3x3 = bdptVertexTerms(surface, medium, g, in_dir, e, wavelength);
+    if (all(f_z[0] == float3(0.0f)) && all(f_z[1] == float3(0.0f)) && all(f_z[2] == float3(0.0f))) {
+        return float3(0.0f);
+    }
+    var light_forward: float3;
+    var light_reverse: float3;
+    var light_nee: BdptNee;
+    let f_y: float3x3 = bdptLightTerms(scene, y, p, e, select(0.0f, hero, wavelength > 0.0f || y.dispersive), hero,
+        light_forward, light_reverse, light_nee);
+    let cos_z: float = select(abs(dot(nee.geometry_n, e)), 1.0f, medium);
+    let cos_y: float = select(abs(dot(light_nee.geometry_n, e)), 1.0f, y.medium);
+    let lift_y: float3 = y.p - light_nee.offset * light_nee.smooth_n * sign(dot(light_nee.geometry_n, e));
+    let lift_z: float3 = select(nee.smooth_n * sign(dot(nee.geometry_n, e)), e, medium);
+    let transmitted: float3 = lightTransmittance(scene, p, lift_z, nee.offset, lift_y - (p + nee.offset * lift_z),
+        context, y.state, noHit());
+    if (all(transmitted == float3(0.0f))) {
+        return float3(0.0f);
+    }
+    var joined: uint = bdptAdd(counts, y.counts);
+    for (var passes: uint = select(0u, bdptPasses(scene, p + nee.offset * lift_z, lift_y),
+        extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u); passes > 0u; passes--) {
+        joined = counted(joined, BOUNCE_TRANSPARENT);
+    }
+    let camera_forward: float3 = bdptVertexDensity(surface, medium, g, in_dir, e, hero);
+    let camera_reverse: float3 = bdptVertexDensity(surface, medium, g, - e, - in_dir, hero);
+    let first: float = bdptFirst(scene, y, light_nee, start);
+    var color: float3 = float3(0.0f);
+    for (var kz: uint = 0u; kz < select(3u, 1u, medium); kz++) {
+        if (all(f_z[kz] == float3(0.0f))) {
             continue;
         }
-        let to_y: float3 = y.p - p;
-        let d2: float = dot(to_y, to_y);
-        let e: float3 = to_y * rsqrt(d2);
-        let f_z: float3 = bdptVertexTerms(surface, medium, g, in_dir, e, wavelength);
-        if (all(f_z == float3(0.0f))) {
-            continue;
+        let through_z: uint = counted(joined, bdptKindBits(kz, medium));
+        for (var ky: uint = 0u; ky < select(3u, 1u, y.medium); ky++) {
+            if (all(f_y[ky] == float3(0.0f)) || !withinLimits(select(through_z,
+                counted(through_z, bdptKindBits(ky, y.medium)), y.index >= 2u), limits)) {
+                continue;
+            }
+            let w_light: float = bdptMis(camera_forward[kz] * cos_y / d2) * (first + y.dvc * bdptMis(light_reverse[ky]));
+            let w_cam: float = bdptMis(light_forward[ky] * cos_z / d2) * (dvcm + dvc * bdptMis(camera_reverse[kz]));
+            let camera: float3 = beta * f_z[kz] * cos_y / d2 * transmitted;
+            var through: float3;
+            if (wavelength > 0.0f) through = pathColor(camera * f_y[ky] * y.spectral, spectral_weight, wavelength);
+            else through = bdptThrough(camera, y, f_y[ky], hero, spectral_weight);
+            color += through * bdptStrategy(1.0f / (w_light + 1.0f + w_cam), 4u);
         }
-        var light_forward: float;
-        var light_reverse: float;
-        var light_nee: BdptNee;
-        let f_y: float3 = bdptLightTerms(scene, y, p, e, select(0.0f, hero, wavelength > 0.0f || y.dispersive), hero,
-            light_forward, light_reverse, light_nee);
-        if (all(f_y == float3(0.0f))) {
-            continue;
-        }
-        let cos_z: float = select(abs(dot(nee.geometry_n, e)), 1.0f, medium);
-        let cos_y: float = select(abs(dot(light_nee.geometry_n, e)), 1.0f, y.medium);
-        let lift_y: float3 = y.p - light_nee.offset * light_nee.smooth_n * sign(dot(light_nee.geometry_n, e));
-        let lift_z: float3 = select(nee.smooth_n * sign(dot(nee.geometry_n, e)), e, medium);
-        let transmitted: float3 = lightTransmittance(scene, p, lift_z, nee.offset, lift_y - (p + nee.offset * lift_z),
-            context, y.state, noHit());
-        if (all(transmitted == float3(0.0f))) {
-            continue;
-        }
-        let camera_area: float = bdptVertexDensity(surface, medium, g, in_dir, e, hero) * cos_y / d2;
-        let light_area: float = light_forward * cos_z / d2;
-        let w_light: float = bdptMis(camera_area) * (bdptFirst(scene, y, light_nee, start) + y.dvc
-            * bdptMis(light_reverse));
-        let w_camera: float = bdptMis(light_area) * (dvcm + dvc
-            * bdptMis(bdptVertexDensity(surface, medium, g, - e, - in_dir, hero)));
-        let camera: float3 = beta * f_z * cos_y / d2 * transmitted;
-        var through: float3;
-        if (wavelength > 0.0f) through = pathColor(camera * f_y * y.spectral, spectral_weight, wavelength);
-        else through = bdptThrough(camera, y, f_y, hero, spectral_weight);
-        color += through * bdptStrategy(1.0f / (w_light + 1.0f + w_camera), 4u);
     }
     return color;
 }
@@ -1019,14 +1129,15 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
     var prev_delta: bool = true;
     var prev_lobe: uint = LOBE_NONE;
     var t: uint = 1u;
-    // Medium vertices up to z_t-2 and z_t-1, straight passes so far, against the path's volume and transparent limits
-    let limits: uint2 = bdptLimits(scene);
-    var volumes_before: uint = 0u;
-    var volumes_left: uint = 0u;
-    var passes: uint = 0u;
+    // The bounces by kind up to z_t-1 and the passes up to here (counts), those but z_t-1's and the passes past it
+    // (counts_left): z_t-1's label, the lobe it sampled, and the last edge's passes uncounted where it is the last
+    // scattering vertex
+    let limits: uint = bdptLimits(scene);
+    var counts: uint = 0u;
+    var counts_left: uint = 0u;
     for (var b: uint = 0u; b < BDPT_SURFACES; b++) {
         // Emission met past z_t-1, the last scattering vertex: the volume bounces before it
-        let lit: bool = volumes_before <= limits.x && passes <= limits.y + 1u;
+        let lit: bool = withinLimits(counts_left, limits);
         let lobe: uint = arrivalLobe(b, prev_lobe);
         let in_dir: float3 = ray.unit_direction;
         let address: uint = noiseAddress(seed, b);
@@ -1047,7 +1158,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         beta *= weight;
         if (collision < hit.distance) {
             // A medium vertex z_t: dVCM * Mis(d^2), its distance density outside the weights
-            if (t + 1u > last || volumes_left > limits.x) {
+            if (t + 1u > last || !withinLimits(counts, limits)) {
                 break;
             }
             viewed = false;
@@ -1056,10 +1167,13 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
             let nee: BdptNee = BdptNee(p, float3(0.0f), float3(0.0f), 0.0f, true);
             let context: ShadowContext = ShadowContext(medium.extinction, medium.extinction, uint4(filling, filling),
                 in_dir, b, lobe, false, collision, 0.0f, noHit(), false);
-            color += bdptConnect(scene, emptySurface(), true, medium.g, nee, in_dir, context, address, b, lobe, t, last,
-                beta, dvcm, dvc, lights, count, start, wavelength, hero, spectral_weight, float2(1.0f), false,
-                Facets(float3(0.0f), float3(0.0f)), filling, medium.extinction, limits, volumes_left + 1u, volumes_left,
-                passes);
+            color += bdptLightSample(scene, emptySurface(), true, medium.g, nee, in_dir, context, address, b, lobe, beta,
+                dvcm, dvc, wavelength, hero, spectral_weight, float2(1.0f), false, Facets(float3(0.0f), float3(0.0f)),
+                filling, medium.extinction);
+            for (var j: uint = 0u; j < count && t + j + 2u <= last; j++) {
+                color += bdptJoin(scene, emptySurface(), true, medium.g, nee, in_dir, context, lights[j], start, beta,
+                    dvcm, dvc, wavelength, hero, spectral_weight, counts, limits);
+            }
             var phase_pdf: float;
             let out_dir: float3 = samplePhase(medium.g, in_dir, address, phase_pdf);
             dvc = (dvc * bdptMis(phase_pdf) + dvcm) / bdptMis(phase_pdf);
@@ -1072,8 +1186,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
             prev = nee;
             prev_delta = false;
             prev_lobe = LOBE_DIFFUSE;
-            volumes_before = volumes_left;
-            volumes_left++;
+            counts_left = counts;
+            counts = counted(counts, BOUNCE_VOLUME);
             ray = Ray(p, out_dir);
             t++;
             hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false);
@@ -1104,6 +1218,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
                         * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta);
                 }
             }
+            counts = counted(counts, BOUNCE_TRANSPARENT);
             hit = scene.traverseInstanceBVH(ray, false, POW32, true, hit, viewed);
             continue;
         }
@@ -1159,12 +1274,12 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         if (total > 0.0f && sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass, no vertex, as the path tracer's
             beta *= sampled.throughput * total;
-            passes++;
+            counts = counted(counts, BOUNCE_TRANSPARENT);
             bdptCross(scene, surface, hit, in_dir, in_dir, wavelength, medium, filling);
             hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed);
             continue;
         }
-        if (volumes_left > limits.x) {
+        if (!withinLimits(counts, limits)) {
             break;
         }
         viewed = false;
@@ -1177,9 +1292,12 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         if (t + 1u <= last) {
             let context: ShadowContext = shadowContext(faced, turned, medium.extinction, filling, in_dir, b, lobe,
                 hit.distance, 0.0f, hit, false, scene.outsideMedium(hit), scene.outsideAlone(hit));
-            color += bdptConnect(scene, faced, false, 0.0f, nee, in_dir, context, address, b, lobe, t, last, beta, dvcm,
-                dvc, lights, count, start, wavelength, hero, spectral_weight, eta, is_inside, facets, filling,
-                medium.extinction, limits, volumes_left, volumes_left, passes);
+            color += bdptLightSample(scene, faced, false, 0.0f, nee, in_dir, context, address, b, lobe, beta, dvcm, dvc,
+                wavelength, hero, spectral_weight, eta, is_inside, facets, filling, medium.extinction);
+            for (var j: uint = 0u; j < count && t + j + 2u <= last; j++) {
+                color += bdptJoin(scene, faced, false, 0.0f, nee, in_dir, context, lights[j], start, beta, dvcm, dvc,
+                    wavelength, hero, spectral_weight, counts, limits);
+            }
         }
         if (t + 1u > last || !(total > 0.0f)) {
             break;
@@ -1190,12 +1308,17 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
             break;
         }
         let cos_out: float = abs(dot(surface.geometry_n, out_dir));
+        // Its label, the kind of bounce of the lobe sampled, as the path tracer counts it
+        let through: bool = isTranslucent(material) && sampled.lobe == LOBE_DIFFUSE
+            && dot(out_dir, faced.geometry_n) < 0.0f;
+        let kind: uint = bounceKind(sampled.lobe, through);
         if (sampled.pdf > 0.0f) {
-            let forward: float = bdptDensity(surface, in_dir, out_dir, hero);
+            let forward: float = bdptDensity(surface, in_dir, out_dir, hero)[kind / 6u];
             if (!(forward > 0.0f)) {
                 break;
             }
-            dvc = bdptMis(cos_out / forward) * (dvc * bdptMis(bdptDensity(surface, - out_dir, - in_dir, hero)) + dvcm);
+            dvc = bdptMis(cos_out / forward) * (dvc * bdptMis(bdptDensity(surface, - out_dir, - in_dir, hero)[kind / 6u])
+                + dvcm);
             dvcm = 1.0f / bdptMis(forward);
         } else {
             // Its pick's density taken as the same from either side, the delta's cancelling
@@ -1211,10 +1334,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         prev = nee;
         prev_delta = !(sampled.pdf > 0.0f);
         prev_lobe = sampled.lobe;
-        volumes_before = volumes_left;
+        counts_left = counts;
+        counts = counted(counts, kind);
         bdptCross(scene, surface, hit, in_dir, out_dir, wavelength, medium, filling);
-        let through: bool = isTranslucent(material) && sampled.lobe == LOBE_DIFFUSE
-            && dot(out_dir, faced.geometry_n) < 0.0f;
         let inside_after: bool = is_inside != (sampled.refracted && !through);
         ray = Ray(p + faced.geometry_offset * select(faced.smooth_n, - faced.smooth_n, inside_after != through),
             out_dir);
