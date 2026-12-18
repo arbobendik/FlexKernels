@@ -266,11 +266,6 @@ __extern_cpp public struct ShiftJob {
 }
 #endif
 
-[ForceInline] func addGlow(inout sel: Selection, glow: float3) {
-#ifdef FK_RESTIR
-    sel.glow += glow;
-#endif
-}
 [ForceInline] public Selection emptySelection() {
     __target_switch {
     case cuda: __intrinsic_asm "Selection{}";
@@ -307,9 +302,6 @@ __extern_cpp public struct ShiftJob {
     }
 }
 [ForceInline] public bool coneUsed() { return fullTarget(); }
-[ForceInline] func coneOf(dom: Domain) -> float2 {
-    return float2(dom.width, dom.spread);
-}
 
 // A ray's lobe as a renderer reads it: LOBE_METAL a reflection
 [ForceInline] func lobeRead(lobe: uint) -> uint { return select(lobe, LOBE_REFLECT, lobe == LOBE_METAL); }
@@ -1558,7 +1550,7 @@ uint extractBits(uint e, uint offset, uint count) {
         }
         scene.scattered(scatter_in, extinction_in);
         if (varying && !replay && b + 1u <= last_b) {
-            addGlow(sel, pathColor(throughput * glowed, spectral_weight, wavelength) / density);
+            sel.glow += pathColor(throughput * glowed, spectral_weight, wavelength) / density;
         }
         glowed = float3(0.0f);
         b++;
@@ -1666,7 +1658,7 @@ uint extractBits(uint e, uint offset, uint count) {
         // Medium transmittance to the hit, and a varying medium's emission
         if (scene.varyingUsed() && any(filling != UINT_MAX)) {
             if (!replay) {
-                addGlow(sel, pathColor(throughput * glowed, spectral_weight, wavelength) / density);
+                sel.glow += pathColor(throughput * glowed, spectral_weight, wavelength) / density;
             }
             throughput *= weight;
         } else if (any(extinction_in > float3(0.0f))) {
@@ -1757,8 +1749,8 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     filling = uint2(UINT_MAX);
     turned = false;
     if (coneUsed()) {
-        spread = coneOf(dom).y;
-        width = coneOf(dom).x + spread * length(dom.x1 - dom.x0);
+        spread = dom.spread;
+        width = dom.width + spread * length(dom.x1 - dom.x0);
     }
     throughput = float3(1.0f);
     // Replaying the densities of the reconnection, generating the product of Russian roulette survival probabilities
@@ -1911,7 +1903,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             extinction_in = camera.extinction;
             g_in = camera.g;
             if (coneUsed()) {
-                width = coneOf(dom).x;
+                width = dom.width;
             }
             var ended: Shift = {};
             let unscattered: uint = b;
@@ -2171,7 +2163,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 offerEnd<RESAMPLE>(sel, candidate, END_EMIT, b, f, f * scale / density);
             }
             else if (b == 0u) {
-                addGlow(sel, pathColor(throughput * emission, spectral_weight, wavelength));
+                sel.glow += pathColor(throughput * emission, spectral_weight, wavelength);
             }
             if (nee && any(lit != float3(0.0f))) {
                 offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint, strata, b, counts, chain_throughput, light.dir,
