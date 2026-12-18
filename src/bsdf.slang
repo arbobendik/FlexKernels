@@ -51,6 +51,8 @@ __extern_cpp public struct Material {
     __extern_cpp public float3 coat_tint = float3(1.0f);
     // Coat normal, the shading normal where 0
     __extern_cpp public float3 coat_normal = float3(0.0f);
+    // Refraction BSDF if 1: no reflection, total internal reflection absorbed
+    __extern_cpp public float refractive = 0.0f;
 };
 
 __extern_cpp public struct RandomSphere {
@@ -398,6 +400,14 @@ public float inverseSqrt(float x) {
     __target_switch {
     case glsl: __intrinsic_asm "(VELVET)";
     default: return true;
+    }
+}
+// F_dielectric, 0 refracting alone (a Refraction BSDF), where FlexLight's GLSL and WGSL keep no such material
+[ForceInline] public func refractingAlone(F_dielectric: float3, material: Material) -> float3 {
+    __target_switch {
+    case glsl: return F_dielectric;
+    case wgsl: return F_dielectric;
+    default: return select(F_dielectric, float3(0.0f), material.refractive > 0.0f);
     }
 }
 [ForceInline] public bool anisotropyUsed() {
@@ -790,8 +800,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let F_level: float = fresnel(abs(v_dot_h), select(1.0f, eta_level, eta_i > eta_o),
         select(eta_level, 1.0f, eta_i > eta_o));
     let total: bool = eta_i * eta_i * (1.0f - v_dot_h * v_dot_h) >= eta_o * eta_o;
-    let F_dielectric: float3 = select(material.specular_tint * f0 + (1.0f - material.specular_tint * f0)
-        * (F_level - f0) / (1.0f - f0), float3(1.0f), total);
+    // F_dielectric = 0 refracting alone, refracted 0 past total internal reflection absorbing it
+    let F_dielectric: float3 = refractingAlone(select(material.specular_tint * f0 + (1.0f - material.specular_tint * f0)
+        * (F_level - f0) / (1.0f - f0), float3(1.0f), total), material);
     // Try refraction through the properly oriented half vector, where the material transmits short of total internal
     // reflection
     var refracted: float3 = float3(0.0f);
