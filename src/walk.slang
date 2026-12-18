@@ -1326,7 +1326,7 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
         return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
     }
     let seen: float3 = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf,
-        competing, context.depth + 1u);
+        competing, context.depth);
     if (all(seen == float3(0.0f))) {
         return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
     }
@@ -2050,7 +2050,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
                 if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
                 let sky_f: float3 = skySeen(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
-                    facets, environmentPdf(scene, r.dir), b < last_b, b + 1u);
+                    facets, environmentPdf(scene, r.dir), b < last_b, b);
                 return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
                     density / r.jac);
             }
