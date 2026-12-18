@@ -28,7 +28,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     const CoatFrame coat_frame = coatFrame(m, n_i);
     const TermsV coat_series = coatSeries(coat_frame, m);
     TermsV h = reflectedHalf(in_dir, out_dir);
-    if (lobe == 1) h = refractedHalf(in_dir, out_dir, n, eta_i, eta_o);
+    if (lobe == 1) h = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
     const Facets facets = drawFacets(in_dir, n, m, random_init);
     // The coat's own microfacet out_dir's reflective one, over the vertex's half vector
     const TermsV coat_n = dot_0(facets.coat_h, facets.coat_h) > 0 ? reflectedHalf(in_dir, out_dir) : TermsV{};
