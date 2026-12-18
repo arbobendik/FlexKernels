@@ -1237,10 +1237,6 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
     return l.throughput * l.pdf / select(1.0f, 1.0f + l.pdf * l.pdf / (light.density * light.density), competing && light.density > 0.0f) * light.radiance;
 }
 
-// radiance = L / PDF_light
-// Per lobe: w_power = PDF_light^2 / (PDF_light^2 + PDF_lobe^2)
-// => throughput * PDF_lobe / PDF_light * w_power = throughput * PDF_lobe / (PDF_light * (1 + (PDF_lobe / PDF_light)^2))
-// Delta lights or no competing BSDF sample: w_power = 1
 // A light sample through a surface's closures, weighed against sampleClosures' one density as lightBSDF weighs each
 // lobe's: f = sum_k w_k sum_i throughput_ki PDF_ki, times light.density^2 / (light.density^2 + density^2) competing
 func closuresLight(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2,
@@ -1259,19 +1255,8 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
     var throughputs: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, light.dir, smooth_n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
-    let weigh: bool = competing && light.density != 0.0f;
-    var f: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) {
-            if (weigh) {
-                let ratio: float = pdfs[i] / light.density;
-                f += throughputs[i] * pdfs[i] / (1.0f + ratio * ratio);
-            } else {
-                f += throughputs[i] * pdfs[i];
-            }
-        }
-    }
-    return f * light.radiance;
+    // The builtin select, condition first: noise.slang's select(false, true, cond) copies both arrays before the call
+    return lobeSum(throughputs, pdfs, select(competing, light.density, 0.0f)) * light.radiance;
 }
 
 // Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met

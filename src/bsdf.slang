@@ -703,6 +703,27 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
 }
 
+// BSDF * n_dot_l toward a light from BSDF's lobes, those that don't reach it left out, each weighed against a light
+// sample's density, 0 for none, a delta light's or one no BSDF sample competes with
+// radiance = L / PDF_light
+// Per lobe: w_power = PDF_light^2 / (PDF_light^2 + PDF_lobe^2)
+// => throughput * PDF_lobe / PDF_light * w_power = throughput * PDF_lobe / (PDF_light * (1 + (PDF_lobe / PDF_light)^2))
+// Delta lights or no competing BSDF sample: w_power = 1
+[CudaDeviceExport] public func lobeSum(throughputs: float3[6], pdfs: float[6], density: float) -> float3 {
+    var f: float3 = float3(0.0f);
+    for (var i: uint = 0u; i < 6u; i++) {
+        if (pdfs[i] > 0.0f) {
+            if (density != 0.0f) {
+                let ratio: float = pdfs[i] / density;
+                f += throughputs[i] * pdfs[i] / (1.0f + ratio * ratio);
+            } else {
+                f += throughputs[i] * pdfs[i];
+            }
+        }
+    }
+    return f;
+}
+
 // Half vector from the VNDF, an anisotropic material's in its frame
 [CudaDeviceExport] public func sampleHalfVector(v: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
     inout random_state: uint, first: uint) -> float3 {
