@@ -80,9 +80,13 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V, Vector<uint32_t, 2>, ui
 }
 uint32_t HookScene_maxBounces_0() { return MAX_BOUNCES; } bool fcptWorldReadsPath() { return LOBE_WORLD; }
 bool fcptFlagsEscapes() { return true; }                  V HookScene_ambient_0() { return ONE; }
-V HookScene_env_map_sample_0(V, uint32_t, uint32_t lobe) {
-    if (LOBE_WORLD && (lobe & ~8u) != 0u) return scaled(ONE, 0.5f);
-    return ONE;
+// The Ray Depths the world is asked at, as bits: by sky samples, by escapes; a renderer's, 2 past the vertex left, as
+// Blender's escapes read it: a camera miss 1, an escape from the first hit 2
+static uint32_t DEPTHS[2];
+V HookScene_env_map_sample_0(V, uint32_t depth, uint32_t lobe) {  // Reading Light Path: by lobe, falling by depth
+    if (!LOBE_WORLD) return ONE;
+    DEPTHS[lobe >> 3 & 1u] |= 1u << ((depth + 2u) & 31u);
+    return scaled(ONE, ((lobe & ~8u) != 0u ? 0.5f : 1.0f) / float(depth + 2u));
 }
 U2 HookScene_environmentMapSize_0() { return U2(4, 2); }  void HookScene_scattered_0(V, V) {}
 U2 HookScene_environmentCdfSize_0() { if (USE_CDF) return U2(5, 2); return U2(1, 1); }
@@ -256,18 +260,28 @@ static bool skyTests() {
     const char* tag[2] = {"", "  FAILED"};
     for (int lp = 0; lp < 2; lp++) {
         LOBE_WORLD = lp == 1;
-        USE_CDF = true, SKY_SHADOWS = 0;
+        USE_CDF = true, SKY_SHADOWS = 0, DEPTHS[0] = DEPTHS[1] = 0;
         double m_sky = 0, se_sky = 0, m_ref = 0, se_ref = 0;
         furnaceWalk(1 << 15, V(0, 0, 3), ZERO, 0.3f, m_sky, se_sky);
         const int shadows = SKY_SHADOWS;
+        const uint32_t sky_depths = DEPTHS[0], escape_depths = DEPTHS[1];
         USE_CDF = false;
         furnaceWalk(1 << 15, V(0, 0, 3), ZERO, 0.3f, m_ref, se_ref);
         const double se = sqrt(se_sky * se_sky + se_ref * se_ref);
-        const bool pass = shadows > 0 && fabs(m_sky - m_ref) < fmax(4 * se, 1e-4);
-        printf("mixed sky (worldReadsPath=%d): %.5f vs %.5f +- %.5f, shadows %d%s\n", lp, m_sky, m_ref, se, shadows,
-            tag[!pass]);
+        const bool pass = shadows > 0 && fabs(m_sky - m_ref) < fmax(4 * se, 1e-4) && sky_depths == escape_depths;
+        printf("mixed sky (worldReadsPath=%d): %.5f vs %.5f +- %.5f, shadows %d, world depths 0x%x sky, 0x%x escapes"
+            "%s\n", lp, m_sky, m_ref, se, shadows, sky_depths, escape_depths, tag[!pass]);
         ok = ok && pass;
     }
+    // Two spheres seen wide: a camera miss asks the world at depth 1, a sky sample from vertex 0 and 1 at 2 and 3, as
+    // their escapes do, the last vertex's sky sample past them, its escape untraced; Blender's own sky samples ask one
+    // shallower
+    SPHERES[1] = {V(0, 0, 2.5f), 1, SPHERES[0].mat, 0, 2};
+    SPHERE_COUNT = 2, LOBE_WORLD = true, USE_CDF = true, DEPTHS[0] = DEPTHS[1] = 0;
+    for (int i = 0; i < 4096; i++) walked(cameraDomain(V(2.5f, 0, 0), ZERO, 0.6f, i), i);
+    const bool depths = (DEPTHS[0] & 14u) == 12u && DEPTHS[1] == (2u | 12u);
+    printf("world depths per vertex: 0x%x sky, 0x%x escapes%s\n", DEPTHS[0], DEPTHS[1], tag[!depths]);
+    ok = ok && depths, SPHERE_COUNT = 1;
     // A mix of one closure, a dielectric whose diffuse and glossy shares follow its drawn microfacet, lit by the
     // CDF-sampled sky as that closure alone is, paired seed by seed within four standard errors: the light sample
     // weighs the closure's lobes as sampling it does
