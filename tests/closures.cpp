@@ -44,7 +44,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
     }
     return hit;
 }
-Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, uint32_t, uint32_t, V, F2) {
+Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, uint32_t, V, F2) {
     const Sphere& s = SPHERES[hit.instance_index];
     const V n = scaled(o - s.center, 1.0f / s.radius);
     Surface sf = {n, n, 1e-4f, s.mat, false, st, 1.0f, false, {ZERO, ZERO}, 0xFFFFFFFFu};
@@ -52,14 +52,14 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, ui
     return sf;
 }
 Surface HookScene_surfaceAt_0(Hit h, V o, uint32_t s) {
-    return HookScene_surfaceAtPath_0(h, o, s, 0, 0, 1, 0, ZERO, F2(0, 0));
+    return HookScene_surfaceAtPath_0(h, o, s, 0, 1, 0, ZERO, F2(0, 0));
 }
 Surface HookScene_lightSurfaceAt_0(Hit h, V p, uint32_t s, V, uint32_t, float) {
     return HookScene_surfaceAt_0(h, p, s);
 }
 SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return {}; }
 SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return {}; }
-uint32_t HookScene_layers_0(Hit) { return 1; }            uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
+uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 uint32_t HookScene_lightSlot_0(Hit) { return 0; }         uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 U4 HookScene_lightNode_0(uint32_t) { return U4(1, 0, 0, 0); }
 U4 HookScene_lightTrail_0(uint32_t) { return U4(0, 0, 0, 0); }
