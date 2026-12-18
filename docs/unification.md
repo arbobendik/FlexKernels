@@ -338,7 +338,7 @@ drawn on and move with them.
    - flex-cuda-pt loses about 70 lines in each of `renderer.cu` and `renderer.slang` (Vulkan gains ~15 for its
      binding); FlexLight's `partner` becomes `pairing`, a `textureLoad` and `partnerOf`. `lift`, `pixelDomain` and
      `temporalNeighbor` stay until `traverse` is a hook.
-   - Gates: renders bit-identical on OptiX and Vulkan at the reference scenes, media and layers included; ptxas
+   - Gates: renders bit-identical on OptiX and Vulkan at the reference scenes, media included; ptxas
      registers and spills unchanged per raygen; an A/B timing of the temporal pass; FlexLight's tests.
 2. **Plan C, light sampling**, after Plan B:
    ```slang

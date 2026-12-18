@@ -76,9 +76,9 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 static V handed_direction;
 static int shaded_misfits = 0;
 static bool unit_normals = true;
-Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t layer, uint32_t depth, uint32_t,
-    V dir, Vector<float, 2>) {
-    last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[layer].ior;
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t, V dir,
+    Vector<float, 2>) {
+    last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].layer[0].ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
         && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
     const Shape& s = scene[hit.instance_index];
@@ -90,12 +90,12 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
-    Surface surface = {smooth, n, 1e-4f, s.layer[layer], false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
+    Surface surface = {smooth, n, 1e-4f, s.layer[0], false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     return surface;
 }
 Surface HookScene_surfaceAt_0(Hit hit, V origin, uint32_t state) {
-    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 1, 0, ZERO, Vector<float, 2>(-1, -1));
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, ZERO, Vector<float, 2>(-1, -1));
 }
 // Hair as an isotropic fiber: f = albedo * tint / (4 * PI), PDF = 1 / (4 * PI)
 static int hair_connects = 0, light_connects = 0;
@@ -117,7 +117,6 @@ SampleBSDF HookScene_sampleHair_0(V hair, V albedo, V tint, V in_dir, uint32_t s
 Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V, uint32_t, float) {
     return HookScene_surfaceAt_0(hit, point, state);
 }
-uint32_t HookScene_layers_0(Hit hit) { return scene[hit.instance_index].layers; }
 // Sun: irradiance 1 along -x, a delta light 1e4 along +x of intensity 1e8
 static bool sun = false;
 static const V SUN(1e4f, 0, 0);
@@ -157,14 +156,14 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
         const V o = ray.origin + scaled(ray.unit_direction, hit.distance) - s.center;
         const V n = scaled(o, (s.inward ? -1 : 1) / s.radius), x = V(1, 0, 0) - scaled(n, n.x);
         const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
-        if (occluder_rule && s.layers == 1) {
+        if (occluder_rule) {
             const V t = occluderTransmittance(ray.unit_direction, smooth, m, s.coverage);
             passed = V(passed.x * t.x, passed.y * t.y, passed.z * t.z);
             if (!(passed.x + passed.y + passed.z > 0)) return ZERO;
-        } else if (refracted_share && m.ior == 1 && s.layers == 1) {
+        } else if (refracted_share && m.ior == 1) {
             // The share its refraction carries straight on, about the smooth normal as surfaceAtPath tilts it
             share *= normalWeights(ray.unit_direction, smooth, m, 1, 1).refract_weight.x;
-        } else if (!(m.transmission == 1 && m.ior == 1 && s.layers == 1))
+        } else if (!(m.transmission == 1 && m.ior == 1))
             share *= 1 - s.coverage;
         if (!(share > 0)) return ZERO;
         along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
