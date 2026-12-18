@@ -498,5 +498,66 @@ int main() {
         printf("coated half-transmissive: %d of %d samples off their connection (lobes 0, 1, 2, 5: %d, %d, %d, %d)%s\n",
             off, replayed, lobes[0], lobes[1], lobes[2], lobes[5], off > 0 ? "  FAILED" : "");
     }
+    {
+        // Refraction BSDF (refractive 1): no Fresnel, so all passes at IOR 1 and nothing reflects; total internal
+        // reflection absorbed; albedo E_VNDF[G1(l) * no TIR], the separable masking, entering 1 -> 1.5 and leaving
+        // 1.5 -> 1, smooth exactly 1 short of the critical cosine 0.7454 leaving and 0 past it; each sample's density
+        // and BSDF() replayed within float rounding of its half vector, 3e-4 of the peaked r 0.3
+        const float REFRACT_R[3] = {0.3f, 0.5f, 1}, SMOOTH[] = {1, 0.75f, 0.74f, 0.2f};
+        const double E_R[2][3][3] = {{{1.0000, 0.9996, 0.9660}, {0.9988, 0.9863, 0.7108}, {0.9974, 0.9577, 0.4940}},
+            {{0.9899, 0.9268, 0.4289}, {0.0207, 0.1101, 0.3155}, {0.0078, 0.0350, 0.0893}}};
+        const auto refraction = [&](Vector<float, 3> albedo, float r, float ior) {
+            Material m = {albedo, ZERO, r, 0, 1, ior, ZERO, ONE, 1};
+            m.refractive = 1;
+            return m;
+        };
+        int off = 0, reflected = 0, straight = 0, smooth = 0;
+        for (int j = 0; j < 4; j++) for (int k = 0; k < 3; k++) {
+            const Vector<float, 3> in_dir(sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]);
+            for (unsigned i = 0; i < 1024; i++) {
+                const SampleBSDF s = sampleBSDF(in_dir, n, refraction(ONE, j < 3 ? REFRACT_R[j] : 0, 1), 1, 1, hash(i),
+                    Vector<float, 2>(0, 0));
+                straight += s.throughput.x != 1 || !s.refracted || dot(s.unit_direction, in_dir) < 1 - 1e-6f;
+            }
+        }
+        for (int e = 0; e < 2; e++) for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) {
+            const Material M = refraction(ONE, REFRACT_R[j], 1.5f);
+            const float eta_i = e ? 1.5f : 1, eta_o = e ? 1 : 1.5f, side = e ? 1 : -1;
+            const Vector<float, 3> in_dir(sqrtf(1 - COSINES[k] * COSINES[k]), 0, side * COSINES[k]);
+            double sum = 0;
+            for (unsigned i = 0; i < 1u << 18; i++) {
+                const SampleBSDF s = sampleBSDF(in_dir, n, M, eta_i, eta_o, hash(i), Vector<float, 2>(0, 0));
+                sum += s.throughput.x / (1 << 18);
+                const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
+                const float c = sqrtf(fmaxf(0, 1 - u.value * u.value));
+                const Vector<float, 3> l(c * cosf(6.2831853f * v.value), c * sinf(6.2831853f * v.value),
+                    -side * u.value);
+                reflected += (s.throughput.x != 0 && !s.refracted)
+                    || faceBSDF(in_dir, l, n, n, M, eta_i, eta_o, hash(i)).x != 0;
+                if (!(s.pdf > 0 && s.throughput.x > 0)) continue;
+                const SampleBSDF r = towardLobe(in_dir, s.unit_direction, n, M, eta_i, eta_o, s.lobe, hash(i));
+                const float f = faceBSDF(in_dir, s.unit_direction, n, n, M, eta_i, eta_o, hash(i)).x;
+                off += fabsf(r.pdf / s.pdf - 1) > 3e-4f || fabsf(r.throughput.x / s.throughput.x - 1) > 1e-4f
+                    || fabsf(f / (s.throughput.x * s.pdf) - 1) > 3e-4f;
+            }
+            const bool ok = fabs(sum - E_R[e][k][j]) < 0.005;
+            failed |= !ok;
+            printf("refraction %s r %g at cosine %g: albedo %.4f of %.4f%s\n", e ? "leaving" : "entering", REFRACT_R[j],
+                COSINES[k], sum, E_R[e][k][j], ok ? "" : "  FAILED");
+        }
+        for (int e = 0; e < 2; e++) for (const float mu : SMOOTH) {
+            const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, e ? mu : -mu);
+            const float t = sampleBSDF(in_dir, n, refraction(ONE, 0, 1.5f), e ? 1.5f : 1, e ? 1 : 1.5f, 7u,
+                Vector<float, 2>(0, 0)).throughput.x;
+            smooth += t != (e && mu < 0.7454f ? 0 : 1);
+        }
+        const Vector<float, 3> tint = sampleBSDF(Vector<float, 3>(0.6f, 0, -0.8f), n, refraction(TINT, 0.5f, 1), 1, 1,
+            7u, Vector<float, 2>(0, 0)).throughput;
+        const bool tinted = fabsf(tint.y - sqrtf(0.5f)) < 1e-6f && fabsf(tint.z - 0.5f) < 1e-6f && tint.x == 1;
+        failed |= off > 0 || reflected > 0 || straight > 0 || smooth > 0 || !tinted;
+        printf("refraction: %d samples off their connection, %d reflecting, %d not straight at IOR 1, %d smooth off, "
+            "tint %.4f %.4f %.4f%s\n", off, reflected, straight, smooth, tint.x, tint.y, tint.z,
+            off || reflected || straight || smooth || !tinted ? "  FAILED" : "");
+    }
     return failed;
 }
