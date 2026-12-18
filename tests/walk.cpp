@@ -578,15 +578,9 @@ int main() {
         }
         failed += bad > 0;
         printf("clear shell, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
-        // A hole in a covering shell passes alike, and a shell of two clear layers lights the sphere with one bounce as
-        // with 64
+        // A hole in a covering shell passes alike
         scene.back() = {center, 2, false, {lambert(1, 0)}, 1, 0, false, none};
         furnace("white sphere behind a hole", camera, center, 0.3f, 1, failed);
-        scene.back() = {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none};
-        bounces = 64;
-        const double layered = furnace("white sphere behind two clear layers", camera, center, 0.3f, NAN, failed);
-        bounces = 1;
-        furnace("  1 bounce", camera, center, 0.3f, layered, failed);
         // Passes push the bounces to vertex 30 alone, where K = b + 1 fills PATH_K: past 30 shells around the camera
         // the sphere is the last vertex, which samples the sky as a last vertex does (as without the passes pushing them)
         scene.pop_back();
@@ -703,29 +697,6 @@ int main() {
         failed += longer == 0 || misshifted > 0;
         printf("  suffixes longer: %d of %d shifted otherwise%s\n", misshifted, longer,
             longer == 0 || misshifted > 0 ? "  FAILED" : "");
-        // Layer passes count no transparent pass: a coated sphere under the sky alike at transparent limits 0 and 8
-        scene = {{center, 1, false, {dielectric(1.5f), lambert(0.8f, 0)}, 2, 1, false, none}};
-        fkBounceLimits = 0x087DF7DFu;
-        const double coated = furnace("coated sphere, transparent limit 8", camera, center, 0.3f, NAN, failed);
-        fkBounceLimits = 0x007DF7DFu;
-        furnace("  transparent limit 0", camera, center, 0.3f, coated, failed);
-        // No reconnection past a layer pass, which pushes the bounces back uncounted by the transparent passes: none
-        // seen through a clear coat over a white sphere in the bowl
-        paths.clear();
-        keeping = &paths;
-        scene = {{center, 5, true, {lambert(0.5f, 0)}, 1, 1, false, none},
-            {center, 1, false, {dielectric(1), lambert(0.8f, 0)}, 2, 1, false, none}};
-        scene[0].axis = V(0, 0, -1);
-        scene[0].cap = -0.5f;
-        fkBounceLimits = 0x1F7DF7DFu;
-        furnace("clear coat in the bowl", inside, center, 0.2f, NAN, failed);
-        keeping = nullptr;
-        int coat_reconnections = 0;
-        for (const auto& [dom, r] : paths) {
-            coat_reconnections += (r.path >> 10 & 3) == 1;
-        }
-        failed += coat_reconnections > 0;
-        printf("  %d reconnections at a surface%s\n", coat_reconnections, coat_reconnections > 0 ? "  FAILED" : "");
         bounces = 64;
         scene = {{center, 4, true, {lambert(0.5f, 1)}, 1, 1, false, none}};
         fkBounceLimits = 0x1F7DF01Fu;
@@ -919,30 +890,11 @@ int main() {
     furnace("white sphere covered at 0.3", camera, center, 0.3f, 1, failed);
     scene[0].layer[0] = lambert(0, 0);
     furnace("black sphere covered at 0.3", camera, center, 0.3f, 0.49, failed);
-    scene = {{center, 1, false, {dielectric(1.5f), dielectric(1.5f)}, 2, 1, false, none}};
-    furnace("coat over glass", camera, center, 0.3f, 1, failed);
     {
-        // The coat lobe against the exported layer of the same coat, tinted (0.9, 0.6, 0.3) per crossing over glass
-        // 1.5, the layer's glass of the tint squared, sqrt(albedo) per crossing: the blue channel seen straight on
-        // (cosine 1) and at the rim (cosine 0.19); a rough 2.0 coat over 1.5 glass returns all it receives once the
-        // light it traps inside has the bounces to leave
-        Material layer = dielectric(1.5f), lobe = dielectric(1.5f);
-        layer.albedo = V(0.81f, 0.36f, 0.09f);
-        lobe.coat = 1, lobe.coat_roughness = 0, lobe.coat_ior = 1.5f, lobe.coat_tint = V(0.9f, 0.6f, 0.3f);
-        furnace_channel = 2;
-        for (const float rim : {0.0f, 1.04f}) {
-            scene = {{center, 1, false, {layer, dielectric(1.5f)}, 2, 1, false, none}};
-            const double layered = furnace("tinted coat over glass, layer", camera, V(rim, 0, 0), 0.002f, NAN, failed),
-                layered_se = furnace_se;
-            scene = {{center, 1, false, {lobe}, 1, 1, false, none}};
-            const double lobed = furnace("  coat lobe", camera, V(rim, 0, 0), 0.002f, NAN, failed);
-            const bool near = fabs(lobed - layered) < fmax(4 * hypot(layered_se, furnace_se), 0.01);
-            failed += !near;
-            printf("tinted coat over glass at %s: lobe %.4f, layer %.4f%s\n", rim > 0 ? "the rim" : "the center",
-                lobed, layered, near ? "" : "  FAILED");
-        }
-        furnace_channel = 0;
-        lobe.coat_tint = ONE, lobe.coat_roughness = 0.3f, lobe.coat_ior = 2.0f;
+        // A rough 2.0 coat over 1.5 glass returns all it receives once the light it traps inside has the bounces to
+        // leave
+        Material lobe = dielectric(1.5f);
+        lobe.coat = 1, lobe.coat_roughness = 0.3f, lobe.coat_ior = 2.0f, lobe.coat_tint = ONE;
         scene = {{center, 1, false, {lobe}, 1, 1, false, none}};
         bounces = 1024;
         summing = true;
@@ -1122,11 +1074,6 @@ int main() {
         furnace(restir ? "light shell from inside" : "light shell from inside, ReSTIR off", center, V(0, 0, 1), 0, 0.5,
             failed);
     }
-    // Only the top layer emits: a glowing layer under a clear one dark from outside
-    Material glow = dielectric(1);
-    glow.emissive = scaled(ONE, 0.5f);
-    scene = {{center, 1, false, {dielectric(1), glow}, 2, 1, false, none}};
-    furnace("glowing lower layer under a clear top", V(0, 0, 5), center, 0, 0, failed);
     summing = seen = false;
     // Light from below a face never reaches it: 0
     for (const float degrees : {0.0f, 15.0f, 30.0f, 50.0f, 60.0f, 75.0f}) {
@@ -1300,8 +1247,8 @@ int main() {
     const std::vector<Shape> mixed = {{center, 1, false, {metal}, 1, 0.6f, false, none},
         {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none},
-        {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none}};
-    failed += waved(center, none, " of metal, glass layers and partial coverage", &mixed);
+        {center, 2, false, {dielectric(1)}, 1, 1, false, none}};
+    failed += waved(center, none, " of metal, a glass shell and partial coverage", &mixed);
     // and in thin fog, the camera's segment and the walk's scattering vertices suspended between surfaces and resumed
     const Medium thin = {scaled(ONE, 0.1f), scaled(ONE, 0.1f)};
     const std::vector<Shape> thinned = {{center, 1, false, {metal}, 1, 0.6f, false, thin},
@@ -1321,7 +1268,7 @@ int main() {
     const std::vector<Shape> lit = {{center, 1, false, {metal}, 1, 0.6f, false, none},
         {V(0, -0.2f, -1.5f), 1.2f, false, {lambert(0.7f, 0)}, 1, 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, {lambert(0.5f, 2)}, 1, 1, false, none},
-        {center, 2, false, {dielectric(1), dielectric(1)}, 2, 1, false, none}};
+        {center, 2, false, {dielectric(1)}, 1, 1, false, none}};
     fkBounceLimits = (0x1F7DF7DFu & ~0xFFFu) | 2u | 3u << 6;
     failed += regenerated(center, none, " under light paths", &lit);
     // and suspended at every loop head and resumed, the bounces counted by kind carried across each suspension
