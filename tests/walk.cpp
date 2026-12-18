@@ -244,7 +244,7 @@ static double furnace_se = 0;
 // Channel the furnace reads
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7
-static const uint64_t UNMARKED_DIGEST = 0x9ea7bfa009738b90ull;
+static const uint64_t UNMARKED_DIGEST = 0x9f78a147f9d26ffaull;
 // The digest of main's replays of those paths onto hair, through glibc's acosf, asinf and atan2f, whose last bits
 // changed by 2.43: 2.44's digest, else 2.39's (CI's Ubuntu 24.04); a further change of them needs a digest of its own
 #if __GLIBC_PREREQ(2, 43)

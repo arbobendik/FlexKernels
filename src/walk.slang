@@ -2368,7 +2368,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 offerEnd<RESAMPLE>(sel, candidate, END_POINT, b, f, f * scale / density);
             }
             var survival_probability: float = 1.0f;
-            if (point_light_lighting || scatter) {
+            if ((point_light_lighting || scatter) && b > 0u) {
                 survival_probability = survivalProbability(abs(throughput), density);
             }
             if (last || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
