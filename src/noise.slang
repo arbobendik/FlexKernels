@@ -6,6 +6,7 @@ module noise;
 public static const uint UINT_MAX = 4294967295u;
 [ForceInline] public float select(float f, float t, bool cond) { return select(cond, t, f); }
 [ForceInline] public uint select(uint f, uint t, bool cond) { return select(cond, t, f); }
+[ForceInline] public uint2 select(uint2 f, uint2 t, bool cond) { return select(cond, t, f); }
 
 // Blue noise: a fixed S x S x NOISE_LAYERS tensor of texels of two 16-bit ranks, toroidal in all three dimensions,
 // texel (x, y) of layer t at (t * S + y) * S + x, its ranks as channel 0 | channel 1 << 16
