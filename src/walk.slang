@@ -230,6 +230,11 @@ __extern_cpp public struct TreeSample {
     __extern_cpp public float3 radiance;
     __extern_cpp public float density;
     __extern_cpp public uint random_state;
+#ifdef FK_BDPT
+    // The light point sampled and its emitter, noHit() for point lights of no radius
+    __extern_cpp public float3 emitter_point;
+    __extern_cpp public Hit emitter;
+#endif
 }
 
 // Light sampling at the vertex the ray left, for MIS of the emission the ray meets
@@ -1073,6 +1078,19 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     return scene.worldTriangle(leaf.y, triangle_index);
 }
 
+// A light shape's point t[0] + uv.x * (t[1] - t[0]) + uv.y * (t[2] - t[0]) of random_uv, uv out: uniform on a
+// triangle (shape 0), a rectangle (1), an ellipse or a soft disk (2, 3)
+[ForceInline] func shapePoint(t: float3x3, shape: uint, random_uv: float2, out uv: float2) -> float3 {
+    let side: float = sqrt(random_uv.x);
+    uv = float2(side * (1.0f - random_uv.y), side * random_uv.y);
+    if (shape == 1u) {
+        uv = 2.0f * random_uv - float2(1.0f);
+    } else if (shape >= 2u) {
+        uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
+    }
+    return select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
+}
+
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
 // Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
 // PDF = solidAngle(P(light))
@@ -1141,14 +1159,8 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v); about t[0] on a rectangle at
         // (2 * u - 1, 2 * v - 1), on an ellipse at sqrt(u) (cos, sin)(2 * PI * v)
         let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
-        let side: float = sqrt(random_uv.x);
-        var uv: float2 = float2(side * (1.0f - random_uv.y), side * random_uv.y);
-        if (shape == 1u) {
-            uv = 2.0f * random_uv - float2(1.0f);
-        } else if (shape >= 2u) {
-            uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
-        }
-        let point: float3 = select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
+        var uv: float2;
+        let point: float3 = shapePoint(t, shape, random_uv, uv);
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
         if (lamp && !(dot(normal, point - origin) > 0.0f)) {
             return sample;
@@ -1175,6 +1187,10 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
+#ifdef FK_BDPT
+    sample.emitter_point = emitter_point;
+    sample.emitter = emitter;
+#endif
     return sample;
 }
 
