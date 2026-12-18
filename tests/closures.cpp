@@ -51,11 +51,11 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, ui
     sf.closure_offset = s.offset, sf.closure_count = s.count;
     return sf;
 }
-Surface HookScene_surfaceAt_0(Hit h, V o, uint32_t s) {
+Surface sceneSurfaceAt(Hit h, V o, uint32_t s) {
     return HookScene_surfaceAtPath_0(h, o, s, 0, 1, 0, ZERO, F2(0, 0));
 }
 Surface HookScene_lightSurfaceAt_0(Hit h, V p, uint32_t s, V, uint32_t, float) {
-    return HookScene_surfaceAt_0(h, p, s);
+    return sceneSurfaceAt(h, p, s);
 }
 SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return {}; }
 SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return {}; }
