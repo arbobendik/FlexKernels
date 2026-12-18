@@ -1749,13 +1749,13 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
 
 // Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1).
 // Replaying, the hybrid shift maps r into dom (Sec. 2.3) and returns f * |J| (Eq. 2), 0 outside its image.
-[ForceInline] public func walk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Reservoir,
-    replay: bool, scale: float, inout sel: Selection) -> Shift {
+[ForceInline] public func walk<S: IScene, let RESAMPLE: bool = true, let REGEN: bool = false>(scene: S, dom: Domain,
+    r: Reservoir, replay: bool, scale: float, inout sel: Selection) -> Shift {
 #ifdef FK_WAVE
     var wave: WaveWalk = noWave();
-    return walkPaths<S, false, RESAMPLE>(scene, dom, r, replay, scale, sel, wave);
+    return walkPaths<S, REGEN, RESAMPLE>(scene, dom, r, replay, scale, sel, wave);
 #else
-    return walkPaths<S, false, RESAMPLE>(scene, dom, r, replay, scale, sel);
+    return walkPaths<S, REGEN, RESAMPLE>(scene, dom, r, replay, scale, sel);
 #endif
 }
 
@@ -2905,11 +2905,7 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
     if (begun || nextPath(scene, initial, scale, seen, r, path)) {
         __target_switch {
         case cuda: case cpp: scene.walkRegenCallable(path, r, scale, initial); break;
-#ifdef FK_WAVE
-        default: { var wave: WaveWalk = noWave(); walkPaths<S, true, false>(scene, path, r, false, scale, initial, wave); }
-#else
-        default: walkPaths<S, true, false>(scene, path, r, false, scale, initial);
-#endif
+        default: walk<S, false, true>(scene, path, r, false, scale, initial);
         }
     }
     scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
@@ -3153,12 +3149,7 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 #if defined(FK_REGEN) && !defined(FK_WAVE_ALONE)
 [CudaDeviceExport] public func walk_regen_hook(dom: Domain, r: Reservoir, scale: float, inout sel: Selection) -> Shift {
     HookScene scene;
-#ifdef FK_WAVE
-    var wave: WaveWalk = noWave();
-    return walkPaths<HookScene, true, false>(scene, dom, r, false, scale, sel, wave);
-#else
-    return walkPaths<HookScene, true, false>(scene, dom, r, false, scale, sel);
-#endif
+    return walk<HookScene, false, true>(scene, dom, r, false, scale, sel);
 }
 HOOK_EXPORT(restir_initial_regen, (global_invocation_id: uint3), global_invocation_id)
 #endif
