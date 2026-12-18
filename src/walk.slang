@@ -312,9 +312,6 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
 
 [ForceInline] public bool mediaUsed() { return fullTarget(); }
 
-func boundsVolume(surface: Surface) -> bool {
-    return surfaceEncloses(surface);
-}
 // A volume alone's face: the second slot alone, leaving into the volume alone around it (outer)
 func mediumSides(surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3, outside: Medium,
     outer: uint) -> MediumSides {
@@ -646,19 +643,9 @@ func isTranslucent(material: Material) -> bool {
 
 [ForceInline] public bool coverageUsed() { return fullTarget(); }
 
-[ForceInline] func closuresActive(active: bool) -> bool {
-    __target_switch {
-    case wgsl: case glsl: return false;
-    default: return active;
-    }
-}
-[ForceInline] func coverageOf(surface: Surface) -> float {
-    return surfaceCoverage(surface);
-}
-
 // Uncovered: straight through at IOR 1, no closure or hair of its own, emission and absorption kept
 func uncovered(inout surface: Surface, u: float) {
-    if (!coverageUsed() || u < coverageOf(surface)) {
+    if (!coverageUsed() || u < surfaceCoverage(surface)) {
         return;
     }
     var material: Material = {};
@@ -1363,7 +1350,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 
 func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
     is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint) -> float3 {
-    if (closuresActive(true) && surfaceClosureCount(surface) >= 2u) {
+    if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
         return closuresSky(scene, in_dir, dir, surface.smooth_n, surface.geometry_n, surfaceClosureOffset(surface),
             surfaceClosureCount(surface), wavelength, is_inside, surface.random_state, pdf, competing, depth);
     }
@@ -1991,7 +1978,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (layersUsed()) {
                 surface.material.emissive = select(surface.material.emissive, float3(0.0f), passed);
             }
-            if (coverageUsed() && coverageOf(surface) < 1.0f) {
+            if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
                 uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
             }
             front_n = surface.smooth_n;
@@ -2039,7 +2026,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // The vertex's eta and facets, drawn once for its light, its sky and its bounce; hair's facets for its sky
         // alone
         var eta: float2 = wavelengthEta(material, n_dot_v, wavelength); // A mix's: its picked closure's for its bounce
-        let mixed: bool = closuresActive(surfaceClosureCount(surface) >= 2u);
+        let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
         // Within the bounces: light and a bounce; past them: emission and transparent passes; past those: emission
         let live: bool = b <= last_b && withinLimits(counts, limits);
         let passing: bool = !live && b < LAST_VERTEX
@@ -2411,7 +2398,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (refracted && !through) {
                 is_inside = !is_inside;
             }
-            if (mediaUsed() && boundsVolume(surface) && !(layersUsed() && passes)) {
+            if (mediaUsed() && surfaceEncloses(surface) && !(layersUsed() && passes)) {
                 // Into the medium on the side the ray leaves by
                 let faced_n: float3 = select(surface.geometry_n, - surface.geometry_n, turned);
                 let sides: MediumSides = mediumSides(surface, faced_n, Medium(scatter_in, extinction_in, g_in), filling,
