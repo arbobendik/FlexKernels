@@ -724,7 +724,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
     /* constant where it compiles */ \
     XB(bool, flagsEscapes, (), false, "fcptFlagsEscapes()") \
-    X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
+    X(Medium, outsideMedium, (Hit hit), "Medium(vec3(0.0), vec3(0.0), 0.0)", "fcptOutsideMedium($0)") \
     /* Of a volume alone's face, the volume alone a ray leaving it enters, else UINT_MAX */ \
     X(uint, outsideAlone, (Hit hit), "0xFFFFFFFFu", "fcptOutsideAlone($0)") \
     /* Medium the camera is in, its varying material key and its volume alone's, each else UINT_MAX */ \
@@ -735,7 +735,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(void, scattered, (float3 scatter, float3 extinction), "", "fcptScattered($0, $1)") \
     /* A varying medium's point p in units of its majorant cells, w their count per axis, 0 for none; a cell's */ \
     /* bound, ever above the extinction within it, its index x fastest */ \
-    X(float4, majorantCells, (uint filling, float3 p), "vec4<f32>(0.0)", "fcptMajorantCells($0, $1)") \
+    X(float4, majorantCells, (uint filling, float3 p), "vec4(0.0)", "fcptMajorantCells($0, $1)") \
     X(float, majorantCell, (uint filling, uint cell), "0.0", "fcptMajorantCell($0, $1)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
     X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
@@ -746,17 +746,16 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(uint, lightSlot, (Hit hit), "lightSlot($0)", "fcptLightSlot($0)") \
     X(uint4, lightTrail, (uint j), "access_light_tree(access_light_tree(0u).y + $0)", "fcptLightTrail($0)") \
     X(bool, slotLeaf, (uint n, uint j, uint4 trail_texel), "($2.z == $0)", "fcptSlotLeaf($0, $1)") \
-    X(Light, light, (uint index), "lights[$0]", "fcptLight($0)") \
-    X(uint, triangleOffset, (uint instance_index), "(instance_uint[$0 * INSTANCE_UINT_SIZE] / TRIANGLE_SIZE)", \
-        "fcptTriangleOffset($0)") \
+    X(Light, light, (uint index), "light($0)", "fcptLight($0)") \
+    X(uint, triangleOffset, (uint instance_index), "triangleOffset($0)", "fcptTriangleOffset($0)") \
     X(float3, calculatePointLightContrib, (uint index, float3 dir, uint depth, uint lobe, float length), \
         "calculatePointLightContrib($0)", "fcptCalculatePointLightContrib($0, $1, $2, $3, $4)") \
     X(float3, env_map_sample, (float3 dir, uint depth, uint lobe), "env_map_sample($0)", \
         "fcptEnvMapSample($0, $1, $2)") \
     X(bool, zUp, (), "(false)", "(true)", __target_intrinsic(cpp, "(true)")) \
     X(bool, twoSided, (), "(false)", "(true)", __target_intrinsic(cpp, "(true)")) \
-    X(float4, environmentCdf, (uint2 cell), "textureLoad(environment_cdf, $0, 0)", "fcptEnvironmentCdf($0)") \
-    X(uint2, environmentCdfSize, (), "textureDimensions(environment_cdf)", "fcptEnvironmentCdfSize()") \
+    X(float4, environmentCdf, (uint2 cell), "environmentCdf($0)", "fcptEnvironmentCdf($0)") \
+    X(uint2, environmentCdfSize, (), "environmentCdfSize()", "fcptEnvironmentCdfSize()") \
     X(uint2, environmentMapSize, (), "uniforms_uint.environment_map_size", "fcptEnvironmentMapSize()") \
     X(float3, ambient, (), "uniforms_float.ambient", "fcptAmbient()") \
     X(uint, maxBounces, (), "uniforms_uint.max_bounces", "fcptMaxBounces()")
@@ -806,7 +805,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(void, queueDispatchStore, (uint x, uint y, uint z), "shift_queue.dispatch = array<u32, 3>($0, $1, $2)", \
         "fcptQueueDispatchStore($0, $1, $2)") \
     X(uint, queuedShifts, (uint index), "queued_shifts[$0]", "fcptQueuedShifts($0)") \
-    X(bool, currentDomain, (int2 p, out Domain dom), "currentDomain($0, &$1)", "fcptCurrentDomain($0, $1)") \
+    X(bool, currentDomain, (int2 p, out Domain dom), "currentDomain($0, &$1)", "fcptCurrentDomain($0, $1)", \
+        __target_intrinsic(glsl, "currentDomain($0, $1)")) \
     X(uint, samples, (), "uniforms_uint.samples", "fcptSamples()") \
     X(uint, restirDecorrelation, (), "uniforms_uint.restir_decorrelation", "fcptRestirDecorrelation()") \
     X(void, storeReservoirInitial, (int2 p, Reservoir r, Hit x1), \
@@ -862,10 +862,13 @@ public interface IScene {
 #endif
 }
 
-#define SCENE_HOOK(T, N, P, W, C, ...) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) __VA_ARGS__ public T N P;
+// A hook's WGSL string binds it on GLSL as well, calls either language defines; one of its own in the extra arguments
+// wins
+#define SCENE_HOOK(T, N, P, W, C, ...) __VA_ARGS__ __target_intrinsic(wgsl, W) __target_intrinsic(glsl, W) \
+    __target_intrinsic(cuda, C) public T N P;
 #define SCENE_CUDA(T, N, P, C) __target_intrinsic(cuda, C) public T N P;
 #define SCENE_BOOL(T, N, P, W, C, ...) [ForceInline] __VA_ARGS__ public T N P { \
-    __target_switch { case wgsl: return W; default: __intrinsic_asm C; } }
+    __target_switch { case wgsl: case glsl: return W; default: __intrinsic_asm C; } }
 public struct HookScene : IScene {
     SCENE_LIST_1(SCENE_HOOK, SCENE_BOOL)
     // Limits by bounce kind, none on WGSL and GLSL, fkBounceLimits on the CPU
