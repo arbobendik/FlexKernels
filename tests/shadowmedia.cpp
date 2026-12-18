@@ -8,12 +8,22 @@ static V got_extinction(0, 0, 0);
 static uint32_t got_filling, got_state, got_depth, got_lobe;
 static float got_length, got_width;
 static bool got_surface;
+static int handed = 0;
 V HookScene_shadowTransmittanceIn_0(Ray, float, V extinction, Vector<uint32_t, 2> filling, uint32_t state, uint32_t depth,
     uint32_t lobe, bool surface, float length, float width, Hit, Hit) {
     got_extinction = extinction, got_filling = filling.x, got_state = state, got_depth = depth, got_lobe = lobe;
-    got_surface = surface, got_length = length, got_width = width;
+    got_surface = surface, got_length = length, got_width = width, handed++;
     return V(1, 1, 1);
 }
+// One point lamp at lamp_at, the light tree's root its leaf, its bounds the lamp's point lit all around
+static V lamp_at(0, 0, 1);
+Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return Vector<uint32_t, 4>(2, 0, 0, 0); }
+uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
+LightBounds HookScene_lightBounds_0(uint32_t) { return LightBounds{lamp_at, lamp_at, lamp_at, 1, -1}; }
+Light HookScene_light_0(uint32_t) { return Light{lamp_at, 0, V(1, 1, 1), 1, 0}; }
+bool fcptLampsUsed() { return true; }
+bool fcptCameraMediaUsed() { return true; }
+bool fcptShadowFirst() { return true; }
 
 int main() {
     const V up(0, 0, 1), ZERO(0, 0, 0), ONE(1, 1, 1);
@@ -32,7 +42,8 @@ int main() {
                             {ONE, extinct}, FILLS};
                         ShadowContext context = shadowContext_0(&faced, turned, carried, Vector<uint32_t, 2>(AIR, 0xFFFFFFFFu), in, 5, 2,
                             0.75f, 0.125f, &none, false, &outside, 0xFFFFFFFFu);
-                        lightTransmittance_0(ZERO, light, 0, light, &context, 77, &none);
+                        lamp_at = light;
+                        sampleLightTree_0(ZERO, light, light, 0, false, 77, &context);
                         V ext[2] = {carried, carried};
                         unsigned fill[2] = {AIR, AIR};
                         if (encloses) {
@@ -45,6 +56,7 @@ int main() {
                             || got_filling != fill[i] || got_state != 77 || got_depth != 5 || got_lobe != 2
                             || !got_surface || got_length != 0.75f || got_width != 0.125f;
                     }
+    differ += cases - handed;
     printf("shadow media: %d of %d hooks handed another medium than flex-cuda-pt's%s\n", differ, cases,
         differ ? "  FAILED" : "");
     return differ != 0;
