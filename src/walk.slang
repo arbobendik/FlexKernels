@@ -1003,6 +1003,17 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     return scene.worldTriangle(leaf.y, triangle_index);
 }
 
+// Node n's bounds to p, of no power where p is behind a lamp's rectangle or ellipse, which lights its front alone
+func facingBounds<S: IScene>(scene: S, n: uint, p: float3) -> LightBounds {
+    var node: LightBounds = scene.lightBounds(n);
+    let leaf: uint4 = scene.lightNode(n);
+    if (scene.lampsUsed() && leaf.x == 2u && (leaf.w == 1u || leaf.w == 2u)
+        && !(dot(node.w, p - (node.low + node.high) * 0.5f) > 0.0f)) {
+        node.phi = 0.0f;
+    }
+    return node;
+}
+
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
 // Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
 // PDF = solidAngle(P(light))
@@ -1023,14 +1034,15 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     var leaf: uint4 = scene.lightNode(0u);
     while (leaf.x == 0u) {
         let second: uint = scene.lightSecond(n);
-        let child: uint = pickChild(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, normal, pick, probability);
+        let child: uint = pickChild(facingBounds(scene, n + 1u, origin), facingBounds(scene, second, origin), origin,
+            normal, pick, probability);
         if (child > 1u) {
             return sample;
         }
         n = select(n + 1u, second, child == 1u);
         leaf = scene.lightNode(n);
     }
-    if (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f)) {
+    if (n == 0u && !(importance(facingBounds(scene, 0u, origin), origin, normal) > 0.0f)) {
         return sample;
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
@@ -1136,12 +1148,13 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     var leaf: uint4 = scene.lightNode(0u);
     while (leaf.x == 0u) {
         let second: uint = scene.lightSecond(n);
-        probability *= childShare(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, smooth_n, trail.x & 1u);
+        probability *= childShare(facingBounds(scene, n + 1u, origin), facingBounds(scene, second, origin), origin,
+            smooth_n, trail.x & 1u);
         n = select(n + 1u, second, (trail.x & 1u) == 1u);
         trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
         leaf = scene.lightNode(n);
     }
-    if (!scene.slotLeaf(n, j, trail_texel) || !(importance(scene.lightBounds(n), origin, smooth_n) > 0.0f) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
+    if (!scene.slotLeaf(n, j, trail_texel) || !(importance(facingBounds(scene, n, origin), origin, smooth_n) > 0.0f) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
         return 0.0f;
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;

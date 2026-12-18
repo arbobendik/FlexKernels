@@ -122,9 +122,15 @@ uint32_t HookScene_layers_0(Hit hit) { return scene[hit.instance_index].layers; 
 static bool sun = false;
 static const V SUN(1e4f, 0, 0);
 static int light_reads = 0;
-Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return light_reads++, Vector<uint32_t, 4>(sun ? 2 : 1, 0, 0, 0); }
+// A lamp rectangle of 2 x 2 at z = 5 emitting along (0, 0, lamp_facing), the tree's one leaf where lamp_facing is set
+static float lamp_facing = 0;
+static int lamp_shapes = 0;
+Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
+    return light_reads++, Vector<uint32_t, 4>(sun || lamp_facing != 0 ? 2 : 1, 0, 0, lamp_facing != 0);
+}
 uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
+    if (lamp_facing != 0) return LightBounds{V(-1, -1, 5), V(1, 1, 5), V(0, 0, lamp_facing), 1, 1};
     return sun ? LightBounds{SUN, SUN, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
 Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
@@ -133,7 +139,7 @@ static bool slot_leaf = false;
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf; }
 Light HookScene_light_0(uint32_t) { return Light{SUN, 0, ONE, 1e8f, 0}; }
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
-Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
+Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) { return lamp_shapes++, Matrix<float, 3, 3>(0.0f); }
 V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return ZERO; }
 V HookScene_hitPosition_0(Hit hit) {
     const Shape& s = scene[hit.instance_index];
@@ -487,6 +493,17 @@ int main() {
     failed += cdf_reads > 0;
     printf("sky unsampled: %d reads of its distribution%s\n", cdf_reads, cdf_reads > 0 ? "  FAILED" : "");
     cdf = true;
+    // A lamp rectangle above the sphere: facing away it is never picked, its shape never read; facing it, it is
+    sky = 0;
+    for (const float facing : {1.0f, -1.0f}) {
+        lamp_facing = facing, lamp_shapes = 0;
+        furnace(facing > 0 ? "lamp facing away" : "lamp facing the sphere", camera, center, 0.3f, NAN, failed);
+        const bool bad = (facing > 0) != (lamp_shapes == 0);
+        failed += bad;
+        printf("lamp facing %s: %d shapes read%s\n", facing > 0 ? "away" : "the sphere", lamp_shapes,
+            bad ? "  FAILED" : "");
+    }
+    lamp_facing = 0, sky = 1;
     // A mirror at the last bounce samples no light, its BSDF ray brings an inward emitting shell's 1
     const Material mirror = {ONE, ZERO, 0, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
     bounces = 0, sky = 0, cdf_reads = light_reads = 0;
