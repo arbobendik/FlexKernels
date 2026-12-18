@@ -677,6 +677,24 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
 }
 
+// n bent toward g until v's mirror R leaves at R.g >= t = min(0.9 g.v, 0.01), g toward v, n's own side kept
+// n(theta) = sin(theta) x + cos(theta) g => R.g = 2 (n.v) (n.g) - g.v = A cos(2 theta - phi)
+// A = |(v.x, g.v)|, phi = atan2(v.x, g.v) => theta = (phi + acos(t / A)) / 2
+func bentNormal(smooth_n: float3, geometry_n: float3, v: float3) -> float3 {
+    let g: float3 = geometry_n * select(-1.0f, 1.0f, dot(geometry_n, v) >= 0.0f);
+    let side: float = select(-1.0f, 1.0f, dot(smooth_n, g) >= 0.0f);
+    let n: float3 = smooth_n * side;
+    let g_v: float = dot(g, v);
+    let t: float = min(0.9f * g_v, 0.01f);
+    let r_g: float = 2.0f * dot(n, v) * dot(n, g) - g_v;
+    let along: float3 = n - dot(n, g) * g;
+    let x: float3 = along / max(length(along), 1e-12f);
+    let v_x: float = dot(v, x);
+    let a: float = sqrt(v_x * v_x + g_v * g_v);
+    let theta: float = 0.5f * (atan2(v_x, g_v) + acos(clamp(t / max(a, 1e-12f), -1.0f, 1.0f)));
+    return select(smooth_n, (sin(theta) * x + cos(theta) * g) * side, r_g < t && dot(along, along) > 0.0f);
+}
+
 // The zero Surface
 [ForceInline] func emptySurface() -> Surface {
     __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
@@ -1914,6 +1932,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             facingRay(surface, ray.unit_direction);
             if (layersUsed() && passed) {
                 is_inside = arrivesBehind(ray.unit_direction, surface.geometry_n);
+            }
+            if (!(scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f)) {
+                surface.smooth_n = bentNormal(surface.smooth_n, surface.geometry_n, - ray.unit_direction);
             }
             if (is_inside) {
                 throughput *= beerLambert(hit.distance, select(surface.material.absorption,
