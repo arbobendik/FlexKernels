@@ -1509,6 +1509,12 @@ uint extractBits(uint e, uint offset, uint count) {
     return select(kind, BOUNCE_TRANSMISSION, lobe == LOBE_REFRACT || through);
 }
 
+// Free flight by the scattering of channel c = floor(u), u in [0, 3): t = -ln(1 - (u - c)) / scatter_c
+[ForceInline] func scatterDistance(scatter: float3, u: float) -> float {
+    let c: uint = min(uint(u), 2u);
+    return - log(1.0f - (u - float(c))) / select(select(scatter.x, scatter.y, c == 1u), scatter.z, c == 2u);
+}
+
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
     chain: Reservoir, chain_throughput: float3, is_inside: bool, filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
@@ -1541,9 +1547,7 @@ uint extractBits(uint e, uint offset, uint count) {
             // c = floor(3 u), PDF_c(t) = scatter_c * exp(-scatter_c * t)
             // CDF_c(t) = 1 - exp(-scatter_c * t) = 3 u - c
             // => t = -ln(1 - (3 u - c)) / scatter_c
-            let u: float = 3.0f * draw(noiseAddress(r.seed, b), NOISE_FLIGHT).value;
-            let c: uint = min(uint(u), 2u);
-            along = - log(1.0f - (u - float(c))) / select(select(scatter_in.x, scatter_in.y, c == 1u), scatter_in.z, c == 2u);
+            along = scatterDistance(scatter_in, 3.0f * draw(noiseAddress(r.seed, b), NOISE_FLIGHT).value);
         }
         if (!(along < hit.distance)) {
             break;

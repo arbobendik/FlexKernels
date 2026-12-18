@@ -154,6 +154,16 @@ build/cpp-bdpt/pathtracer.cpp: $(SOURCE) $(SLANGC)
 build/bdpt-cpu: tests/bdpt.cpp build/cpp-bdpt/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-bdpt $< -o $@
 
+# BDPT's single strategies, unweighted (FK_BDPT_STRATEGY 1 s = 0 alone, 3 t = 1 alone), each against the path tracer
+build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: build/cpp-bdpt-s%/pathtracer.cpp: $(SOURCE) $(SLANGC)
+	mkdir -p $(@D)
+	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 \
+		-DFK_BDPT_STRATEGY=$* $< -target cpp -o $@
+
+build/bdpt-s1-cpu build/bdpt-s3-cpu: build/bdpt-s%-cpu: tests/bdpt.cpp build/cpp-bdpt-s%/pathtracer.cpp
+	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -DBDPT_STRATEGY=$* \
+		-Ibuild/cpp-bdpt-s$* $< -o $@
+
 build/passes-cpu: tests/passes.cpp build/cpp-passes/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@
 
@@ -208,7 +218,8 @@ test: test-cpu test-wgsl test-vulkan
 test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/coverage-cpu build/noise-cpu \
 		build/layers-cpu build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
 		build/flight-cpu build/scatternee-cpu build/walk-cpu \
-		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu
+		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu \
+		build/bdpt-cpu build/bdpt-s1-cpu build/bdpt-s3-cpu
 	$< < tests/golden-cuda.txt > build/cpu.txt
 	build/parity-untoon-cpu < tests/golden-cuda.txt | cmp - build/cpu.txt
 	build/albedo-cpu
@@ -225,6 +236,9 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/passes-cpu
 	build/dispersion-cpu
 	build/closures-cpu
+	build/bdpt-cpu scene=acfjkm spp=128 out=
+	build/bdpt-s1-cpu scene=a spp=256 out=
+	build/bdpt-s3-cpu scene=a spp=256 out=
 	node tests/compare.mjs tests/golden-cuda.txt build/cpu.txt
 	node tests/compare.mjs tests/golden-wgsl.txt build/cpu.txt 58
 
