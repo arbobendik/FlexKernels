@@ -681,8 +681,6 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint2 filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
         "shadowTransmittance($0, $1)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
-    X(Surface, surfaceAt, (Hit hit, float3 origin, uint init_random_state), "surfaceAt($0, $1, $2)", \
-        "fcptSurfaceAt($0, $1, $2)") \
     /* Hair's baked far field: throughput, PDF and a sampled direction */ \
     X(SampleBSDF, connectHair, (float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir), \
         "SampleBSDF()", "fcptConnectHair($0, $1, $2, $3, $4)") \
@@ -1846,12 +1844,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var straight: bool = false;
         var geometry_density: float = 0.0f;
         if (!point_light_lighting) {
-            if (coneUsed()) {
-                surface = scene.surfaceAtPath(hit, ray.origin, noiseAddress(r.seed, b), width, b, arrivalLobe(b, prev.lobe), ray.unit_direction
-                    , at_raster);
-            } else {
-                surface = scene.surfaceAt(hit, ray.origin, noiseAddress(r.seed, b));
-            }
+            surface = scene.surfaceAtPath(hit, ray.origin, noiseAddress(r.seed, b), width, b, arrivalLobe(b, prev.lobe), ray.unit_direction
+                , at_raster);
             if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
                 uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
             }
