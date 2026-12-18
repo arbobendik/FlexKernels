@@ -101,7 +101,7 @@ fn parity_toward(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, material: 
     var l_dot_h = 0.0;
     var ggx_n = reflectedHalf(in_dir, out_dir);
     if (lobe == 1u) {
-        ggx_n = refractedHalf(in_dir, out_dir, n, eta_i, eta_o);
+        ggx_n = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
         l_dot_h = dot(out_dir, ggx_n);
     }
     let lobes = lobeWeights(in_dir, v, n_i, drawFacets(in_dir, n, material, random_state).h, vec3<f32>(0.0), ggx_n,
