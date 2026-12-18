@@ -11,9 +11,10 @@ public static const uint LOBE_DIFFUSE = 0u;
 public static const uint LOBE_REFRACT = 1u;
 public static const uint LOBE_REFLECT = 2u;
 // 3 is the walk's LOBE_NONE of camera rays
+// The sheen or velvet lobe, which Light Path reads as a diffuse reflection
 public static const uint LOBE_SHEEN_VELVET = 4u;
-public static const uint LOBE_COAT = 5u;
-public static const uint LOBE_TOON = 6u;
+public static const uint LOBE_COAT = 5u;  // The coat's, a glossy reflection
+public static const uint LOBE_TOON = 6u;  // The toon lobe, which Light Path reads as a diffuse reflection
 // Flagging the lobe an escape leaves by where the scene asks, for a renderer's denoising guides, which take its sky
 public static const uint LOBE_ESCAPE = 8u;
 
