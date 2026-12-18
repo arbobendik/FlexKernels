@@ -1326,10 +1326,7 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
 }
 
 func environmentMapped<S: IScene>(scene: S) -> bool {
-    if (!all(scene.environmentCdfSize() > 1u)) {
-        return false;
-    }
-    return all(scene.environmentMapSize() > 1u);
+    return all(scene.environmentCdfSize() > 1u) && all(scene.environmentMapSize() > 1u);
 }
 
 // p = p(row) * p(column | row), PDF_st = p * size.x * size.y
@@ -1409,11 +1406,11 @@ func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, wavele
     let angles: float2 = (float2(float(column), float(row)) + random_uv) / float2(size) * float2(2.0f * PI, PI);
     let dir: float3 = skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
     let pdf: float = environmentPdf(scene, dir);
-    if (!(pdf > 0.0f)) {
-        return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
+    var seen: float3 = float3(0.0f);
+    if (pdf > 0.0f) {
+        seen = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
+            context.depth);
     }
-    let seen: float3 = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf,
-        competing, context.depth);
     if (all(seen == float3(0.0f))) {
         return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
     }
