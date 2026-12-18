@@ -20,10 +20,8 @@ public static const uint LOBE_METAL = 7u;
 // Flagging the lobe an escape leaves by where the scene asks, for a renderer's denoising guides, which take its sky
 public static const uint LOBE_ESCAPE = 8u;
 
-// The consumer's own on WGSL and GLSL; on CUDA its BSDFMaterial, whose fields a native build folds to constants where
-// its scene lacks their features
-__target_intrinsic(wgsl, "Material")
-__target_intrinsic(glsl, "Material")
+// On CUDA the consumer's BSDFMaterial, whose fields a native build folds to constants where its scene lacks their
+// features
 __target_intrinsic(cuda, "BSDFMaterial")
 __extern_cpp public struct Material {
     __extern_cpp public float3 albedo;
@@ -33,11 +31,15 @@ __extern_cpp public struct Material {
     __extern_cpp public float transmission;
     __extern_cpp public float ior;
     __extern_cpp public float3 absorption;
+    // Blender's Specular Tint and twice its Specular IOR Level
     __extern_cpp public float3 specular_tint = float3(1.0f);
     __extern_cpp public float specular_level = 1.0f;
+    // Blender's Translucent BSDF's color, which the diffuse lobe transmits to the other side of the face
     __extern_cpp public float3 translucent = float3(0.0f);
+    // Blender's sheen over the base, its weight times its tint, and its roughness
     __extern_cpp public float3 sheen = float3(0.0f);
     __extern_cpp public float sheen_roughness = 0.5f;
+    // Blender's anisotropy and its rotation in turns about the normal, and the tangent the hit writes once they shade
     __extern_cpp public float anisotropy = 0.0f;
     __extern_cpp public float anisotropic_rotation = 0.0f;
     __extern_cpp public float3 tangent = float3(0.0f);
