@@ -5,7 +5,7 @@ SLANGC ?= $(SLANG_PATH)/bin/slangc
 SLANGFLAGS = -line-directive-mode none -g2 -warnings-as-errors 30081
 ACTIONLINT_VERSION ?= 1.7.7
 ACTIONLINT ?= .deps/actionlint
-SOURCE = src/bsdf.slang src/walk.slang src/noise.slang
+SOURCE = src/bsdf.slang src/walk.slang src/noise.slang src/bdpt.slang
 NVCC ?= nvcc
 FLEX_CUDA_PT ?= ../flex-cuda-pt
 # Golden sources
@@ -19,6 +19,12 @@ all: build/cuda/pathtracer.cuh build/cuda-restir/noise.cuh build/cuda-restir/noi
 	build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl \
 	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
 	build/cuda-restir/wave.cuh
+
+# The bidirectional walk alone, a module of its own a consumer compiles only where it is the integrator
+build/cuda-restir/bdpt.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1 -DFK_REGEN_ALONE=1 \
+	-DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1
+build/cuda-bdpt/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_RESTIR_PASSES=1 \
+	-DFK_BDPT=1
 
 # ReSTIR variants
 build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR=1
@@ -42,7 +48,7 @@ build/restir-passes/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_RE
 
 # Prelude included by name, Matrix renamed SlangMatrix
 build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
-		build/cuda-restir/wave.cuh: \
+		build/cuda-restir/wave.cuh build/cuda-restir/bdpt.cuh: \
 		$(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) $< -target cuda -o $@
@@ -91,14 +97,16 @@ build/cuda-restir/noise-start.spv build/cuda-restir/noise-sweep.spv: src/noise.s
 		-entry $(if $(findstring start,$@),noiseStart,noiseSweep) -o $@
 
 # The modules leave the blue-noise tensor's SPIR-V read to the module importing them, FK_NOISE_LINKED
-build/cuda/noise.slang-module build/cuda-restir/noise.slang-module build/restir-passes/noise.slang-module: \
+build/cuda/noise.slang-module build/cuda-restir/noise.slang-module build/restir-passes/noise.slang-module \
+		build/cuda-bdpt/noise.slang-module: \
 		src/noise.slang $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $< -warnings-as-errors 30081 -DFK_NOISE_LINKED=1 -o $@
 
 build/cuda/pathtracer.slang-module build/cuda-restir/pathtracer.slang-module \
-		build/restir-passes/pathtracer.slang-module: $(SOURCE) $(SLANGC) build/cuda/noise.slang-module \
-		build/cuda-restir/noise.slang-module build/restir-passes/noise.slang-module
+		build/restir-passes/pathtracer.slang-module build/cuda-bdpt/pathtracer.slang-module: $(SOURCE) $(SLANGC) \
+		build/cuda/noise.slang-module build/cuda-restir/noise.slang-module build/restir-passes/noise.slang-module \
+		build/cuda-bdpt/noise.slang-module
 	mkdir -p $(@D)
 	$(SLANGC) $< -warnings-as-errors 30081 $(MODULEFLAGS) -DFK_NOISE_LINKED=1 -o $@
 
@@ -138,6 +146,13 @@ build/cpp-restir/pathtracer.cpp: $(SOURCE) $(SLANGC)
 build/cpp-passes/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-passes
 	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_REGEN=1 -DFK_WAVE=1 $< -target cpp -o $@
+
+build/cpp-bdpt/pathtracer.cpp: $(SOURCE) $(SLANGC)
+	mkdir -p build/cpp-bdpt
+	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 $< -target cpp -o $@
+
+build/bdpt-cpu: tests/bdpt.cpp build/cpp-bdpt/pathtracer.cpp
+	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-bdpt $< -o $@
 
 build/passes-cpu: tests/passes.cpp build/cpp-passes/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@

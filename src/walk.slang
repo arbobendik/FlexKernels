@@ -249,6 +249,25 @@ __extern_cpp public struct SkySample {
 }
 #endif
 
+#ifdef FK_BDPT
+// A light vertex p seen from the camera for light tracing: the lens point, the near-plane start of the camera ray
+// toward p, p's continuous raster position, the importance We over the whole image (0: p not seen) and the solid-angle
+// density at p of the lens point
+__extern_cpp public struct CameraSample {
+    __extern_cpp public float3 origin;
+    __extern_cpp public float3 start;
+    __extern_cpp public float2 raster;
+    __extern_cpp public float importance;
+    __extern_cpp public float pdf;
+}
+
+// The camera's density of a ray: its lens point and the solid-angle density of its direction over the whole image
+__extern_cpp public struct CameraPdf {
+    __extern_cpp public float3 origin;
+    __extern_cpp public float pdf_dir;
+}
+#endif
+
 #ifdef FK_RESTIR_PASSES
 __extern_cpp public struct ShiftJob {
     __extern_cpp public Domain dom;
@@ -832,6 +851,15 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptStoreShiftData($0, $1, $2)") \
     X(uint4, reservoirTemporal, (int2 q, uint layer), "textureLoad(reservoir_temp, $0, $1, 0)", \
         "fcptReservoirTemporal($0, $1)")
+#ifdef FK_BDPT
+// The bidirectional walk's camera and film: light tracing's splat, the camera seen from a point, its ray densities,
+// and the sphere bounding the scene a light subpath from the sky starts on
+#define SCENE_BDPT(X) \
+    X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
+    X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
+    X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
+    X(float4, sceneSphere, (), "uniforms_float.scene_sphere", "fcptSceneSphere()")
+#endif
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
     public uint bounceLimits();
@@ -847,6 +875,9 @@ public interface IScene {
     SCENE_WAVE(SCENE_DECL_CUDA)
 #endif
     SCENE_LIST_5(SCENE_DECL)
+#ifdef FK_BDPT
+    SCENE_BDPT(SCENE_DECL)
+#endif
 #endif
 }
 
@@ -881,6 +912,9 @@ public struct HookScene : IScene {
     SCENE_WAVE(SCENE_CUDA)
 #endif
     SCENE_LIST_5(SCENE_HOOK)
+#ifdef FK_BDPT
+    SCENE_BDPT(SCENE_HOOK)
+#endif
 #endif
 }
 
