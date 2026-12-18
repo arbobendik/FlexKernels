@@ -1061,25 +1061,6 @@ public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 
     return passed;
 }
 
-// Shadow test toward a light sample, short of its end
-func lightTransmittance<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_offset: float, light_dir: float3
-    , context: ShadowContext, random_state: uint, light: Hit
-    ) -> float3 {
-    let unit_light_dir: float3 = normalize(light_dir);
-    // Compute quick exit criterion to potentially skip expensive shadow test
-    if (dot(smooth_n, unit_light_dir) < 0.0f) {
-        return float3(0.0f);
-    }
-    // Apply geometry offset
-    let offset_target: float3 = origin + geometry_offset * smooth_n;
-    let light_ray: Ray = Ray(offset_target, unit_light_dir);
-    // Medium on the side of the light
-    let front: bool = dot(context.side, light_dir + geometry_offset * smooth_n) > 0.0f;
-    var left: Hit;
-    if (context.fiber) left = context.own; else left = noHit();
-    return scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir), select(context.extinction_behind, context.extinction_front, front), (front ? context.fillings.zw : context.fillings.xy), random_state, context.depth, context.lobe, context.surface && !context.fiber, context.length, context.width, left, light);
-}
-
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
 // its disk facing p, sampled and weighed as an ellipse: emitting its radiance toward p, the pdf alone carrying the
 // disk's cosine, as Cycles' (Ng = -D)
@@ -1180,9 +1161,23 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
         shadow = point - start;
     }
-    let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow
-        , context, init_random_state, emitter
-        );
+    // Shadow test toward a light sample, short of its end
+    let unit_light_dir: float3 = normalize(shadow);
+    var transmitted: float3 = float3(0.0f);
+    // Compute quick exit criterion to potentially skip expensive shadow test
+    if (!(dot(lift_n, unit_light_dir) < 0.0f)) {
+        // Apply geometry offset
+        let offset_target: float3 = origin + geometry_offset * lift_n;
+        let light_ray: Ray = Ray(offset_target, unit_light_dir);
+        // Medium on the side of the light
+        let front: bool = dot(context.side, shadow + geometry_offset * lift_n) > 0.0f;
+        var left: Hit;
+        if (context.fiber) left = context.own; else left = noHit();
+        transmitted = scene.shadowTransmittanceIn(light_ray, shadowLength(shadow),
+            select(context.extinction_behind, context.extinction_front, front),
+            (front ? context.fillings.zw : context.fillings.xy), init_random_state, context.depth, context.lobe,
+            context.surface && !context.fiber, context.length, context.width, left, emitter);
+    }
     if (emitter.instance_index != UINT_MAX && (!scene.shadowFirst() || !all(transmitted == float3(0.0f)))) {
         let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
             context.depth, length(emitter_point - origin));
