@@ -301,6 +301,22 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
     return mean;
 }
 
+// The kept escapes (type END_ENV, 3, at bit 12) of a furnace replayed onto their own domains: the same f where they
+// shift
+static void escapesReplayed(const char* name, const std::vector<std::pair<Domain, Reservoir>>& paths, int& failed) {
+    int replayed = 0, unshifted = 0, bad = 0;
+    for (const auto& [dom, r] : paths) {
+        if ((r.path >> 12 & 7) != 3 || !(r.f[0] > 0)) continue;
+        Selection sel = {};
+        const Shift shift = walk_hook(dom, r, true, 1, &sel);
+        if (!(shift.f[0] > 0)) unshifted++;
+        else replayed++, bad += !(fabsf(shift.f[0] - r.f[0]) <= 1e-4f * r.f[0]);
+    }
+    failed += replayed == 0 || bad > 0;
+    printf("%s, replayed: %d, %d differ, %d not shifted%s\n", name, replayed, bad, unshifted,
+        replayed == 0 || bad > 0 ? "  FAILED" : "");
+}
+
 // Path regeneration: restir_initial over an RW x RH image at one path per pixel, ReSTIR off, each pixel's samples in
 // frames of their own against one launch whose walks take the further samples' work items; colours by item
 static const unsigned RW = 6, RH = 4, RP = RW * RH, RS = 3, RF = 5;
@@ -500,6 +516,16 @@ int main() {
     }
     scene[0].layer[0] = mirror;
     furnace("mirror at the last bounce, sky", camera, center, 0.3f, 1, failed);
+    // A last vertex sampling no sky, under an unmapped sky or of hair, takes it by its BSDF ray: hair's isotropic
+    // fiber sends half its rays into its own sphere
+    std::vector<std::pair<Domain, Reservoir>> skyward;
+    scene[0].layer[0] = lambert(1, 0), cdf = false, keeping = &skyward;
+    furnace("white sphere at the last bounce, sky unsampled", camera, center, 0.3f, 1, failed);
+    keeping = nullptr;
+    escapesReplayed("sky unsampled past the last bounce", skyward, failed);
+    cdf = true, scene[0].hair = true;
+    furnace("white hair at the last bounce", camera, center, 0.3f, 0.5, failed);
+    scene[0].hair = false;
     bounces = 64, scene[0].layer[0] = lambert(1, 0);
     {
         // A clear shell is a transparent pass, which counts no bounce: one bounce lights the sphere behind it, and
@@ -908,6 +934,14 @@ int main() {
     scatters_checked = true;
     furnace("medium of albedo 1", camera, center, 0.3f, 1, failed);
     scatters_checked = false;
+    // A scattering vertex samples no sky: the last one's phase ray takes it, bounces 0 as volume limit 0
+    bounces = 0, skyward.clear(), keeping = &skyward;
+    const double once = furnace("  bounces 0", camera, center, 0.3f, NAN, failed);
+    keeping = nullptr;
+    escapesReplayed("  sky past the last scattering vertex", skyward, failed);
+    bounces = 64, fkBounceLimits = 0x1F01F7DFu;
+    furnace("  volume limit 0", camera, center, 0.3f, once, failed);
+    fkBounceLimits = 0x1F7DF7DFu;
     scene[0].volume.g = 0.8f;
     furnace("medium of albedo 1 scattering forward", camera, center, 0.3f, 1, failed);
     scene = {{center, 1, false, {dielectric(1)}, 1, 1, false, none}, {center, 0.5f, false, {lambert(1, 0)}, 1, 1, false,
@@ -953,6 +987,10 @@ int main() {
             scene = {{center, 1, true, {lambert(0, 1)}, 1, 1, false, none}};
             snprintf(name, sizeof name, "walls in fog %.1f %s", sigma, kind);
             furnace(name, center, V(0, 0, -1), 0, exp(-double(sigma)), failed);
+            // A lit sky past the walls: the last vertex's phase ray brings the sky alone
+            sky = 1;
+            furnace("  under a lit sky", center, V(0, 0, -1), 0, exp(-double(sigma)), failed);
+            sky = 0;
         }
     }
     // Single and double scattering: 0.0123111 + 0.001953, the double by Monte Carlo

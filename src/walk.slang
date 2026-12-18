@@ -1234,8 +1234,9 @@ func emissionWeight<S: IScene, let REGEN: bool>(scene: S, vertex: NEEVertex, hit
     if (vertex.none) {
         return 1.0f;
     }
-    return powerHeuristic(vertex.pdf, lightPdf<S, REGEN>(scene, vertex.origin, vertex.smooth_n, vertex.start,
-        scene.lightSlot(hit), light_point));
+    // A last vertex's light sample took all light at weight 1, its PDF 0
+    return select(powerHeuristic(vertex.pdf, lightPdf<S, REGEN>(scene, vertex.origin, vertex.smooth_n, vertex.start,
+        scene.lightSlot(hit), light_point)), 0.0f, vertex.pdf == 0.0f);
 }
 
 func environmentMapped<S: IScene>(scene: S) -> bool {
@@ -1533,26 +1534,29 @@ uint extractBits(uint e, uint offset, uint count) {
             if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
             return true;
         }
-        if (replay && b >= last_b) {
-            return true;
-        }
         if (!replay) {
             let strata: uint = insertBits(0u, extractBits(chain.path, PATH_STRATIFIED, 8u), PATH_STRATIFIED, 8u);
             offerLit<RESAMPLE>(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, strata, b, counts,
                 chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
             let survival_probability: float = survivalProbability(abs(throughput), density);
-            if (b >= last_b || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
+            if (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value) {
                 return true;
             }
             density *= survival_probability;
         }
+        // The last vertex's light sample takes all light but the sky, which its phase ray brings where it is lit
         var phase_pdf: float = 0.0f;
         ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
         counts = taken(counts, BOUNCE_VOLUME);
-        nee_vertex = NEEVertex(false, phase_pdf, ray.origin, float3(0.0f), ray.origin);
+        nee_vertex = NEEVertex(false, select(phase_pdf, 0.0f, b >= last_b), ray.origin, float3(0.0f), ray.origin);
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         sky_pdf = prev.pdf;
+        if (b >= last_b && all(environment(scene, ray.unit_direction
+            , b, prev.lobe | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)
+            ) == float3(0.0f))) {
+            return true;
+        }
         hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false);
     }
     return false;
@@ -2256,8 +2260,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (nee && !delta && !wrong_side) {
                 let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, through);
-                nee_vertex = NEEVertex(false, mis_pdf, ray.origin, select(surface.smooth_n, float3(0.0f), sided),
-                    ray.origin + surface.geometry_offset * offset_n);
+                nee_vertex = NEEVertex(false, select(mis_pdf, 0.0f, b >= last_b), ray.origin,
+                    select(surface.smooth_n, float3(0.0f), sided), ray.origin + surface.geometry_offset * offset_n);
             } else if (hair || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
                 nee_vertex.none = true;
             }
@@ -2352,8 +2356,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         layered = layered || passes;
         // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
-        // a vertex or medium collision ends it
+        // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
         var last: bool = b >= last_b && (nee || !scatter);
+        if (last && scatter && (hair || !environmentMapped(scene))) {
+            last = all(environment(scene, ray.unit_direction
+                , b, prev.lobe | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)
+                ) == float3(0.0f));
+        }
         if (!live) last = !passing;
         if (replay && last) {
             return fail;
