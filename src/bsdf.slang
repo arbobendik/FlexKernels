@@ -673,8 +673,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // out_dir's half vector, facing n_i: refractive half-vector (eq. 16) refracted, else reflective half-vector
     var ggx_n: float3 = float3(0.0f);
     if (refracted) {
-        let h_t: float3 = normalize(negate(eta_i * v + eta_o * out_dir));
-        ggx_n = h_t * sign(dot(h_t, n_i));
+        ggx_n = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
     } else {
         ggx_n = reflectedHalf(in_dir, out_dir);
     }
@@ -1602,12 +1601,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 
 // The refraction's half vector of out_dir, facing n_i
-[CudaDeviceExport] public func refractedHalf(in_dir: float3, out_dir: float3, n: float3, eta_i: float, eta_o: float)
+[CudaDeviceExport] public func refractedHalf(v: float3, out_dir: float3, n_i: float3, eta_i: float, eta_o: float)
     -> float3 {
-    let v: float3 = negate(in_dir);
     // Refractive half-vector (eq. 16)
-    let h_t: float3 = negate(eta_i * v + eta_o * out_dir);
-    return normalize(h_t) * sign(dot(h_t, n * sign(dot(n, v))));
+    let h_t: float3 = normalize(negate(eta_i * v + eta_o * out_dir));
+    return h_t * sign(dot(h_t, n_i));
 }
 
 // I = L * PI * radius^2, the sphere's projected area
