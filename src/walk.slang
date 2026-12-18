@@ -2199,8 +2199,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 scene.outsideAlone(hit));
         }
         if (samples_light) {
-            var light_n: float3 = surface.smooth_n;
-            light_n = select(light_n, float3(0.0f), hair);
+            let light_n: float3 = select(surface.smooth_n, float3(0.0f), hair);
             light = sampleLightTree(scene, ray.origin, light_n, surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
                 , context
                 );
@@ -2266,22 +2265,19 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
                 return Shift(pathColor(throughput * lit, spectral_weight, wavelength), 1.0f);
             }
-            if (rc == RC_NONE && end_type == END_POINT && point_light_lighting) {
-                return Shift(pathColor(throughput * emission, spectral_weight, wavelength), 1.0f);
-            }
-            // Emission seen right after a vertex, against its next event estimation
-            if (rc == RC_NONE && end_type == END_EMIT && scatter && !footprint) {
+            // A point light met, or emission seen right after a vertex, against its next event estimation
+            if (rc == RC_NONE && ((end_type == END_POINT && point_light_lighting)
+                || (end_type == END_EMIT && scatter && !footprint))) {
                 return Shift(pathColor(throughput * emission, spectral_weight, wavelength), 1.0f);
             }
             return fail;
         } else if (!replay && scatter) {
             // Emission seen directly carries no randomness to resample, shading adds it
             if (b > 0u && any(emission != float3(0.0f))) {
-                var candidate: Reservoir = chain;
+                // here is the chain but where it reconnects here, which no found chain does
+                var candidate: Reservoir = here;
                 if (chain_found) {
                     candidate.radiance = safeDivide(throughput * emission, chain_throughput);
-                } else if (footprint) {
-                    candidate = here;
                 }
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
                 offerEnd<S, RESAMPLE>(scene, sel, candidate, END_EMIT, b, f, scale, density);
@@ -2402,8 +2398,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let roughness: float = select(material.roughness, material.coat_roughness, lobe_index == LOBE_COAT);
             let delta: bool = !hair && !spread_out && (roughness == 0.0f
                 || (lobe_index == LOBE_REFRACT && eta.x == eta.y));
-            unsampled = delta || wrong_side;
             straight = !hair && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
+            unsampled = delta || wrong_side;
             viewed = viewed && !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             if (!live && !straight) {
                 if (!REGEN || replay) {
@@ -2544,8 +2540,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // A last vertex sampling light ends the walk, one without, or whose ray no light sample stands for (unsampled),
         // traces it for what it meets alone, past which a vertex or medium collision ends it; one whose light sample takes
         // no sky traces it where the sky is lit
-        var last: bool = b >= last_b && ((nee && !unsampled) || !scatter);
-        if (!live) last = !passing;
+        var last: bool = (live && b >= last_b && ((nee && !unsampled) || !scatter)) || (!live && !passing);
         if (live && last && scatter && (hair || !environmentMapped(scene))) {
             last = !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), lobeRead(prev.lobe));
         }
