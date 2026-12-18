@@ -798,10 +798,6 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define SCENE_LIST_4(X, XC, XB) \
     X(uint2, renderSize, (), "uniforms_uint.render_size", "fcptRenderSize()") \
     X(uint, frame, (), "uniforms_uint.frame", "fcptFrame()") \
-    X(float3x3, viewMatrix, (), "uniforms_float.view_matrix", "fcptViewMatrix()") \
-    X(float3, cameraPosition, (), "uniforms_float.camera_position", "fcptCameraPosition()") \
-    X(float3x3, prevViewMatrix, (), "uniforms_float.prev_view_matrix", "fcptPrevViewMatrix()") \
-    X(float3, prevCameraPosition, (), "uniforms_float.prev_camera_position", "fcptPrevCameraPosition()") \
     X(int4, pairing, (int2 texel, uint t), "textureLoad(pairing, $0, $1, 0)", "fcptPairing($0, $1)") \
     X(uint4, reservoirPrevious, (int2 q, uint layer), "textureLoad(reservoir_prev, $0, $1, 0)", \
         "fcptReservoirPrevious($0, $1)") \
@@ -826,7 +822,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XC(Shift, shiftPrevious, (Domain dom, Reservoir r), "fcptShiftPrevious($0, $1)") \
     XC(Shift, walkCallable, (Domain dom, Reservoir r, bool replay, float scale, inout Selection sel), \
         "fcptWalk($0, $1, $2, $3, $4)") \
-    XC(float2, pixelOf, (float3 position, bool previous), "fcptPixelOf($0, $1)") \
+    X(float2, pixelOf, (float3 position, bool previous), "pixelOf($0, $1)", "fcptPixelOf($0, $1)") \
     X(bool, restirUsed, (), "(RESTIR_USED)", "fcptRestirUsed()") \
     X(float3, missed, (int2 p, Domain dom, float scale), "missed($0, $1, $2)", "fcptMissed($0, $1, $2)") \
     X(void, addColor, (int2 p, float4 color), "addColor($0, $1)", "fcptAddColor($0, $1)")
@@ -2481,20 +2477,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 [ForceInline] int2 select(int2 f, int2 t, bool cond) { return select(cond, t, f); }
 [ForceInline] int2 select(int2 f, int2 t, bool2 cond) { return select(cond, t, f); }
 
-func project<S: IScene>(scene: S, view: float3x3, camera: float3, position: float3) -> float2 {
-    let clip_space: float3 = mul(position - camera, view);
-    let screen_space: float2 = (clip_space.xy / clip_space.z) * 0.5f + 0.5f;
-    return float2(screen_space.x, 1.0f - screen_space.y) * float2(scene.renderSize());
-}
-
-func pixelOf<S: IScene>(scene: S, position: float3, previous: bool) -> float2 {
-    __target_switch {
-    case wgsl: if (previous) return project(scene, scene.prevViewMatrix(), scene.prevCameraPosition(), position);
-        return project(scene, scene.viewMatrix(), scene.cameraPosition(), position);
-    default: return scene.pixelOf(position, previous);
-    }
-}
-
 func previousValid<S: IScene>(scene: S, q: int2) -> bool {
     return all(q >= int2(0)) && all(q < int2(scene.renderSize())) && asfloat(scene.reservoirPrevious(q, 0u).w) > 0.0f;
 }
@@ -2524,7 +2506,7 @@ public func temporalNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
     if (missed && (dom.spread < 0.0f || dom.hit.distance == 0.0f)) {
         return int2(-1);
     }
-    let q: int2 = int2(floor(pixelOf(scene, select(dom.x1, dom.x0 + POW32 * (dom.x1 - dom.x0),
+    let q: int2 = int2(floor(scene.pixelOf(select(dom.x1, dom.x0 + POW32 * (dom.x1 - dom.x0),
         missed && dom.spread > 0.0f), true)));
     if (!previousValid(scene, q)) {
         return int2(-1);
@@ -2536,7 +2518,7 @@ public func temporalNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
     if (previous.hit.instance_index == dom.hit.instance_index && distance(previous.x1, dom.x1) <= dom.hit.distance * 8.0f / float(scene.renderSize().x)) {
         return q;
     }
-    let dual: int2 = int2(floor(float2(p + q) + 1.0f - pixelOf(scene, previous.x1, false)));
+    let dual: int2 = int2(floor(float2(p + q) + 1.0f - scene.pixelOf(previous.x1, false)));
     return select(int2(-1), dual, previousValid(scene, dual));
 }
 
