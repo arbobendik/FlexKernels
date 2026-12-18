@@ -32,7 +32,17 @@ static Hit last_shaded = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static int skips = 0, skip_misfits = 0, own_skips = 0;
 static V last_point;
 static float last_ior = 1;
+// Rays leaving the face last shaded, not along it, and those starting on its side away from their direction
+static bool sides_checked = false;
+static int sides = 0, side_misfits = 0;
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool viewed) {
+    if (sides_checked && last_shaded.instance_index != 0xFFFFFFFFu) {
+        const Shape& s = scene[last_shaded.instance_index];
+        const V o = ray.origin - s.center;
+        const float above = sqrtf(dotv(o, o)) - s.radius, cos_o = dotv(ray.unit_direction, o) / sqrtf(dotv(o, o));
+        if (fabsf(above) > 1e-5f * s.radius && fabsf(above) < 1e-3f * s.radius && fabsf(cos_o) > 1e-3f)
+            sides++, side_misfits += (above > 0) != (cos_o > 0);
+    }
     if (left.instance_index != 0xFFFFFFFFu)
         skips++, skip_misfits += left.instance_index != last_shaded.instance_index
             || left.distance != last_shaded.distance
@@ -1078,6 +1088,17 @@ int main() {
     scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
     scene[0].tilt = 1.2566371f;
     furnace("white sphere, smooth normals tilted 72 deg", camera, center, 0.3f, 1, failed);
+    // Rough glass under smooth normals tilted 30 deg: rays sampled to the wrong side of the face leave it on the side
+    // they head to
+    sides_checked = true;
+    scene = {{center, 1, false, {Material{ONE, ZERO, 0.3f, 0, 1, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO}}, 1,
+        1, false, none}};
+    scene[0].tilt = 0.5235988f;
+    furnace("rough glass, smooth normals tilted 30 deg", camera, center, 0.3f, NAN, failed);
+    sides_checked = false;
+    failed += sides == 0 || side_misfits > 0;
+    printf("rays leaving a face: %d, %d from its other side%s\n", sides, side_misfits,
+        sides == 0 || side_misfits > 0 ? "  FAILED" : "");
     bounces = 64, sky = 1, sun = false, camera_fog = none, seen = false, own_skips = 0, hair_connects = 0, cdf = false;
     scene = {{center, 1, false, {lambert(1, 0)}, 1, 1, false, none}};
     scene[0].hair = true;
