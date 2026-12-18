@@ -130,15 +130,27 @@ V HookScene_hitPosition_0(Hit hit) {
     const V on(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x));
     return s.center + scaled(on, s.radius);
 }
+// Shadows as flex-cuda-pt casts them where set: one layer's face passes occluderTransmittance at its smooth normal
+static bool occluder_rule = false;
 // Shadows pass index-matched clear surfaces and the uncovered share of others, media by exp(-extinction * d)
 static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
     float share = 1;
+    V passed = ONE;
     for (float along = 0;; surface = true, left = NO_HIT) {
         const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false);
-        if (hit.instance_index == 0xFFFFFFFFu) return scaled(ONE, share);
-        const Material& m = scene[hit.instance_index].layer[0];
-        if (!(m.transmission == 1 && m.ior == 1 && scene[hit.instance_index].layers == 1))
-            share *= 1 - scene[hit.instance_index].coverage;
+        if (hit.instance_index == 0xFFFFFFFFu) return scaled(passed, share);
+        const Shape& s = scene[hit.instance_index];
+        const Material& m = s.layer[0];
+        if (occluder_rule && s.layers == 1) {
+            // The normal HookScene_surfaceAtPath_0 shades it by
+            const V n = scaled(ray.origin + scaled(ray.unit_direction, hit.distance) - s.center,
+                (s.inward ? -1 : 1) / s.radius), x = V(1, 0, 0) - scaled(n, n.x);
+            const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
+            const V t = occluderTransmittance(ray.unit_direction, smooth, m, s.coverage);
+            passed = V(passed.x * t.x, passed.y * t.y, passed.z * t.z);
+            if (!(passed.x + passed.y + passed.z > 0)) return ZERO;
+        } else if (!(m.transmission == 1 && m.ior == 1 && s.layers == 1))
+            share *= 1 - s.coverage;
         if (!(share > 0)) return ZERO;
         along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
     }
@@ -845,6 +857,17 @@ int main() {
     furnace("white sheen, ReSTIR off", camera, center, 0.3f, 1, failed);
     summing = false;
     furnace("white sheen", camera, center, 0.3f, 1, failed);
+    // Shadows by flex-cuda-pt's rule, the sky sampled: a white diffuse half over clear IOR 1, 1, and a white sheen over
+    // clear IOR 1, which passes straight only what the sheen leaves: as with the sky unsampled
+    occluder_rule = true;
+    scene[0].layer[0] = Material{ONE, ZERO, 0.5f, 0, 0.5f, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    furnace("half clear IOR 1, occluders", camera, center, 0.3f, 1, failed);
+    scene[0].layer[0] = Material{ONE, ZERO, 0.5f, 0, 1, 1, ONE, ONE, 1, ZERO, ONE, 0.5f, 0, 0, ZERO};
+    cdf = false;
+    const double unsampled = furnace("sheen over clear IOR 1", camera, center, 0.3f, NAN, failed);
+    cdf = true;
+    furnace("  sky sampled, occluders", camera, center, 0.3f, unsampled, failed);
+    occluder_rule = false;
     scene[0].layer[0] = lambert(1, 0);
     scene[0].coverage = 0.3f;
     furnace("white sphere covered at 0.3", camera, center, 0.3f, 1, failed);
