@@ -2742,10 +2742,6 @@ public func partner<S: IScene>(scene: S, p: int2, t: uint) -> int2 {
     return p + select(delta, delta.yx, transpose);
 }
 
-#endif
-
-#ifdef FK_RESTIR
-#ifdef FK_RESTIR_PASSES
 // On SPIR-V once in a program: its optimizer copied the walk into each of the temporal pass' five calls, nearly half of
 // all a renderer's program came to and of the memory that compiling it takes
 #ifdef FK_NOISE_LINKED
@@ -2765,14 +2761,11 @@ func passShift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
     }
     return passWalk(scene, dom, r, true, 0.0f, sel);
 }
-#endif
 
 public func sameDomain(a: Domain, b: Domain) -> bool {
     return all(a.x0 == b.x0) && a.hit.instance_index == b.hit.instance_index && a.hit.triangle_index == b.hit.triangle_index && all(a.hit.uv == b.hit.uv);
 }
-#endif
 
-#ifdef FK_RESTIR_PASSES
 [ForceInline] ShiftJob emptyShiftJob() {
     __target_switch {
     case cuda: __intrinsic_asm "ShiftJob{}";
