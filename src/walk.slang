@@ -758,10 +758,21 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(uint2, environmentCdfSize, (), "environmentCdfSize()", "fcptEnvironmentCdfSize()") \
     X(uint2, environmentMapSize, (), "uniforms_uint.environment_map_size", "fcptEnvironmentMapSize()") \
     X(float3, ambient, (), "uniforms_float.ambient", "fcptAmbient()") \
-    X(uint, maxBounces, (), "uniforms_uint.max_bounces", "fcptMaxBounces()")
-#define SCENE_LIST_4(X, XC, XB) \
+    X(uint, maxBounces, (), "uniforms_uint.max_bounces", "fcptMaxBounces()") \
+    /* A pixel's samples, path tracing without ReSTIR as with it */ \
     X(uint2, renderSize, (), "uniforms_uint.render_size", "fcptRenderSize()") \
     X(uint, frame, (), "uniforms_uint.frame", "fcptFrame()") \
+    X(uint, samples, (), "uniforms_uint.samples", "fcptSamples()") \
+    X(bool, currentDomain, (int2 p, out Domain dom), "currentDomain($0, &$1)", "fcptCurrentDomain($0, $1)", \
+        __target_intrinsic(glsl, "currentDomain($0, $1)")) \
+    X(bool, storedDomainInitial, (int2 p, uint seed, out Domain dom), "storedDomain(reservoir_initial, $0, &$2)", \
+        "fcptStoredDomainInitial($0, $1, $2)") \
+    X(void, storeReservoirInitial, (int2 p, Reservoir r, Hit x1), \
+        "storeReservoir(reservoir_initial_out, $0, $1, $2)", "fcptStoreReservoirInitial($0, $1, $2)") \
+    X(bool, restirUsed, (), "(RESTIR_USED)", "fcptRestirUsed()") \
+    X(float3, missed, (int2 p, Domain dom, float scale), "missed($0, $1, $2)", "fcptMissed($0, $1, $2)") \
+    X(void, addColor, (int2 p, float4 color), "addColor($0, $1)", "fcptAddColor($0, $1)")
+#define SCENE_LIST_4(X, XC, XB) \
     X(int4, pairing, (int2 texel, uint t), "textureLoad(pairing, $0, $1, 0)", "fcptPairing($0, $1)") \
     X(uint4, reservoirPrevious, (int2 q, uint layer), "textureLoad(reservoir_prev, $0, $1, 0)", \
         "fcptReservoirPrevious($0, $1)") \
@@ -773,8 +784,6 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptLoadReservoirInitial($0)") \
     X(Reservoir, loadReservoirTemporal, (int2 p), "loadReservoir(reservoir_temp, $0)", \
         "fcptLoadReservoirTemporal($0)") \
-    X(bool, storedDomainInitial, (int2 p, uint seed, out Domain dom), "storedDomain(reservoir_initial, $0, &$2)", \
-        "fcptStoredDomainInitial($0, $1, $2)") \
     X(bool, storedDomainTemporal, (int2 p, uint seed, out Domain dom), "storedDomain(reservoir_temp, $0, &$2)", \
         "fcptStoredDomainTemporal($0, $1, $2)") \
     XB(bool, sceneUnchanged, (), false, "fcptSceneUnchanged()") \
@@ -785,10 +794,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XC(Shift, shiftPrevious, (Domain dom, Reservoir r), "fcptShiftPrevious($0, $1)") \
     XC(Shift, walkCallable, (Domain dom, Reservoir r, bool replay, float scale, inout Selection sel), \
         "fcptWalk($0, $1, $2, $3, $4)") \
-    X(float2, pixelOf, (float3 position, bool previous), "pixelOf($0, $1)", "fcptPixelOf($0, $1)") \
-    X(bool, restirUsed, (), "(RESTIR_USED)", "fcptRestirUsed()") \
-    X(float3, missed, (int2 p, Domain dom, float scale), "missed($0, $1, $2)", "fcptMissed($0, $1, $2)") \
-    X(void, addColor, (int2 p, float4 color), "addColor($0, $1)", "fcptAddColor($0, $1)")
+    X(float2, pixelOf, (float3 position, bool previous), "pixelOf($0, $1)", "fcptPixelOf($0, $1)")
 #define SCENE_WAVE(XC) \
     XC(void, waveSave, (uint path, WaveState s, uint key), "fcptWaveSave($0, $1, $2)") \
     XC(void, waveLoad, (uint path, out WaveState s), "fcptWaveLoad($0, $1)") \
@@ -805,12 +811,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(void, queueDispatchStore, (uint x, uint y, uint z), "shift_queue.dispatch = array<u32, 3>($0, $1, $2)", \
         "fcptQueueDispatchStore($0, $1, $2)") \
     X(uint, queuedShifts, (uint index), "queued_shifts[$0]", "fcptQueuedShifts($0)") \
-    X(bool, currentDomain, (int2 p, out Domain dom), "currentDomain($0, &$1)", "fcptCurrentDomain($0, $1)", \
-        __target_intrinsic(glsl, "currentDomain($0, $1)")) \
-    X(uint, samples, (), "uniforms_uint.samples", "fcptSamples()") \
     X(uint, restirDecorrelation, (), "uniforms_uint.restir_decorrelation", "fcptRestirDecorrelation()") \
-    X(void, storeReservoirInitial, (int2 p, Reservoir r, Hit x1), \
-        "storeReservoir(reservoir_initial_out, $0, $1, $2)", "fcptStoreReservoirInitial($0, $1, $2)") \
     X(void, storeReservoirTemporal, (int2 p, Reservoir r, Hit x1), "storeReservoir(reservoir_temp_out, $0, $1, $2)", \
         "fcptStoreReservoirTemporal($0, $1, $2)") \
     X(void, storeReservoirPrevious, (int2 p, Reservoir r, Hit x1), "storeReservoir(reservoir_prev_out, $0, $1, $2)", \
@@ -2491,14 +2492,74 @@ public func partner<S: IScene>(scene: S, p: int2, t: uint) -> int2 {
 #endif
 
 #ifdef FK_RESTIR
-#ifdef FK_RESTIR_PASSES
 func passWalk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float,
     inout sel: Selection) -> Shift {
     __target_switch {
+#ifdef FK_RESTIR_PASSES
     case cuda: case cpp: return scene.walkCallable(dom, r, replay, scale, sel);
+#endif
     default: return walk<S, RESAMPLE>(scene, dom, r, replay, scale, sel);
     }
 }
+[ForceInline] void storeImage<S: IScene>(S scene, int2 p, inout Domain dom, inout Selection sel, inout float3 seen,
+    bool initial) {
+    if (initial) scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
+    else scene.addColor(p, float4(sel.color, 0.0f));
+}
+
+func seedDomain<S: IScene>(scene: S, p: int2, seed: uint, inout dom: Domain) -> bool {
+    __target_switch {
+    case wgsl: return dom.hit.instance_index != UINT_MAX;
+    default: return scene.storedDomainInitial(p, seed, dom);
+    }
+}
+
+func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, scale: float, out r: Reservoir,
+    out path: Domain, inout seen: float3) -> bool {
+    r = emptyReservoir();
+    r.seed = noiseOrigin(uint2(p), k);
+    r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(pixel, k), PATH_STRATUM, 7u);
+    path = dom;
+    if (seedDomain(scene, p, r.seed, path)) {
+        return true;
+    }
+    seen += scene.missed(p, path, scale);
+    return false;
+}
+
+public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_invocation_id: uint3) {
+    let p: int2 = int2(global_invocation_id.xy);
+    var dom: Domain = {};
+    if (!scene.currentDomain(p, dom)) {
+        if (STORE) scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
+        return;
+    }
+    let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
+    let pixel_seed: uint = stream(hash(scene.frame()), pixel);
+    var initial: Selection = emptySelection();
+    initial.random_state = stream(pixel_seed, STREAM_SELECT);
+    initial.sums = !scene.restirUsed();
+    initial.r.seed = stream(pixel_seed, 0u);
+    var hit: Hit = dom.hit;
+    let scale: float = 1.0f / float(scene.samples());
+    var seen: float3 = float3(0.0f);
+    for (var i: uint = 0u; i < scene.samples(); i++) {
+        var r: Reservoir;
+        var path: Domain;
+        if (!beginPath(scene, p, pixel, scene.frame() * scene.samples() + i, dom, scale, r, path, seen)) {
+            continue;
+        }
+        passWalk<S, STORE>(scene, path, r, false, scale, initial);
+        if (STORE && initial.r.seed == r.seed) {
+            hit = path.hit;
+        }
+    }
+    seen += initial.glow / float(scene.samples());
+    storeImage(scene, p, dom, initial, seen, true);
+    if (STORE) scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
+}
+
+#ifdef FK_RESTIR_PASSES
 func passShift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
     var sel: Selection = emptySelection();
     if (r.w <= 0.0f) {
@@ -2702,26 +2763,6 @@ public func queuedShift<S: IScene>(scene: S, workgroup_id: uint3, local_invocati
     return UINT_MAX;
 }
 
-func seedDomain<S: IScene>(scene: S, p: int2, seed: uint, inout dom: Domain) -> bool {
-    __target_switch {
-    case wgsl: return dom.hit.instance_index != UINT_MAX;
-    default: return scene.storedDomainInitial(p, seed, dom);
-    }
-}
-
-func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, scale: float, out r: Reservoir,
-    out path: Domain, inout seen: float3) -> bool {
-    r = emptyReservoir();
-    r.seed = noiseOrigin(uint2(p), k);
-    r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(pixel, k), PATH_STRATUM, 7u);
-    path = dom;
-    if (seedDomain(scene, p, r.seed, path)) {
-        return true;
-    }
-    seen += scene.missed(p, path, scale);
-    return false;
-}
-
 func regenerating<S: IScene>(scene: S, sums: bool) -> bool {
     return sums && scene.regenerates() && scene.samples() == 1u;
 }
@@ -2754,38 +2795,6 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
         }
     }
     return false;
-}
-
-public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_invocation_id: uint3) {
-    let p: int2 = int2(global_invocation_id.xy);
-    var dom: Domain = {};
-    if (!scene.currentDomain(p, dom)) {
-        if (STORE) scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
-        return;
-    }
-    let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
-    let pixel_seed: uint = stream(hash(scene.frame()), pixel);
-    var initial: Selection = emptySelection();
-    initial.random_state = stream(pixel_seed, STREAM_SELECT);
-    initial.sums = !scene.restirUsed();
-    initial.r.seed = stream(pixel_seed, 0u);
-    var hit: Hit = dom.hit;
-    let scale: float = 1.0f / float(scene.samples());
-    var seen: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < scene.samples(); i++) {
-        var r: Reservoir;
-        var path: Domain;
-        if (!beginPath(scene, p, pixel, scene.frame() * scene.samples() + i, dom, scale, r, path, seen)) {
-            continue;
-        }
-        passWalk<S, STORE>(scene, path, r, false, scale, initial);
-        if (STORE && initial.r.seed == r.seed) {
-            hit = path.hit;
-        }
-    }
-    seen += initial.glow / float(scene.samples());
-    storeImage(scene, p, dom, initial, seen, true);
-    if (STORE) scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
 public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint3) {
@@ -3001,11 +3010,6 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
 [ForceInline] void storeSky<S: IScene>(S scene, int2 p, inout Domain dom) {
     scene.storeReservoirPrevious(p, emptyReservoir(), dom.hit);
 }
-[ForceInline] void storeImage<S: IScene>(S scene, int2 p, inout Domain dom, inout Selection sel, inout float3 seen,
-    bool initial) {
-    if (initial) scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
-    else scene.addColor(p, float4(sel.color, 0.0f));
-}
 #endif
 
 #ifdef FK_RESTIR_PASSES
@@ -3153,9 +3157,14 @@ HOOK_EXPORT(restir_shift, (workgroup_id: uint3, local_invocation_index: uint), w
 HOOK_EXPORT(restir_spatial, (global_invocation_id: uint3), global_invocation_id)
 #endif
 #endif
+// The path tracer without ReSTIR, a pixel's samples summed; not in the CPU tests' build of the walk alone, whose
+// generated names they call
+#if defined(FK_RESTIR) && !defined(FK_RAYGEN_PASSES) && !defined(FK_PASS_KERNELS) \
+    && (defined(FK_RESTIR_PASSES) || !defined(FK_CPU))
+[CudaDeviceExport] public func pt_initial_hook(id: uint3) { restir_initial<HookScene, false>(HookScene(), id); }
+#endif
 #if defined(FK_RESTIR_PASSES) && !defined(FK_RAYGEN_PASSES)
 #ifndef FK_PASS_KERNELS
-[CudaDeviceExport] public func pt_initial_hook(id: uint3) { restir_initial<HookScene, false>(HookScene(), id); }
 HOOK_EXPORT(restir_temporal_count, (global_invocation_id: uint3, local_invocation_index: uint),
     global_invocation_id, local_invocation_index)
 HOOK_EXPORT(restir_temporal_prepass, (global_invocation_id: uint3, local_invocation_index: uint),
