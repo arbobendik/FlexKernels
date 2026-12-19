@@ -179,4 +179,52 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
     }
     return f;
 }
+
+// A material's MIS densities toward out_dir by the kind of bounce: its lobes' with the pair's own half vector as the
+// facets, the coat's the reflective one, 0 for delta lobes
+// One function in SPIR-V, as passWalk: copied into 92 calls it made most of the program
+#ifdef FK_NOISE_LINKED
+[noinline]
+#endif
+func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Material, eta: float2, refracted: bool)
+    -> float3 {
+    let n_i: float3 = n * sign(dot(n, - in_dir));
+    let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(in_dir, out_dir, n, eta.x, eta.y), refracted);
+    let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted), material.coat > 0.0f);
+    var throughputs: float3[6];
+    var pdfs: float[6];
+    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), throughputs, pdfs);
+    metalGlossy(material, throughputs, pdfs);
+    var density: float3 = float3(0.0f);
+    for (var i: uint = 0u; i < 6u; i++) {
+        if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += pdfs[i];
+    }
+    return density;
+}
+
+// The MIS densities of sampling out_dir from v = -in_dir by the kind of bounce, closures by their weights' shares, at
+// hero's indices
+func bdptDensity(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3 {
+    var eta: float2;
+    let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
+    let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
+    let count: uint = surfaceClosureCount(faced);
+    if (!(fullTarget() && count >= 2u)) {
+        return bdptLobesDensity(in_dir, out_dir, faced.smooth_n, faced.material, eta,
+            refracted);
+    }
+    let offset: uint = surfaceClosureOffset(faced);
+    var total: float = 0.0f;
+    var density: float3 = float3(0.0f);
+    for (var k: uint = 0u; k < count; k++) {
+        let weight: float = closureWeight(offset, k);
+        total += weight;
+        let closure: Material = closureMaterial(offset, k);
+        // Each closure refracts by its own IOR
+        let closure_eta: float2 = wavelengthEta(closure, dot(faced.smooth_n, - in_dir), wavelength);
+        density += weight * bdptLobesDensity(in_dir, out_dir, faced.smooth_n, closure,
+            closure_eta, refracted);
+    }
+    return select(float3(0.0f), density / total, total > 0.0f);
+}
 #endif
