@@ -580,3 +580,158 @@ static V occluder(const Tri& t) {
         m.transmission * (1 - m.metallic)) : ZERO;
     return scaled(through, t.coverage) + scaled(ONE, 1 - t.coverage);
 }
+
+// ---- SCENE_LIST_1
+static std::vector<uint32_t> trace_log;
+static bool trace_on = false;
+static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which the walks never should
+static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool, float = 0) {
+    const Hit hit = intersect(ray, max_len, surface, left);
+    last_dir = ray.unit_direction;
+    if (trace_on) trace_log.push_back(hit.instance_index == NONE ? 0x80000000u : hit.is_point_light ?
+        0x40000000u | hit.instance_index : hit.triangle_index);
+    return hit;
+}
+// Every occluder within l, lamps none, in order: the product of their occluderTransmittance and of exp(-extinction d)
+// over each segment between them, from the extinction given, switched at a volume's faces to its medium entering, to
+// none leaving, as FCPT's occluded
+static V attenuated(V through, V extinction, double d) {
+    return V(through.x * float(exp(-extinction.x * d)), through.y * float(exp(-extinction.y * d)),
+        through.z * float(exp(-extinction.z * d)));
+}
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t, uint32_t, uint32_t, bool surface,
+    float, float, Hit left, Hit) {
+    const double near = surface ? 1e-4 : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
+        d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
+    static std::vector<std::pair<double, uint32_t>> crossed;
+    crossed.clear();
+    for (uint32_t instance = 0; instance < offsets.size(); instance++) {
+        if (!slab(o, d, boxes[instance], l)) continue;
+        const uint32_t end = instance + 1 < offsets.size() ? offsets[instance + 1] : uint32_t(tris.size());
+        for (uint32_t i = offsets[instance]; i < end; i++) {
+            double along, u, v;
+            if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v) || !(along > near) || !(along < l)) continue;
+            const V t = occluder(tris[i]);
+            if (t.x == 0 && t.y == 0 && t.z == 0) return ZERO;
+            crossed.push_back({along, i});
+        }
+    }
+    std::sort(crossed.begin(), crossed.end());
+    V through = ONE;
+    double before = 0;
+    for (const auto& [at, i] : crossed) {
+        through = attenuated(through, extinction, at - before);
+        const V t = occluder(tris[i]);
+        through = V(through.x * t.x, through.y * t.y, through.z * t.z);
+        if (tris[i].encloses) extinction = dotv(tris[i].n, ray.unit_direction) > 0 ? ZERO : tris[i].volume.extinction;
+        before = at;
+    }
+    return attenuated(through, extinction, l - before);
+}
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t, V dir, V2) {
+    if (hit.is_point_light) {
+        lamp_surfaces++;
+        Surface none = {};
+        none.skip = true, none.random_state = state;
+        return none;
+    }
+    const Tri& t = tris[hit.triangle_index];
+    const float u = hit.uv.x, v = hit.uv.y;
+    const V smooth = unit(scaled(t.na, 1 - u - v) + scaled(t.nb, u) + scaled(t.nc, v));
+    Surface s = Surface{smooth, t.n, 1e-4f, t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
+    // Scene t's light, Blender's Mix Shader by Backfacing: its back no closure, black and not emitting. Seen along
+    // dir as FCPT's surfaceAtPath, else (sceneSurfaceAt, no dir) from origin; where neither tells, as at the hit
+    // itself, its view the ray just traced
+    if (backfacing_black && emissive(t)) {
+        float side = -dotv(dir, t.n);
+        if (side == 0) side = dotv(origin - t.a, t.n);
+        if (fabsf(side) < 1e-5f) side = -dotv(last_dir, t.n);
+        if (side < 0) s.material = lambert(ZERO);
+    }
+    s.coverage = t.coverage;
+    s.closure_offset = 0, s.closure_count = t.closures;
+    s.encloses = t.encloses, s.volume = t.volume;
+    return s;
+}
+Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 3, ZERO, V2(-1, -1));
+}
+V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t, uint32_t, float) {
+    const Lamp& l = lamps[k];
+    return l.shape == 0 || l.shape == 3 || dotv(dir, crossv(l.a, l.b)) > 0 ? l.L : ZERO;
+}
+// A lamp's: its emission alone toward dir, as FCPT's fcptLightSurfaceAt
+Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint32_t depth, float length) {
+    if (hit.is_point_light) {
+        Surface lamp = {};
+        lamp.material.emissive = HookScene_calculatePointLightContrib_0(hit.instance_index, dir, depth + 1, 0, length);
+        lamp.random_state = state;
+        return lamp;
+    }
+    // Seen along dir: from in front where dir runs against the face
+    return sceneSurfaceAt(hit, point - dir, state);
+}
+SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return SampleBSDF{}; }
+SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return SampleBSDF{}; }
+float HookScene_majorant_0(uint32_t) { return 0; }
+Vector<float, 4> HookScene_majorantCells_0(uint32_t, V) { return Vector<float, 4>(0, 0, 0, 0); }
+float HookScene_majorantCell_0(uint32_t, uint32_t) { return 0; }
+Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
+uint32_t HookScene_outsideAlone_0(Hit) { return NONE; }
+uint32_t HookScene_lampLimit_0(uint32_t) { return 0xFFFFFFFFu; }
+Medium HookScene_cameraMedium_0(V, float, U2* filling) { *filling = U2(NONE, NONE); return camera_medium; }
+Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }
+void HookScene_scattered_0(V, V) {}
+V HookScene_hitPosition_0(Hit hit) {
+    const Tri& t = tris[hit.triangle_index];
+    return scaled(t.a, 1 - hit.uv.x - hit.uv.y) + scaled(t.b, hit.uv.x) + scaled(t.c, hit.uv.y);
+}
+// Of the global triangle, as the walk asks (triangleOffset(instance) + the leaf's triangle within the instance); a
+// lamp's (triangle NONE, instance its number): (c, c + a, c + b)
+Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t instance, uint32_t triangle) {
+    if (triangle == NONE) {
+        const Lamp& l = lamps[instance];
+        const V a = l.c + l.a, b = l.c + l.b;
+        return Matrix<float, 3, 3>(l.c.x, l.c.y, l.c.z, a.x, a.y, a.z, b.x, b.y, b.z);
+    }
+    const Tri& t = tris[triangle];
+    return Matrix<float, 3, 3>(t.a.x, t.a.y, t.a.z, t.b.x, t.b.y, t.b.z, t.c.x, t.c.y, t.c.z);
+}
+LightBounds HookScene_lightBounds_0(uint32_t n) { return nodes[n].b; }
+U4 HookScene_lightNode_0(uint32_t n) { return nodes[n].leaf; }
+uint32_t HookScene_lightSecond_0(uint32_t n) { return nodes[n].second; }
+// An emitter's slot: its global triangle, a lamp's tris.size() + 1 + k; its trail x low, y high, z its leaf
+uint32_t HookScene_lightSlot_0(Hit hit) {
+    if (hit.instance_index == NONE) return NONE;
+    if (hit.is_point_light) return lampSlot(hit.instance_index);
+    return emissive(tris[hit.triangle_index]) ? hit.triangle_index : NONE;
+}
+U4 HookScene_lightTrail_0(uint32_t j) {
+    return j < trails.size() ? U4(uint32_t(trails[j]), uint32_t(trails[j] >> 32), leaf_nodes[j], 0) : U4(0, 0, NONE, 0);
+}
+bool HookScene_slotLeaf_0(uint32_t n, uint32_t j, U4) { return nodes[n].leaf.x != 0 && nodes[n].slot == j; }
+Light HookScene_light_0(uint32_t k) { return Light{lamps[k].c, 0, ZERO, 0, lamps[k].r}; }
+uint32_t HookScene_triangleOffset_0(uint32_t instance) { return offsets[instance]; }
+V HookScene_env_map_sample_0(V dir, uint32_t, uint32_t) { return sky(dir); }
+Vector<float, 4> HookScene_environmentCdf_0(U2 cell) {
+    return sky_w ? sky_cdf[cell.y * (sky_w + 1) + cell.x] : Vector<float, 4>(0, 0, 0, 0);
+}
+U2 HookScene_environmentCdfSize_0() { return sky_w ? U2(sky_w + 1, sky_h) : U2(1, 1); }
+U2 HookScene_environmentMapSize_0() { return sky_w ? U2(sky_w, sky_h) : U2(1, 1); }  // No map: the world is ambient()
+V HookScene_ambient_0() { return environment_color; }
+static uint32_t bounces = 8;
+uint32_t HookScene_maxBounces_0() { return bounces; }
+bool fcptVaryingUsed() { return false; }
+bool fcptHairUsed() { return false; }
+bool fcptDispersionUsed() { return dispersion_on; }
+bool fcptLampsUsed() { return !lamps.empty(); }
+bool fcptShadowFirst() { return true; }
+bool fcptWorldReadsPath() { return false; }
+bool fcptFlagsEscapes() { return false; }
+bool fcptSceneUnchanged() { return false; }
+bool fcptPreviousScenes() { return false; }
+bool fcptCameraMediaUsed() { return true; }
+bool fcptRoughGlassUsed() { return true; }
+bool fcptTemporalQueued() { return false; }
+bool fcptRegenerates() { return false; }
