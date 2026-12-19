@@ -1,0 +1,1241 @@
+// Bidirectional path tracing against the unidirectional walk on a small Cornell box of triangles, on the CPU
+// build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8]
+//     [rows=all|default] [at=X] [out=DIR]
+// Scenes: a the empty box, b a rough metal block in it, c a smooth glass block, d the light 10 times smaller across at
+// 100 times the emission, e a smooth glass ball of flat triangles, f..i a block of smooth glass, mirror, rough glass
+// and glass of IOR 1.0001; j the ceiling open to a mapped sky alone, bright above; k lamps besides the ceiling's light:
+// a sphere, a rectangle facing down and an ellipse facing the camera; l the ceiling open to the sun 1e9 away under a
+// dim sky, a small emitter on the right wall; m the back wall a mix of closures, Lambert and rough metal; n smooth normals
+// on a diffuse and a glossy ball; o a half covered Lambert and a tinted pane of IOR 1; p a grey medium of g 0.3 filling
+// the box and the camera, q one of coloured extinction and g -0.5, each also run with Cycles' volume bounces limited
+// to 0 and 1 and with 3 transparent passes (fkBounceLimits); r f's glass dispersive. Each frame renders every pixel
+// once by pt_initial_hook (restir_initial with ReSTIR off, the walk through walkCallable) or bdpt_hook at paths()
+// samples per pixel; a pixel's frame value is its addColor plus the splats landing on it, so that per pixel, per 4 x 4
+// block and over the image the frames give means and standard errors, splats' correlations between pixels included.
+// Built with -DBDPT_STRATEGY=1, 2 or 3 beside the walk's FK_BDPT_STRATEGY, BDPT is s = 0, s = 1 or t = 1 alone,
+// unweighted: each alone complete on the diffuse scene a. mode=ref (scenes a..i) checks both against a tracer of the test's own
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <chrono>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <array>
+#include <map>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+#include "pathtracer.cpp"
+#ifndef BDPT_STRATEGY
+#define BDPT_STRATEGY 0
+#endif
+static const char* const BDPT_NAME = BDPT_STRATEGY == 1 ? "bdpt s=0" : BDPT_STRATEGY == 2 ? "bdpt s=1"
+    : BDPT_STRATEGY == 3 ? "bdpt t=1" : "bdpt";
+
+using V = Vector<float, 3>;
+using V2 = Vector<float, 2>;
+using I2 = Vector<int32_t, 2>;
+using U2 = Vector<uint32_t, 2>;
+using U4 = Vector<uint32_t, 4>;
+static const uint32_t NONE = 0xFFFFFFFFu;
+static const float PI_F = 3.14159265f;
+static const V ZERO(0, 0, 0), ONE(1, 1, 1);
+static const Hit NO_HIT = {V2(0, 0), NONE, 0, 0, 0};
+static V vec(double x, double y, double z) { return V(float(x), float(y), float(z)); }
+static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
+static V crossv(V a, V b) { return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
+static float lengthv(V a) { return sqrtf(dotv(a, a)); }
+static V unit(V a) { return scaled(a, 1 / lengthv(a)); }
+
+// ---- Scene: instance 0 the walls, 1 the light, 2 and on the objects, each instance's triangles in a row; flat
+// triangles but where a scene gives corner normals, smooth_n then their interpolation
+static Material lambert(V albedo, float emits = 0) {
+    return Material{albedo, scaled(ONE, emits), 1, 0, 0, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+}
+static Material metal(V albedo, float roughness) {
+    return Material{albedo, ZERO, roughness, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+}
+static Material glass(float ior, V albedo = ONE) {
+    return Material{albedo, ZERO, 0, 0, 1, ior, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+}
+// Corners a, b, c, unit face normal n (cross(b - a, c - a)), instance and its triangle within it; corner normals,
+// coverage and a count of closures (fkClosureMaterial(0, k), 0 for its material alone); a volume's face, its medium
+// behind it (against n)
+struct Tri {
+    V a, b, c, n;
+    uint32_t instance, local;
+    Material m;
+    V na, nb, nc;
+    float coverage;
+    uint32_t closures;
+    bool encloses = false;
+    Medium volume = Medium{ZERO, ZERO};
+};
+static std::vector<Tri> tris;
+static std::vector<uint32_t> offsets;  // First global triangle of each instance
+static std::vector<std::array<V, 2>> boxes;  // Each instance's bounds
+static V environment_color = ZERO;     // Black world: ambient and missed rays
+static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is in
+static float at = 0;                // The scene's triangles and its camera moved by this along each axis
+static bool volumes = false;        // Whether the scene has volumes (p, q)
+static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
+static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
+static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
+// A triangle facing hint, its corner normals those given or its face's
+static void addTri(uint32_t instance, V a, V b, V c, const Material& m, V hint, const V* normals = nullptr) {
+    while (offsets.size() <= instance) offsets.push_back(uint32_t(tris.size()));
+    V n = unit(crossv(b - a, c - a)), na = n, nb = n, nc = n;
+    if (normals) na = normals[0], nb = normals[1], nc = normals[2];
+    if (dotv(n, hint) < 0) std::swap(b, c), std::swap(nb, nc), n = scaled(n, -1);
+    if (!normals) na = nb = nc = n;
+    uint32_t local = uint32_t(tris.size()) - offsets[instance];
+    tris.push_back({a, b, c, n, instance, local, m, na, nb, nc, 1, 0});
+}
+static void addQuad(uint32_t instance, V a, V b, V c, V d, const Material& m, V hint) {
+    addTri(instance, a, b, c, m, hint), addTri(instance, a, c, d, m, hint);
+}
+// A box of half sizes h about center, turned by angle about y, faces outward
+static void addBox(uint32_t instance, V center, V h, float angle, const Material& m) {
+    V corner[8];
+    for (int i = 0; i < 8; i++) {
+        const float x = i & 1 ? h.x : -h.x, y = i & 2 ? h.y : -h.y, z = i & 4 ? h.z : -h.z;
+        corner[i] = center + V(x * cosf(angle) + z * sinf(angle), y, -x * sinf(angle) + z * cosf(angle));
+    }
+    const int faces[6][4] = {{0, 1, 3, 2}, {4, 5, 7, 6}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 3, 7, 5}};
+    for (auto& f : faces) {
+        const V mid = scaled(corner[f[0]] + corner[f[1]] + corner[f[2]] + corner[f[3]], 0.25f);
+        addQuad(instance, corner[f[0]], corner[f[1]], corner[f[2]], corner[f[3]], m, mid - center);
+    }
+}
+// An icosahedron subdivided levels times onto the sphere, faces outward; smooth > 0 gives each corner the normal
+// unit((1 - smooth) n_face + smooth n_sphere), tilted off the face by about smooth times the corner's angle to it
+static void addBall(uint32_t instance, V center, float radius, int levels, const Material& m, float smooth = 0) {
+    const float g = (1 + sqrtf(5)) / 2;
+    std::vector<V> v = {V(-1, g, 0), V(1, g, 0), V(-1, -g, 0), V(1, -g, 0), V(0, -1, g), V(0, 1, g), V(0, -1, -g),
+        V(0, 1, -g), V(g, 0, -1), V(g, 0, 1), V(-g, 0, -1), V(-g, 0, 1)};
+    std::vector<std::array<V, 3>> f;
+    const int ico[20][3] = {{0, 11, 5}, {0, 5, 1}, {0, 1, 7}, {0, 7, 10}, {0, 10, 11}, {1, 5, 9}, {5, 11, 4},
+        {11, 10, 2}, {10, 7, 6}, {7, 1, 8}, {3, 9, 4}, {3, 4, 2}, {3, 2, 6}, {3, 6, 8}, {3, 8, 9}, {4, 9, 5},
+        {2, 4, 11}, {6, 2, 10}, {8, 6, 7}, {9, 8, 1}};
+    for (auto& t : ico) f.push_back({unit(v[t[0]]), unit(v[t[1]]), unit(v[t[2]])});
+    for (int l = 0; l < levels; l++) {
+        std::vector<std::array<V, 3>> next;
+        for (auto& t : f) {
+            const V ab = unit(t[0] + t[1]), bc = unit(t[1] + t[2]), ca = unit(t[2] + t[0]);
+            next.push_back({t[0], ab, ca}), next.push_back({ab, t[1], bc}), next.push_back({ca, bc, t[2]}),
+                next.push_back({ab, bc, ca});
+        }
+        f = next;
+    }
+    for (auto& t : f) {
+        V face = unit(crossv(t[1] - t[0], t[2] - t[0]));
+        if (dotv(face, t[0] + t[1] + t[2]) < 0) face = scaled(face, -1);
+        V normals[3];
+        for (int i = 0; i < 3; i++) normals[i] = unit(scaled(face, 1 - smooth) + scaled(t[i], smooth));
+        addTri(instance, center + scaled(t[0], radius), center + scaled(t[1], radius), center + scaled(t[2], radius), m,
+            t[0] + t[1] + t[2], smooth > 0 ? normals : nullptr);
+    }
+}
+
+// ---- Lamps (FCPT's, leaf.x 2): shape 0 a sphere of radius r about c, 1 a rectangle c + u a + v b, |u|, |v| <= 1, 2 an
+// ellipse, u^2 + v^2 <= 1, 3 a soft lamp, the disk of radius r about c facing each point it lights; rectangles and
+// ellipses emit toward -(a x b), radiance L
+struct Lamp { V c, a, b; float r; uint32_t shape; V L; };
+static std::vector<Lamp> lamps;
+static uint32_t sun = NONE;  // The lamp at infinity, else NONE
+static float area(const Lamp& l) {
+    const float ab = lengthv(crossv(l.a, l.b));
+    return l.shape == 0 ? 4 * PI_F * l.r * l.r : l.shape == 1 ? 4 * ab : l.shape == 3 ? PI_F * l.r * l.r : PI_F * ab;
+}
+// ---- Sky: an equirect map of sky_w x sky_h cells in FK's sky frame, (s, t) = (atan2(-f.z, -f.x) / 2 PI + 0.5,
+// acos(f.y) / PI) of f = skyFrame(dir); its CDF as FCPT's environment.h lays it out (map-lights-media.md B.2)
+static uint32_t sky_w = 0, sky_h = 0;
+static std::vector<V> sky_texels;
+static std::vector<Vector<float, 4>> sky_cdf;  // (w + 1) x h
+static float p_sky = 0, p_sun = 0;             // bdptLights' shares of light subpaths
+static V skyFrame(V d) { return V(-d.x, d.z, d.y); }  // zUp(): true on cpp
+static V sky(V dir) {
+    if (!sky_w) return environment_color;
+    const V f = skyFrame(dir);
+    const float s = atan2f(-f.z, -f.x) / (2 * PI_F) + 0.5f, t = acosf(fminf(fmaxf(f.y, -1.0f), 1.0f)) / PI_F;
+    const uint32_t x = std::min(uint32_t(s * sky_w), sky_w - 1), y = std::min(uint32_t(t * sky_h), sky_h - 1);
+    return sky_texels[y * sky_w + x];
+}
+// The map's direction of a cell's centre, to place its features
+static V skyCell(float column, float row) {
+    const float phi = (column + 0.5f) / sky_w * 2 * PI_F, theta = (row + 0.5f) / sky_h * PI_F;
+    return skyFrame(V(sinf(theta) * cosf(phi), cosf(theta), sinf(theta) * sinf(phi)));
+}
+// A sky of w x h cells, of base radiance base modulated by its column and row, bright cells set after
+static void setSky(uint32_t w, uint32_t h, V base) {
+    sky_w = w, sky_h = h, sky_texels.assign(w * h, ZERO);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            sky_texels[y * w + x] = scaled(base, (1 + 0.5f * sinf(1.3f * x)) * (0.6f + 0.8f * y / h));
+}
+static void buildSkyCdf() {
+    sky_cdf.assign((sky_w + 1) * sky_h, Vector<float, 4>(0, 0, 0, 0));
+    std::vector<double> rows(sky_h, 0);
+    double total = 0;
+    for (uint32_t y = 0; y < sky_h; y++) {
+        const double weight = sin((y + 0.5) / sky_h * M_PI);
+        std::vector<double> cell(sky_w);
+        for (uint32_t x = 0; x < sky_w; x++) {
+            const V c = sky_texels[y * sky_w + x];
+            cell[x] = (0.299 * c.x + 0.587 * c.y + 0.114 * c.z) * weight, rows[y] += cell[x];
+        }
+        double sum = 0;
+        for (uint32_t x = 0; x < sky_w; x++)
+            sum += cell[x], sky_cdf[y * (sky_w + 1) + x] = Vector<float, 4>(x + 1 == sky_w ? 1.0f
+                : float(sum / rows[y]), float(cell[x] / rows[y]), 0, 0);
+        total += rows[y];
+    }
+    double sum = 0;
+    for (uint32_t y = 0; y < sky_h; y++)
+        sum += rows[y], sky_cdf[y * (sky_w + 1) + sky_w] = Vector<float, 4>(y + 1 == sky_h ? 1.0f : float(sum / total),
+            float(rows[y] / total), 0, 0);
+}
+
+static void buildLightTree();
+static std::array<V, 2> boundsOf(uint32_t first, uint32_t end);
+static std::vector<Material> closure_materials;
+static std::vector<float> closure_weights;
+// fkClosureMaterial and fkClosureWeight: scene m's back wall, a red Lambert and a rough white metal, half each
+static Material mixMaterial(uint32_t offset, uint32_t k) { return closure_materials[offset + k]; }
+static float mixWeight(uint32_t offset, uint32_t k) { return closure_weights[offset + k]; }
+// The box [-1, 1]^3 open toward +z, the light a square of side `side` just below the ceiling facing down; scenes
+// past i open the ceiling to a sky (j, l), add lamps (k), mix closures (m), smooth normals (n) or alpha passes (o)
+static void buildScene(char id) {
+    tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
+    volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
+    backfacing_black = id == 't';
+    environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
+    // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
+    const auto wall = [&](V albedo) {
+        Material m = lambert(albedo);
+        if (id == 's') m.roughness = 0.5f, m.ior = 1.5f;
+        return m;
+    };
+    if (id == 't') {
+        // FCPT's scenes/cornell.blend as Blender has it, its 16 faces' corners and face normals (Blender's x, y, z
+        // to x, z - 1, -y - 1.5, so that the camera at Blender's (0, -5, 1) sits at (0, 0, 3.5)), each quad split
+        // (0, 1, 2), (0, 2, 3) as Blender's loop triangles; its left wall is not flat; the light diffuse as well as
+        // emitting
+        const auto at = [](float x, float y, float z) { return V(x, z - 1, -y - 1.5f); };
+        const Material white = lambert(V(0.725f, 0.71f, 0.68f)), red = lambert(V(0.63f, 0.065f, 0.05f)),
+            green = lambert(V(0.14f, 0.45f, 0.091f));
+        Material light = lambert(V(0.78f, 0.78f, 0.78f));
+        light.emissive = V(17, 12, 4);
+        const float corners[16][12] = {
+            {-1.01f, -0.99f, 0.0f, 1.0f, -0.99f, 0.0f, 1.0f, 1.04f, 0.0f, -0.99f, 1.04f, 0.0f},
+            {-1.02f, -0.99f, 1.99f, -1.02f, 1.04f, 1.99f, 1.0f, 1.04f, 1.99f, 1.0f, -0.99f, 1.99f},
+            {-0.99f, 1.04f, 0.0f, 1.0f, 1.04f, 0.0f, 1.0f, 1.04f, 1.99f, -1.02f, 1.04f, 1.99f},
+            {1.0f, 1.04f, 0.0f, 1.0f, -0.99f, 0.0f, 1.0f, -0.99f, 1.99f, 1.0f, 1.04f, 1.99f},
+            {-1.01f, -0.99f, 0.0f, -0.99f, 1.04f, 0.0f, -1.02f, 1.04f, 1.99f, -1.02f, -0.99f, 1.99f},
+            {0.53f, -0.75f, 0.6f, 0.7f, -0.17f, 0.6f, 0.13f, 0.0f, 0.6f, -0.05f, -0.57f, 0.6f},
+            {-0.05f, -0.57f, 0.0f, -0.05f, -0.57f, 0.6f, 0.13f, 0.0f, 0.6f, 0.13f, 0.0f, 0.0f},
+            {0.53f, -0.75f, 0.0f, 0.53f, -0.75f, 0.6f, -0.05f, -0.57f, 0.6f, -0.05f, -0.57f, 0.0f},
+            {0.7f, -0.17f, 0.0f, 0.7f, -0.17f, 0.6f, 0.53f, -0.75f, 0.6f, 0.53f, -0.75f, 0.0f},
+            {0.13f, 0.0f, 0.0f, 0.13f, 0.0f, 0.6f, 0.7f, -0.17f, 0.6f, 0.7f, -0.17f, 0.0f},
+            {-0.53f, -0.09f, 1.2f, 0.04f, 0.09f, 1.2f, -0.14f, 0.67f, 1.2f, -0.71f, 0.49f, 1.2f},
+            {-0.53f, -0.09f, 0.0f, -0.53f, -0.09f, 1.2f, -0.71f, 0.49f, 1.2f, -0.71f, 0.49f, 0.0f},
+            {-0.71f, 0.49f, 0.0f, -0.71f, 0.49f, 1.2f, -0.14f, 0.67f, 1.2f, -0.14f, 0.67f, 0.0f},
+            {-0.14f, 0.67f, 0.0f, -0.14f, 0.67f, 1.2f, 0.04f, 0.09f, 1.2f, 0.04f, 0.09f, 0.0f},
+            {0.04f, 0.09f, 0.0f, 0.04f, 0.09f, 1.2f, -0.53f, -0.09f, 1.2f, -0.53f, -0.09f, 0.0f},
+            {-0.24f, -0.16f, 1.98f, -0.24f, 0.22f, 1.98f, 0.23f, 0.22f, 1.98f, 0.23f, -0.16f, 1.98f}};
+        for (int f = 0; f < 16; f++) {
+            const float* c = corners[f];
+            const V q[4] = {at(c[0], c[1], c[2]), at(c[3], c[4], c[5]), at(c[6], c[7], c[8]), at(c[9], c[10], c[11])};
+            // Blender's face normal, Newell's, as the hint: each triangle faces as its quad
+            V n = ZERO;
+            for (int i = 0; i < 4; i++) {
+                const V u = q[i], v = q[(i + 1) % 4];
+                n = n + V((u.y - v.y) * (u.z + v.z), (u.z - v.z) * (u.x + v.x), (u.x - v.x) * (u.y + v.y));
+            }
+            const Material& m = f == 15 ? light : f == 3 ? green : f == 4 ? red : white;
+            // Corner normals Blender's face normal, as FCPT exports a flat face's: off the left wall's triangles
+            const V corner[3] = {unit(n), unit(n), unit(n)};
+            addTri(0, q[0], q[1], q[2], m, n, corner), addTri(0, q[0], q[2], q[3], m, n, corner);
+        }
+    } else {
+        const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
+            green = wall(V(0.1f, 0.5f, 0.1f));
+        const bool open = id == 'j' || id == 'l';
+        addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
+        if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
+        addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
+        if (id == 'm') {
+            // The back wall a mix of a red Lambert and a rough white metal, half each
+            tris.back().closures = tris[tris.size() - 2].closures = 2;
+            tris.back().m = tris[tris.size() - 2].m = closure_materials[0];
+        }
+        addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
+        addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
+        const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
+        if (!open && id != 's' && id != 'y') addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s),
+            lambert(ZERO, emits), V(0, -1, 0));
+        if (id == 's') {
+            // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
+            lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.25f), V(0.25f, 0, 0), 0, 1, V(15, 15, 15)});
+            addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, wall(V(0.7f, 0.7f, 0.7f)));
+        }
+        if (id == 'b') addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, metal(V(0.9f, 0.7f, 0.5f), 0.3f));
+        if (id == 'c') addBox(2, V(0.3f, -0.65f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
+        if (id == 'r') {
+            Material m = glass(1.5f);
+            m.dispersion = 0.5f;
+            addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+        }
+        if (id == 'f') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
+        if (id == 'g') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.0f));
+        if (id == 'h') {
+            Material m = glass(1.5f);
+            m.roughness = 0.3f;
+            addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+        }
+        if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
+        if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
+        if (id == 'j') {
+            // The sky alone, bright about +y above the open ceiling
+            setSky(16, 8, V(0.25f, 0.3f, 0.45f));
+            sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
+                sky_texels[4 * 16 + 4] = V(10, 9, 8), sky_texels[4 * 16 + 3] = V(6, 6, 6);
+            p_sky = 1;
+        }
+        if (id == 'k') {
+            // A sphere lamp, a rectangle facing down and an ellipse on the back wall facing the camera
+            lamps.push_back({V(-0.45f, 0.25f, -0.35f), ZERO, ZERO, 0.1f, 0, V(12, 10, 8)});
+            lamps.push_back({V(0.45f, 0.92f, -0.45f), V(0, 0, 0.12f), V(0.18f, 0, 0), 0, 1, V(20, 20, 20)});
+            lamps.push_back({V(0.35f, -0.25f, -0.97f), V(0, 0.15f, 0), V(0.2f, 0, 0), 0, 2, V(4, 8, 14)});
+        }
+        if (id == 'l') {
+            // The sun 1e9 away, 0.5 degrees in radius, a dim sky and a small emitter on the right wall
+            setSky(16, 8, V(0.05f, 0.07f, 0.12f));
+            const V toward = unit(V(0.3f, 1, -0.25f));
+            const float far = 1e9f;
+            lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.5f * PI_F / 180), 0, V(8000, 7000, 5500)});
+            sun = 0, p_sun = 0.5f, p_sky = 0.25f;
+            addQuad(1, V(0.995f, -0.5f, -0.6f), V(0.995f, -0.2f, -0.6f), V(0.995f, -0.2f, -0.3f),
+                V(0.995f, -0.5f, -0.3f), lambert(ZERO, 4), V(-1, 0, 0));
+        }
+        if (id == 'n') {
+            // Smooth normals a few degrees off the faces: a diffuse ball and a glossy one
+            addBall(2, V(-0.4f, -0.6f, -0.3f), 0.38f, 1, lambert(V(0.8f, 0.8f, 0.6f)), 0.25f);
+            addBall(3, V(0.4f, -0.62f, 0.15f), 0.36f, 1, metal(V(0.95f, 0.8f, 0.5f), 0.3f), 0.25f);
+        }
+        if (id == 'y' || id == 'z') {
+            // Four balls of 20 triangles, their normals up to 37 degrees off the faces, so that many rays sampled leave
+            // to the wrong side of the face: diffuse, rough metal, a mirror and rough glass, under a rectangle lamp
+            // the ceiling's size or, no box around them, under a sky
+            if (id == 'y') lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.9f), V(0.9f, 0, 0), 0, 1, V(2, 2, 2)});
+            else tris.clear(), setSky(16, 8, V(0.5f, 0.5f, 0.5f)), p_sky = 1;
+            Material rough = glass(1.5f);
+            rough.roughness = 0.3f;
+            addBall(2, V(-0.48f, 0.4f, 0), 0.48f, 0, lambert(V(0.9f, 0.9f, 0.9f)), 1);
+            addBall(3, V(0.48f, 0.4f, 0), 0.48f, 0, metal(V(0.9f, 0.9f, 0.9f), 0.3f), 1);
+            addBall(4, V(-0.48f, -0.5f, 0), 0.48f, 0, metal(V(0.9f, 0.9f, 0.9f), 0), 1);
+            addBall(5, V(0.48f, -0.5f, 0), 0.48f, 0, rough, 1);
+        }
+        if (id == 'o') {
+            // A yellow Lambert half covered before the back wall, a tinted pane of IOR 1 nearer the camera
+            addQuad(2, V(-0.7f, -0.9f, -0.4f), V(-0.1f, -0.9f, -0.4f), V(-0.1f, 0.1f, -0.4f), V(-0.7f, 0.1f, -0.4f),
+                lambert(V(0.8f, 0.7f, 0.1f)), V(0, 0, 1));
+            tris.back().coverage = tris[tris.size() - 2].coverage = 0.5f;
+            addQuad(3, V(0.05f, -1, 0.3f), V(0.75f, -1, 0.3f), V(0.75f, 0.4f, 0.3f), V(0.05f, 0.4f, 0.3f),
+                glass(1.0f, V(0.3f, 0.8f, 0.9f)), V(0, 0, 1));
+        }
+        if (id == 'v') {
+            // The lobes of other kinds: a sheen box, a translucent one, a diffuse and a glossy toon ball, a coated
+            // back wall
+            Material sheen = lambert(V(0.3f, 0.5f, 0.7f));
+            sheen.sheen = V(0.9f, 0.8f, 0.6f), sheen.sheen_roughness = 0.4f;
+            addBox(2, V(-0.45f, -0.6f, -0.35f), V(0.3f, 0.4f, 0.3f), 0.4f, sheen);
+            Material translucent = lambert(V(0.2f, 0.2f, 0.2f));
+            translucent.translucent = V(0.6f, 0.7f, 0.3f);
+            addBox(3, V(0.45f, -0.75f, -0.4f), V(0.25f, 0.25f, 0.25f), -0.3f, translucent);
+            Material toon = lambert(V(0.8f, 0.6f, 0.5f)), glossy_toon = metal(V(0.9f, 0.9f, 0.8f), 0.2f);
+            toon.toon = V(0.8f, 0.8f * 0.5f, 0.8f * 0.2f), glossy_toon.toon = V(-0.8f, -0.8f * 0.3f, -0.8f * 0.1f);
+            addBall(4, V(-0.2f, -0.2f, 0.35f), 0.22f, 2, toon, 1);
+            addBall(5, V(0.4f, -0.25f, 0.25f), 0.22f, 2, glossy_toon, 1);
+            for (Tri& t : tris)
+                if (t.instance == 0 && t.n.z > 0.5f) t.m.coat = 0.8f, t.m.coat_roughness = 0.1f;
+        }
+        if (id == 'w') {
+            // Soft lamps (Cycles' soft falloff, shape 3): one under the ceiling, a small one low by the left wall,
+            // and a rough metal box catching both
+            lamps.push_back({V(0.1f, 0.6f, -0.2f), ZERO, ZERO, 0.12f, 3, V(30, 26, 20)});
+            lamps.push_back({V(-0.7f, -0.6f, 0.2f), ZERO, ZERO, 0.04f, 3, V(200, 120, 60)});
+            addBox(2, V(0.35f, -0.6f, -0.3f), V(0.3f, 0.4f, 0.3f), 0.4f, metal(V(0.9f, 0.8f, 0.6f), 0.25f));
+        }
+        if (id == 'u') {
+            // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
+            addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
+                V(0, -1, 0));
+        }
+        if (id == 'p' || id == 'q') {
+            // A homogeneous medium filling the box and the camera: a closed volume of IOR 1 faces just inside the
+            // walls, the light within it, reaching past the camera at z = 3.5; past its faces no medium
+            const V extinction = id == 'p' ? V(0.4f, 0.4f, 0.4f) : V(0.2f, 0.4f, 0.6f);
+            Medium medium = Medium{id == 'p' ? V(0.3f, 0.3f, 0.3f) : scaled(extinction, 0.5f), extinction};
+            medium.g = id == 'p' ? 0.3f : -0.5f;
+            const uint32_t first = uint32_t(tris.size());
+            addBox(2, V(0, 0, 1.501f), V(0.998f, 0.998f, 2.499f), 0, glass(1.0f));
+            for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = medium;
+            camera_medium = medium;
+        }
+    }
+    for (Tri& t : tris) for (V* p : {&t.a, &t.b, &t.c}) *p = *p + V(at, at, at);
+    offsets.push_back(uint32_t(tris.size()));
+    boxes.clear();
+    for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+    offsets.pop_back();
+    if (sky_w) buildSkyCdf();
+    buildLightTree();
+}
+
+// ---- Light tree over the emitters, emissive triangles and lamps, depth first: first child n + 1, second
+// lightSecond(n)
+// Slots: a triangle's its global number, lamp k's tris.size() + 1 + k (FCPT's count + 1 + k)
+struct Node { LightBounds b; U4 leaf; uint32_t second, slot; };
+static std::vector<Node> nodes;
+static std::vector<uint64_t> trails;     // By slot: bit d set where the way down took the second child
+static std::vector<uint32_t> leaf_nodes; // By slot: its leaf, NONE if none
+static V minv(V a, V b) { return V(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z)); }
+static V maxv(V a, V b) { return V(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z)); }
+static std::array<V, 2> boundsOf(uint32_t first, uint32_t end) {
+    V low = scaled(ONE, 1e30f), high = scaled(ONE, -1e30f);
+    for (uint32_t i = first; i < end; i++)
+        low = minv(minv(minv(low, tris[i].a), tris[i].b), tris[i].c),
+            high = maxv(maxv(maxv(high, tris[i].a), tris[i].b), tris[i].c);
+    return {low, high};
+}
+static uint32_t lampSlot(uint32_t k) { return uint32_t(tris.size()) + 1 + k; }
+static std::array<V, 2> lampBounds(const Lamp& l) {
+    if (l.shape == 0 || l.shape == 3) return {l.c - scaled(ONE, l.r), l.c + scaled(ONE, l.r)};
+    const V e = V(fabsf(l.a.x) + fabsf(l.b.x), fabsf(l.a.y) + fabsf(l.b.y), fabsf(l.a.z) + fabsf(l.b.z));
+    return {l.c - e, l.c + e};
+}
+struct Emitter { uint32_t slot; V centroid; LightBounds b; U4 leaf; };
+static std::vector<Emitter> emitters;
+static uint32_t buildNode(std::vector<uint32_t> ids, int depth, uint64_t trail) {
+    const uint32_t n = uint32_t(nodes.size());
+    nodes.push_back({});
+    if (ids.size() == 1) {
+        const Emitter& e = emitters[ids[0]];
+        nodes[n] = {e.b, e.leaf, 0, e.slot};
+        trails[e.slot] = trail, leaf_nodes[e.slot] = n;
+        return n;
+    }
+    // Split at the median along the centroids' longest axis
+    V low = scaled(ONE, 1e30f), high = scaled(ONE, -1e30f);
+    for (uint32_t i : ids) low = minv(low, emitters[i].centroid), high = maxv(high, emitters[i].centroid);
+    const V extent = high - low;
+    const int axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
+    auto key = [&](uint32_t i) { const V s = emitters[i].centroid; return axis == 0 ? s.x : axis == 1 ? s.y : s.z; };
+    std::sort(ids.begin(), ids.end(), [&](uint32_t i, uint32_t j) { return key(i) < key(j); });
+    const size_t half = ids.size() / 2;
+    const uint32_t first = buildNode(std::vector<uint32_t>(ids.begin(), ids.begin() + half), depth + 1, trail);
+    const uint32_t second = buildNode(std::vector<uint32_t>(ids.begin() + half, ids.end()), depth + 1,
+        trail | 1ull << depth);
+    const LightBounds &a = nodes[first].b, &b = nodes[second].b;
+    // One normal cone where both children face alike, else every direction
+    const bool alike = a.cos_theta_o == 1 && b.cos_theta_o == 1 && dotv(a.w, b.w) > 0.99999f;
+    nodes[n] = {LightBounds{minv(a.low, b.low), maxv(a.high, b.high), alike ? a.w : V(0, 0, 1), a.phi + b.phi,
+        alike ? 1.0f : -1.0f}, U4(0, 0, 0, 0), second, NONE};
+    return n;
+}
+// BDPT's light subpath starts: a float CDF over the emitters' slots by their leaves' power, as FCPT's host, the sun
+// apart
+static std::vector<float> start_cdf;
+static std::vector<uint32_t> start_slots;
+static void buildLightTree() {
+    emitters.clear();
+    for (uint32_t i = 0; i < tris.size(); i++) {
+        const Tri& t = tris[i];
+        if (!emissive(t)) continue;
+        const float area = lengthv(crossv(t.b - t.a, t.c - t.a)) / 2,
+            mean = (t.m.emissive.x + t.m.emissive.y + t.m.emissive.z) / 3;
+        emitters.push_back({i, scaled(t.a + t.b + t.c, 1 / 3.0f), LightBounds{minv(minv(t.a, t.b), t.c),
+            maxv(maxv(t.a, t.b), t.c), t.n, PI_F * mean * area, 1}, U4(1, t.instance, t.local, 0)});
+    }
+    for (uint32_t k = 0; k < lamps.size(); k++) {
+        const Lamp& l = lamps[k];
+        const std::array<V, 2> box = lampBounds(l);
+        const float mean = (l.L.x + l.L.y + l.L.z) / 3;
+        emitters.push_back({lampSlot(k), l.c, LightBounds{box[0], box[1],
+            l.shape == 0 || l.shape == 3 ? V(0, 0, 1) : scaled(unit(crossv(l.a, l.b)), -1), PI_F * mean * area(l),
+            l.shape == 0 || l.shape == 3 ? -1.0f : 1.0f}, U4(2, k, 0, l.shape)});
+    }
+    nodes.clear(), trails.assign(tris.size() + 1 + lamps.size(), 0), leaf_nodes.assign(trails.size(), NONE);
+    std::vector<uint32_t> ids;
+    for (uint32_t i = 0; i < emitters.size(); i++) ids.push_back(i);
+    if (ids.empty()) nodes.push_back({LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1}, U4(1, 0, 0, 0), 0, NONE});
+    else buildNode(ids, 0, 0);
+    start_cdf.clear(), start_slots.clear();
+    double total = 0, sum = 0;
+    for (const Emitter& e : emitters) if (e.slot != (sun == NONE ? NONE : lampSlot(sun))) total += e.b.phi;
+    for (const Emitter& e : emitters)
+        if (e.slot != (sun == NONE ? NONE : lampSlot(sun)))
+            sum += e.b.phi, start_cdf.push_back(float(sum / total)), start_slots.push_back(e.slot);
+    if (!start_cdf.empty()) start_cdf.back() = 1;
+}
+
+// ---- Traversal: brute force in double past each instance's box, nearest t in (near, max_len); uv the barycentrics
+// of b and c. Lamps met as FCPT's traversal meets them, always but the one left: a sphere from either side, a
+// rectangle's or an ellipse's front alone (rayLight)
+static bool hitTri(const Tri& t, const double o[3], const double d[3], double& along, double& u, double& v) {
+    const double a[3] = {t.a.x, t.a.y, t.a.z}, e1[3] = {t.b.x - a[0], t.b.y - a[1], t.b.z - a[2]},
+        e2[3] = {t.c.x - a[0], t.c.y - a[1], t.c.z - a[2]};
+    const double p[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+    const double det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+    if (fabs(det) < 1e-18) return false;
+    const double s[3] = {o[0] - a[0], o[1] - a[1], o[2] - a[2]};
+    u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) / det;
+    if (u < 0 || u > 1) return false;
+    const double q[3] = {s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0]};
+    v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) / det;
+    if (v < 0 || u + v > 1) return false;
+    along = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) / det;
+    return true;
+}
+// Whether the ray may meet the box before far
+static bool slab(const double o[3], const double d[3], const std::array<V, 2>& box, double far) {
+    double lo = 0, hi = far;
+    const double low[3] = {box[0].x, box[0].y, box[0].z}, high[3] = {box[1].x, box[1].y, box[1].z};
+    for (int i = 0; i < 3; i++) {
+        if (d[i] == 0) { if (o[i] < low[i] - 1e-6 || o[i] > high[i] + 1e-6) return false; continue; }
+        double t0 = (low[i] - 1e-6 - o[i]) / d[i], t1 = (high[i] + 1e-6 - o[i]) / d[i];
+        if (t0 > t1) std::swap(t0, t1);
+        lo = fmax(lo, t0), hi = fmin(hi, t1);
+        if (lo > hi) return false;
+    }
+    return true;
+}
+static const double LAMP_BIAS = 0.0000152587890625;  // FK's BIAS, rayLight's least distance
+static double hitLamp(const Lamp& l, const double o[3], const double d[3]) {
+    const double c[3] = {l.c.x, l.c.y, l.c.z}, L[3] = {c[0] - o[0], c[1] - o[1], c[2] - o[2]};
+    if (l.shape == 0) {
+        const double tca = L[0] * d[0] + L[1] * d[1] + L[2] * d[2];
+        const double perp[3] = {L[0] - tca * d[0], L[1] - tca * d[1], L[2] - tca * d[2]};
+        const double d2 = perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2], r2 = double(l.r) * l.r;
+        if (d2 > r2) return -1;
+        const double thc = sqrt(r2 - d2);
+        return tca - thc > LAMP_BIAS ? tca - thc : tca + thc > LAMP_BIAS ? tca + thc : -1;
+    }
+    if (l.shape == 3) {
+        // A soft lamp's disk facing the ray's origin (rayLight's): across L at the centre, within the radius
+        const double facing = d[0] * L[0] + d[1] * L[1] + d[2] * L[2];
+        if (!(facing > 0)) return -1;
+        const double t = (L[0] * L[0] + L[1] * L[1] + L[2] * L[2]) / facing;
+        if (!(t > LAMP_BIAS)) return -1;
+        const double p[3] = {o[0] + t * d[0] - c[0], o[1] + t * d[1] - c[1], o[2] + t * d[2] - c[2]};
+        return p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <= double(l.r) * l.r ? t : -1;
+    }
+    const double a[3] = {l.a.x, l.a.y, l.a.z}, b[3] = {l.b.x, l.b.y, l.b.z};
+    const double n[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    const double facing = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+    if (!(facing > 0)) return -1;
+    const double t = (L[0] * n[0] + L[1] * n[1] + L[2] * n[2]) / facing;
+    if (!(t > LAMP_BIAS)) return -1;
+    const double p[3] = {o[0] + t * d[0] - c[0], o[1] + t * d[1] - c[1], o[2] + t * d[2] - c[2]};
+    const double u = (p[0] * a[0] + p[1] * a[1] + p[2] * a[2]) / (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]),
+        v = (p[0] * b[0] + p[1] * b[1] + p[2] * b[2]) / (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+    return (l.shape == 1 ? fmax(u * u, v * v) : u * u + v * v) <= 1 ? t : -1;
+}
+static bool leftTri(Hit left, uint32_t i) {
+    return left.instance_index != NONE && left.is_point_light == 0 && left.triangle_index == i;
+}
+static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_lamps = true) {
+    Hit hit = {V2(0, 0), NONE, 0, 0, max_len};
+    const double near = surface ? 1e-4 : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
+        d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
+    double best = max_len;
+    for (uint32_t instance = 0; instance < offsets.size(); instance++) {
+        if (!slab(o, d, boxes[instance], best)) continue;
+        const uint32_t end = instance + 1 < offsets.size() ? offsets[instance + 1] : uint32_t(tris.size());
+        for (uint32_t i = offsets[instance]; i < end; i++) {
+            double along, u, v;
+            if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v)) continue;
+            if (!(along > near) || !(along < best)) continue;
+            best = along;
+            hit = {V2(float(u), float(v)), tris[i].instance, i, 0, float(along)};
+        }
+    }
+    if (with_lamps)
+        for (uint32_t k = 0; k < lamps.size(); k++) {
+            if (left.is_point_light == 1 && left.instance_index == k) continue;
+            const double t = hitLamp(lamps[k], o, d);
+            if (t > near && t < best) best = t, hit = {V2(0, 0), k, 0, 1, float(t)};
+        }
+    return hit;
+}
+// FK's occluderTransmittance (no coat here): a covered IOR 1 occluder's straightThrough, else none; the uncovered
+// rest passes
+static V occluder(const Tri& t) {
+    const Material& m = t.m;
+    const V through = m.ior == 1.0f ? scaled(V(sqrtf(m.albedo.x), sqrtf(m.albedo.y), sqrtf(m.albedo.z)),
+        m.transmission * (1 - m.metallic)) : ZERO;
+    return scaled(through, t.coverage) + scaled(ONE, 1 - t.coverage);
+}
+
+// ---- SCENE_LIST_1
+static std::vector<uint32_t> trace_log;
+static bool trace_on = false;
+static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which the walks never should
+static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
+    const Hit hit = intersect(ray, max_len, surface, left);
+    last_dir = ray.unit_direction;
+    if (trace_on) trace_log.push_back(hit.instance_index == NONE ? 0x80000000u : hit.is_point_light ?
+        0x40000000u | hit.instance_index : hit.triangle_index);
+    return hit;
+}
+// Every occluder within l, lamps none, in order: the product of their occluderTransmittance and of exp(-extinction d)
+// over each segment between them, from the extinction given, switched at a volume's faces to its medium entering, to
+// none leaving, as FCPT's occluded
+static V attenuated(V through, V extinction, double d) {
+    return V(through.x * float(exp(-extinction.x * d)), through.y * float(exp(-extinction.y * d)),
+        through.z * float(exp(-extinction.z * d)));
+}
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t, uint32_t, uint32_t, bool surface,
+    float, float, Hit left, Hit) {
+    const double near = surface ? 1e-4 : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
+        d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
+    static std::vector<std::pair<double, uint32_t>> crossed;
+    crossed.clear();
+    for (uint32_t instance = 0; instance < offsets.size(); instance++) {
+        if (!slab(o, d, boxes[instance], l)) continue;
+        const uint32_t end = instance + 1 < offsets.size() ? offsets[instance + 1] : uint32_t(tris.size());
+        for (uint32_t i = offsets[instance]; i < end; i++) {
+            double along, u, v;
+            if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v) || !(along > near) || !(along < l)) continue;
+            const V t = occluder(tris[i]);
+            if (t.x == 0 && t.y == 0 && t.z == 0) return ZERO;
+            crossed.push_back({along, i});
+        }
+    }
+    std::sort(crossed.begin(), crossed.end());
+    V through = ONE;
+    double before = 0;
+    for (const auto& [at, i] : crossed) {
+        through = attenuated(through, extinction, at - before);
+        const V t = occluder(tris[i]);
+        through = V(through.x * t.x, through.y * t.y, through.z * t.z);
+        if (tris[i].encloses) extinction = dotv(tris[i].n, ray.unit_direction) > 0 ? ZERO : tris[i].volume.extinction;
+        before = at;
+    }
+    return attenuated(through, extinction, l - before);
+}
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t, V dir, V2) {
+    if (hit.is_point_light) {
+        lamp_surfaces++;
+        Surface none = {};
+        none.skip = true, none.random_state = state;
+        return none;
+    }
+    const Tri& t = tris[hit.triangle_index];
+    const float u = hit.uv.x, v = hit.uv.y;
+    const V smooth = unit(scaled(t.na, 1 - u - v) + scaled(t.nb, u) + scaled(t.nc, v));
+    Surface s = Surface{smooth, t.n, 1e-4f, t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
+    // Scene t's light, Blender's Mix Shader by Backfacing: its back no closure, black and not emitting. Seen along
+    // dir as FCPT's surfaceAtPath, else (sceneSurfaceAt, no dir) from origin; where neither tells, as at the hit
+    // itself, its view the ray just traced
+    if (backfacing_black && emissive(t)) {
+        float side = -dotv(dir, t.n);
+        if (side == 0) side = dotv(origin - t.a, t.n);
+        if (fabsf(side) < 1e-5f) side = -dotv(last_dir, t.n);
+        if (side < 0) s.material = lambert(ZERO);
+    }
+    s.coverage = t.coverage;
+    s.closure_offset = 0, s.closure_count = t.closures;
+    s.encloses = t.encloses, s.volume = t.volume;
+    return s;
+}
+Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 3, ZERO, V2(-1, -1));
+}
+V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t, uint32_t, float) {
+    const Lamp& l = lamps[k];
+    return l.shape == 0 || l.shape == 3 || dotv(dir, crossv(l.a, l.b)) > 0 ? l.L : ZERO;
+}
+// A lamp's: its emission alone toward dir, as FCPT's fcptLightSurfaceAt
+Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint32_t depth, float length) {
+    if (hit.is_point_light) {
+        Surface lamp = {};
+        lamp.material.emissive = HookScene_calculatePointLightContrib_0(hit.instance_index, dir, depth + 1, 0, length);
+        lamp.random_state = state;
+        return lamp;
+    }
+    // Seen along dir: from in front where dir runs against the face
+    return sceneSurfaceAt(hit, point - dir, state);
+}
+SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return SampleBSDF{}; }
+SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return SampleBSDF{}; }
+float HookScene_majorant_0(uint32_t) { return 0; }
+Vector<float, 4> HookScene_majorantCells_0(uint32_t, V) { return Vector<float, 4>(0, 0, 0, 0); }
+float HookScene_majorantCell_0(uint32_t, uint32_t) { return 0; }
+Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
+uint32_t HookScene_outsideAlone_0(Hit) { return NONE; }
+Medium HookScene_cameraMedium_0(V, float, U2* filling) { *filling = U2(NONE, NONE); return camera_medium; }
+Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }
+void HookScene_scattered_0(V, V) {}
+V HookScene_hitPosition_0(Hit hit) {
+    const Tri& t = tris[hit.triangle_index];
+    return scaled(t.a, 1 - hit.uv.x - hit.uv.y) + scaled(t.b, hit.uv.x) + scaled(t.c, hit.uv.y);
+}
+// Of the global triangle, as the walk asks (triangleOffset(instance) + the leaf's triangle within the instance); a
+// lamp's (triangle NONE, instance its number): (c, c + a, c + b)
+Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t instance, uint32_t triangle) {
+    if (triangle == NONE) {
+        const Lamp& l = lamps[instance];
+        const V a = l.c + l.a, b = l.c + l.b;
+        return Matrix<float, 3, 3>(l.c.x, l.c.y, l.c.z, a.x, a.y, a.z, b.x, b.y, b.z);
+    }
+    const Tri& t = tris[triangle];
+    return Matrix<float, 3, 3>(t.a.x, t.a.y, t.a.z, t.b.x, t.b.y, t.b.z, t.c.x, t.c.y, t.c.z);
+}
+LightBounds HookScene_lightBounds_0(uint32_t n) { return nodes[n].b; }
+U4 HookScene_lightNode_0(uint32_t n) { return nodes[n].leaf; }
+uint32_t HookScene_lightSecond_0(uint32_t n) { return nodes[n].second; }
+// An emitter's slot: its global triangle, a lamp's tris.size() + 1 + k; its trail x low, y high, z its leaf
+uint32_t HookScene_lightSlot_0(Hit hit) {
+    if (hit.instance_index == NONE) return NONE;
+    if (hit.is_point_light) return lampSlot(hit.instance_index);
+    return emissive(tris[hit.triangle_index]) ? hit.triangle_index : NONE;
+}
+U4 HookScene_lightTrail_0(uint32_t j) {
+    return j < trails.size() ? U4(uint32_t(trails[j]), uint32_t(trails[j] >> 32), leaf_nodes[j], 0) : U4(0, 0, NONE, 0);
+}
+bool HookScene_slotLeaf_0(uint32_t n, uint32_t j, U4) { return nodes[n].leaf.x != 0 && nodes[n].slot == j; }
+Light HookScene_light_0(uint32_t k) { return Light{lamps[k].c, 0, ZERO, 0, lamps[k].r}; }
+uint32_t HookScene_triangleOffset_0(uint32_t instance) { return offsets[instance]; }
+V HookScene_env_map_sample_0(V dir, uint32_t, uint32_t) { return sky(dir); }
+Vector<float, 4> HookScene_environmentCdf_0(U2 cell) {
+    return sky_w ? sky_cdf[cell.y * (sky_w + 1) + cell.x] : Vector<float, 4>(0, 0, 0, 0);
+}
+U2 HookScene_environmentCdfSize_0() { return sky_w ? U2(sky_w + 1, sky_h) : U2(1, 1); }
+U2 HookScene_environmentMapSize_0() { return sky_w ? U2(sky_w, sky_h) : U2(1, 1); }  // No map: the world is ambient()
+V HookScene_ambient_0() { return environment_color; }
+static uint32_t bounces = 8;
+uint32_t HookScene_maxBounces_0() { return bounces; }
+bool fcptVaryingUsed() { return false; }
+bool fcptHairUsed() { return false; }
+bool fcptDispersionUsed() { return dispersion_on; }
+bool fcptLampsUsed() { return !lamps.empty(); }
+bool fcptShadowFirst() { return true; }
+bool fcptWorldReadsPath() { return false; }
+bool fcptFlagsEscapes() { return false; }
+bool fcptSceneUnchanged() { return false; }
+bool fcptPreviousScenes() { return false; }
+bool fcptCameraMediaUsed() { return true; }
+bool fcptTemporalQueued() { return false; }
+bool fcptRegenerates() { return false; }
+
+// ---- Camera: FCPT's pinhole, plane = x (2u / W - 1) + y (1 - 2v / H) + z, looking down -z into the box
+struct Camera { V origin, x, y, z; };
+static const Camera BOX_CAMERA = {V(0, 0, 3.5f), V(0.38f, 0, 0), V(0, 0.38f, 0), V(0, 0, -1)};
+// scenes/cornell.blend's camera (scene t, cam=blender): its frame 0.5 x 0.3125 at 0.866, Blender's +x right, +z up
+static const Camera BLEND_CAMERA = {V(0, 0, 3.5f), V(0.57735f, 0, 0), V(0, 0.360844f, 0), V(0, 0, -1)};
+static Camera camera = BOX_CAMERA;
+static uint32_t W = 24, H = 24, frame_index = 0, paths = 1;
+static V forward() { return unit(crossv(camera.y, camera.x)); }
+// Image area on the plane at unit distance along forward: A_1 = |cross(2 x, 2 y)| / d^2, d = dot(z, forward)
+static float imageArea() {
+    const float d = dotv(camera.z, forward());
+    return 4 * lengthv(crossv(camera.x, camera.y)) / (d * d);
+}
+// FCPT's project: continuous raster position of a point, (-1, -1) behind the camera
+static V2 project(V position) {
+    const V d = position - camera.origin;
+    const float depth = dotv(crossv(camera.x, camera.y), d);
+    if (!(depth < 0)) return V2(-1, -1);
+    return V2((1 + dotv(crossv(d, camera.y), camera.z) / depth) * 0.5f * W,
+        (1 - dotv(crossv(camera.x, d), camera.z) / depth) * 0.5f * H);
+}
+static bool onImage(V2 r) { return r.x >= 0 && r.x < W && r.y >= 0 && r.y < H; }
+// The first surface or lamp seen, as FCPT's fkDomain
+static Domain primary(V2 raster) {
+    const V plane = scaled(camera.x, 2 * raster.x / W - 1) + scaled(camera.y, 1 - 2 * raster.y / H) + camera.z;
+    const V dir = unit(plane);
+    Domain dom = {};
+    dom.hit = intersect(Ray{camera.origin, dir}, 4294967296.0f, false, NO_HIT);
+    dom.x0 = camera.origin;
+    dom.x1 = camera.origin + (dom.hit.instance_index != NONE ? scaled(dir, dom.hit.distance) : dir);
+    dom.raster = raster;
+    return dom;
+}
+U2 HookScene_renderSize_0() { return U2(W, H); }
+uint32_t HookScene_frame_0() { return frame_index; }
+uint32_t HookScene_samples_0() { return paths; }
+bool HookScene_restirUsed_0() { return false; }
+// Every pixel is live; the passes draw its domain from the seed
+bool HookScene_currentDomain_0(I2 p, Domain* dom) {
+    *dom = {};
+    dom->hit.instance_index = NONE;
+    return p.x >= 0 && p.y >= 0 && uint32_t(p.x) < W && uint32_t(p.y) < H;
+}
+// FCPT's pixelDomain: jitter = drawPair(seed, NOISE_CAMERA_X = 14), box over the pixel; false where the ray misses
+bool HookScene_storedDomainInitial_0(I2 p, uint32_t seed, Domain* dom) {
+    const V2 jitter = drawPair(seed, 14u);
+    *dom = primary(V2(p.x + jitter.x, p.y + jitter.y));
+    return dom->hit.instance_index != NONE;
+}
+V HookScene_missed_0(I2, Domain dom, float scale) { return scaled(sky(unit(dom.x1 - dom.x0)), scale); }
+Shift HookScene_walkCallable_0(Domain dom, Reservoir r, bool replay, float scale, Selection* sel) {
+    return walk_hook(dom, r, replay, scale, sel);
+}
+// The frame's film: addColor's sums (w ignored, one frame per sample set) and the splats, by pixel
+static std::vector<double> frame_color, frame_splat;
+static long splats = 0, splats_off = 0;
+void HookScene_addColor_0(I2 p, Vector<float, 4> c) {
+    const size_t i = size_t(p.y) * W + p.x;
+    frame_color[3 * i] += c.x, frame_color[3 * i + 1] += c.y, frame_color[3 * i + 2] += c.z;
+}
+
+// ---- SCENE_BDPT: splat added as given to pixel floor(raster); the sphere bounding the scene, the sun apart
+void HookScene_splat_0(V2 raster, V value) {
+    splats++;
+    if (!onImage(raster)) { splats_off++; return; }
+    const size_t i = size_t(floorf(raster.y)) * W + size_t(floorf(raster.x));
+    frame_splat[3 * i] += value.x, frame_splat[3 * i + 1] += value.y, frame_splat[3 * i + 2] += value.z;
+}
+static uint32_t asuint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
+// w: whether the scene has volumes, where light subpaths may start in a medium
+Vector<uint32_t, 4> HookScene_bdptLights_0() {
+    return Vector<uint32_t, 4>(sun, asuint(p_sky), asuint(p_sun), volumes ? 1 : 0);
+}
+uint32_t HookScene_bdptPick_0(float u) {
+    const size_t k = std::upper_bound(start_cdf.begin(), start_cdf.end(), u) - start_cdf.begin();
+    return k < start_slots.size() ? start_slots[k] : NONE;
+}
+float HookScene_bdptShare_0(uint32_t j) {
+    for (size_t k = 0; k < start_slots.size(); k++)
+        if (start_slots[k] == j) return start_cdf[k] - (k > 0 ? start_cdf[k - 1] : 0.0f);
+    return 0;
+}
+Vector<float, 4> HookScene_sceneSphere_0() {
+    std::array<V, 2> box = boundsOf(0, uint32_t(tris.size()));
+    for (uint32_t k = 0; k < lamps.size(); k++)
+        if (k != sun) box = {minv(box[0], lampBounds(lamps[k])[0]), maxv(box[1], lampBounds(lamps[k])[1])};
+    const V c = scaled(box[0] + box[1], 0.5f);
+    return Vector<float, 4>(c.x, c.y, c.z, lengthv(box[1] - c));
+}
+// sampleCamera and cameraPdf, defined once pathtracer.cpp has CameraSample and CameraPdf, which Slang emits only where
+// bdpt calls them, each apart (a strategy alone may leave one out): the friends of SampleIf<true> and PdfIf<true>
+// are defined by their instantiation alone
+struct CameraSample;
+struct CameraPdf;
+template <class T> constexpr bool complete = requires { sizeof(T); };
+template <bool B, class S = CameraSample> struct SampleIf {};
+template <class S> struct SampleIf<true, S> {
+    // Pinhole (pbrt-v3 PerspectiveCamera::Sample_Wi, lens area 1): lens point = start = origin; raster the projection
+    // of p; We = 1 / (A_1 cos^4); pdf = dist^2 / |cos| the solid-angle density at p of the lens point, cos = dot(w,
+    // forward) the lens normal's; importance 0 off the image, also pdf 0 behind the camera
+    friend S HookScene_sampleCamera_0(V p, V2) {
+        S s = {};
+        s.origin = camera.origin, s.start = camera.origin;
+        const V to = p - camera.origin;
+        const float dist = lengthv(to), cosine = dotv(to, forward()) / dist;
+        if (!(cosine > 0)) return s;
+        s.raster = project(p), s.pdf = dist * dist / cosine;
+        if (onImage(s.raster)) s.importance = 1 / (imageArea() * cosine * cosine * cosine * cosine);
+        return s;
+    }
+};
+template struct SampleIf<complete<CameraSample>>;
+template <bool B, class P = CameraPdf> struct PdfIf {};
+template <class P> struct PdfIf<true, P> {
+    // A camera ray's direction density over the whole image: 1 / (A_1 cos^3), 0 off it
+    friend P HookScene_cameraPdf_0(V x0, V dir) {
+        P c = {};
+        c.origin = x0;
+        const float cosine = dotv(dir, forward()) / lengthv(dir);
+        if (cosine > 0 && onImage(project(camera.origin + dir))) c.pdf_dir = 1 / (imageArea() * cosine * cosine * cosine);
+        return c;
+    }
+};
+template struct PdfIf<complete<CameraPdf>>;
+
+// ---- Images: per frame, each pixel's mean channel, each 4 x 4 block's mean of those and the image's of each channel
+struct Stat {
+    double s = 0, s2 = 0;
+    long n = 0;
+    void add(double x) { s += x, s2 += x * x, n++; }
+    double mean() const { return n ? s / n : 0; }
+    double se() const { return n ? sqrt(fmax(s2 / n - mean() * mean(), 0) / n) : 0; }
+};
+static const uint32_t BLOCK = 4;
+struct Image {
+    std::vector<Stat> pixel, block;
+    Stat whole[4];  // Mean channel, r, g, b
+    std::vector<double> rgb, splat;
+    long nonfinite = 0, frames = 0;
+    double seconds = 0;
+    Image() : pixel(W * H), block(((W + BLOCK - 1) / BLOCK) * ((H + BLOCK - 1) / BLOCK)), rgb(3 * W * H), splat(3 * W * H) {}
+    void addFrame() {
+        std::vector<double> blocks(block.size(), 0), sums(4, 0);
+        const uint32_t bw = (W + BLOCK - 1) / BLOCK;
+        for (uint32_t i = 0; i < W * H; i++) {
+            double v[3];
+            for (int c = 0; c < 3; c++) {
+                v[c] = frame_color[3 * i + c] + frame_splat[3 * i + c];
+                if (!std::isfinite(v[c])) nonfinite++, v[c] = 0;
+                rgb[3 * i + c] += v[c], splat[3 * i + c] += frame_splat[3 * i + c], sums[1 + c] += v[c];
+            }
+            const double y = (v[0] + v[1] + v[2]) / 3;
+            pixel[i].add(y), sums[0] += y, blocks[(i / W / BLOCK) * bw + i % W / BLOCK] += y / (BLOCK * BLOCK);
+        }
+        for (size_t b = 0; b < block.size(); b++) block[b].add(blocks[b]);
+        for (int c = 0; c < 4; c++) whole[c].add(sums[c] / (W * H));
+        frames++;
+    }
+};
+// ---- Reference: a path tracer of its own, independent of FlexKernels' walk, for Lambert walls and lights, smooth
+// dielectrics (Fresnel picks reflection or refraction, no eta^2 as the walk's radiance) and rough-free mirrors only:
+// BSDF sampling alone, emission met at k <= maxBounces + 2 edges, Russian roulette past 3
+static uint64_t ref_state = 1;
+static double refRandom() {
+    ref_state = ref_state * 6364136223846793005ull + 1442695040888963407ull;
+    return double(ref_state >> 11) * 0x1p-53;
+}
+static V refTrace(V origin, V dir, Hit hit) {
+    V beta = ONE, color = ZERO;
+    for (uint32_t edges = 1; edges <= bounces + 2; edges++) {
+        if (hit.instance_index == NONE) break;
+        const Tri& t = tris[hit.triangle_index];
+        const V p = origin + scaled(dir, hit.distance);
+        static const int only = getenv("REFK") ? atoi(getenv("REFK")) : 0;
+        const bool behind = backfacing_black && emissive(t) && dotv(dir, t.n) > 0;  // Scene t's light from behind
+        if (emissive(t) && !behind && (only == 0 || int(edges) == only))
+            color = color + V(beta.x * t.m.emissive.x, beta.y * t.m.emissive.y, beta.z * t.m.emissive.z);
+        if (behind) break;
+        V n = t.n;
+        if (t.m.transmission > 0) {
+            const double c = -dotv(dir, n);
+            const bool entering = c > 0;
+            const double eta_i = entering ? 1.0 : t.m.ior, eta_o = entering ? t.m.ior : 1.0, ci = fabs(c);
+            const double sin_o = eta_i / eta_o * sqrt(fmax(0.0, 1 - ci * ci));
+            double F = 1;
+            if (sin_o < 1) {
+                const double co = sqrt(1 - sin_o * sin_o);
+                const double rs = (eta_o * ci - eta_i * co) / (eta_o * ci + eta_i * co);
+                const double rp = (eta_i * ci - eta_o * co) / (eta_i * ci + eta_o * co);
+                F = (rs * rs + rp * rp) / 2;
+            }
+            const V nf = entering ? n : scaled(n, -1);
+            if (refRandom() < F) {
+                dir = dir - scaled(nf, 2 * dotv(dir, nf));
+                origin = p + scaled(nf, 1e-4f);
+            } else {
+                const double eta = eta_i / eta_o, co = sqrt(fmax(0.0, 1 - sin_o * sin_o));
+                dir = unit(scaled(dir, float(eta)) + scaled(nf, float(eta * ci - co)));
+                origin = p - scaled(nf, 1e-4f);
+            }
+        } else if (t.m.metallic > 0) {
+            if (dotv(dir, n) > 0) n = scaled(n, -1);
+            dir = dir - scaled(n, 2 * dotv(dir, n));
+            beta = V(beta.x * t.m.albedo.x, beta.y * t.m.albedo.y, beta.z * t.m.albedo.z);
+            origin = p + scaled(n, 1e-4f);
+        } else {
+            if (dotv(dir, n) > 0) n = scaled(n, -1);
+            const double u = refRandom(), v = refRandom(), r = sqrt(u), phi = 2 * M_PI * v;
+            const V a = fabs(n.x) > 0.5f ? V(0, 1, 0) : V(1, 0, 0), x = unit(crossv(a, n)), y = crossv(n, x);
+            dir = unit(scaled(x, float(r * cos(phi))) + scaled(y, float(r * sin(phi))) + scaled(n, float(sqrt(1 - u))));
+            beta = V(beta.x * t.m.albedo.x, beta.y * t.m.albedo.y, beta.z * t.m.albedo.z);
+            origin = p + scaled(n, 1e-4f);
+        }
+        if (edges > 3) {
+            const double q = fmin(1.0, fmax(beta.x, fmax(beta.y, beta.z)));
+            if (refRandom() >= q) break;
+            beta = scaled(beta, float(1 / q));
+        }
+        hit = intersect(Ray{origin, dir}, 1e30f, false, Hit{V2(0, 0), NONE, 0, 0, 0}, false);
+    }
+    return color;
+}
+static void refPixel(uint32_t x, uint32_t y) {
+    for (uint32_t i = 0; i < paths; i++) {
+        const uint32_t seed = noiseOrigin(Vector<uint32_t, 2>(x, y), frame_index * paths + i);
+        Domain dom;
+        if (!HookScene_storedDomainInitial_0(I2(int(x), int(y)), seed, &dom)) continue;
+        const V c = scaled(refTrace(dom.x1 - scaled(unit(dom.x1 - dom.x0), dom.hit.distance), unit(dom.x1 - dom.x0),
+            dom.hit), 1.0f / paths);
+        HookScene_addColor_0(I2(int(x), int(y)), Vector<float, 4>(c.x, c.y, c.z, 0));
+    }
+}
+
+static Image render(int which, uint32_t spp) {
+    Image image;
+    const auto start = std::chrono::steady_clock::now();
+    splats = splats_off = 0;
+    for (frame_index = 0; frame_index < std::max(spp / paths, 1u); frame_index++) {
+        frame_color.assign(3 * W * H, 0), frame_splat.assign(3 * W * H, 0);
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) {
+                if (which == 1) bdpt_hook(Vector<uint32_t, 3>(x, y, 0));
+                else if (which == 2) refPixel(x, y);
+                else pt_initial_hook(Vector<uint32_t, 3>(x, y, 0));
+            }
+        image.addFrame();
+    }
+    image.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return image;
+}
+// Little-endian RGB PFM, rows bottom up, of the mean over frames (splats: their part alone)
+static void writePFM(const std::string& path, const Image& image, bool splat_only = false) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) { printf("cannot write %s\n", path.c_str()); return; }
+    fprintf(f, "PF\n%u %u\n-1.0\n", W, H);
+    for (uint32_t y = H; y-- > 0;)
+        for (uint32_t x = 0; x < W; x++)
+            for (int c = 0; c < 3; c++) {
+                const float v = float((splat_only ? image.splat : image.rgb)[3 * (y * W + x) + c] / image.frames);
+                fwrite(&v, 4, 1, f);
+            }
+    fclose(f);
+}
+static void ascii(const Image& image) {
+    const char* ramp = " .:-=+*#%@";
+    for (uint32_t y = 0; y < H; y++) {
+        printf("  ");
+        for (uint32_t x = 0; x < W; x++) {
+            const double v = image.pixel[y * W + x].mean();
+            putchar(ramp[std::min(9, int(10 * v / (v + 0.5)))]);
+        }
+        putchar('\n');
+    }
+}
+static int line(const char* name, double mean, double se, double truth, bool ok) {
+    printf("%-28s %.5f +- %.5f of %.5f%s\n", name, mean, se, truth, ok ? "" : "  FAILED");
+    return !ok;
+}
+// One image alone: finite, lit
+// The row of a scene's runs, its bounce limits': "" for none
+static std::string row = "";
+static int report(const char* what, char scene, const Image& image) {
+    char name[64];
+    int failed = 0;
+    const char* channel[4] = {"", " r", " g", " b"};
+    for (int c = 0; c < 4; c++) {
+        snprintf(name, sizeof name, "%s %c%s mean%s", what, scene, row.c_str(), channel[c]);
+        failed += line(name, image.whole[c].mean(), image.whole[c].se(), NAN,
+            c > 0 || (image.whole[0].mean() > 0 && image.nonfinite == 0));
+    }
+    printf("%s %c%s: %ld frames of %u paths at %ux%u in %.2f s, %ld non-finite, %ld splats (%ld off the image)\n", what,
+        scene, row.c_str(), image.frames, paths, W, H, image.seconds, image.nonfinite, splats, splats_off);
+    if (lamp_surfaces) printf("%s %c: surfaceAtPath asked of a lamp's hit %ld times\n", what, scene, lamp_surfaces);
+    lamp_surfaces = 0;
+    return failed;
+}
+// Differences b - a in combined standard errors: the image's by channel past 4, blocks' and pixels' past 3
+static int compare(char scene, const Image& a, const Image& b) {
+    auto z = [](const Stat& x, const Stat& y) {
+        const double se = fmax(sqrt(x.se() * x.se() + y.se() * y.se()), 1e-6 * (fabs(x.mean()) + fabs(y.mean())) + 1e-12);
+        return (y.mean() - x.mean()) / se;
+    };
+    char name[64];
+    int failed = 0;
+    const char* channel[4] = {"", " r", " g", " b"};
+    for (int c = 0; c < 4; c++) {
+        const double se = sqrt(a.whole[c].se() * a.whole[c].se() + b.whole[c].se() * b.whole[c].se());
+        snprintf(name, sizeof name, "%s vs pt %c%s%s", BDPT_NAME, scene, row.c_str(), channel[c]);
+        failed += line(name, b.whole[c].mean(), se, a.whole[c].mean(), fabs(z(a.whole[c], b.whole[c])) <= 4);
+    }
+    int blocks = 0, pixels = 0;
+    double worst = 0;
+    for (size_t i = 0; i < a.block.size(); i++) {
+        const double d = z(a.block[i], b.block[i]);
+        blocks += fabs(d) > 3, worst = fmax(worst, fabs(d));
+    }
+    for (size_t i = 0; i < a.pixel.size(); i++) pixels += fabs(z(a.pixel[i], b.pixel[i])) > 3;
+    if (getenv("ZMAP")) for (uint32_t y = 0; y < H; y++) {
+        printf("  ");
+        for (uint32_t x = 0; x < W; x++) {
+            const double d = z(a.pixel[y * W + x], b.pixel[y * W + x]);
+            putchar(d > 3 ? 'P' : d < -3 ? 'N' : d > 2 ? '+' : d < -2 ? '-' : '.');
+        }
+        putchar('\n');
+    }
+    // 0.27% expected beyond 3 SE of each; a single strategy's pixels unasserted, s = 0's rare hits of the light leaving
+    // pixels' standard errors far too small at a test's sample counts
+    const bool ok = blocks <= std::max(2, int(0.02 * a.block.size()))
+        && (BDPT_STRATEGY != 0 || pixels <= 3 + int(0.02 * a.pixel.size()));
+    printf("%s vs pt %c%s: %d of %zu blocks beyond 3 SE (worst %.2f), %d of %zu pixels%s\n", BDPT_NAME, scene,
+        row.c_str(), blocks,
+        a.block.size(), worst, pixels, a.pixel.size(), ok ? "" : "  FAILED");
+    return failed + !ok;
+}
+
+// Scenes r, f and p: the path tracer's 4 x 4 blocks, a few bright paths each, are too skewed at a test's samples for
+// their own standard errors. Both images are checked against tests/bdpt-reference.txt instead, by row: a line for the
+// image, by mean channel, r, g, b the path tracer's means at 65536 samples (p at 32768), their errors (0.06 % of the
+// image, p 0.14 to 0.18 %; under 1 % of any block), and the spreads and skewnesses of one sample, the path tracer's and
+// BDPT's; then for the 36 blocks a line of such means, of errors, of BDPT's spreads and of its skewnesses. So these rows
+// no longer show a path tracer's fault in a single block or pixel, and a wanted change of the picture needs new means.
+// At 128 samples r shows a wrong use of the spectral weight from about 6 % of the image or 9 % of a typical block, not one
+// left out, which averages 1 and moves the image's channels by about 1 %
+static const char* STORED = "rfp";
+// Standard errors of 1 in 1000 over the 8 rows' 8 * (36 + 2 * 4) comparisons, each two-sided
+static const double STORED_LIMIT = 4.68;
+// Off 1 by which the blocks' own spreads, over the stored and on average, tell of a changed BDPT, not a wrong one
+static const double STORED_SPREAD = 0.25;
+static std::map<std::string, std::array<std::vector<double>, 5>> readStored(const char* path) {
+    std::map<std::string, std::array<std::vector<double>, 5>> stored;
+    std::ifstream file(path);
+    std::string name, numbers;
+    while (std::getline(file, name))
+        for (std::vector<double>& v : stored[name]) {
+            std::getline(file, numbers);
+            std::istringstream words(numbers);
+            for (double x; words >> x;) v.push_back(x);
+        }
+    return stored;
+}
+// A mean's difference d from the stored over its limit: STORED_LIMIT standard errors, above the mean the upper limit of
+// a gamma distribution of the mean's skewness k (Wilson and Hilferty)
+static double overLimit(double d, double error, double spread, double skewness, double samples) {
+    const double own = spread / sqrt(samples), se = hypot(own, error);
+    const double k = fmax(skewness, 0.1) / sqrt(samples) * pow(own / se, 3);
+    return fabs(d) / se / (d > 0 ? 2 / k * (pow(1 + k * STORED_LIMIT / 6 - k * k / 36, 3) - 1) : STORED_LIMIT);
+}
+static int compareStored(char scene, const Image& pt, const Image& bd) {
+    static const auto stored = readStored("tests/bdpt-reference.txt");
+    const auto& [whole, block, error, spread, skewness] = stored.at(scene + row);
+    char name[64];
+    int failed = 0, blocks = 0;
+    const char* channel[4] = {"", " r", " g", " b"};
+    for (const Image* image : {&pt, &bd})
+        for (int c = 0; c < 4; c++) {
+            const int at = image == &bd ? 16 + c : 8 + c;
+            const double mean = image->whole[c].mean(), samples = double(image->frames * paths);
+            snprintf(name, sizeof name, "%s vs stored %c%s%s", image == &bd ? BDPT_NAME : "pt", scene, row.c_str(),
+                channel[c]);
+            failed += line(name, mean, hypot(whole[at] / sqrt(samples), whole[4 + c]), whole[c],
+                overLimit(mean - whole[c], whole[4 + c], whole[at], whole[at + 4], samples) <= 1);
+        }
+    double worst = 0, spreads = 0;
+    const double samples = double(bd.frames * paths);
+    for (size_t i = 0; i < block.size(); i++) {
+        const double over = overLimit(bd.block[i].mean() - block[i], error[i], spread[i], skewness[i], samples);
+        blocks += !(over <= 1), worst = fmax(worst, over);
+        spreads += bd.block[i].se() * sqrt(double(bd.block[i].n) * paths) / spread[i] / block.size();
+    }
+    printf("%s vs stored %c%s: %d of %zu blocks beyond their limits (worst %.2f of its)%s\n", BDPT_NAME, scene,
+        row.c_str(), blocks, block.size(), worst, blocks ? "  FAILED" : "");
+    if (fabs(spreads - 1) > STORED_SPREAD) printf("%s %c%s: blocks spread %.2f times the stored, measure the reference "
+        "again\n", BDPT_NAME, scene, row.c_str(), spreads);
+    return failed + (blocks > 0);
+}
+
+int main(int argc, char** argv) {
+    std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
+    uint32_t spp = 256;
+    for (int i = 1; i < argc; i++) {
+        const std::string arg = argv[i];
+        const size_t eq = arg.find('=');
+        const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwyz" : value;
+        else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
+        else if (key == "mode") mode = value;
+        else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
+        else if (key == "wh") W = uint32_t(atoi(value.c_str())), H = uint32_t(atoi(value.c_str() + value.find('x') + 1));
+        else if (key == "cam") camera = value == "blender" ? BLEND_CAMERA : BOX_CAMERA;
+        else if (key == "at") at = float(atof(value.c_str()));
+        else if (key == "paths") paths = std::max(1, atoi(value.c_str()));
+        else if (key == "bounces") bounces = uint32_t(atoi(value.c_str()));
+        else if (key == "out") out = value;
+        else if (key == "rows") rows = value;
+        else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
+            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [at=X] [out=DIR]\n", argv[0]); return 1; }
+    }
+    camera.origin = camera.origin + V(at, at, at);
+    if (!out.empty()) mkdir(out.c_str(), 0755);
+    closure_materials = {lambert(V(0.7f, 0.1f, 0.1f)), metal(V(0.9f, 0.9f, 0.9f), 0.3f)};
+    closure_weights = {0.5f, 0.5f};
+    fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
+    int failed = 0;
+    for (const char scene : scenes) {
+        if (scene < 'a' || scene > 'z') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
+        buildScene(scene);
+        printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
+            lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);
+        // The media scenes' rows: Cycles' volume bounces 0 and 1, 3 transparent passes, besides no limits; Blender's
+        // default limits by kind and a tight one (diffuse 1, glossy 2) on scenes of several kinds
+        std::vector<std::pair<std::string, uint32_t>> limits = {{"", 0x1F7DF7DFu}};
+        if ((scene == 'p' || scene == 'q') && rows == "all")
+            limits.push_back({" v0", 0x1F7DF7DFu & ~(0x1Fu << 18)}),
+                limits.push_back({" v1", (0x1F7DF7DFu & ~(0x1Fu << 18)) | 1u << 18}),
+                limits.push_back({" t3", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 3u << 24});
+        // Scenes o's and u's panes under 1 and 2 transparent passes
+        if ((scene == 'o' || scene == 'u') && rows == "all")
+            limits.push_back({" t1", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 1u << 24}),
+                limits.push_back({" t2", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 2u << 24});
+        // Blender's default limits by kind: diffuse 4, glossy 4, transmission 12, volume 0, transparent 8
+        if (std::string("abcmnpsv").find(scene) != std::string::npos && rows == "all")
+            limits.push_back({" bl", 4u | 4u << 6 | 12u << 12 | 0u << 18 | 8u << 24}),
+                limits.push_back({" d1", 1u | 2u << 6 | 31u << 12 | 31u << 18 | 31u << 24});
+        for (const auto& [tag, limit] : limits) {
+            row = tag, fkBounceLimits = limit;
+            if (!tag.empty()) printf("scene %c%s: fkBounceLimits 0x%08X\n", scene, tag.c_str(), limit);
+            std::string stem = out + "/" + scene + tag + "-";
+            std::replace(stem.begin(), stem.end(), ' ', '-');
+            Image pt, bd;
+            if (mode == "trace") {
+                // PT and BDPT's camera subpath (BDPT_DEBUG=1) meet the same surfaces with the same random numbers
+                int differ = 0;
+                frame_color.assign(3 * W * H, 0), frame_splat.assign(3 * W * H, 0);
+                for (frame_index = 0; frame_index < spp; frame_index++)
+                    for (uint32_t y = 0; y < H; y++)
+                        for (uint32_t x = 0; x < W; x++) {
+                            trace_on = true, trace_log.clear();
+                            pt_initial_hook(Vector<uint32_t, 3>(x, y, 0));
+                            const std::vector<uint32_t> pt_log = trace_log;
+                            trace_log.clear();
+                            bdpt_hook(Vector<uint32_t, 3>(x, y, 0));
+                            trace_on = false;
+                            if (pt_log != trace_log && differ++ < 10) {
+                                printf("pixel %u %u frame %u: pt", x, y, frame_index);
+                                for (uint32_t h : pt_log) printf(" %x", h);
+                                printf(" | bdpt");
+                                for (uint32_t h : trace_log) printf(" %x", h);
+                                printf("\n");
+                            }
+                        }
+                printf("trace %c%s: %d of %u samples differ\n", scene, row.c_str(), differ, spp * W * H);
+                continue;
+            }
+            if (mode == "ref") {
+                // The reference against both: "bdpt vs pt" lines read "pt vs ref" and "bdpt vs ref"
+                const Image ref = render(2, spp);
+                failed += report("ref", scene, ref);
+                if (!out.empty()) writePFM(stem + "ref.pfm", ref);
+                pt = render(0, spp);
+                printf("-- pt vs ref\n");
+                failed += compare(scene, ref, pt);
+                bd = render(1, spp);
+                printf("-- bdpt vs ref\n");
+                failed += compare(scene, ref, bd);
+                continue;
+            }
+            if (mode != "bdpt") {
+                pt = render(0, spp);
+                failed += report("pt", scene, pt);
+                if (mode == "pt") ascii(pt);
+                if (!out.empty()) writePFM(stem + "pt.pfm", pt);
+            }
+            if (mode != "pt") {
+                bd = render(1, spp);
+                failed += report(BDPT_NAME, scene, bd);
+                if (mode == "bdpt") ascii(bd);
+                if (!out.empty()) writePFM(stem + "bdpt.pfm", bd), writePFM(stem + "bdpt-splat.pfm", bd, true);
+            }
+            if (mode == "compare")
+                failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);
+        }
+        row = "", fkBounceLimits = 0x1F7DF7DFu;
+    }
+    return failed;
+}
