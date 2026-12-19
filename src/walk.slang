@@ -455,6 +455,8 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
 }
 
 [CudaDeviceExport] public func resamplingTarget(f: float3) -> float { return rgb_to_greyscale(abs(f)); }
+// Light added unresampled, none where it is no finite number, as offer turns it away
+func finite(f: float3) -> float3 { return select(float3(0.0f), f, resamplingTarget(f) < 3.0e38f); }
 
 // Weighted reservoir sampling (Sec. 6.3): w_sum += w, candidate kept with probability w / w_sum
 [CudaDeviceExport] public func offer(inout sel: Selection, candidate: Reservoir, weight: float3) {
