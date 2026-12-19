@@ -608,4 +608,198 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
     // Exactly 1 where none passes, under fast math too
     return select(1.0f, total / (total - passing), passing > 0.0f && passing < total);
 }
+
+// The light subpath of a camera sample: its vertices y_1 .. into lights, then each traced to the camera; their count
+// Up to last - 1 vertices past y_0: paths of k = s + t - 1 <= last edges, t >= 1. Its throughput in RGB and at the
+// sample's wavelength hero, the dispersive vertices sampled at hero; past one, its RGB part from there and its
+// spectral part up to there
+func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, hero: float, spectral_weight: float3,
+    inout lights: BdptVertex[BDPT_VERTICES], out start: BdptStart) -> uint {
+    let address: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS);
+    var dir: float3;
+    var pdf_area: float;
+    var pdf_dir: float;
+    var radiance: float3;
+    var emitter: Hit;
+    if (!bdptEmit(scene, address, start, dir, pdf_area, pdf_dir, radiance, emitter)) {
+        return 0u;
+    }
+    // dVCM = Mis(PDF_direct_area / PDF_emission), PDF_direct_area of the light tree from y_1 alone, at its use
+    // dVC = Mis(cos / PDF_emission)
+    let emission: float = pdf_area * pdf_dir;
+    var beta: float3 = radiance * start.cos / emission;
+    var spectral: float = upsample(beta, hero);
+    var split: bool = false;
+    var part: float3 = beta;
+    var held: float = 1.0f;
+    var dvcm: float = 1.0f / bdptMis(emission);
+    var dvc: float = bdptMis(start.cos / emission);
+    var ray: Ray = Ray(start.p, dir);
+    var left: Hit = emitter;
+    var on_surface: bool = true;
+    var prev_p: float3 = start.p;
+    // The last vertex's sample, its throughput and weights awaiting its neighbour toward the camera
+    var pending: bool = false;
+    var sampled: SampleBSDF = SampleBSDF();
+    var picked: uint = 0u;
+    var picked_weight: float = 1.0f;
+    var total: float = 1.0f;
+    var delta_eta: float2 = float2(1.0f);
+    let most: uint = min(last - 1u, BDPT_VERTICES);
+    // The bounces by kind of the vertices past y_1 and the passes from y_1 on, labelled by the lobes sampled
+    let limits: uint = bdptLimits(scene);
+    var counts: uint = 0u;
+    var count: uint = 0u;
+    for (var step: uint = 0u; step < BDPT_SURFACES; step++) {
+        let hit: Hit = scene.traverseInstanceBVH(ray, false, POW32, on_surface, left, false);
+        let state: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 1u + 2u * step);
+        if (hit.instance_index == UINT_MAX) {
+            break;
+        }
+        let p: float3 = ray.origin + hit.distance * ray.unit_direction;
+        if (pending) {
+            // y_count's sample seen from its neighbour
+            pending = false;
+            let y: BdptVertex = lights[count - 1u];
+            let o: float3 = ray.unit_direction;
+            var factor: float3 = float3(1.0f);
+            var factor_hero: float = 1.0f;
+            if (!y.medium) {
+                let surface: Surface = bdptShade(scene, y, p);
+                factor = bdptFactor(surface, y, o, sampled, picked, picked_weight, total, delta_eta,
+                    select(0.0f, hero, y.dispersive));
+                factor_hero = select(upsample(factor, hero), factor.x, y.dispersive);
+                if (hero > 0.0f && !y.dispersive && sampled.pdf > 0.0f) {
+                    factor_hero = bdptFactor(surface, y, o, sampled, picked, picked_weight, total, delta_eta, hero).x;
+                }
+                let cos_out: float = abs(dot(surface.geometry_n, o));
+                // y's label: the kind of bounce of the lobe sampled, across the face or not between its camera's side
+                // and its light's
+                let kind: uint = bdptSlotKind(sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
+                    - select(0u, 2u, sampled.lobe == LOBE_TOON), dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l)
+                    <= 0.0f);
+                if (y.index >= 2u) counts = counted(counts, 6u * kind);
+                if (sampled.pdf > 0.0f) {
+                    let forward: float = bdptDensity(surface, - y.l, o, hero)[kind];
+                    if (!(forward > 0.0f)) {
+                        break;
+                    }
+                    // dVC = Mis(cos_out / PDF_forward) * (dVC * Mis(PDF_reverse) + dVCM), dVCM = Mis(1 / PDF_forward)
+                    dvc = bdptMis(cos_out / forward) * (dvc * bdptMis(bdptDensity(surface, - o, y.l, hero)[kind])
+                        + bdptFirst(scene, y, bdptSurfaceNee(surface, y.p), start));
+                    dvcm = 1.0f / bdptMis(forward);
+                } else {
+                    // Its pick's density taken as the same from either side, the delta's cancelling: dVC *= Mis(cos_out)
+                    dvcm = 0.0f;
+                    dvc *= bdptMis(cos_out);
+                }
+            }
+            factor = max(factor, float3(0.0f));
+            factor_hero = max(factor_hero, 0.0f);
+            beta *= select(factor, float3(factor_hero), y.dispersive);
+            spectral *= factor_hero;
+            if (y.dispersive) {
+                // The path turns spectral at y from the camera's side: all spectral up to it, RGB past it
+                split = true;
+                held = spectral;
+                part = float3(1.0f);
+            } else {
+                part *= factor;
+            }
+            // Russian roulette on the throughput relative to y_1's
+            let survival: float = min(max(max(beta.x, max(beta.y, beta.z)) / max(max(lights[0].beta.x,
+                max(lights[0].beta.y, lights[0].beta.z)), LEAST_NORMAL), 0.0f), 1.0f);
+            if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(y.state, NOISE_RR).value)) {
+                break;
+            }
+            beta /= survival;
+            spectral /= survival;
+            part /= survival;
+            if (!withinLimits(counts, limits)) {
+                break;
+            }
+        }
+        let to_prev: float3 = p - prev_p;
+        var vertex: BdptVertex;
+        vertex.p = p;
+        vertex.state = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 2u + 2u * step);
+        vertex.split = split;
+        vertex.held = held;
+        vertex.counts = counts;
+        var surface: Surface = scene.surfaceAtPath(hit, prev_p, state, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
+            ray.unit_direction, float2(-1.0f));
+        if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
+            uncovered(surface, draw(state, NOISE_COVERAGE).value);
+        }
+        if (surface.skip || (scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f)) {
+            break;
+        }
+        // The light's side samples the next direction, which also tells a straight pass from a vertex; a dispersive
+        // material at hero
+        let in_dir: float3 = ray.unit_direction;
+        let disperses: bool = hero > 0.0f && dispersive(surface.material);
+        let wavelength: float = select(0.0f, hero, disperses);
+        let is_inside: bool = surface.material.transmission > 0.0f && arrivesBehind(in_dir, surface.geometry_n);
+        var eta: float2;
+        let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
+        var material: Material = pathMaterial(faced.material, wavelength);
+        total = 1.0f;
+        var facets: Facets;
+        if ((fullTarget() && surfaceClosureCount(faced) >= 2u)) {
+            let pick: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
+                surfaceClosureCount(faced), wavelength, state);
+            total = pick.total;
+            if (!(total > 0.0f)) {
+                break;
+            }
+            material = pick.material;
+            facets = pick.facets;
+            picked = pick.index;
+            picked_weight = closureWeight(surfaceClosureOffset(faced), pick.index);
+        } else {
+            facets = drawFacets(in_dir, faced.smooth_n, material, state);
+            picked = 0u;
+            picked_weight = 1.0f;
+        }
+        sampled = sampleBSDF(in_dir, faced.smooth_n, material, eta.x, eta.y, facets, state, float2(0.0f));
+        // y_count+1: dVCM * Mis(d^2) / Mis(cos), dVC / Mis(cos), from the unlifted neighbour, y_1 of a light at
+        // infinity without the first edge's distance
+        let cos_in: float = abs(dot(surface.geometry_n, in_dir));
+        if (!(cos_in > 0.0f)) {
+            break;
+        }
+        if (count > 0u || start.kind == 0u) dvcm *= bdptMis(dot(to_prev, to_prev));
+        dvcm /= bdptMis(cos_in);
+        dvc /= bdptMis(cos_in);
+        vertex.hit = hit;
+        vertex.l = - in_dir;
+        let scatters: float = bdptScattered(faced, in_dir, wavelength, state);
+        vertex.beta = beta * scatters;
+        vertex.spectral = spectral * scatters;
+        vertex.part = select(beta, part, split) * scatters;
+        vertex.dvcm = dvcm;
+        vertex.dvc = dvc;
+        vertex.medium = false;
+        vertex.g = 0.0f;
+        vertex.dispersive = disperses;
+        // A soft lamp's beam lights y_1 only where y_1's disk takes the ray back
+        if (count == 0u && start.kind == 3u && !bdptSoftSends(start, p)) {
+            break;
+        }
+        count++;
+        vertex.index = count;
+        lights[count - 1u] = vertex;
+        let out_dir: float3 = sampled.unit_direction;
+        if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
+            break;
+        }
+        delta_eta = select(float2(1.0f), eta, sampled.lobe == LOBE_REFRACT);
+        pending = true;
+        prev_p = p;
+        ray = Ray(p + surface.geometry_offset * faced.smooth_n * sign(dot(out_dir, faced.geometry_n)), out_dir);
+        left = noHit();
+        on_surface = true;
+    }
+    return count;
+}
 #endif
