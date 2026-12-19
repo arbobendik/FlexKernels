@@ -2042,60 +2042,9 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
     return false;
 }
 
-// Newton manifold walk across a curved triangle mesh with backtracking and BVH reprojection across triangle edges
-[noinline] func manifoldWalk<S: IScene>(scene: S, x: float3, x_proj: float3, x_is_surface: bool, seed: Hit, L_vec: float3,
-    is_distant: bool, refracting: bool, ior: float, ref: float3, m_local: float3, out hit_out: Hit,
-    out step_out: ManifoldStep) -> bool {
-    hit_out = seed; step_out = {};
-    var st: ManifoldStep = manifoldEval(scene, x, hit_out, L_vec, is_distant, refracting, ior, ref, m_local);
-    if (!st.ok) return false;
-    var err2: float = dot(st.C, st.C); var beta: float = 1.0f;
-    for (var iter: uint = 0u; iter < MANIFOLD_MAX_ITER; iter++) {
-        if (manifoldDone(scene, x, L_vec, is_distant, refracting, ior, ref, m_local, err2, hit_out, st)) {
-            step_out = st; return true;
-        }
-        let raw_step: float3 = st.duv.x * st.dp_du + st.duv.y * st.dp_dv; let step_len: float = length(raw_step);
-        let scale: float = beta * select(1.0f, st.d1 / step_len, step_len > st.d1);
-        let next_uv: float2 = hit_out.uv + st.duv * scale; var cand: Hit = hit_out;
-        var projected: bool = next_uv.x >= 0.0f && next_uv.y >= 0.0f && next_uv.x + next_uv.y <= 1.0f;
-        if (projected) cand.uv = next_uv; else {
-            let to_t: float3 = st.p + raw_step * scale - x_proj; let tl2: float = dot(to_t, to_t);
-            if (tl2 > 1e-12f) {
-                let proj: Hit = manifoldTraceCaster(scene, x_proj, to_t * rsqrt(tl2), POW32, x_is_surface, noHit());
-                if (proj.instance_index == hit_out.instance_index) { cand = proj; projected = true; }
-            }
-        }
-        if (projected) {
-            let next_st: ManifoldStep = manifoldEval(scene, x, cand, L_vec, is_distant, refracting, ior, ref, m_local);
-            let next_err2: float = dot(next_st.C, next_st.C);
-            if (next_st.ok && next_err2 < err2) { hit_out = cand; st = next_st; err2 = next_err2; beta = min(1.0f, 2.0f * beta); continue; }
-        }
-        beta *= 0.5f; if (beta < 1e-3f) return false;
-    }
-    if (manifoldDone(scene, x, L_vec, is_distant, refracting, ior, ref, m_local, err2, hit_out, st)) {
-        step_out = st; return true;
-    }
-    return false;
-}
-
 // |p| + |dp/du| + |dp/dv|: float32 rounding scale at p
 func manifoldRadius(st: ManifoldStep) -> float {
     return length(st.p) + length(st.dp_du) + length(st.dp_dv);
-}
-
-// Converged: |C| < MANIFOLD_EPS + MANIFOLD_ULPS r / d1; then one more full step, |p - p*| << MANIFOLD_SAME d1
-func manifoldDone<S: IScene>(scene: S, x: float3, L_vec: float3, is_distant: bool, refracting: bool, ior: float,
-    ref: float3, m_local: float3, err2: float, inout hit: Hit, inout st: ManifoldStep) -> bool {
-    let tol: float = MANIFOLD_EPS + MANIFOLD_ULPS * manifoldRadius(st) / st.d1;
-    if (!(err2 < tol * tol && dot(st.n_i, st.h) > 0.0f)) return false;
-    var polished: Hit = hit; polished.uv += st.duv;
-    if (st.ok && polished.uv.x >= 0.0f && polished.uv.y >= 0.0f && polished.uv.x + polished.uv.y <= 1.0f) {
-        let next_st: ManifoldStep = manifoldEval(scene, x, polished, L_vec, is_distant, refracting, ior, ref, m_local);
-        if (next_st.ok && dot(next_st.C, next_st.C) < err2 && dot(next_st.n_i, next_st.h) > 0.0f) {
-            hit = polished; st = next_st;
-        }
-    }
-    return true;
 }
 
 // BSDF * |cos| / D(h) at caster vertex p*, matching bsdf.slang for smooth and rough refraction/reflection
