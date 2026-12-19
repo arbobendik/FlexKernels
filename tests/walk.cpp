@@ -29,6 +29,9 @@ static float handed_distance;
 static V segment_start;
 static bool checking = false;
 static int segments = 0, misfits = 0;
+// The mesh's geometry offset, and SMS's shadow rays that leave it, those not ending at the lamp's point apart
+static float mesh_lift = 0;
+static int aimed = 0, strayed = 0;
 static Material lambert(float albedo, float emits) {
     return Material{scaled(ONE, albedo), scaled(ONE, emits), 1, 0, 0, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
@@ -113,7 +116,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const Tri& tr = mesh[hit.triangle_index];
         const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
         const V ns = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
-        Surface surface = {ns, ng, 0.0f, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
         if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
         return surface;
     }
@@ -221,6 +224,10 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint3
     bool surface, float length, float, Hit left, Hit) {
     const V from = ray.origin - segment_start;
     if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
+    if (mesh_lift > 0 && left.instance_index == MESH_INST && l < 4294967296.0f) {
+        const V past = ray.origin + scaled(ray.unit_direction, l / (1 - 1e-4f)) - sun_pos;
+        aimed++, strayed += dotv(past, past) > 1e-6f;
+    }
     if (one_cell && !(l < 4294967296.0f)) {
         // s = atan2(-y, x) / (2 * PI) + 0.5 in [0.25, 0.5), t = acos(z) / PI < 0.5
         const float s = atan2f(-ray.unit_direction.y, ray.unit_direction.x) / 6.2831853f + 0.5f;
@@ -1576,21 +1583,91 @@ int main() {
         failed += !ok3;
         printf("manifold wavy multi-sol: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f)%s\n",
             w_pt, p_se, w_sms, s_se, w_z, ok3 ? "" : "  FAILED");
-        // Each channel's mean, standard error and SD over N paths from cam along dir, seeds offset by off
-        auto runRay3 = [](V cam, V dir, int N, double mean[3], double se[3], double sd[3], uint32_t off = 0) {
+        // 4. Glass ball (a closed mesh: two refractions, a chain of 2) under the HDRI sun onto a diffuse floor
+        auto buildBall = [](V c, float r, int nt, int np) {
+            mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+            auto at = [&](int it, int ip) {
+                const float t = 3.14159265f * it / nt, q = 6.2831853f * ip / np;
+                return V(sinf(t) * cosf(q), sinf(t) * sinf(q), cosf(t));
+            };
+            auto tri = [&](V a, V b, V d) {
+                mesh.push_back({{c + scaled(a, r), c + scaled(b, r), c + scaled(d, r)}, {a, b, d}});
+                for (const V& u : {a, b, d}) for (int k = 0; k < 3; k++)
+                    mesh_lo[k] = fminf(mesh_lo[k], c[k] + r * u[k] - 1e-4f), mesh_hi[k] = fmaxf(mesh_hi[k], c[k] + r * u[k] + 1e-4f);
+            };
+            // Wound outward: d(theta) x d(phi) is the outward normal
+            for (int it = 0; it < nt; it++) for (int ip = 0; ip < np; ip++) {
+                if (it > 0) tri(at(it, ip), at(it + 1, ip), at(it, ip + 1));
+                if (it < nt - 1) tri(at(it, ip + 1), at(it + 1, ip), at(it + 1, ip + 1));
+            }
+        };
+        mesh_mat = dielectric(1.5f); sun_row = 0; bounces = 8;
+        buildBall(V(0, 0, 1), 0.5f, 24, 48);
+        const V ball_cam(2.0f, 0, 0.2f), ball_dir = normv(V(0.1f, 0, 0) - ball_cam);
+        // The sky past the ball's two faces is the path tracer's alone: SMS on renders it as off does, path for path
+        manifold_on = false; const double b_pt = runRay(ball_cam, ball_dir, 1 << 14, p_se, p_sd);
+        manifold_on = true; const double b_sms = runRay(ball_cam, ball_dir, 1 << 14, s_se, s_sd);
+        const bool ok4 = b_pt > 0 && b_sms == b_pt && s_sd == p_sd;
+        failed += !ok4;
+        printf("manifold glass ball under the sky, two casters: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)%s\n",
+            b_pt, p_sd, b_sms, s_sd, ok4 ? "" : "  FAILED");
+        // 5. Dispersive glass prism (flat faces, Abbe 20) under the HDRI sun: the wavelength drawn at the chain's caster
+        auto buildPrism = [](std::initializer_list<V> section, float y0, float y1) {
+            mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+            const std::vector<V> q(section); V mid = ZERO;
+            for (const V& a : q) mid = mid + scaled(a, 1.0f / q.size());
+            mid.y = 0.5f * (y0 + y1);
+            // Flat, wound outward from the middle
+            auto tri = [&](V a, V b, V d) {
+                V n = normv(crossv(b - a, d - a));
+                if (dotv(n, a + b + d - scaled(mid, 3)) < 0) std::swap(b, d), n = scaled(n, -1);
+                mesh.push_back({{a, b, d}, {n, n, n}});
+                for (const V& u : {a, b, d}) for (int k = 0; k < 3; k++)
+                    mesh_lo[k] = fminf(mesh_lo[k], u[k] - 1e-4f), mesh_hi[k] = fmaxf(mesh_hi[k], u[k] + 1e-4f);
+            };
+            auto at = [](V a, float y) { return V(a.x, y, a.z); };
+            for (size_t i = 0; i < q.size(); i++) {
+                const V a = q[i], b = q[(i + 1) % q.size()];
+                tri(at(a, y0), at(b, y0), at(b, y1)); tri(at(a, y0), at(b, y1), at(a, y1));
+            }
+            tri(at(q[0], y0), at(q[1], y0), at(q[2], y0)); tri(at(q[0], y1), at(q[1], y1), at(q[2], y1));
+        };
+        mesh_mat = dielectric(1.5f); mesh_mat.dispersion = 0.05f; bounces = 8;
+        buildPrism({V(0, 0, 1.3f), V(-0.4f, 0, 0.7f), V(0.4f, 0, 0.7f)}, -1.0f, 1.0f);
+        const V prism_cam(2.0f, 0, 0.2f), prism_dir = normv(V(0.15f, 0, 0) - prism_cam);
+        manifold_on = false; const double d_pt = runRay(prism_cam, prism_dir, 1 << 19, p_se, p_sd);
+        manifold_on = true; const double d_sms = runRay(prism_cam, prism_dir, 1 << 14, s_se, s_sd);
+        const double d_z = fabs(d_sms - d_pt) / sqrt(s_se * s_se + p_se * p_se);
+        const bool ok5 = d_pt > 0 && d_z <= 2.0;
+        failed += !ok5;
+        printf("manifold dispersive prism: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
+            d_pt, p_se, p_sd, d_sms, s_se, s_sd, d_z, ok5 ? "" : "  FAILED");
+        // Each channel's mean, standard error and SD over N paths from cam along dir, seeds offset by off: mode 0 the
+        // summed colour; with sums off, 1 the resampled f * W and 2 the offered colour, each plus the glow SMS adds
+        // unresampled. With replayed, mode 1's kept paths replayed onto their own domain: counted, and those of
+        // another f
+        auto runRay3 = [](V cam, V dir, int N, double mean[3], double se[3], double sd[3], uint32_t off = 0,
+            int mode = 0, int* replayed = nullptr, int* differ = nullptr) {
             const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
             const Domain dom = {cam, cam + scaled(dir, h.distance), h};
             double sum[3] = {0, 0, 0}, sum2[3] = {0, 0, 0};
             for (int i = 0; i < N; i++) {
                 const uint32_t k = uint32_t(i) + off;
                 Reservoir path = {}; path.seed = hash(3 * k + 101);
-                Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = true;
+                Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = mode == 0;
                 const long drawn = caster_draws;
                 walk_hook(dom, path, false, 1, &sel);
                 caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
                 sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
+                const Reservoir kept = finalize(sel, 1);
+                if (mode == 1 && replayed && kept.f[0] > 0 && kept.w > 0) {
+                    Selection again = {};
+                    const Shift shift = walk_hook(dom, kept, true, 1, &again);
+                    ++*replayed, *differ += !(fabsf(shift.f[0] - kept.f[0]) <= 1e-3f * kept.f[0]);
+                }
                 for (int c = 0; c < 3; c++) {
-                    const double y = sel.color[c];
+                    const double y = mode == 0 ? sel.color[c]
+                        : (mode == 1 ? double(kept.f[c]) * kept.w : double(sel.color[c])) + sel.glow[c];
                     sum[c] += y, sum2[c] += y * y;
                 }
             }
@@ -1604,9 +1681,10 @@ int main() {
             const double d = fabs(a - b), s = sqrt(sa * sa + sb * sb);
             return s > 0 ? d / s : (d == 0 ? 0.0 : INFINITY);
         };
-        // PT of 2^19 paths against SMS of ns paths, seeds of its own, on channels 0 .. channels - 1: PT > 0 and z <= 3
-        // on each; where measured, printed alone
-        auto check = [&](const char* name, V cam, V dir, int channels = 1, int ns = 1 << 14, bool measured = false) {
+        // PT of 2^19 paths against SMS of ns paths, seeds of its own, on channels 0 .. channels - 1: PT > 0 (or, where
+        // dark, both exactly 0) and z <= 3 on each; where measured, printed alone
+        auto check = [&](const char* name, V cam, V dir, int channels = 1, int ns = 1 << 14, bool dark = false,
+            bool measured = false) {
             const clock_t t0 = clock();
             double pm[3], pse[3], psd[3], sm[3], sse[3], ssd[3];
             manifold_on = false; runRay3(cam, dir, 1 << 19, pm, pse, psd);
@@ -1615,7 +1693,7 @@ int main() {
             printf("manifold %s:", name);
             for (int c = 0; c < channels; c++) {
                 const double z = zOf(sm[c], sse[c], pm[c], pse[c]);
-                ok = ok && pm[c] > 0 && z <= 3;
+                ok = ok && (pm[c] > 0 || (dark && pm[c] == 0 && sm[c] == 0)) && z <= 3;
                 printf("%s%s PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)", c ? ";" : "",
                     channels > 1 ? (c == 0 ? " R" : c == 1 ? " G" : " B") : "", pm[c], pse[c], psd[c], sm[c], sse[c],
                     ssd[c], z);
@@ -1624,6 +1702,10 @@ int main() {
             failed += !ok && !measured;
             return ok;
         };
+        // 5a. The prism channel by channel, the wavelength drawn at its caster; and undispersed
+        check("dispersive prism by channel", prism_cam, prism_dir, 3);
+        mesh_mat.dispersion = 0;
+        check("prism, dispersion off", prism_cam, prism_dir, 3);
         // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period
         // seen by the floor below, each found by a few percent of seeds; SMS's variance finite, its SD alike at 2^12
         // and 2^15 paths
@@ -1644,6 +1726,52 @@ int main() {
                 ase[0], asd[0], za, bm[0], bse[0], bsd[0], zb, ratio, double(clock() - t0) / CLOCKS_PER_SEC,
                 ok ? "" : "  FAILED");
         }
+        // 5b1. A caster lifting the rays that leave it: SMS's shadow ray ends at the light's point all the same. Beside it
+        // a glowing triangle blocked its own light, 2 % of it past a flat sheet lifting by 1e-4
+        {
+            double m[3], se[3], sd[3];
+            mesh_lift = 1e-2f, sun = slot_leaf = true, cdf = false, sun_rad = 0, sun_pos = V(0.1f, 0, 2.2f);
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 12, m, se, sd);
+            mesh_lift = 0, sun = slot_leaf = false, cdf = true, sun_rad = 50, sun_pos = SUN;
+            failed += aimed == 0 || strayed > 0;
+            printf("shadow rays off a lifting caster: %d of %d past the light's point%s\n", strayed, aimed,
+                aimed == 0 || strayed > 0 ? "  FAILED" : "");
+        }
+        // And off a flat sheet whose smooth normal lies 10 degrees off its plane, in grazing light, on the face's side
+        // it leaves by: its light that of no lift, also with the faces turned, which that normal then points through,
+        // and the lift negative. Lifted to the smooth normal's side, every start lay on the other: half the light lost
+        {
+            buildSheet(24, 24, -6, 6, -6, 6, [](float, float) { return 1.0f; },
+                [](float, float) { return Vector<float, 2>(-5.67f, 0); });
+            const float steep = atanf(1 / 5.67f), up = asinf(sinf(steep + 0.3375f) / 1.5f) - steep;
+            sun = slot_leaf = true, cdf = false, sun_rad = 0, sun_pos = V(-5 * cosf(up), 0, 1 + 5 * sinf(up));
+            double m[3][3], se[3], sd[3];
+            for (int k = 0; k < 3; k++) {
+                mesh_lift = k == 0 ? 0 : k == 1 ? 1e-4f : -1e-4f;
+                if (k == 2) for (Tri& tr : mesh) std::swap(tr.p[1], tr.p[2]), std::swap(tr.n[1], tr.n[2]);
+                runRay3(V(2.85f, 0, 0.5f), V(0, 0, -1), 1 << 12, m[k], se, sd);
+            }
+            mesh_lift = 0, sun = slot_leaf = false, cdf = true, sun_rad = 50, sun_pos = SUN;
+            const bool ok = m[0][0] > 0 && fabs(m[1][0] - m[0][0]) <= 1e-3 * m[0][0]
+                && fabs(m[2][0] - m[0][0]) <= 1e-3 * m[0][0];
+            failed += !ok;
+            printf("smooth normal far off the caster's face: %.5f, lifted %.5f, turned %.5f%s\n", m[0][0], m[1][0],
+                m[2][0], ok ? "" : "  FAILED");
+        }
+        // 5b'. A smooth normal tilted so far off a rough flat sheet's face that most rays go past the face and are drawn
+        // again: the path tracer's, no SMS solution one of them. Taken from both, SMS read 0.07515 +- 0.00019 against the
+        // path tracer's 0.17830 +- 0.00112 here, z = 90.6
+        buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [](float, float) { return 1.0f; },
+            [](float, float) { return Vector<float, 2>(3.0f, 0.0f); });
+        mesh_mat.roughness = 0.05f;
+        check("smooth normal tilted 72 degrees off the face", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17);
+        // And the floor's own under a wide untilted sheet, near half its rays drawn past its face and mirrored toward the
+        // low sun: taken from both, SMS read 0.41112 +- 0.00506 against 0.63848 +- 0.00732 here, z = 25.55
+        buildSheet(4, 4, -3.0f, 3.0f, -3.0f, 3.0f, [](float, float) { return 1.0f; },
+            [](float, float) { return Vector<float, 2>(0.0f, 0.0f); });
+        scene[0].tilt = 1.5f, sun_row = 2, sun_col = 8;
+        check("floor's smooth normal tilted 86 degrees off its face", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17);
+        scene[0].tilt = 0, sun_row = 0, sun_col = 4, mesh_mat.roughness = 0;
         // 5c. Delta arming: a floor of a smooth specular lobe (IOR 1.5, roughness 0), then of a smooth clear coat, over
         // its diffuse one under the lens and the sun, seen obliquely so its mirror path refracts by the lens toward
         // the sun pixel
@@ -1739,7 +1867,7 @@ int main() {
                 [](float, float) { return Vector<float, 2>(0, 0); });
             scene = {{V(at.x, at.y, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
             caster_draws = caster_draws_max = sms_lit = 0;
-            check(name, V(at.x, at.y, 0.5f * fminf(gap, 1e-3f)), V(0, 0, -1), 1, 1 << 14, measured);
+            check(name, V(at.x, at.y, 0.5f * fminf(gap, 1e-3f)), V(0, 0, -1), 1, 1 << 14, false, measured);
             seeds();
         };
         sun_row = 0, sun_col = 4, mesh_mat = dielectric(1.5f);
