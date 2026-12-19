@@ -1949,6 +1949,77 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
 }
 
 // Newton manifold walk across a curved triangle mesh with backtracking and BVH reprojection across triangle edges
+// k > 1: p_i' off its triangle => trace p_i-1' -> p_i' (p_-1' = x_proj), same instance
+[noinline] func manifoldWalk<S: IScene>(scene: S, x: float3, x_proj: float3, x_is_surface: bool, L_vec: float3,
+    is_distant: bool, ref: float3, inout c: ManifoldChain, out det_area: float, out steps: ManifoldStep[MANIFOLD_CHAIN])
+    -> bool {
+    det_area = 0.0f; steps = {};
+    var err2: float; var facing: bool;
+    if (!manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing)) return false;
+    var beta: float = 1.0f;
+    for (var iter: uint = 0u; iter <= MANIFOLD_MAX_ITER; iter++) {
+        var duv: float2[MANIFOLD_CHAIN] = {};
+        var solvable: bool;
+        det_area = manifoldChainStep(c.k, steps, duv, solvable);
+        var tol2: float = 0.0f;
+        for (var i: uint = 0u; i < c.k; i++) {
+            let tol: float = MANIFOLD_EPS + MANIFOLD_ULPS * manifoldRadius(steps[i]) / steps[i].d1;
+            tol2 += tol * tol;
+        }
+        if (err2 < tol2 && facing) {
+            // Converged: one more full step, |p - p*| << MANIFOLD_SAME d1
+            var cand: ManifoldChain = c; var inside: bool = solvable; var next_err2: float; var next_facing: bool;
+            for (var i: uint = 0u; i < c.k; i++) {
+                cand.hits[i].uv += duv[i];
+                inside = inside && cand.hits[i].uv.x >= 0.0f && cand.hits[i].uv.y >= 0.0f
+                    && cand.hits[i].uv.x + cand.hits[i].uv.y <= 1.0f;
+            }
+            // Evaluated into steps, restored from c where not taken
+            if (inside) {
+                if (manifoldChainEval(scene, x, L_vec, is_distant, ref, cand, steps, next_err2, next_facing)
+                    && next_err2 < err2 && next_facing) {
+                    c = cand; det_area = manifoldChainStep(c.k, steps, duv, solvable);
+                } else manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing);
+            }
+            return det_area > 0.0f;
+        }
+        if (iter == MANIFOLD_MAX_ITER || !solvable) return false;
+        var cand: ManifoldChain = c; var projected: bool = true;
+        var origin: float3 = x_proj; var surface: bool = x_is_surface;
+        for (var i: uint = 0u; i < c.k && projected; i++) {
+            // |step_i| <= d_i
+            let step_len: float = length(duv[i].x * steps[i].dp_du + duv[i].y * steps[i].dp_dv);
+            let scale: float = beta * select(1.0f, steps[i].d1 / step_len, step_len > steps[i].d1);
+            let next_uv: float2 = c.hits[i].uv + duv[i] * scale;
+            if (next_uv.x >= 0.0f && next_uv.y >= 0.0f && next_uv.x + next_uv.y <= 1.0f) cand.hits[i].uv = next_uv;
+            else {
+                let to_t: float3 = steps[i].p + (duv[i].x * steps[i].dp_du + duv[i].y * steps[i].dp_dv) * scale
+                    - origin;
+                let tl2: float = dot(to_t, to_t);
+                projected = tl2 > 1e-12f;
+                if (projected) {
+                    let proj: Hit = manifoldTraceCaster(scene, origin, to_t * rsqrt(tl2), POW32, surface, noHit());
+                    projected = proj.instance_index == c.hits[i].instance_index;
+                    if (projected) cand.hits[i] = proj;
+                }
+            }
+            origin = manifoldPoint(scene, cand.hits[i]); surface = true;
+        }
+        if (projected) {
+            var next_err2: float; var next_facing: bool;
+            if (manifoldChainEval(scene, x, L_vec, is_distant, ref, cand, steps, next_err2, next_facing)
+                && next_err2 < err2) {
+                c = cand; err2 = next_err2; facing = next_facing; beta = min(1.0f, 2.0f * beta);
+                continue;
+            }
+            manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing);
+        }
+        beta *= 0.5f; if (beta < 1e-3f) return false;
+    }
+    return false;
+}
+
+// Newton manifold walk across a curved triangle mesh with backtracking and BVH reprojection across triangle edges
 [noinline] func manifoldWalk<S: IScene>(scene: S, x: float3, x_proj: float3, x_is_surface: bool, seed: Hit, L_vec: float3,
     is_distant: bool, refracting: bool, ior: float, ref: float3, m_local: float3, out hit_out: Hit,
     out step_out: ManifoldStep) -> bool {
