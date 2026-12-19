@@ -1797,6 +1797,9 @@ struct ClosurePick {
     Material material;
     Facets facets;
     float total;
+#ifdef FK_BDPT
+    uint index;
+#endif
 }
 
 // Deterministically pick one closure by weight (one closureWeight load per step) and draw its facets
@@ -1821,6 +1824,9 @@ struct ClosurePick {
         u -= w;
         pick++;
     }
+#ifdef FK_BDPT
+    picked.index = pick;
+#endif
     picked.material = pathMaterial(closureMaterial(offset, pick), wavelength);
     picked.facets = drawFacets(in_dir, smooth_n, picked.material, random_state);
     return picked;
@@ -1862,3 +1868,6 @@ struct ClosurePick {
 #endif
 
 __include walk;
+#ifdef FK_BDPT
+__include bdpt;
+#endif
