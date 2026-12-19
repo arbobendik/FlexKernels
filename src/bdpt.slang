@@ -401,4 +401,71 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: f
         cos_light > 0.0f);
 }
 
+// Where the ray from p toward a soft lamp's beam start (omega) meets the disk facing p about the lamp's centre, the
+// light tree's sample of it from p
+func bdptSoftPoint(start: BdptStart, p: float3) -> float3 {
+    let to_centre: float3 = start.lamp.xyz - p;
+    return p + dot(to_centre, to_centre) / dot(start.omega, to_centre) * start.omega;
+}
+
+// Whether a soft lamp's beam start sends light to p: the ray from p back toward omega within the lamp's disk facing p
+func bdptSoftSends(start: BdptStart, p: float3) -> bool {
+    let to_centre: float3 = start.lamp.xyz - p;
+    let across: float3 = bdptSoftPoint(start, p) - start.lamp.xyz;
+    return dot(start.omega, to_centre) > 0.0f && dot(across, across) <= start.lamp.w * start.lamp.w;
+}
+
+// A light vertex's dVCM: y_1's times the light tree's area density of y_0 as sampled from y_1, shaded as connected
+// y_0 at infinity: the solid-angle density of the sky's or the sun's light sample toward omega
+func bdptFirst<S: IScene>(scene: S, vertex: BdptVertex, nee: BdptNee, start: BdptStart) -> float {
+    // 0 too where y_1 scattered so near y_0 that both round to one point, 0 / 0 below: its d^2 over the density's
+    if (vertex.index != 1u || vertex.dvcm == 0.0f) {
+        return vertex.dvcm;
+    }
+    if (start.kind == 1u) {
+        return vertex.dvcm * environmentPdf(scene, start.omega);
+    }
+    if (start.kind == 2u) {
+        return vertex.dvcm * bdptNeePdf(scene, nee, start.slot, vertex.p + start.omega);
+    }
+    if (start.kind == 3u) {
+        // A soft lamp's beam: the light tree's solid-angle density toward omega, at the point it meets y_1's disk
+        return vertex.dvcm * bdptNeePdf(scene, nee, start.slot, bdptSoftPoint(start, vertex.p));
+    }
+    // The density of a direction, not of y_0: the camera's side samples from the start lifted off y_1 and meets the
+    // light where the same direction leads. y_0 itself lies aside from there, in the light's plane at a lift's distance
+    let start_p: float3 = nee.p + nee.offset * nee.smooth_n * sign(dot(nee.geometry_n, vertex.l));
+    let along: float = dot(start.omega, start_p - start.p) / start.cos;
+    if (!(along > 0.0f)) {
+        return 0.0f;
+    }
+    let to_start: float3 = start.p - vertex.p;
+    return vertex.dvcm * bdptNeePdf(scene, nee, start.slot, start_p + along * vertex.l) * start.cos
+        / dot(to_start, to_start);
+}
+
+// A light vertex seen from origin, its neighbour toward the camera along in_dir, by the kind of bounce (rows, one of a
+// phase function in a medium): f(v, l) |ns.l| / |ng.l| toward the light at hero's indices, the MIS densities of
+// in_dir's continuation from the light (forward) and of the light's from in_dir (reverse); its light sampling
+func bdptLightTerms<S: IScene>(scene: S, vertex: BdptVertex, origin: float3, in_dir: float3, hero: float,
+    out forward: float3, out reverse: float3, out nee: BdptNee) -> float3x3 {
+    if (vertex.medium) {
+        let phase: float = phaseHG(vertex.g, dot(in_dir, vertex.l));
+        forward = float3(phase, 0.0f, 0.0f);
+        reverse = forward;
+        nee = BdptNee(vertex.p, float3(0.0f), float3(0.0f), 0.0f, true);
+        return float3x3(float3(phase), float3(0.0f), float3(0.0f));
+    }
+    let surface: Surface = bdptShade(scene, vertex, origin, in_dir);
+    forward = bdptDensity(surface, - vertex.l, - in_dir, hero);
+    reverse = bdptDensity(surface, in_dir, vertex.l, hero);
+    nee = bdptSurfaceNee(surface, vertex.p, in_dir);
+    return bdptTerms(surface, in_dir, vertex.l, hero) / abs(dot(surface.geometry_n, vertex.l));
+}
+
+// A vertex's count bits of the kind of bounce of row k: in a medium the volume's
+[ForceInline] func bdptKindBits(k: uint, medium: bool) -> uint {
+    return select(6u * k, BOUNCE_VOLUME, medium);
+}
+
 #endif
