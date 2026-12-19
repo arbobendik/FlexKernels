@@ -5,7 +5,7 @@ SLANGC ?= $(SLANG_PATH)/bin/slangc
 SLANGFLAGS = -line-directive-mode none -g2 -warnings-as-errors 30081
 ACTIONLINT_VERSION ?= 1.7.7
 ACTIONLINT ?= .deps/actionlint
-SOURCE = src/bsdf.slang src/walk.slang src/noise.slang
+SOURCE = src/bsdf.slang src/walk.slang src/noise.slang src/bdpt.slang
 NVCC ?= nvcc
 FLEX_CUDA_PT ?= ../flex-cuda-pt
 # Golden sources
@@ -19,6 +19,12 @@ all: build/cuda/pathtracer.cuh build/cuda-restir/noise.cuh build/cuda-restir/noi
 	build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl \
 	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
 	build/cuda-restir/wave.cuh
+
+# The bidirectional walk alone, a module of its own a consumer compiles only where it is the integrator
+build/cuda-restir/bdpt.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1 -DFK_REGEN_ALONE=1 \
+	-DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1
+build/cuda-bdpt/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_RESTIR_PASSES=1 \
+	-DFK_BDPT=1
 
 # ReSTIR variants
 build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR=1
@@ -42,7 +48,7 @@ build/restir-passes/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_RE
 
 # Prelude included by name, Matrix renamed SlangMatrix
 build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
-		build/cuda-restir/wave.cuh: \
+		build/cuda-restir/wave.cuh build/cuda-restir/bdpt.cuh: \
 		$(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) $< -target cuda -o $@
@@ -91,14 +97,16 @@ build/cuda-restir/noise-start.spv build/cuda-restir/noise-sweep.spv: src/noise.s
 		-entry $(if $(findstring start,$@),noiseStart,noiseSweep) -o $@
 
 # The modules leave the blue-noise tensor's SPIR-V read to the module importing them, FK_NOISE_LINKED
-build/cuda/noise.slang-module build/cuda-restir/noise.slang-module build/restir-passes/noise.slang-module: \
+build/cuda/noise.slang-module build/cuda-restir/noise.slang-module build/restir-passes/noise.slang-module \
+		build/cuda-bdpt/noise.slang-module: \
 		src/noise.slang $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $< -warnings-as-errors 30081 -DFK_NOISE_LINKED=1 -o $@
 
 build/cuda/pathtracer.slang-module build/cuda-restir/pathtracer.slang-module \
-		build/restir-passes/pathtracer.slang-module: $(SOURCE) $(SLANGC) build/cuda/noise.slang-module \
-		build/cuda-restir/noise.slang-module build/restir-passes/noise.slang-module
+		build/restir-passes/pathtracer.slang-module build/cuda-bdpt/pathtracer.slang-module: $(SOURCE) $(SLANGC) \
+		build/cuda/noise.slang-module build/cuda-restir/noise.slang-module build/restir-passes/noise.slang-module \
+		build/cuda-bdpt/noise.slang-module
 	mkdir -p $(@D)
 	$(SLANGC) $< -warnings-as-errors 30081 $(MODULEFLAGS) -DFK_NOISE_LINKED=1 -o $@
 
@@ -138,6 +146,25 @@ build/cpp-restir/pathtracer.cpp: $(SOURCE) $(SLANGC)
 build/cpp-passes/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-passes
 	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_REGEN=1 -DFK_WAVE=1 $< -target cpp -o $@
+
+build/cpp-bdpt/pathtracer.cpp: $(SOURCE) $(SLANGC)
+	mkdir -p build/cpp-bdpt
+	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 $< -target cpp -o $@
+
+build/bdpt-cpu: tests/bdpt.cpp build/cpp-bdpt/pathtracer.cpp
+	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-bdpt $< -o $@
+
+# BDPT's single strategies, unweighted (FK_BDPT_STRATEGY 1 s = 0 alone, 2 s = 1 alone, 3 t = 1 alone), each complete
+# for a scene of no delta lobes and so against the path tracer
+build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s2/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: \
+		build/cpp-bdpt-s%/pathtracer.cpp: $(SOURCE) $(SLANGC)
+	mkdir -p $(@D)
+	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 \
+		-DFK_BDPT_STRATEGY=$* $< -target cpp -o $@
+
+build/bdpt-s1-cpu build/bdpt-s2-cpu build/bdpt-s3-cpu: build/bdpt-s%-cpu: tests/bdpt.cpp build/cpp-bdpt-s%/pathtracer.cpp
+	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -DBDPT_STRATEGY=$* \
+		-Ibuild/cpp-bdpt-s$* $< -o $@
 
 build/passes-cpu: tests/passes.cpp build/cpp-passes/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@
@@ -193,7 +220,8 @@ test: test-cpu test-wgsl test-vulkan
 test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/coverage-cpu build/noise-cpu \
 		build/layers-cpu build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
 		build/flight-cpu build/scatternee-cpu build/walk-cpu \
-		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu
+		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu \
+		build/bdpt-cpu build/bdpt-s1-cpu build/bdpt-s3-cpu
 	$< < tests/golden-cuda.txt > build/cpu.txt
 	build/parity-untoon-cpu < tests/golden-cuda.txt | cmp - build/cpu.txt
 	build/albedo-cpu
@@ -210,6 +238,12 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/passes-cpu
 	build/dispersion-cpu
 	build/closures-cpu
+	build/bdpt-cpu scene=acfjkm spp=128 out=
+	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
+	# coat and soft lamps, limits by kind and passes
+	build/bdpt-cpu scene=lnopqrstuvw spp=128 out=
+	build/bdpt-s1-cpu scene=a spp=256 out=
+	build/bdpt-s3-cpu scene=a spp=256 out=
 	node tests/compare.mjs tests/golden-cuda.txt build/cpu.txt
 	node tests/compare.mjs tests/golden-wgsl.txt build/cpu.txt 58
 
