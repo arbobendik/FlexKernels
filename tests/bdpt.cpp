@@ -1131,3 +1131,113 @@ static int compareStored(char scene, const Image& pt, const Image& bd) {
         "again\n", BDPT_NAME, scene, row.c_str(), spreads);
     return failed + (blocks > 0);
 }
+
+int main(int argc, char** argv) {
+    std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
+    uint32_t spp = 256;
+    for (int i = 1; i < argc; i++) {
+        const std::string arg = argv[i];
+        const size_t eq = arg.find('=');
+        const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwyz" : value;
+        else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
+        else if (key == "mode") mode = value;
+        else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
+        else if (key == "wh") W = uint32_t(atoi(value.c_str())), H = uint32_t(atoi(value.c_str() + value.find('x') + 1));
+        else if (key == "cam") camera = value == "blender" ? BLEND_CAMERA : BOX_CAMERA;
+        else if (key == "at") at = float(atof(value.c_str()));
+        else if (key == "paths") paths = std::max(1, atoi(value.c_str()));
+        else if (key == "bounces") bounces = uint32_t(atoi(value.c_str()));
+        else if (key == "out") out = value;
+        else if (key == "rows") rows = value;
+        else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
+            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [at=X] [out=DIR]\n", argv[0]); return 1; }
+    }
+    camera.origin = camera.origin + V(at, at, at);
+    if (!out.empty()) mkdir(out.c_str(), 0755);
+    closure_materials = {lambert(V(0.7f, 0.1f, 0.1f)), metal(V(0.9f, 0.9f, 0.9f), 0.3f)};
+    closure_weights = {0.5f, 0.5f};
+    fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
+    int failed = 0;
+    for (const char scene : scenes) {
+        if (scene < 'a' || scene > 'z') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
+        buildScene(scene);
+        printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
+            lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);
+        // The media scenes' rows: Cycles' volume bounces 0 and 1, 3 transparent passes, besides no limits; Blender's
+        // default limits by kind and a tight one (diffuse 1, glossy 2) on scenes of several kinds
+        std::vector<std::pair<std::string, uint32_t>> limits = {{"", 0x1F7DF7DFu}};
+        if ((scene == 'p' || scene == 'q') && rows == "all")
+            limits.push_back({" v0", 0x1F7DF7DFu & ~(0x1Fu << 18)}),
+                limits.push_back({" v1", (0x1F7DF7DFu & ~(0x1Fu << 18)) | 1u << 18}),
+                limits.push_back({" t3", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 3u << 24});
+        // Scenes o's and u's panes under 1 and 2 transparent passes
+        if ((scene == 'o' || scene == 'u') && rows == "all")
+            limits.push_back({" t1", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 1u << 24}),
+                limits.push_back({" t2", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 2u << 24});
+        // Blender's default limits by kind: diffuse 4, glossy 4, transmission 12, volume 0, transparent 8
+        if (std::string("abcmnpsv").find(scene) != std::string::npos && rows == "all")
+            limits.push_back({" bl", 4u | 4u << 6 | 12u << 12 | 0u << 18 | 8u << 24}),
+                limits.push_back({" d1", 1u | 2u << 6 | 31u << 12 | 31u << 18 | 31u << 24});
+        for (const auto& [tag, limit] : limits) {
+            row = tag, fkBounceLimits = limit;
+            if (!tag.empty()) printf("scene %c%s: fkBounceLimits 0x%08X\n", scene, tag.c_str(), limit);
+            std::string stem = out + "/" + scene + tag + "-";
+            std::replace(stem.begin(), stem.end(), ' ', '-');
+            Image pt, bd;
+            if (mode == "trace") {
+                // PT and BDPT's camera subpath (BDPT_DEBUG=1) meet the same surfaces with the same random numbers
+                int differ = 0;
+                frame_color.assign(3 * W * H, 0), frame_splat.assign(3 * W * H, 0);
+                for (frame_index = 0; frame_index < spp; frame_index++)
+                    for (uint32_t y = 0; y < H; y++)
+                        for (uint32_t x = 0; x < W; x++) {
+                            trace_on = true, trace_log.clear();
+                            pt_initial_hook(Vector<uint32_t, 3>(x, y, 0));
+                            const std::vector<uint32_t> pt_log = trace_log;
+                            trace_log.clear();
+                            bdpt_hook(Vector<uint32_t, 3>(x, y, 0));
+                            trace_on = false;
+                            if (pt_log != trace_log && differ++ < 10) {
+                                printf("pixel %u %u frame %u: pt", x, y, frame_index);
+                                for (uint32_t h : pt_log) printf(" %x", h);
+                                printf(" | bdpt");
+                                for (uint32_t h : trace_log) printf(" %x", h);
+                                printf("\n");
+                            }
+                        }
+                printf("trace %c%s: %d of %u samples differ\n", scene, row.c_str(), differ, spp * W * H);
+                continue;
+            }
+            if (mode == "ref") {
+                // The reference against both: "bdpt vs pt" lines read "pt vs ref" and "bdpt vs ref"
+                const Image ref = render(2, spp);
+                failed += report("ref", scene, ref);
+                if (!out.empty()) writePFM(stem + "ref.pfm", ref);
+                pt = render(0, spp);
+                printf("-- pt vs ref\n");
+                failed += compare(scene, ref, pt);
+                bd = render(1, spp);
+                printf("-- bdpt vs ref\n");
+                failed += compare(scene, ref, bd);
+                continue;
+            }
+            if (mode != "bdpt") {
+                pt = render(0, spp);
+                failed += report("pt", scene, pt);
+                if (mode == "pt") ascii(pt);
+                if (!out.empty()) writePFM(stem + "pt.pfm", pt);
+            }
+            if (mode != "pt") {
+                bd = render(1, spp);
+                failed += report(BDPT_NAME, scene, bd);
+                if (mode == "bdpt") ascii(bd);
+                if (!out.empty()) writePFM(stem + "bdpt.pfm", bd), writePFM(stem + "bdpt-splat.pfm", bd, true);
+            }
+            if (mode == "compare")
+                failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);
+        }
+        row = "", fkBounceLimits = 0x1F7DF7DFu;
+    }
+    return failed;
+}
