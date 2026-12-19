@@ -263,6 +263,11 @@ __extern_cpp public struct TreeSample {
     __extern_cpp public float3 radiance;
     __extern_cpp public float density;
     __extern_cpp public uint random_state;
+#ifdef FK_BDPT
+    // The light point sampled and its emitter, noHit() for point lights of no radius
+    __extern_cpp public float3 emitter_point;
+    __extern_cpp public Hit emitter;
+#endif
 }
 
 // Light sampling at the vertex the ray left, for MIS of the emission the ray meets
@@ -815,6 +820,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, subsurfaceUsed, (), false, "fcptSubsurfaceUsed()") \
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     XB(bool, dispersionUsed, (), true, "fcptDispersionUsed()") \
+    /* Whether a scattering vertex samples a mapped sky: where every such shadow ray is stopped, as in fog under water, a */ \
+    /* host may deny it, and phase rays alone bring that sky; a wrong no loses what is clear to shadow rays alone */ \
+    XB(bool, fogSkyUsed, (), true, "fcptFogSkyUsed()") \
     XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     /* Whether any surface is both rough and clear: any closure, texel and kind of ray by itself, as a wrong no */ \
@@ -1172,6 +1180,34 @@ func largest(corners: float3x3) -> float {
 [ForceInline] func offFace(p: float3, n: float3, size: float) -> float3 {
     return p + FACE_ROUNDING * size * n;
 }
+// The largest coordinate a surface of the scene can have, 0 where the host doesn't tell
+func sceneSize<S: IScene>(scene: S) -> float {
+    let sphere: float4 = scene.sceneSphere();
+    return select(0.0f, largest(sphere.xyz) + sphere.w, sphere.w > 0.0f);
+}
+
+// Shadow test from origin lifted along lift_n over light_dir to its end, off any face there (light, the hit it ends on,
+// skipped): the light sample's, and bidirectional tracing's connections'
+[ForceInline] func lightTransmittance<S: IScene>(scene: S, origin: float3, lift_n: float3, geometry_offset: float,
+    light_dir: float3, context: ShadowContext, random_state: uint, light: Hit) -> float3 {
+    let unit_light_dir: float3 = normalize(light_dir);
+    var transmitted: float3 = float3(0.0f);
+    // Compute quick exit criterion to potentially skip expensive shadow test
+    if (!(dot(lift_n, unit_light_dir) < 0.0f)) {
+        // Apply geometry offset
+        let offset_target: float3 = origin + geometry_offset * lift_n;
+        let light_ray: Ray = Ray(offset_target, unit_light_dir);
+        // Medium on the side of the light
+        let front: bool = dot(context.side, light_dir + geometry_offset * lift_n) > 0.0f;
+        var left: Hit;
+        if (context.fiber) left = context.own; else left = noHit();
+        transmitted = scene.shadowTransmittanceIn(light_ray, length(light_dir),
+            select(context.extinction_behind, context.extinction_front, front),
+            select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe,
+            context.surface && !context.fiber, context.length, context.width, left, light);
+    }
+    return transmitted;
+}
 
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
 // its disk facing p, sampled and weighed as an ellipse: emitting its radiance toward p, the pdf alone carrying the
@@ -1182,6 +1218,19 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         return softDisk(light.position, light.variance, p);
     }
     return scene.worldTriangle(leaf.y, triangle_index);
+}
+
+// A light shape's point t[0] + uv.x * (t[1] - t[0]) + uv.y * (t[2] - t[0]) of random_uv, uv out: uniform on a
+// triangle (shape 0), a rectangle (1), an ellipse or a soft disk (2, 3)
+[ForceInline] func shapePoint(t: float3x3, shape: uint, random_uv: float2, out uv: float2) -> float3 {
+    let side: float = sqrt(random_uv.x);
+    uv = float2(side * (1.0f - random_uv.y), side * random_uv.y);
+    if (shape == 1u) {
+        uv = 2.0f * random_uv - float2(1.0f);
+    } else if (shape >= 2u) {
+        uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
+    }
+    return select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
 }
 
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
@@ -1251,14 +1300,8 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v); about t[0] on a rectangle at
         // (2 * u - 1, 2 * v - 1), on an ellipse at sqrt(u) (cos, sin)(2 * PI * v)
         let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
-        let side: float = sqrt(random_uv.x);
-        var uv: float2 = float2(side * (1.0f - random_uv.y), side * random_uv.y);
-        if (shape == 1u) {
-            uv = 2.0f * random_uv - float2(1.0f);
-        } else if (shape >= 2u) {
-            uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
-        }
-        let point: float3 = select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
+        var uv: float2;
+        let point: float3 = shapePoint(t, shape, random_uv, uv);
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
         if (lamp && !(dot(normal, point - origin) > 0.0f)) {
             return sample;
@@ -1273,28 +1316,15 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         emitter_point = point;
         sample.dir = normalize(point - start);
         sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
-        // A flat lamp may lie on a wall, whose hits err by its size, not known here: short of it by a margin
-        if (lamp) shadow = sample.dir * shadowLength(point - start);
-        else shadow = offFace(point, normalize(normal) * sign(dot(normal, start - point)),
-            largest(t) + length(point - start)) - start;
+        // A flat lamp may lie on a wall, whose hits err by its size, at most the scene's; where that isn't told, short of
+        // it by a margin
+        let size: float = select(largest(t), sceneSize(scene), lamp);
+        if (size > 0.0f) shadow = offFace(point, normalize(normal) * sign(dot(normal, start - point)),
+            size + length(point - start)) - start;
+        else shadow = sample.dir * shadowLength(point - start);
     }
-    // Shadow test toward a light sample, short of its end
-    let unit_light_dir: float3 = normalize(shadow);
-    var transmitted: float3 = float3(0.0f);
-    // Compute quick exit criterion to potentially skip expensive shadow test
-    if (!(dot(lift_n, unit_light_dir) < 0.0f)) {
-        // Apply geometry offset
-        let offset_target: float3 = origin + geometry_offset * lift_n;
-        let light_ray: Ray = Ray(offset_target, unit_light_dir);
-        // Medium on the side of the light
-        let front: bool = dot(context.side, shadow + geometry_offset * lift_n) > 0.0f;
-        var left: Hit;
-        if (context.fiber) left = context.own; else left = noHit();
-        transmitted = scene.shadowTransmittanceIn(light_ray, length(shadow),
-            select(context.extinction_behind, context.extinction_front, front),
-            select(context.fillings.xy, context.fillings.zw, front), init_random_state, context.depth, context.lobe,
-            context.surface && !context.fiber, context.length, context.width, left, emitter);
-    }
+    let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
+        init_random_state, emitter);
     if (emitter.instance_index != UINT_MAX && (!scene.shadowFirst() || !all(transmitted == float3(0.0f)))) {
         let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
             context.depth, length(emitter_point - origin));
@@ -1302,6 +1332,10 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
+#ifdef FK_BDPT
+    sample.emitter_point = emitter_point;
+    sample.emitter = emitter;
+#endif
     return sample;
 }
 
@@ -1505,13 +1539,7 @@ func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, wavele
     init_random_state: uint, HELD facets: Facets, competing: bool
     , HELD context: ShadowContext
     ) -> SkySample {
-    let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
-    let random_cell: float2 = drawPair(init_random_state, NOISE_SKY_ROW);
-    let random_uv: float2 = drawPair(init_random_state, NOISE_SKY_U);
-    let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random_cell.x);
-    let column: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random_cell.y);
-    let angles: float2 = (float2(float(column), float(row)) + random_uv) / float2(size) * float2(2.0f * PI, PI);
-    let dir: float3 = skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
+    let dir: float3 = skyDirection(scene, init_random_state);
     let pdf: float = environmentPdf(scene, dir);
     var seen: float3 = float3(0.0f);
     if (pdf > 0.0f) {
@@ -1525,6 +1553,17 @@ func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, wavele
         , context, init_random_state
         );
     return SkySample(dir, radiance, seen * radiance, init_random_state);
+}
+
+// A direction by the environment's CDF: its row by the marginal, its column by the row's, uniform in the cell
+[ForceInline] func skyDirection<S: IScene>(scene: S, init_random_state: uint) -> float3 {
+    let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
+    let random_cell: float2 = drawPair(init_random_state, NOISE_SKY_ROW);
+    let random_uv: float2 = drawPair(init_random_state, NOISE_SKY_U);
+    let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random_cell.x);
+    let column: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random_cell.y);
+    let angles: float2 = (float2(float(column), float(row)) + random_uv) / float2(size) * float2(2.0f * PI, PI);
+    return skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
 }
 
 // Per lobe against the BSDF sampled escape of PDF pdf: w_balance = pdf / (pdf + PDF_lobe)
@@ -1581,6 +1620,13 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
         }
     }
     return color;
+}
+
+// The phase function toward the sky's sample dir over its density, times its weight against the phase ray, as skyLobes'
+func skyPhase<S: IScene>(scene: S, g: float, in_dir: float3, dir: float3, competing: bool) -> float {
+    let phase: float = phaseHG(g, dot(in_dir, dir));
+    let pdf: float = environmentPdf(scene, dir);
+    return select(0.0f, phase / (select(0.0f, phase, competing) + pdf), pdf > 0.0f);
 }
 
 // w = PDF_lobe / (PDF_lobe + PDF_env), 1 for delta lobes and without environment sampling
@@ -1655,6 +1701,12 @@ uint extractBits(uint e, uint offset, uint count) {
     return select(kind, BOUNCE_TRANSMISSION, lobe == LOBE_REFRACT || through);
 }
 
+// Free flight by the scattering of channel c = floor(u), u in [0, 3): t = -ln(1 - (u - c)) / scatter_c
+[ForceInline] func scatterDistance(scatter: float3, u: float) -> float {
+    let c: uint = min(uint(u), 2u);
+    return - log(1.0f - (u - float(c))) / select(select(scatter.x, scatter.y, c == 1u), scatter.z, c == 2u);
+}
+
 // Within a medium of subsurface scattering, whose rays meet its own face whatever kinds of rays its object is hidden from
 [ForceInline] func withinSubsurface<S: IScene>(scene: S, g: float) -> bool {
     return scene.subsurfaceUsed() && g == PHASE_SUBSURFACE;
@@ -1713,8 +1765,7 @@ uint extractBits(uint e, uint offset, uint count) {
                 u = select(select(2.0f + (past - shares.y) / shares.z, 1.0f + past / shares.y, past < shares.y),
                     u / shares.x, past < 0.0f);
             }
-            let c: uint = min(uint(u), 2u);
-            along = - log(1.0f - (u - float(c))) / select(select(scatter_in.x, scatter_in.y, c == 1u), scatter_in.z, c == 2u);
+            along = scatterDistance(scatter_in, u);
         }
         if (!(along < hit.distance)) {
             break;
@@ -1745,8 +1796,7 @@ uint extractBits(uint e, uint offset, uint count) {
             width += spread * along;
             spread += PI;
         }
-        // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends: of one a
-        // surface's sky sample ends, none, as a scattering vertex draws none itself
+        // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends
         let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
         var f: float3 = float3(0.0f);
@@ -1764,6 +1814,24 @@ uint extractBits(uint e, uint offset, uint count) {
             f = pathColor(throughput * light.radiance * (phase * powerHeuristic(light.density, competing)),
                 spectral_weight, wavelength);
         }
+        // The sky sampled too, or replaying a path that sample ends, by its CDF as at a surface, through what is clear
+        // to shadow rays: sky_f = throughput * T * L * p(mu) / (PDF_env + p(mu)), what escapeWeight leaves it
+        var sky_f: float3 = float3(0.0f);
+        if (scene.fogSkyUsed() && environmentMapped(scene)
+            && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
+            let address: uint = noiseAddress(r.seed, b);
+            let dir: float3 = skyDirection(scene, address);
+            let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b);
+            if (scattered > 0.0f) {
+                sky_f = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
+                    seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(),
+                    noHit());
+                if (any(sky_f != float3(0.0f))) sky_f = pathColor(throughput * (scattered * sky_f
+                    * scene.env_map_sample(dir, seenDepth(scene, b, spared, counts), LOBE_DIFFUSE)), spectral_weight,
+                    wavelength);
+            }
+            if (replay) f = sky_f;
+        }
         if (replay && b == stop) {
             if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
             return true;
@@ -1772,13 +1840,17 @@ uint extractBits(uint e, uint offset, uint count) {
             let strata: uint = insertBits(0u, extractBits(chain.path, PATH_STRATIFIED, 8u), PATH_STRATIFIED, 8u);
             offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, strata, b, counts,
                 chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
+            if (scene.fogSkyUsed() && any(sky_f != float3(0.0f)))
+                offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
+                chain, chain, false, strata, b, counts, chain_throughput, float3(0.0f), float3(0.0f), sky_f, END_SKY,
+                scale, density);
             let survival_probability: float = survivalProbability(abs(throughput), density);
             if (survival_probability < 1.0f && survival_probability <= draw(noiseAddress(r.seed, b), NOISE_RR).value) {
                 return true;
             }
             density *= survival_probability;
         }
-        // The last vertex's light sample takes all light but the sky, which its phase ray brings where it is lit
+        // The last vertex's light samples take all light but a sky they don't sample, which its phase ray brings where it is lit
         var phase_pdf: float = 0.0f;
         ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
         if (!subsurface) counts = taken(counts, BOUNCE_VOLUME);
@@ -1788,10 +1860,11 @@ uint extractBits(uint e, uint offset, uint count) {
             extinction_in *= 0.5f;
         }
         nee_vertex = NEEVertex(false, select(phase_pdf, 0.0f, b >= last_b), ray.origin, float3(0.0f), ray.origin);
-        // Scattering vertex: never reconnected, PDF 0 against the sky
+        // Scattering vertex: never reconnected, its sky weighed by sky_pdf alone
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
-        sky_pdf = prev.pdf;
-        if (b >= last_b && !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), prev.lobe)) {
+        sky_pdf = select(0.0f, phase_pdf, scene.fogSkyUsed());
+        if (b >= last_b && ((scene.fogSkyUsed() && environmentMapped(scene))
+            || !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), prev.lobe))) {
             return true;
         }
         hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false, 0.0f);
