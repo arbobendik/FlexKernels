@@ -59,11 +59,15 @@ static const uint MANIFOLD_SURE_TRIALS = 1024u;
 // converged: |C| < MANIFOLD_EPS + MANIFOLD_ULPS r / d1
 static const float MANIFOLD_SAME = 1e-4f;
 static const float MANIFOLD_ULPS = 9.5367432e-7f;
+// Pivot stepped while |det| > MANIFOLD_CONDITION |col_1| |col_2|
+static const float MANIFOLD_CONDITION = 1e-6f;
 // BSDF slot masks: diffuse {3, 4} beside 0, which is a metal's glossy, transmission {1}, reflection {2}, coat {5}
 static const uint4 MANIFOLD_SLOTS = uint4(24u, 2u, 4u, 32u);
 // SMS at an unmixed x: its diffuse slots, else roughness >= MANIFOLD_ROUGH
 static const float MANIFOLD_ROUGH = 0.1f;
 static const float MANIFOLD_EPS = 1e-5f;
+// Casters per chain: k <= MANIFOLD_CHAIN
+static const uint MANIFOLD_CHAIN = 4u;
 
 // No lobe: camera rays
 public static const uint LOBE_NONE = 3u;
@@ -1667,10 +1671,11 @@ uint extractBits(uint e, uint offset, uint count) {
     return - log(1.0f - (u - float(c))) / select(select(scatter.x, scatter.y, c == 1u), scatter.z, c == 2u);
 }
 
+// dC/du, dC/dv; area = |dp/du x dp/dv|; gx = d(s.h, t.h)/dx, gl = d(s.h, t.h)/dL
 struct ManifoldStep {
-    float2 C, duv, eta;
-    float det_area, d1, d2;
-    float3 p, dp_du, dp_dv, n_s, n_g, n_i, v_p, wo_p, h;
+    float2 C, duv, eta, dC_du, dC_dv;
+    float det_area, d1, d2, area;
+    float3 p, dp_du, dp_dv, n_s, n_g, n_i, v_p, wo_p, h, gx_s, gx_t, gl_s, gl_t;
     bool ok;
 }
 
@@ -1764,6 +1769,15 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
         r.duv = float2(-(dC_dv.y * r.C.x - dC_dv.x * r.C.y), -(-dC_du.y * r.C.x + dC_du.x * r.C.y)) / det_uv;
         r.ok = true;
     }
+    r.dC_du = dC_du; r.dC_dv = dC_dv; r.area = area_scale;
+    // d(s.h)/dx = c_v / d1 (a - v (v.a)), a = (s - h (h.s)) / |h_raw|, c_v = select(1, sgn eta.x, refracting);
+    // d/dL alike by wo, d2, eta.y
+    let c_v: float = select(1.0f, sgn * r.eta.x, refracting); let c_w: float = select(1.0f, sgn * r.eta.y, refracting);
+    let a_s: float3 = (s - r.h * dot(r.h, s)) * inv_hl; let a_t: float3 = (t - r.h * dot(r.h, t)) * inv_hl;
+    r.gx_s = c_v * inv_d1 * (a_s - r.v_p * dot(r.v_p, a_s)); r.gx_t = c_v * inv_d1 * (a_t - r.v_p * dot(r.v_p, a_t));
+    if (!is_distant) {
+        r.gl_s = c_w / r.d2 * (a_s - r.wo_p * dot(r.wo_p, a_s)); r.gl_t = c_w / r.d2 * (a_t - r.wo_p * dot(r.wo_p, a_t));
+    }
     return r;
 }
 
@@ -1780,6 +1794,82 @@ func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d
         pos = hp; surf = true; left = h;
     }
     return noHit();
+}
+
+// 2x2 blocks as float4 (a, b, c, d) = [[a, b], [c, d]]
+func m2Mul(a: float4, b: float4) -> float4 {
+    return float4(a.x * b.x + a.y * b.z, a.x * b.y + a.y * b.w, a.z * b.x + a.w * b.z, a.z * b.y + a.w * b.w);
+}
+func m2Apply(a: float4, u: float2) -> float2 { return float2(a.x * u.x + a.y * u.y, a.z * u.x + a.w * u.y); }
+func m2Det(a: float4) -> float { return a.x * a.w - a.y * a.z; }
+func m2Inverse(a: float4) -> float4 { return float4(a.w, -a.y, -a.z, a.x) / m2Det(a); }
+
+// x -> hits[0..k-1] -> L; m_i, ior_i(λ), alpha_i, lobe_i fixed by the seed; drawn: vertex of the λ draw (0: the
+// path's λ, MANIFOLD_CHAIN: none)
+struct ManifoldChain {
+    Hit hits[MANIFOLD_CHAIN];
+    float3 m[MANIFOLD_CHAIN]; float ior[MANIFOLD_CHAIN]; float alpha[MANIFOLD_CHAIN]; bool refracting[MANIFOLD_CHAIN];
+    uint k, drawn; float wavelength; float3 spectral_weight;
+}
+
+func manifoldPoint<S: IScene>(scene: S, hit: Hit) -> float3 {
+    let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
+    return tri[0] + hit.uv.x * (tri[1] - tri[0]) + hit.uv.y * (tri[2] - tri[0]);
+}
+
+// C_i(p_i-1, p_i, p_i+1), p_-1 = x, p_k = L; err2 = sum |C_i|^2, facing: every h on its n_i's side
+[noinline] func manifoldChainEval<S: IScene>(scene: S, x: float3, L_vec: float3, is_distant: bool, ref: float3, c: ManifoldChain,
+    inout steps: ManifoldStep[MANIFOLD_CHAIN], out err2: float, out facing: bool) -> bool {
+    err2 = 0.0f; facing = true;
+    var p: float3[MANIFOLD_CHAIN] = {};
+    for (var i: uint = 0u; i < c.k; i++) p[i] = manifoldPoint(scene, c.hits[i]);
+    for (var i: uint = 0u; i < c.k; i++) {
+        let last: bool = i + 1u == c.k;
+        var prev: float3 = x; if (i > 0u) prev = p[i - 1u];
+        var next: float3 = L_vec; if (!last) next = p[i + 1u];
+        let st: ManifoldStep = manifoldEval(scene, prev, c.hits[i], next, is_distant && last, c.refracting[i], c.ior[i],
+            ref, c.m[i]);
+        if (!((c.k == 1u && st.ok) || (c.k > 1u && st.area > 0.0f))) return false;
+        err2 += dot(st.C, st.C); facing = facing && dot(st.n_i, st.h) > 0.0f;
+        steps[i] = st;
+    }
+    return true;
+}
+
+// dC_i / d(u, v)_j = (gs, gt) . (dp_j/du, dp_j/dv): (gl_i) j = i + 1, (gx_i) j = i - 1
+func manifoldBlock(gs: float3, gt: float3, s: ManifoldStep) -> float4 {
+    return float4(dot(gs, s.dp_du), dot(gs, s.dp_dv), dot(gt, s.dp_du), dot(gt, s.dp_dv));
+}
+
+// J duv = -C, J block-tridiagonal (C_i in p_i-1, p_i, p_i+1), by block LU; |det dC/dA| = prod |det pivot_i| / area_i
+func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out duv: float2[MANIFOLD_CHAIN],
+    out solvable: bool) -> float {
+    duv = {}; solvable = true;
+    if (k == 1u) { duv[0] = steps[0].duv; solvable = steps[0].ok; return steps[0].det_area; }
+    var pivots: float4[MANIFOLD_CHAIN] = {}; var rhs: float2[MANIFOLD_CHAIN] = {};
+    var det: float = 1.0f;
+    for (var i: uint = 0u; i < k; i++) {
+        let s: ManifoldStep = steps[i];
+        var pivot: float4 = float4(s.dC_du.x, s.dC_dv.x, s.dC_du.y, s.dC_dv.y);
+        var r: float2 = -s.C;
+        if (i > 0u) {
+            let q: ManifoldStep = steps[i - 1u];
+            let ratio: float4 = m2Mul(manifoldBlock(s.gx_s, s.gx_t, q), m2Inverse(pivots[i - 1u]));
+            pivot -= m2Mul(ratio, manifoldBlock(q.gl_s, q.gl_t, s));
+            r -= m2Apply(ratio, rhs[i - 1u]);
+        }
+        let d: float = m2Det(pivot);
+        if (d == 0.0f) return 0.0f;
+        solvable = solvable && abs(d) > MANIFOLD_CONDITION * length(pivot.xz) * length(pivot.yw);
+        pivots[i] = pivot; rhs[i] = r; det *= d / s.area;
+    }
+    if (!solvable) return abs(det);
+    for (var j: uint = k; j > 0u; j--) {
+        var r: float2 = rhs[j - 1u];
+        if (j < k) r -= m2Apply(manifoldBlock(steps[j - 1u].gl_s, steps[j - 1u].gl_t, steps[j]), duv[j]);
+        duv[j - 1u] = m2Apply(m2Inverse(pivots[j - 1u]), r);
+    }
+    return abs(det);
 }
 
 // Newton manifold walk across a curved triangle mesh with backtracking and BVH reprojection across triangle edges
