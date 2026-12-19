@@ -735,3 +735,163 @@ bool fcptCameraMediaUsed() { return true; }
 bool fcptRoughGlassUsed() { return true; }
 bool fcptTemporalQueued() { return false; }
 bool fcptRegenerates() { return false; }
+
+// ---- Camera: FCPT's pinhole, plane = x (2u / W - 1) + y (1 - 2v / H) + z, looking down -z into the box
+struct Camera { V origin, x, y, z; };
+static const Camera BOX_CAMERA = {V(0, 0, 3.5f), V(0.38f, 0, 0), V(0, 0.38f, 0), V(0, 0, -1)};
+// scenes/cornell.blend's camera (scene t, cam=blender): its frame 0.5 x 0.3125 at 0.866, Blender's +x right, +z up
+static const Camera BLEND_CAMERA = {V(0, 0, 3.5f), V(0.57735f, 0, 0), V(0, 0.360844f, 0), V(0, 0, -1)};
+static Camera camera = BOX_CAMERA;
+static uint32_t W = 24, H = 24, frame_index = 0, paths = 1;
+static V forward() { return unit(crossv(camera.y, camera.x)); }
+// Image area on the plane at unit distance along forward: A_1 = |cross(2 x, 2 y)| / d^2, d = dot(z, forward)
+static float imageArea() {
+    const float d = dotv(camera.z, forward());
+    return 4 * lengthv(crossv(camera.x, camera.y)) / (d * d);
+}
+// FCPT's project: continuous raster position of a point, (-1, -1) behind the camera
+static V2 project(V position) {
+    const V d = position - camera.origin;
+    const float depth = dotv(crossv(camera.x, camera.y), d);
+    if (!(depth < 0)) return V2(-1, -1);
+    return V2((1 + dotv(crossv(d, camera.y), camera.z) / depth) * 0.5f * W,
+        (1 - dotv(crossv(camera.x, d), camera.z) / depth) * 0.5f * H);
+}
+static bool onImage(V2 r) { return r.x >= 0 && r.x < W && r.y >= 0 && r.y < H; }
+// The first surface or lamp seen, as FCPT's fkDomain
+static Domain primary(V2 raster) {
+    const V plane = scaled(camera.x, 2 * raster.x / W - 1) + scaled(camera.y, 1 - 2 * raster.y / H) + camera.z;
+    const V dir = unit(plane);
+    Domain dom = {};
+    dom.hit = intersect(Ray{camera.origin, dir}, 4294967296.0f, false, NO_HIT);
+    dom.x0 = camera.origin;
+    dom.x1 = camera.origin + (dom.hit.instance_index != NONE ? scaled(dir, dom.hit.distance) : dir);
+    dom.raster = raster;
+    return dom;
+}
+U2 HookScene_renderSize_0() { return U2(W, H); }
+uint32_t HookScene_frame_0() { return frame_index; }
+uint32_t HookScene_samples_0() { return paths; }
+bool HookScene_restirUsed_0() { return false; }
+// Every pixel is live; the passes draw its domain from the seed
+bool HookScene_currentDomain_0(I2 p, Domain* dom) {
+    *dom = {};
+    dom->hit.instance_index = NONE;
+    return p.x >= 0 && p.y >= 0 && uint32_t(p.x) < W && uint32_t(p.y) < H;
+}
+// FCPT's pixelDomain: jitter = drawPair(seed, NOISE_CAMERA_X = 14), box over the pixel; false where the ray misses
+bool HookScene_storedDomainInitial_0(I2 p, uint32_t seed, Domain* dom) {
+    const V2 jitter = drawPair(seed, 14u);
+    *dom = primary(V2(p.x + jitter.x, p.y + jitter.y));
+    return dom->hit.instance_index != NONE;
+}
+V HookScene_missed_0(I2, Domain dom, float scale) { return scaled(sky(unit(dom.x1 - dom.x0)), scale); }
+Shift HookScene_walkCallable_0(Domain dom, Reservoir r, bool replay, float scale, Selection* sel) {
+    return walk_hook(dom, r, replay, scale, sel);
+}
+// The frame's film: addColor's sums (w ignored, one frame per sample set) and the splats, by pixel
+static std::vector<double> frame_color, frame_splat;
+static long splats = 0, splats_off = 0;
+void HookScene_addColor_0(I2 p, Vector<float, 4> c) {
+    const size_t i = size_t(p.y) * W + p.x;
+    frame_color[3 * i] += c.x, frame_color[3 * i + 1] += c.y, frame_color[3 * i + 2] += c.z;
+}
+
+// ---- SCENE_BDPT: splat added as given to pixel floor(raster); the sphere bounding the scene, the sun apart
+void HookScene_splat_0(V2 raster, V value) {
+    splats++;
+    if (!onImage(raster)) { splats_off++; return; }
+    const size_t i = size_t(floorf(raster.y)) * W + size_t(floorf(raster.x));
+    frame_splat[3 * i] += value.x, frame_splat[3 * i + 1] += value.y, frame_splat[3 * i + 2] += value.z;
+}
+static uint32_t asuint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
+// w: whether the scene has volumes, where light subpaths may start in a medium
+Vector<uint32_t, 4> HookScene_bdptLights_0() {
+    return Vector<uint32_t, 4>(sun, asuint(p_sky), asuint(p_sun), volumes ? 1 : 0);
+}
+uint32_t HookScene_bdptPick_0(float u) {
+    const size_t k = std::upper_bound(start_cdf.begin(), start_cdf.end(), u) - start_cdf.begin();
+    return k < start_slots.size() ? start_slots[k] : NONE;
+}
+float HookScene_bdptShare_0(uint32_t j) {
+    for (size_t k = 0; k < start_slots.size(); k++)
+        if (start_slots[k] == j) return start_cdf[k] - (k > 0 ? start_cdf[k - 1] : 0.0f);
+    return 0;
+}
+Vector<float, 4> HookScene_sceneSphere_0() {
+    std::array<V, 2> box = boundsOf(0, uint32_t(tris.size()));
+    for (uint32_t k = 0; k < lamps.size(); k++)
+        if (k != sun) box = {minv(box[0], lampBounds(lamps[k])[0]), maxv(box[1], lampBounds(lamps[k])[1])};
+    const V c = scaled(box[0] + box[1], 0.5f);
+    return Vector<float, 4>(c.x, c.y, c.z, lengthv(box[1] - c));
+}
+// sampleCamera and cameraPdf, defined once pathtracer.cpp has CameraSample and CameraPdf, which Slang emits only where
+// bdpt calls them, each apart (a strategy alone may leave one out): the friends of SampleIf<true> and PdfIf<true>
+// are defined by their instantiation alone
+struct CameraSample;
+struct CameraPdf;
+template <class T> constexpr bool complete = requires { sizeof(T); };
+template <bool B, class S = CameraSample> struct SampleIf {};
+template <class S> struct SampleIf<true, S> {
+    // Pinhole (pbrt-v3 PerspectiveCamera::Sample_Wi, lens area 1): lens point = start = origin; raster the projection
+    // of p; We = 1 / (A_1 cos^4); pdf = dist^2 / |cos| the solid-angle density at p of the lens point, cos = dot(w,
+    // forward) the lens normal's; importance 0 off the image, also pdf 0 behind the camera
+    friend S HookScene_sampleCamera_0(V p, V2) {
+        S s = {};
+        s.origin = camera.origin, s.start = camera.origin;
+        const V to = p - camera.origin;
+        const float dist = lengthv(to), cosine = dotv(to, forward()) / dist;
+        if (!(cosine > 0)) return s;
+        s.raster = project(p), s.pdf = dist * dist / cosine;
+        if (onImage(s.raster)) s.importance = 1 / (imageArea() * cosine * cosine * cosine * cosine);
+        return s;
+    }
+};
+template struct SampleIf<complete<CameraSample>>;
+template <bool B, class P = CameraPdf> struct PdfIf {};
+template <class P> struct PdfIf<true, P> {
+    // A camera ray's direction density over the whole image: 1 / (A_1 cos^3), 0 off it
+    friend P HookScene_cameraPdf_0(V x0, V dir) {
+        P c = {};
+        c.origin = x0;
+        const float cosine = dotv(dir, forward()) / lengthv(dir);
+        if (cosine > 0 && onImage(project(camera.origin + dir))) c.pdf_dir = 1 / (imageArea() * cosine * cosine * cosine);
+        return c;
+    }
+};
+template struct PdfIf<complete<CameraPdf>>;
+
+// ---- Images: per frame, each pixel's mean channel, each 4 x 4 block's mean of those and the image's of each channel
+struct Stat {
+    double s = 0, s2 = 0;
+    long n = 0;
+    void add(double x) { s += x, s2 += x * x, n++; }
+    double mean() const { return n ? s / n : 0; }
+    double se() const { return n ? sqrt(fmax(s2 / n - mean() * mean(), 0) / n) : 0; }
+};
+static const uint32_t BLOCK = 4;
+struct Image {
+    std::vector<Stat> pixel, block;
+    Stat whole[4];  // Mean channel, r, g, b
+    std::vector<double> rgb, splat;
+    long nonfinite = 0, frames = 0;
+    double seconds = 0;
+    Image() : pixel(W * H), block(((W + BLOCK - 1) / BLOCK) * ((H + BLOCK - 1) / BLOCK)), rgb(3 * W * H), splat(3 * W * H) {}
+    void addFrame() {
+        std::vector<double> blocks(block.size(), 0), sums(4, 0);
+        const uint32_t bw = (W + BLOCK - 1) / BLOCK;
+        for (uint32_t i = 0; i < W * H; i++) {
+            double v[3];
+            for (int c = 0; c < 3; c++) {
+                v[c] = frame_color[3 * i + c] + frame_splat[3 * i + c];
+                if (!std::isfinite(v[c])) nonfinite++, v[c] = 0;
+                rgb[3 * i + c] += v[c], splat[3 * i + c] += frame_splat[3 * i + c], sums[1 + c] += v[c];
+            }
+            const double y = (v[0] + v[1] + v[2]) / 3;
+            pixel[i].add(y), sums[0] += y, blocks[(i / W / BLOCK) * bw + i % W / BLOCK] += y / (BLOCK * BLOCK);
+        }
+        for (size_t b = 0; b < block.size(); b++) block[b].add(blocks[b]);
+        for (int c = 0; c < 4; c++) whole[c].add(sums[c] / (W * H));
+        frames++;
+    }
+};
