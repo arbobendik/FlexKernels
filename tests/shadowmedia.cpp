@@ -23,6 +23,7 @@ LightBounds HookScene_lightBounds_0(uint32_t) { return LightBounds{lamp_at, lamp
 Light HookScene_light_0(uint32_t) { return Light{lamp_at, 0, V(1, 1, 1), 1, 0}; }
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
+Vector<float, 4> HookScene_sceneSphere_0() { return Vector<float, 4>(0, 0, 0, 0); }
 bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 
