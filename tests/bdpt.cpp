@@ -482,3 +482,101 @@ static void buildLightTree() {
             sum += e.b.phi, start_cdf.push_back(float(sum / total)), start_slots.push_back(e.slot);
     if (!start_cdf.empty()) start_cdf.back() = 1;
 }
+
+// ---- Traversal: brute force in double past each instance's box, nearest t in (near, max_len); uv the barycentrics
+// of b and c. Lamps met as FCPT's traversal meets them, always but the one left: a sphere from either side, a
+// rectangle's or an ellipse's front alone (rayLight)
+static bool hitTri(const Tri& t, const double o[3], const double d[3], double& along, double& u, double& v) {
+    const double a[3] = {t.a.x, t.a.y, t.a.z}, e1[3] = {t.b.x - a[0], t.b.y - a[1], t.b.z - a[2]},
+        e2[3] = {t.c.x - a[0], t.c.y - a[1], t.c.z - a[2]};
+    const double p[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+    const double det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+    if (fabs(det) < 1e-18) return false;
+    const double s[3] = {o[0] - a[0], o[1] - a[1], o[2] - a[2]};
+    u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) / det;
+    if (u < 0 || u > 1) return false;
+    const double q[3] = {s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0]};
+    v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) / det;
+    if (v < 0 || u + v > 1) return false;
+    along = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) / det;
+    return true;
+}
+// Whether the ray may meet the box before far
+static bool slab(const double o[3], const double d[3], const std::array<V, 2>& box, double far) {
+    double lo = 0, hi = far;
+    const double low[3] = {box[0].x, box[0].y, box[0].z}, high[3] = {box[1].x, box[1].y, box[1].z};
+    for (int i = 0; i < 3; i++) {
+        if (d[i] == 0) { if (o[i] < low[i] - 1e-6 || o[i] > high[i] + 1e-6) return false; continue; }
+        double t0 = (low[i] - 1e-6 - o[i]) / d[i], t1 = (high[i] + 1e-6 - o[i]) / d[i];
+        if (t0 > t1) std::swap(t0, t1);
+        lo = fmax(lo, t0), hi = fmin(hi, t1);
+        if (lo > hi) return false;
+    }
+    return true;
+}
+static const double LAMP_BIAS = 0.0000152587890625;  // FK's BIAS, rayLight's least distance
+static double hitLamp(const Lamp& l, const double o[3], const double d[3]) {
+    const double c[3] = {l.c.x, l.c.y, l.c.z}, L[3] = {c[0] - o[0], c[1] - o[1], c[2] - o[2]};
+    if (l.shape == 0) {
+        const double tca = L[0] * d[0] + L[1] * d[1] + L[2] * d[2];
+        const double perp[3] = {L[0] - tca * d[0], L[1] - tca * d[1], L[2] - tca * d[2]};
+        const double d2 = perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2], r2 = double(l.r) * l.r;
+        if (d2 > r2) return -1;
+        const double thc = sqrt(r2 - d2);
+        return tca - thc > LAMP_BIAS ? tca - thc : tca + thc > LAMP_BIAS ? tca + thc : -1;
+    }
+    if (l.shape == 3) {
+        // A soft lamp's disk facing the ray's origin (rayLight's): across L at the centre, within the radius
+        const double facing = d[0] * L[0] + d[1] * L[1] + d[2] * L[2];
+        if (!(facing > 0)) return -1;
+        const double t = (L[0] * L[0] + L[1] * L[1] + L[2] * L[2]) / facing;
+        if (!(t > LAMP_BIAS)) return -1;
+        const double p[3] = {o[0] + t * d[0] - c[0], o[1] + t * d[1] - c[1], o[2] + t * d[2] - c[2]};
+        return p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <= double(l.r) * l.r ? t : -1;
+    }
+    const double a[3] = {l.a.x, l.a.y, l.a.z}, b[3] = {l.b.x, l.b.y, l.b.z};
+    const double n[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    const double facing = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+    if (!(facing > 0)) return -1;
+    const double t = (L[0] * n[0] + L[1] * n[1] + L[2] * n[2]) / facing;
+    if (!(t > LAMP_BIAS)) return -1;
+    const double p[3] = {o[0] + t * d[0] - c[0], o[1] + t * d[1] - c[1], o[2] + t * d[2] - c[2]};
+    const double u = (p[0] * a[0] + p[1] * a[1] + p[2] * a[2]) / (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]),
+        v = (p[0] * b[0] + p[1] * b[1] + p[2] * b[2]) / (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+    return (l.shape == 1 ? fmax(u * u, v * v) : u * u + v * v) <= 1 ? t : -1;
+}
+static bool leftTri(Hit left, uint32_t i) {
+    return left.instance_index != NONE && left.is_point_light == 0 && left.triangle_index == i;
+}
+static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_lamps = true) {
+    Hit hit = {V2(0, 0), NONE, 0, 0, max_len};
+    const double near = surface ? 1e-4 : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
+        d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
+    double best = max_len;
+    for (uint32_t instance = 0; instance < offsets.size(); instance++) {
+        if (!slab(o, d, boxes[instance], best)) continue;
+        const uint32_t end = instance + 1 < offsets.size() ? offsets[instance + 1] : uint32_t(tris.size());
+        for (uint32_t i = offsets[instance]; i < end; i++) {
+            double along, u, v;
+            if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v)) continue;
+            if (!(along > near) || !(along < best)) continue;
+            best = along;
+            hit = {V2(float(u), float(v)), tris[i].instance, i, 0, float(along)};
+        }
+    }
+    if (with_lamps)
+        for (uint32_t k = 0; k < lamps.size(); k++) {
+            if (left.is_point_light == 1 && left.instance_index == k) continue;
+            const double t = hitLamp(lamps[k], o, d);
+            if (t > near && t < best) best = t, hit = {V2(0, 0), k, 0, 1, float(t)};
+        }
+    return hit;
+}
+// FK's occluderTransmittance (no coat here): a covered IOR 1 occluder's straightThrough, else none; the uncovered
+// rest passes
+static V occluder(const Tri& t) {
+    const Material& m = t.m;
+    const V through = m.ior == 1.0f ? scaled(V(sqrtf(m.albedo.x), sqrtf(m.albedo.y), sqrtf(m.albedo.z)),
+        m.transmission * (1 - m.metallic)) : ZERO;
+    return scaled(through, t.coverage) + scaled(ONE, 1 - t.coverage);
+}
