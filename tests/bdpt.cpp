@@ -895,3 +895,139 @@ struct Image {
         frames++;
     }
 };
+// ---- Reference: a path tracer of its own, independent of FlexKernels' walk, for Lambert walls and lights, smooth
+// dielectrics (Fresnel picks reflection or refraction, no eta^2 as the walk's radiance) and rough-free mirrors only:
+// BSDF sampling alone, emission met at k <= maxBounces + 2 edges, Russian roulette past 3
+static uint64_t ref_state = 1;
+static double refRandom() {
+    ref_state = ref_state * 6364136223846793005ull + 1442695040888963407ull;
+    return double(ref_state >> 11) * 0x1p-53;
+}
+static V refTrace(V origin, V dir, Hit hit) {
+    V beta = ONE, color = ZERO;
+    for (uint32_t edges = 1; edges <= bounces + 2; edges++) {
+        if (hit.instance_index == NONE) break;
+        const Tri& t = tris[hit.triangle_index];
+        const V p = origin + scaled(dir, hit.distance);
+        static const int only = getenv("REFK") ? atoi(getenv("REFK")) : 0;
+        const bool behind = backfacing_black && emissive(t) && dotv(dir, t.n) > 0;  // Scene t's light from behind
+        if (emissive(t) && !behind && (only == 0 || int(edges) == only))
+            color = color + V(beta.x * t.m.emissive.x, beta.y * t.m.emissive.y, beta.z * t.m.emissive.z);
+        if (behind) break;
+        V n = t.n;
+        if (t.m.transmission > 0) {
+            const double c = -dotv(dir, n);
+            const bool entering = c > 0;
+            const double eta_i = entering ? 1.0 : t.m.ior, eta_o = entering ? t.m.ior : 1.0, ci = fabs(c);
+            const double sin_o = eta_i / eta_o * sqrt(fmax(0.0, 1 - ci * ci));
+            double F = 1;
+            if (sin_o < 1) {
+                const double co = sqrt(1 - sin_o * sin_o);
+                const double rs = (eta_o * ci - eta_i * co) / (eta_o * ci + eta_i * co);
+                const double rp = (eta_i * ci - eta_o * co) / (eta_i * ci + eta_o * co);
+                F = (rs * rs + rp * rp) / 2;
+            }
+            const V nf = entering ? n : scaled(n, -1);
+            if (refRandom() < F) {
+                dir = dir - scaled(nf, 2 * dotv(dir, nf));
+                origin = p + scaled(nf, 1e-4f);
+            } else {
+                const double eta = eta_i / eta_o, co = sqrt(fmax(0.0, 1 - sin_o * sin_o));
+                dir = unit(scaled(dir, float(eta)) + scaled(nf, float(eta * ci - co)));
+                origin = p - scaled(nf, 1e-4f);
+            }
+        } else if (t.m.metallic > 0) {
+            if (dotv(dir, n) > 0) n = scaled(n, -1);
+            dir = dir - scaled(n, 2 * dotv(dir, n));
+            beta = V(beta.x * t.m.albedo.x, beta.y * t.m.albedo.y, beta.z * t.m.albedo.z);
+            origin = p + scaled(n, 1e-4f);
+        } else {
+            if (dotv(dir, n) > 0) n = scaled(n, -1);
+            const double u = refRandom(), v = refRandom(), r = sqrt(u), phi = 2 * M_PI * v;
+            const V a = fabs(n.x) > 0.5f ? V(0, 1, 0) : V(1, 0, 0), x = unit(crossv(a, n)), y = crossv(n, x);
+            dir = unit(scaled(x, float(r * cos(phi))) + scaled(y, float(r * sin(phi))) + scaled(n, float(sqrt(1 - u))));
+            beta = V(beta.x * t.m.albedo.x, beta.y * t.m.albedo.y, beta.z * t.m.albedo.z);
+            origin = p + scaled(n, 1e-4f);
+        }
+        if (edges > 3) {
+            const double q = fmin(1.0, fmax(beta.x, fmax(beta.y, beta.z)));
+            if (refRandom() >= q) break;
+            beta = scaled(beta, float(1 / q));
+        }
+        hit = intersect(Ray{origin, dir}, 1e30f, false, Hit{V2(0, 0), NONE, 0, 0, 0}, false);
+    }
+    return color;
+}
+static void refPixel(uint32_t x, uint32_t y) {
+    for (uint32_t i = 0; i < paths; i++) {
+        const uint32_t seed = noiseOrigin(Vector<uint32_t, 2>(x, y), frame_index * paths + i);
+        Domain dom;
+        if (!HookScene_storedDomainInitial_0(I2(int(x), int(y)), seed, &dom)) continue;
+        const V c = scaled(refTrace(dom.x1 - scaled(unit(dom.x1 - dom.x0), dom.hit.distance), unit(dom.x1 - dom.x0),
+            dom.hit), 1.0f / paths);
+        HookScene_addColor_0(I2(int(x), int(y)), Vector<float, 4>(c.x, c.y, c.z, 0));
+    }
+}
+
+static Image render(int which, uint32_t spp) {
+    Image image;
+    const auto start = std::chrono::steady_clock::now();
+    splats = splats_off = 0;
+    for (frame_index = 0; frame_index < std::max(spp / paths, 1u); frame_index++) {
+        frame_color.assign(3 * W * H, 0), frame_splat.assign(3 * W * H, 0);
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) {
+                if (which == 1) bdpt_hook(Vector<uint32_t, 3>(x, y, 0));
+                else if (which == 2) refPixel(x, y);
+                else pt_initial_hook(Vector<uint32_t, 3>(x, y, 0));
+            }
+        image.addFrame();
+    }
+    image.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return image;
+}
+// Little-endian RGB PFM, rows bottom up, of the mean over frames (splats: their part alone)
+static void writePFM(const std::string& path, const Image& image, bool splat_only = false) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) { printf("cannot write %s\n", path.c_str()); return; }
+    fprintf(f, "PF\n%u %u\n-1.0\n", W, H);
+    for (uint32_t y = H; y-- > 0;)
+        for (uint32_t x = 0; x < W; x++)
+            for (int c = 0; c < 3; c++) {
+                const float v = float((splat_only ? image.splat : image.rgb)[3 * (y * W + x) + c] / image.frames);
+                fwrite(&v, 4, 1, f);
+            }
+    fclose(f);
+}
+static void ascii(const Image& image) {
+    const char* ramp = " .:-=+*#%@";
+    for (uint32_t y = 0; y < H; y++) {
+        printf("  ");
+        for (uint32_t x = 0; x < W; x++) {
+            const double v = image.pixel[y * W + x].mean();
+            putchar(ramp[std::min(9, int(10 * v / (v + 0.5)))]);
+        }
+        putchar('\n');
+    }
+}
+static int line(const char* name, double mean, double se, double truth, bool ok) {
+    printf("%-28s %.5f +- %.5f of %.5f%s\n", name, mean, se, truth, ok ? "" : "  FAILED");
+    return !ok;
+}
+// One image alone: finite, lit
+// The row of a scene's runs, its bounce limits': "" for none
+static std::string row = "";
+static int report(const char* what, char scene, const Image& image) {
+    char name[64];
+    int failed = 0;
+    const char* channel[4] = {"", " r", " g", " b"};
+    for (int c = 0; c < 4; c++) {
+        snprintf(name, sizeof name, "%s %c%s mean%s", what, scene, row.c_str(), channel[c]);
+        failed += line(name, image.whole[c].mean(), image.whole[c].se(), NAN,
+            c > 0 || (image.whole[0].mean() > 0 && image.nonfinite == 0));
+    }
+    printf("%s %c%s: %ld frames of %u paths at %ux%u in %.2f s, %ld non-finite, %ld splats (%ld off the image)\n", what,
+        scene, row.c_str(), image.frames, paths, W, H, image.seconds, image.nonfinite, splats, splats_off);
+    if (lamp_surfaces) printf("%s %c: surfaceAtPath asked of a lamp's hit %ld times\n", what, scene, lamp_surfaces);
+    lamp_surfaces = 0;
+    return failed;
