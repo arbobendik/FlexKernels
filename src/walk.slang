@@ -925,8 +925,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #ifdef FK_BDPT
 // The bidirectional walk's camera and film: light tracing's splat, the camera seen from a point, its ray densities,
 // and the starts' lights: the sun lamp (UINT_MAX none), the shares of light subpaths starting from the sky, past the
-// scene's sphere, and from the sun (asuint), whether the scene has volumes; the light slot the rest start from by u, by
-// power past the sun and soft lamps, and its share of them
+// scene's sphere, and from the sun (asuint), whether the scene has volumes (bit 0) and, past it, the light subpaths per
+// sample asked (0: one per pixel); the light slot the rest start from by u, by power past the sun and soft lamps, and
+// its share of them
 #define SCENE_BDPT(X) \
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
