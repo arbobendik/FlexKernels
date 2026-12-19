@@ -342,4 +342,82 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: f
         cos_light > 0.0f);
 }
 
+// Where the ray from p toward a soft lamp's beam start (omega) meets the disk facing p about the lamp's centre, the
+// light tree's sample of it from p
+func bdptSoftPoint(start: BdptStart, p: float3) -> float3 {
+    let to_centre: float3 = start.lamp.xyz - p;
+    return p + dot(to_centre, to_centre) / dot(start.omega, to_centre) * start.omega;
+}
+
+// Whether a soft lamp's beam start sends light to p: the ray from p back toward omega within the lamp's disk facing p
+func bdptSoftSends(start: BdptStart, p: float3) -> bool {
+    let to_centre: float3 = start.lamp.xyz - p;
+    let across: float3 = bdptSoftPoint(start, p) - start.lamp.xyz;
+    return dot(start.omega, to_centre) > 0.0f && dot(across, across) <= start.lamp.w * start.lamp.w;
+}
+
+// A light vertex's dVCM: y_1's times the light tree's area density of y_0 as sampled from y_1, shaded as connected
+// y_0 at infinity: the solid-angle density of the sky's or the sun's light sample toward omega
+func bdptFirst<S: IScene>(scene: S, vertex: BdptVertex, nee: BdptNee, start: BdptStart) -> float {
+    // 0 too where y_1 scattered so near y_0 that both round to one point, 0 / 0 below: its d^4 over the density's d^2
+    if (vertex.index != 1u || vertex.dvcm == 0.0f) {
+        return vertex.dvcm;
+    }
+    if (start.kind == 1u) {
+        return vertex.dvcm * bdptMis(environmentPdf(scene, start.omega));
+    }
+    if (start.kind == 2u) {
+        return vertex.dvcm * bdptMis(bdptNeePdf(scene, nee, start.slot, vertex.p + start.omega));
+    }
+    if (start.kind == 3u) {
+        // A soft lamp's beam: the light tree's solid-angle density toward omega, at the point it meets y_1's disk
+        return vertex.dvcm * bdptMis(bdptNeePdf(scene, nee, start.slot, bdptSoftPoint(start, vertex.p)));
+    }
+    let to_start: float3 = start.p - vertex.p;
+    return vertex.dvcm * bdptMis(bdptNeePdf(scene, nee, start.slot, start.p) * start.cos / dot(to_start, to_start));
+}
+
+// A light vertex seen from origin, its neighbour toward the camera along in_dir, by the kind of bounce (rows, one of a
+// phase function in a medium): f(v, l) |ns.l| / |ng.l| toward the light at the wavelength, the MIS densities of
+// in_dir's continuation from the light (forward) and of the light's from in_dir (reverse); its light sampling
+func bdptLightTerms<S: IScene>(scene: S, vertex: BdptVertex, origin: float3, in_dir: float3, wavelength: float,
+    hero: float, out forward: float3, out reverse: float3, out nee: BdptNee) -> float3x3 {
+    if (vertex.medium) {
+        let phase: float = phaseHG(vertex.g, dot(in_dir, vertex.l));
+        forward = float3(phase, 0.0f, 0.0f);
+        reverse = forward;
+        nee = BdptNee(vertex.p, float3(0.0f), float3(0.0f), 0.0f, true);
+        return float3x3(float3(phase), float3(0.0f), float3(0.0f));
+    }
+    let surface: Surface = bdptShade(scene, vertex, origin);
+    forward = bdptDensity(surface, - vertex.l, - in_dir, hero);
+    reverse = bdptDensity(surface, in_dir, vertex.l, hero);
+    nee = bdptSurfaceNee(surface, vertex.p);
+    return bdptTerms(surface, in_dir, vertex.l, wavelength) / abs(dot(surface.geometry_n, vertex.l));
+}
+
+// A vertex's count bits of the kind of bounce of row k: in a medium the volume's
+[ForceInline] func bdptKindBits(k: uint, medium: bool) -> uint {
+    return select(6u * k, BOUNCE_VOLUME, medium);
+}
+
+// A camera vertex's contribution at the sample's wavelength once its path turned spectral, RGB before: the path
+// tracer's pathColor
+func bdptColor(color: float3, wavelength: float, spectral_weight: float3) -> float3 {
+    return select(color, pathColor(color, spectral_weight, wavelength), wavelength > 0.0f);
+}
+
+// A connection through light vertex y of the camera's RGB part `camera` (throughput, the camera vertex's terms, the
+// edge) as the path tracer turns spectral at the first dispersive vertex from the camera: past y, at y, past an
+// earlier light vertex, or not at all; f_y at hero where y turns it, else in RGB
+func bdptThrough(camera: float3, y: BdptVertex, f_y: float3, hero: float, spectral_weight: float3) -> float3 {
+    if (y.dispersive) {
+        return pathColor(float3(upsample(camera, hero) * f_y.x * y.spectral), spectral_weight, hero);
+    }
+    if (y.split) {
+        return pathColor(float3(upsample(camera * f_y * y.part, hero) * y.held), spectral_weight, hero);
+    }
+    return camera * f_y * y.beta;
+}
+
 #endif
