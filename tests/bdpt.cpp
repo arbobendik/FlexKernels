@@ -150,3 +150,138 @@ static float area(const Lamp& l) {
     const float ab = lengthv(crossv(l.a, l.b));
     return l.shape == 0 ? 4 * PI_F * l.r * l.r : l.shape == 1 ? 4 * ab : l.shape == 3 ? PI_F * l.r * l.r : PI_F * ab;
 }
+// ---- Sky: an equirect map of sky_w x sky_h cells in FK's sky frame, (s, t) = (atan2(-f.z, -f.x) / 2 PI + 0.5,
+// acos(f.y) / PI) of f = skyFrame(dir); its CDF as FCPT's environment.h lays it out (map-lights-media.md B.2)
+static uint32_t sky_w = 0, sky_h = 0;
+static std::vector<V> sky_texels;
+static std::vector<Vector<float, 4>> sky_cdf;  // (w + 1) x h
+static float p_sky = 0, p_sun = 0;             // bdptLights' shares of light subpaths
+static V skyFrame(V d) { return V(-d.x, d.z, d.y); }  // zUp(): true on cpp
+static V sky(V dir) {
+    if (!sky_w) return environment_color;
+    const V f = skyFrame(dir);
+    const float s = atan2f(-f.z, -f.x) / (2 * PI_F) + 0.5f, t = acosf(fminf(fmaxf(f.y, -1.0f), 1.0f)) / PI_F;
+    const uint32_t x = std::min(uint32_t(s * sky_w), sky_w - 1), y = std::min(uint32_t(t * sky_h), sky_h - 1);
+    return sky_texels[y * sky_w + x];
+}
+// The map's direction of a cell's centre, to place its features
+static V skyCell(float column, float row) {
+    const float phi = (column + 0.5f) / sky_w * 2 * PI_F, theta = (row + 0.5f) / sky_h * PI_F;
+    return skyFrame(V(sinf(theta) * cosf(phi), cosf(theta), sinf(theta) * sinf(phi)));
+}
+// A sky of w x h cells, of base radiance base modulated by its column and row, bright cells set after
+static void setSky(uint32_t w, uint32_t h, V base) {
+    sky_w = w, sky_h = h, sky_texels.assign(w * h, ZERO);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            sky_texels[y * w + x] = scaled(base, (1 + 0.5f * sinf(1.3f * x)) * (0.6f + 0.8f * y / h));
+}
+static void buildSkyCdf() {
+    sky_cdf.assign((sky_w + 1) * sky_h, Vector<float, 4>(0, 0, 0, 0));
+    std::vector<double> rows(sky_h, 0);
+    double total = 0;
+    for (uint32_t y = 0; y < sky_h; y++) {
+        const double weight = sin((y + 0.5) / sky_h * M_PI);
+        std::vector<double> cell(sky_w);
+        for (uint32_t x = 0; x < sky_w; x++) {
+            const V c = sky_texels[y * sky_w + x];
+            cell[x] = (0.299 * c.x + 0.587 * c.y + 0.114 * c.z) * weight, rows[y] += cell[x];
+        }
+        double sum = 0;
+        for (uint32_t x = 0; x < sky_w; x++)
+            sum += cell[x], sky_cdf[y * (sky_w + 1) + x] = Vector<float, 4>(x + 1 == sky_w ? 1.0f
+                : float(sum / rows[y]), float(cell[x] / rows[y]), 0, 0);
+        total += rows[y];
+    }
+    double sum = 0;
+    for (uint32_t y = 0; y < sky_h; y++)
+        sum += rows[y], sky_cdf[y * (sky_w + 1) + sky_w] = Vector<float, 4>(y + 1 == sky_h ? 1.0f : float(sum / total),
+            float(rows[y] / total), 0, 0);
+}
+
+// ---- Light tree over the emitters, emissive triangles and lamps, depth first: first child n + 1, second
+// lightSecond(n)
+// Slots: a triangle's its global number, lamp k's tris.size() + 1 + k (FCPT's count + 1 + k)
+struct Node { LightBounds b; U4 leaf; uint32_t second, slot; };
+static std::vector<Node> nodes;
+static std::vector<uint64_t> trails;     // By slot: bit d set where the way down took the second child
+static std::vector<uint32_t> leaf_nodes; // By slot: its leaf, NONE if none
+static V minv(V a, V b) { return V(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z)); }
+static V maxv(V a, V b) { return V(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z)); }
+static std::array<V, 2> boundsOf(uint32_t first, uint32_t end) {
+    V low = scaled(ONE, 1e30f), high = scaled(ONE, -1e30f);
+    for (uint32_t i = first; i < end; i++)
+        low = minv(minv(minv(low, tris[i].a), tris[i].b), tris[i].c),
+            high = maxv(maxv(maxv(high, tris[i].a), tris[i].b), tris[i].c);
+    return {low, high};
+}
+static uint32_t lampSlot(uint32_t k) { return uint32_t(tris.size()) + 1 + k; }
+static std::array<V, 2> lampBounds(const Lamp& l) {
+    if (l.shape == 0 || l.shape == 3) return {l.c - scaled(ONE, l.r), l.c + scaled(ONE, l.r)};
+    const V e = V(fabsf(l.a.x) + fabsf(l.b.x), fabsf(l.a.y) + fabsf(l.b.y), fabsf(l.a.z) + fabsf(l.b.z));
+    return {l.c - e, l.c + e};
+}
+struct Emitter { uint32_t slot; V centroid; LightBounds b; U4 leaf; };
+static std::vector<Emitter> emitters;
+static uint32_t buildNode(std::vector<uint32_t> ids, int depth, uint64_t trail) {
+    const uint32_t n = uint32_t(nodes.size());
+    nodes.push_back({});
+    if (ids.size() == 1) {
+        const Emitter& e = emitters[ids[0]];
+        nodes[n] = {e.b, e.leaf, 0, e.slot};
+        trails[e.slot] = trail, leaf_nodes[e.slot] = n;
+        return n;
+    }
+    // Split at the median along the centroids' longest axis
+    V low = scaled(ONE, 1e30f), high = scaled(ONE, -1e30f);
+    for (uint32_t i : ids) low = minv(low, emitters[i].centroid), high = maxv(high, emitters[i].centroid);
+    const V extent = high - low;
+    const int axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
+    auto key = [&](uint32_t i) { const V s = emitters[i].centroid; return axis == 0 ? s.x : axis == 1 ? s.y : s.z; };
+    std::sort(ids.begin(), ids.end(), [&](uint32_t i, uint32_t j) { return key(i) < key(j); });
+    const size_t half = ids.size() / 2;
+    const uint32_t first = buildNode(std::vector<uint32_t>(ids.begin(), ids.begin() + half), depth + 1, trail);
+    const uint32_t second = buildNode(std::vector<uint32_t>(ids.begin() + half, ids.end()), depth + 1,
+        trail | 1ull << depth);
+    const LightBounds &a = nodes[first].b, &b = nodes[second].b;
+    // One normal cone where both children face alike, else every direction
+    const bool alike = a.cos_theta_o == 1 && b.cos_theta_o == 1 && dotv(a.w, b.w) > 0.99999f;
+    nodes[n] = {LightBounds{minv(a.low, b.low), maxv(a.high, b.high), alike ? a.w : V(0, 0, 1), a.phi + b.phi,
+        alike ? 1.0f : -1.0f}, U4(0, 0, 0, 0), second, NONE};
+    return n;
+}
+// BDPT's light subpath starts: a float CDF over the emitters' slots by their leaves' power, as FCPT's host, the sun
+// apart
+static std::vector<float> start_cdf;
+static std::vector<uint32_t> start_slots;
+static void buildLightTree() {
+    emitters.clear();
+    for (uint32_t i = 0; i < tris.size(); i++) {
+        const Tri& t = tris[i];
+        if (!emissive(t)) continue;
+        const float area = lengthv(crossv(t.b - t.a, t.c - t.a)) / 2,
+            mean = (t.m.emissive.x + t.m.emissive.y + t.m.emissive.z) / 3;
+        emitters.push_back({i, scaled(t.a + t.b + t.c, 1 / 3.0f), LightBounds{minv(minv(t.a, t.b), t.c),
+            maxv(maxv(t.a, t.b), t.c), t.n, PI_F * mean * area, 1}, U4(1, t.instance, t.local, 0)});
+    }
+    for (uint32_t k = 0; k < lamps.size(); k++) {
+        const Lamp& l = lamps[k];
+        const std::array<V, 2> box = lampBounds(l);
+        const float mean = (l.L.x + l.L.y + l.L.z) / 3;
+        emitters.push_back({lampSlot(k), l.c, LightBounds{box[0], box[1],
+            l.shape == 0 || l.shape == 3 ? V(0, 0, 1) : scaled(unit(crossv(l.a, l.b)), -1), PI_F * mean * area(l),
+            l.shape == 0 || l.shape == 3 ? -1.0f : 1.0f}, U4(2, k, 0, l.shape)});
+    }
+    nodes.clear(), trails.assign(tris.size() + 1 + lamps.size(), 0), leaf_nodes.assign(trails.size(), NONE);
+    std::vector<uint32_t> ids;
+    for (uint32_t i = 0; i < emitters.size(); i++) ids.push_back(i);
+    if (ids.empty()) nodes.push_back({LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1}, U4(1, 0, 0, 0), 0, NONE});
+    else buildNode(ids, 0, 0);
+    start_cdf.clear(), start_slots.clear();
+    double total = 0, sum = 0;
+    for (const Emitter& e : emitters) if (e.slot != (sun == NONE ? NONE : lampSlot(sun))) total += e.b.phi;
+    for (const Emitter& e : emitters)
+        if (e.slot != (sun == NONE ? NONE : lampSlot(sun)))
+            sum += e.b.phi, start_cdf.push_back(float(sum / total)), start_slots.push_back(e.slot);
+    if (!start_cdf.empty()) start_cdf.back() = 1;
+}
