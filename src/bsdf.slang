@@ -2076,6 +2076,9 @@ struct ClosurePick {
     Material material;
     Facets facets;
     float total;
+#ifdef FK_BDPT
+    uint index;
+#endif
     float2 eta; // Its own IOR's
 }
 
@@ -2101,6 +2104,9 @@ struct ClosurePick {
         u -= w;
         pick++;
     }
+#ifdef FK_BDPT
+    picked.index = pick;
+#endif
     picked.material = closureMaterial(offset, pick);
     picked.eta = wavelengthEta(picked.material, dot(smooth_n, negate(in_dir)), wavelength);
     picked.facets = drawFacets(in_dir, smooth_n, picked.material, random_state);
@@ -2145,3 +2151,6 @@ struct ClosurePick {
 #endif
 
 __include walk;
+#ifdef FK_BDPT
+__include bdpt;
+#endif
