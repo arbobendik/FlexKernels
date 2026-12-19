@@ -199,6 +199,203 @@ static void buildSkyCdf() {
             float(rows[y] / total), 0, 0);
 }
 
+static void buildLightTree();
+static std::array<V, 2> boundsOf(uint32_t first, uint32_t end);
+static std::vector<Material> closure_materials;
+static std::vector<float> closure_weights;
+// fkClosureMaterial and fkClosureWeight: scene m's back wall, a red Lambert and a rough white metal, half each
+static Material mixMaterial(uint32_t offset, uint32_t k) { return closure_materials[offset + k]; }
+static float mixWeight(uint32_t offset, uint32_t k) { return closure_weights[offset + k]; }
+// The box [-1, 1]^3 open toward +z, the light a square of side `side` just below the ceiling facing down; scenes
+// past i open the ceiling to a sky (j, l), add lamps (k), mix closures (m), smooth normals (n) or alpha passes (o)
+static void buildScene(char id) {
+    tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
+    volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
+    backfacing_black = id == 't';
+    environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
+    // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
+    const auto wall = [&](V albedo) {
+        Material m = lambert(albedo);
+        if (id == 's') m.roughness = 0.5f, m.ior = 1.5f;
+        return m;
+    };
+    if (id == 't') {
+        // FCPT's scenes/cornell.blend as Blender has it, its 16 faces' corners and face normals (Blender's x, y, z
+        // to x, z - 1, -y - 1.5, so that the camera at Blender's (0, -5, 1) sits at (0, 0, 3.5)), each quad split
+        // (0, 1, 2), (0, 2, 3) as Blender's loop triangles; its left wall is not flat; the light diffuse as well as
+        // emitting
+        const auto at = [](float x, float y, float z) { return V(x, z - 1, -y - 1.5f); };
+        const Material white = lambert(V(0.725f, 0.71f, 0.68f)), red = lambert(V(0.63f, 0.065f, 0.05f)),
+            green = lambert(V(0.14f, 0.45f, 0.091f));
+        Material light = lambert(V(0.78f, 0.78f, 0.78f));
+        light.emissive = V(17, 12, 4);
+        const float corners[16][12] = {
+            {-1.01f, -0.99f, 0.0f, 1.0f, -0.99f, 0.0f, 1.0f, 1.04f, 0.0f, -0.99f, 1.04f, 0.0f},
+            {-1.02f, -0.99f, 1.99f, -1.02f, 1.04f, 1.99f, 1.0f, 1.04f, 1.99f, 1.0f, -0.99f, 1.99f},
+            {-0.99f, 1.04f, 0.0f, 1.0f, 1.04f, 0.0f, 1.0f, 1.04f, 1.99f, -1.02f, 1.04f, 1.99f},
+            {1.0f, 1.04f, 0.0f, 1.0f, -0.99f, 0.0f, 1.0f, -0.99f, 1.99f, 1.0f, 1.04f, 1.99f},
+            {-1.01f, -0.99f, 0.0f, -0.99f, 1.04f, 0.0f, -1.02f, 1.04f, 1.99f, -1.02f, -0.99f, 1.99f},
+            {0.53f, -0.75f, 0.6f, 0.7f, -0.17f, 0.6f, 0.13f, 0.0f, 0.6f, -0.05f, -0.57f, 0.6f},
+            {-0.05f, -0.57f, 0.0f, -0.05f, -0.57f, 0.6f, 0.13f, 0.0f, 0.6f, 0.13f, 0.0f, 0.0f},
+            {0.53f, -0.75f, 0.0f, 0.53f, -0.75f, 0.6f, -0.05f, -0.57f, 0.6f, -0.05f, -0.57f, 0.0f},
+            {0.7f, -0.17f, 0.0f, 0.7f, -0.17f, 0.6f, 0.53f, -0.75f, 0.6f, 0.53f, -0.75f, 0.0f},
+            {0.13f, 0.0f, 0.0f, 0.13f, 0.0f, 0.6f, 0.7f, -0.17f, 0.6f, 0.7f, -0.17f, 0.0f},
+            {-0.53f, -0.09f, 1.2f, 0.04f, 0.09f, 1.2f, -0.14f, 0.67f, 1.2f, -0.71f, 0.49f, 1.2f},
+            {-0.53f, -0.09f, 0.0f, -0.53f, -0.09f, 1.2f, -0.71f, 0.49f, 1.2f, -0.71f, 0.49f, 0.0f},
+            {-0.71f, 0.49f, 0.0f, -0.71f, 0.49f, 1.2f, -0.14f, 0.67f, 1.2f, -0.14f, 0.67f, 0.0f},
+            {-0.14f, 0.67f, 0.0f, -0.14f, 0.67f, 1.2f, 0.04f, 0.09f, 1.2f, 0.04f, 0.09f, 0.0f},
+            {0.04f, 0.09f, 0.0f, 0.04f, 0.09f, 1.2f, -0.53f, -0.09f, 1.2f, -0.53f, -0.09f, 0.0f},
+            {-0.24f, -0.16f, 1.98f, -0.24f, 0.22f, 1.98f, 0.23f, 0.22f, 1.98f, 0.23f, -0.16f, 1.98f}};
+        for (int f = 0; f < 16; f++) {
+            const float* c = corners[f];
+            const V q[4] = {at(c[0], c[1], c[2]), at(c[3], c[4], c[5]), at(c[6], c[7], c[8]), at(c[9], c[10], c[11])};
+            // Blender's face normal, Newell's, as the hint: each triangle faces as its quad
+            V n = ZERO;
+            for (int i = 0; i < 4; i++) {
+                const V u = q[i], v = q[(i + 1) % 4];
+                n = n + V((u.y - v.y) * (u.z + v.z), (u.z - v.z) * (u.x + v.x), (u.x - v.x) * (u.y + v.y));
+            }
+            const Material& m = f == 15 ? light : f == 3 ? green : f == 4 ? red : white;
+            // Corner normals Blender's face normal, as FCPT exports a flat face's: off the left wall's triangles
+            const V corner[3] = {unit(n), unit(n), unit(n)};
+            addTri(0, q[0], q[1], q[2], m, n, corner), addTri(0, q[0], q[2], q[3], m, n, corner);
+        }
+    } else {
+        const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
+            green = wall(V(0.1f, 0.5f, 0.1f));
+        const bool open = id == 'j' || id == 'l';
+        addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
+        if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
+        addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
+        if (id == 'm') {
+            // The back wall a mix of a red Lambert and a rough white metal, half each
+            tris.back().closures = tris[tris.size() - 2].closures = 2;
+            tris.back().m = tris[tris.size() - 2].m = closure_materials[0];
+        }
+        addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
+        addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
+        const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
+        if (!open && id != 's' && id != 'y') addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s),
+            lambert(ZERO, emits), V(0, -1, 0));
+        if (id == 's') {
+            // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
+            lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.25f), V(0.25f, 0, 0), 0, 1, V(15, 15, 15)});
+            addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, wall(V(0.7f, 0.7f, 0.7f)));
+        }
+        if (id == 'b') addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, metal(V(0.9f, 0.7f, 0.5f), 0.3f));
+        if (id == 'c') addBox(2, V(0.3f, -0.65f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
+        if (id == 'r') {
+            Material m = glass(1.5f);
+            m.dispersion = 0.5f;
+            addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+        }
+        if (id == 'f') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
+        if (id == 'g') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.0f));
+        if (id == 'h') {
+            Material m = glass(1.5f);
+            m.roughness = 0.3f;
+            addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+        }
+        if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
+        if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
+        if (id == 'j') {
+            // The sky alone, bright about +y above the open ceiling
+            setSky(16, 8, V(0.25f, 0.3f, 0.45f));
+            sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
+                sky_texels[4 * 16 + 4] = V(10, 9, 8), sky_texels[4 * 16 + 3] = V(6, 6, 6);
+            p_sky = 1;
+        }
+        if (id == 'k') {
+            // A sphere lamp, a rectangle facing down and an ellipse on the back wall facing the camera
+            lamps.push_back({V(-0.45f, 0.25f, -0.35f), ZERO, ZERO, 0.1f, 0, V(12, 10, 8)});
+            lamps.push_back({V(0.45f, 0.92f, -0.45f), V(0, 0, 0.12f), V(0.18f, 0, 0), 0, 1, V(20, 20, 20)});
+            lamps.push_back({V(0.35f, -0.25f, -0.97f), V(0, 0.15f, 0), V(0.2f, 0, 0), 0, 2, V(4, 8, 14)});
+        }
+        if (id == 'l') {
+            // The sun 1e9 away, 0.5 degrees in radius, a dim sky and a small emitter on the right wall
+            setSky(16, 8, V(0.05f, 0.07f, 0.12f));
+            const V toward = unit(V(0.3f, 1, -0.25f));
+            const float far = 1e9f;
+            lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.5f * PI_F / 180), 0, V(8000, 7000, 5500)});
+            sun = 0, p_sun = 0.5f, p_sky = 0.25f;
+            addQuad(1, V(0.995f, -0.5f, -0.6f), V(0.995f, -0.2f, -0.6f), V(0.995f, -0.2f, -0.3f),
+                V(0.995f, -0.5f, -0.3f), lambert(ZERO, 4), V(-1, 0, 0));
+        }
+        if (id == 'n') {
+            // Smooth normals a few degrees off the faces: a diffuse ball and a glossy one
+            addBall(2, V(-0.4f, -0.6f, -0.3f), 0.38f, 1, lambert(V(0.8f, 0.8f, 0.6f)), 0.25f);
+            addBall(3, V(0.4f, -0.62f, 0.15f), 0.36f, 1, metal(V(0.95f, 0.8f, 0.5f), 0.3f), 0.25f);
+        }
+        if (id == 'y' || id == 'z') {
+            // Four balls of 20 triangles, their normals up to 37 degrees off the faces, so that many rays sampled leave
+            // to the wrong side of the face: diffuse, rough metal, a mirror and rough glass, under a rectangle lamp
+            // the ceiling's size or, no box around them, under a sky
+            if (id == 'y') lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.9f), V(0.9f, 0, 0), 0, 1, V(2, 2, 2)});
+            else tris.clear(), setSky(16, 8, V(0.5f, 0.5f, 0.5f)), p_sky = 1;
+            Material rough = glass(1.5f);
+            rough.roughness = 0.3f;
+            addBall(2, V(-0.48f, 0.4f, 0), 0.48f, 0, lambert(V(0.9f, 0.9f, 0.9f)), 1);
+            addBall(3, V(0.48f, 0.4f, 0), 0.48f, 0, metal(V(0.9f, 0.9f, 0.9f), 0.3f), 1);
+            addBall(4, V(-0.48f, -0.5f, 0), 0.48f, 0, metal(V(0.9f, 0.9f, 0.9f), 0), 1);
+            addBall(5, V(0.48f, -0.5f, 0), 0.48f, 0, rough, 1);
+        }
+        if (id == 'o') {
+            // A yellow Lambert half covered before the back wall, a tinted pane of IOR 1 nearer the camera
+            addQuad(2, V(-0.7f, -0.9f, -0.4f), V(-0.1f, -0.9f, -0.4f), V(-0.1f, 0.1f, -0.4f), V(-0.7f, 0.1f, -0.4f),
+                lambert(V(0.8f, 0.7f, 0.1f)), V(0, 0, 1));
+            tris.back().coverage = tris[tris.size() - 2].coverage = 0.5f;
+            addQuad(3, V(0.05f, -1, 0.3f), V(0.75f, -1, 0.3f), V(0.75f, 0.4f, 0.3f), V(0.05f, 0.4f, 0.3f),
+                glass(1.0f, V(0.3f, 0.8f, 0.9f)), V(0, 0, 1));
+        }
+        if (id == 'v') {
+            // The lobes of other kinds: a sheen box, a translucent one, a diffuse and a glossy toon ball, a coated
+            // back wall
+            Material sheen = lambert(V(0.3f, 0.5f, 0.7f));
+            sheen.sheen = V(0.9f, 0.8f, 0.6f), sheen.sheen_roughness = 0.4f;
+            addBox(2, V(-0.45f, -0.6f, -0.35f), V(0.3f, 0.4f, 0.3f), 0.4f, sheen);
+            Material translucent = lambert(V(0.2f, 0.2f, 0.2f));
+            translucent.translucent = V(0.6f, 0.7f, 0.3f);
+            addBox(3, V(0.45f, -0.75f, -0.4f), V(0.25f, 0.25f, 0.25f), -0.3f, translucent);
+            Material toon = lambert(V(0.8f, 0.6f, 0.5f)), glossy_toon = metal(V(0.9f, 0.9f, 0.8f), 0.2f);
+            toon.toon = V(0.8f, 0.8f * 0.5f, 0.8f * 0.2f), glossy_toon.toon = V(-0.8f, -0.8f * 0.3f, -0.8f * 0.1f);
+            addBall(4, V(-0.2f, -0.2f, 0.35f), 0.22f, 2, toon, 1);
+            addBall(5, V(0.4f, -0.25f, 0.25f), 0.22f, 2, glossy_toon, 1);
+            for (Tri& t : tris)
+                if (t.instance == 0 && t.n.z > 0.5f) t.m.coat = 0.8f, t.m.coat_roughness = 0.1f;
+        }
+        if (id == 'w') {
+            // Soft lamps (Cycles' soft falloff, shape 3): one under the ceiling, a small one low by the left wall,
+            // and a rough metal box catching both
+            lamps.push_back({V(0.1f, 0.6f, -0.2f), ZERO, ZERO, 0.12f, 3, V(30, 26, 20)});
+            lamps.push_back({V(-0.7f, -0.6f, 0.2f), ZERO, ZERO, 0.04f, 3, V(200, 120, 60)});
+            addBox(2, V(0.35f, -0.6f, -0.3f), V(0.3f, 0.4f, 0.3f), 0.4f, metal(V(0.9f, 0.8f, 0.6f), 0.25f));
+        }
+        if (id == 'u') {
+            // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
+            addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
+                V(0, -1, 0));
+        }
+        if (id == 'p' || id == 'q') {
+            // A homogeneous medium filling the box and the camera: a closed volume of IOR 1 faces just inside the
+            // walls, the light within it, reaching past the camera at z = 3.5; past its faces no medium
+            const V extinction = id == 'p' ? V(0.4f, 0.4f, 0.4f) : V(0.2f, 0.4f, 0.6f);
+            Medium medium = Medium{id == 'p' ? V(0.3f, 0.3f, 0.3f) : scaled(extinction, 0.5f), extinction};
+            medium.g = id == 'p' ? 0.3f : -0.5f;
+            const uint32_t first = uint32_t(tris.size());
+            addBox(2, V(0, 0, 1.501f), V(0.998f, 0.998f, 2.499f), 0, glass(1.0f));
+            for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = medium;
+            camera_medium = medium;
+        }
+    }
+    for (Tri& t : tris) for (V* p : {&t.a, &t.b, &t.c}) *p = *p + V(at, at, at);
+    offsets.push_back(uint32_t(tris.size()));
+    boxes.clear();
+    for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+    offsets.pop_back();
+    if (sky_w) buildSkyCdf();
+    buildLightTree();
+}
+
 // ---- Light tree over the emitters, emissive triangles and lamps, depth first: first child n + 1, second
 // lightSecond(n)
 // Slots: a triangle's its global number, lamp k's tris.size() + 1 + k (FCPT's count + 1 + k)
