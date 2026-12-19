@@ -701,6 +701,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     XB(bool, dispersionUsed, (), true, "fcptDispersionUsed()") \
     XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
+    XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
     XB(bool, worldReadsPath, (), false, "fcptWorldReadsPath()") \
     /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
@@ -1810,9 +1811,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             var ended: Shift = {};
             let unscattered: uint = b;
-            if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling,
-                b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
-                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
+            // A camera in no medium has none to cross, nor, in a scene of none, its escape before the walk's own
+            let in_medium: bool = scene.cameraMediaUsed()
+                && (any(camera.extinction != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
+            if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
+                is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
+                width, spread, prev, nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts,
+                ended)) {
                 if (!REGEN || replay) {
                     return ended;
                 }
@@ -1820,7 +1825,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 continue;
             }
             viewed = viewed && b == unscattered;
-            if (hit.instance_index == UINT_MAX) {
+            if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
                 let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata,
                     chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight,
                     wavelength, counts, sel);

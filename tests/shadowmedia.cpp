@@ -22,6 +22,7 @@ uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) { return LightBounds{lamp_at, lamp_at, lamp_at, 1, -1}; }
 Light HookScene_light_0(uint32_t) { return Light{lamp_at, 0, V(1, 1, 1), 1, 0}; }
 bool fcptLampsUsed() { return true; }
+bool fcptCameraMediaUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 
 int main() {
