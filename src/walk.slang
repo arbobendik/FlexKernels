@@ -1748,14 +1748,19 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
 }
 
 // Trace past transparent cutouts and IOR=1 volume boundaries to reach a manifold caster
-func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool) -> Hit {
+// Lamp hit: passed, light (the sampled one): noHit()
+func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, light: Hit) -> Hit {
     var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = noHit();
     for (var hop: uint = 0u; hop < 32u; hop++) { // Past all LAST_VERTEX lets a path cross
-        let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), false, rem, surf, left, false);
-        if (h.instance_index == UINT_MAX || h.is_point_light != 0u) return noHit();
-        if (scene.isManifoldCaster(h)) return h;
-        let hp: float3 = pos + dir * h.distance; let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u);
-        if (!(s.skip || s.alone || surfaceCoverage(s) == 0.0f || (s.material.transmission >= 1.0f && s.material.ior == 1.0f))) return noHit();
+        let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false);
+        if (h.instance_index == UINT_MAX || (h.is_point_light != 0u && light.is_point_light != 0u
+            && h.instance_index == light.instance_index)) return noHit();
+        if (h.is_point_light == 0u && scene.isManifoldCaster(h)) return h;
+        let hp: float3 = pos + dir * h.distance;
+        if (h.is_point_light == 0u) {
+            let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u);
+            if (!(s.skip || s.alone || surfaceCoverage(s) == 0.0f || (s.material.transmission >= 1.0f && s.material.ior == 1.0f))) return noHit();
+        }
         rem -= h.distance; if (!(rem > 0.0f)) return noHit();
         pos = hp; surf = true; left = h;
     }
@@ -1857,7 +1862,7 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
         if (projected) cand.uv = next_uv; else {
             let to_t: float3 = st.p + raw_step * scale - x_proj; let tl2: float = dot(to_t, to_t);
             if (tl2 > 1e-12f) {
-                let proj: Hit = manifoldTraceCaster(scene, x_proj, to_t * rsqrt(tl2), POW32, x_is_surface);
+                let proj: Hit = manifoldTraceCaster(scene, x_proj, to_t * rsqrt(tl2), POW32, x_is_surface, noHit());
                 if (proj.instance_index == hit_out.instance_index) { cand = proj; projected = true; }
             }
         }
@@ -1950,6 +1955,70 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
     var f_x: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) { if (pdfs[i] > 0.0f && (slots >> i & 1u) != 0u) f_x += throughputs[i] * pdfs[i]; }
     return f_x;
+}
+
+// Seed: wo_i = refract(v_i, m_i), reflect(v_i, m_i) where not refracting, traced to p_i+1 while a caster, TIR => k = i + 1,
+// k <= MANIFOLD_CHAIN; first: m_i ~ D, ior_i(λ), alpha_i, lobe_i, λ ~ p(λ) at an RGB path's dispersive caster;
+// trial: same k, same instances
+[noinline] func manifoldContinue<S: IScene>(scene: S, x: float3, ref: float3, light: Hit, first: bool, inout c: ManifoldChain,
+    inout rng: uint) -> bool {
+    var hit: Hit = c.hits[0]; var prev: float3 = x;
+    for (var i: uint = 0u; i < MANIFOLD_CHAIN; i++) {
+        if (i > 0u) {
+            if (hit.instance_index == UINT_MAX) {
+                if (first) c.k = i;
+                return i == c.k;
+            }
+            if (!first && (i >= c.k || hit.instance_index != c.hits[i].instance_index)) return false;
+        }
+        if (first) {
+            let surf: Surface = scene.manifoldSurfaceAt(hit, manifoldPoint(scene, hit), rng);
+            if (c.wavelength == 0.0f && scene.dispersionUsed() && dispersive(surf.material)) {
+                let drawn: float2 = sampleWavelength(random(rng));
+                c.wavelength = drawn.x; c.spectral_weight = wavelengthWeights(drawn.x) / drawn.y; c.drawn = i;
+            }
+            c.refracting[i] = surf.material.transmission > 0.0f && surf.material.ior != 1.0f;
+            c.ior[i] = select(surf.material.ior, dispersedIor(surf.material.ior, surf.material.dispersion,
+                c.wavelength), c.wavelength > 0.0f);
+            c.alpha[i] = surf.material.roughness * surf.material.roughness;
+            c.m[i] = sampleManifoldFacet(c.alpha[i], float2(random(rng), random(rng)));
+        }
+        c.hits[i] = hit;
+        // wo by the offset normal m in manifoldEval's frame at p: h(v, wo) = m
+        let p: float3 = manifoldPoint(scene, hit);
+        let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
+        let n_s: float3 = normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]));
+        let v_p: float3 = normalize(prev - p); let n_dot_v: float = dot(n_s, v_p);
+        let n_i: float3 = select(-n_s, n_s, n_dot_v >= 0.0f);
+        let ref_t: float3 = manifoldFrameRef(ref, vn);
+        let s: float3 = normalize(ref_t - n_i * dot(ref_t, n_i));
+        let m: float3 = c.m[i].x * s + c.m[i].y * cross(n_i, s) + c.m[i].z * n_i;
+        let cos_i: float = dot(v_p, m);
+        if (!(cos_i > 0.0f)) return false;
+        let ratio: float = select(1.0f / c.ior[i], c.ior[i], n_dot_v < 0.0f);
+        let sin2_t: float = ratio * ratio * (1.0f - cos_i * cos_i);
+        let wo: float3 = select(2.0f * cos_i * m - v_p, (ratio * cos_i - sqrt(max(1.0f - sin2_t, 0.0f))) * m
+            - ratio * v_p, c.refracting[i]);
+        prev = p; hit = noHit();
+        if (!(c.refracting[i] && sin2_t >= 1.0f)) hit = manifoldTraceCaster(scene, p, normalize(wo), POW32, true, light);
+    }
+    if (first && hit.instance_index == UINT_MAX) c.k = MANIFOLD_CHAIN;
+    return hit.instance_index == UINT_MAX && c.k == MANIFOLD_CHAIN;
+}
+
+// live: b + k <= last_b, counts past x's kind and c_1..c_k-1 within limits
+func manifoldLive(v: ManifoldVertex, c: ManifoldChain, kind: uint) -> bool {
+    var counts: uint = taken(v.counts, kind);
+    for (var i: uint = 0u; i + 1u < c.k; i++) counts = taken(counts, select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, c.refracting[i]));
+    return v.b + c.k <= v.last_b && withinLimits(counts, v.limits);
+}
+
+// Solution vertex material == the seed's: lobe, ior(λ), alpha
+func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
+    let ior: float = select(material.ior, dispersedIor(material.ior, material.dispersion, c.wavelength),
+        c.wavelength > 0.0f);
+    return (material.transmission > 0.0f && material.ior != 1.0f) == c.refracting[i] && ior == c.ior[i]
+        && material.roughness * material.roughness == c.alpha[i];
 }
 
 // Unbiased SMS solver connecting vertex v through a refractive/reflective caster to light L
