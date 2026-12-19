@@ -89,6 +89,8 @@ static const uint LIGHT_SAMPLES = 256u;
 static const float RESTIR_CAP = 20.0;
 static const float RESTIR_CAP_MIN = 1.0;
 static const float RESTIR_DUPLICATION_ALPHA = 0.1;
+// Maximum separation along a ray between a volume boundary and a surface sharing its plane
+static const float COPLANAR_EPS = 1e-4f;
 
 // On CUDA the consumer's Reservoir, its reconnection a hit of its own: a uint4's alignment of 16 would pad the wave
 // path's ReSTIR state it is in past its stride
