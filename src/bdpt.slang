@@ -194,13 +194,14 @@ func bdptAdd(a: uint, b: uint) -> uint {
 }
 
 // The surfaces a connection edge crosses short of its end, each a transparent pass of the path tracer's sampled edges:
-// lamps and straight passes
-func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3) -> uint {
+// lamps and straight passes; own, the surface the edge leaves (none from the camera), never met again, as its shadow
+// query has it
+func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3, own: Hit) -> uint {
     let toward: float3 = target - origin;
     let reach: float = shadowLength(toward);
     var ray: Ray = Ray(origin, normalize(toward));
     var along: float = 0.0f;
-    var left: Hit = noHit();
+    var left: Hit = own;
     var passes: uint = 0u;
     for (; passes < 32u; passes++) {
         let hit: Hit = scene.traverseInstanceBVH(ray, true, reach - along, true, left, false);
@@ -506,7 +507,7 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
         return;
     }
     var counts: uint = vertex.counts;
-    for (var passes: uint = select(0u, bdptPasses(scene, seen.start, lifted),
+    for (var passes: uint = select(0u, bdptPasses(scene, seen.start, lifted, noHit()),
         extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u); passes > 0u; passes--) {
         counts = counted(counts, BOUNCE_TRANSPARENT);
     }
@@ -1068,7 +1069,7 @@ func bdptJoin<S: IScene>(scene: S, surface: Surface, medium: bool, g: float, nee
         return float3(0.0f);
     }
     var joined: uint = bdptAdd(counts, y.counts);
-    for (var passes: uint = select(0u, bdptPasses(scene, p + nee.offset * lift_z, lift_y),
+    for (var passes: uint = select(0u, bdptPasses(scene, p + nee.offset * lift_z, lift_y, context.own),
         extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u); passes > 0u; passes--) {
         joined = counted(joined, BOUNCE_TRANSPARENT);
     }
