@@ -1627,11 +1627,10 @@ public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool
 func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false; w.suspended = false; return w; }
 #endif
 [ForceInline] func pathStart(dom: Domain, r: Reservoir, out ray: Ray, out hit: Hit, out spread: float, out width: float,
-    out layer: uint, out passed: bool, out passes: bool, out scatter_in: float3, out weight: float3, out glowed: float3,
-    out extinction_in: float3, out g_in: float, out filling: uint2, out turned: bool, out throughput: float3,
-    out density: float, out is_inside: bool, out wavelength: float, out spectral_weight: float3,
-    out nee_vertex: NEEVertex, out threshold: float, out reconnection: float3, out prev: Vertex, out sky_pdf: float,
-    out chain: Reservoir, out strata: uint, out chain_throughput: float3) {
+    out layer: uint, out passed: bool, out passes: bool, out scatter_in: float3, out extinction_in: float3,
+    out g_in: float, out filling: uint2, out throughput: float3, out density: float, out is_inside: bool,
+    out wavelength: float, out spectral_weight: float3, out nee_vertex: NEEVertex, out threshold: float,
+    out prev: Vertex, out sky_pdf: float, out chain: Reservoir, out strata: uint, out chain_throughput: float3) {
     ray = Ray(dom.x1, normalize(dom.x1 - dom.x0));
     hit = dom.hit;
     spread = 0.0f;
@@ -1642,13 +1641,9 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     passes = false;
     // Medium the ray travels in, a varying one's material key or UINT_MAX, and whether facing the ray turned the face
     scatter_in = float3(0.0f);
-    // Varying medium's tracking weight and emission up to the hit
-    weight = float3(1.0f);
-    glowed = float3(0.0f);
     extinction_in = float3(0.0f);
     g_in = 0.0f;
     filling = uint2(UINT_MAX);
-    turned = false;
     if (coneUsed()) {
         spread = dom.spread;
         width = dom.width + spread * length(dom.x1 - dom.x0);
@@ -1662,7 +1657,6 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     // Light sampling at the vertex the ray left, none at the camera
     nee_vertex = NEEVertex(true, 0.0f, float3(0.0f), float3(0.0f), float3(0.0f));
     threshold = 0.0f;
-    reconnection = {};
     prev = {};
     sky_pdf = 0.0f;
     // Template for generated paths reconnecting at the first vertex meeting both footprint criteria
@@ -1710,6 +1704,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var passed: bool;
     var passes: bool = false;
     var scatter_in: float3;
+    // Varying medium's tracking weight and emission up to the hit
     var weight: float3 = float3(0.0f);
     var glowed: float3 = float3(0.0f);
     var extinction_in: float3;
@@ -1736,9 +1731,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         WAVE_LOCALS(WAVE_LOAD) WAVE_RESTIR(WAVE_KEEP)
     } else
 #endif
-    pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, weight, glowed, extinction_in, g_in,
-        filling, turned, throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold,
-        reconnection, prev, sky_pdf, chain, strata, chain_throughput);
+    pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, extinction_in, g_in, filling,
+        throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, sky_pdf, chain,
+        strata, chain_throughput);
     var viewed: bool = true;
     var camera_b: uint = UINT_MAX;
     var last_b: uint = scene.maxBounces();
@@ -1777,9 +1772,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
                 break;
             }
-            pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, weight, glowed, extinction_in,
-                g_in, filling, turned, throughput, density, is_inside, wavelength, spectral_weight, nee_vertex,
-                threshold, reconnection, prev, sky_pdf, chain, strata, chain_throughput);
+            pathStart(dom, r, ray, hit, spread, width, layer, passed, passes, scatter_in, extinction_in, g_in, filling,
+                throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, sky_pdf,
+                chain, strata, chain_throughput);
             viewed = true;
             camera_pending = mediaUsed();
             raster = dom.raster;
