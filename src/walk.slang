@@ -2237,7 +2237,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     path_done = true;
                     continue;
                 }
-                // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
+                // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's;
+                // bdpt.slang's turnToSide follows these steps
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
                 if (wrong_side && material.transmission > 0.0f && material.roughness > 0.0f) {
                     // A refraction meets the face again from its other side
