@@ -173,8 +173,13 @@ __extern_cpp public struct ToonProfile {
 
 // What reads a table is one function in SPIR-V, where every read fills an array of its own with the whole of it: copied into
 // each call, tables came to half a million numbers in a program, and to most of the memory compiling it took
+// And there such a function's material comes by one place of the thread's: as an argument each of 272 calls kept a copy of its
+// own in the frame of the bidirectional program, 48 of its 59 KB a thread
 #ifdef FK_NOISE_LINKED
 #define TABLED(ELSEWHERE) [noinline]
+static Material lent_material;
+[ForceInline] public void lend(Material material) { lent_material = material; }
+[ForceInline] public Material lent() { return lent_material; }
 #else
 #define TABLED(ELSEWHERE) ELSEWHERE
 #endif
@@ -1135,7 +1140,16 @@ static const float LAYER_NODES[8] = {0.018295f, 0.189579f, 0.548407f, 0.897682f,
 static const float LAYER_WEIGHTS[8] = {0.002515f, 0.106534f, 0.439110f, 0.451841f, 0.013621f, 0.100178f, 0.349875f, 0.536326f};
 static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.9238795f};
 static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
+#ifdef FK_NOISE_LINKED
+[ForceInline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
+    lend(material);
+    return layersMeanLent(r, n_i, coat_frame);
+}
+[noinline] func layersMeanLent(r: float, n_i: float3, coat_frame: CoatFrame) -> float3 {
+    let material: Material = lent();
+#else
 [noinline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
+#endif
     let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     var even: float2 = float2(material.roughness * material.roughness);
@@ -1156,7 +1170,16 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     }
     return max(mean, float3(BIAS));
 }
+#ifdef FK_NOISE_LINKED
+[ForceInline] func layersLight(r: float, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
+    lend(material);
+    return layersLightLent(r, l, n_i, mu);
+}
+[noinline] func layersLightLent(r: float, l: float3, n_i: float3, mu: float) -> float3 {
+    let material: Material = lent();
+#else
 [noinline] func layersLight(r: float, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
+#endif
     let gloss: float = max(r, 0.0f);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let alpha: float = material.roughness * material.roughness;
@@ -1230,7 +1253,16 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         / sqrt(max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL)));
 }
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v)
+#ifdef FK_NOISE_LINKED
+[ForceInline] func metalUnder(v: float3, l: float3, n_i: float3, material: Material) -> float3 {
+    lend(material);
+    return metalUnderLent(v, l, n_i);
+}
+[noinline] func metalUnderLent(v: float3, l: float3, n_i: float3) -> float3 {
+    let material: Material = lent();
+#else
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, material: Material) -> float3 {
+#endif
     let coat_frame: CoatFrame = coatFrame(material, n_i);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let mean: float3 = layersMean(0.0f, n_i, material, coat_frame);
