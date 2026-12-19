@@ -65,6 +65,8 @@ static const float MANIFOLD_CONDITION = 1e-6f;
 static const uint4 MANIFOLD_SLOTS = uint4(25u, 2u, 4u, 32u);
 // SMS at an unmixed x: its diffuse slots, else roughness >= MANIFOLD_ROUGH
 static const float MANIFOLD_ROUGH = 0.1f;
+// Least probability SMS runs at a vertex, the rest of it by the path's throughput
+static const float MANIFOLD_SHARE = 0.25f;
 static const float MANIFOLD_EPS = 1e-5f;
 // Casters per chain: k <= MANIFOLD_CHAIN
 static const uint MANIFOLD_CHAIN = 4u;
@@ -2227,6 +2229,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 [noinline] public func manifoldSample<S: IScene>(scene: S, v: ManifoldVertex, rng_seed: uint, throughput: float3,
     spectral_weight: float3) -> float3 {
     var rng: uint = rng_seed; var sum: float3 = float3(0.0f);
+    // Run with q = clamp(|throughput|, MANIFOLD_SHARE, 1), weight 1 / q
+    let q: float = clamp(rgb_to_greyscale(abs(throughput)), MANIFOLD_SHARE, 1.0f);
+    if (!(random(rng) < q)) return float3(0.0f);
     for (var pass: uint = 0u; pass < 2u; pass++) {
         var L_vec: float3 = float3(0.0f); var L_rad: float3 = float3(0.0f); var L_n: float3 = float3(0.0f);
         var L_hit: Hit = noHit(); var is_distant: bool = false; var one_sided: bool = false; var ok: bool = false;
@@ -2287,7 +2292,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         if (ok) sum += manifoldSolve(scene, v, L_vec, is_distant, L_rad, L_n, L_hit, one_sided, radius, rng,
             throughput, spectral_weight, soft);
     }
-    return sum;
+    return sum / q;
 }
 
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
