@@ -17,6 +17,7 @@ static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
 static bool mesh_encloses = false, manifold_on = false;
+static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
 static std::vector<Shape> scene;
@@ -112,7 +113,9 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const Tri& tr = mesh[hit.triangle_index];
         const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
         const V ns = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
-        return Surface{ns, ng, 0.0f, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        Surface surface = {ns, ng, 0.0f, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
+        return surface;
     }
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].material.ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
@@ -134,7 +137,10 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
 Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
     return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, ZERO, Vector<float, 2>(-1, -1));
 }
-Surface HookScene_manifoldSurfaceAt_0(Hit hit, V origin, uint32_t state) { return sceneSurfaceAt(hit, origin, state); }
+Surface HookScene_manifoldSurfaceAt_0(Hit hit, V origin, uint32_t state, V dir, float length) {
+    hit.distance = length;
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, dir, Vector<float, 2>(-1, -1));
+}
 // Hair as an isotropic fiber: f = albedo * tint / (4 * PI), PDF = 1 / (4 * PI)
 static int hair_connects = 0, light_connects = 0;
 static bool hair_sampling = false;
