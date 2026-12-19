@@ -805,9 +805,11 @@ void HookScene_splat_0(V2 raster, V value) {
     frame_splat[3 * i] += value.x, frame_splat[3 * i + 1] += value.y, frame_splat[3 * i + 2] += value.z;
 }
 static uint32_t asuint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
-// w: whether the scene has volumes, where light subpaths may start in a medium
+// w: whether the scene has volumes, where light subpaths may start in a medium; past it the light subpaths per sample
+// (lightpaths=N, 0 for one per pixel)
+static uint32_t light_paths = 0;
 Vector<uint32_t, 4> HookScene_bdptLights_0() {
-    return Vector<uint32_t, 4>(sun, asuint(p_sky), asuint(p_sun), volumes ? 1 : 0);
+    return Vector<uint32_t, 4>(sun, asuint(p_sky), asuint(p_sun), (volumes ? 1u : 0u) | light_paths << 1);
 }
 uint32_t HookScene_bdptPick_0(float u) {
     const size_t k = std::upper_bound(start_cdf.begin(), start_cdf.end(), u) - start_cdf.begin();
@@ -1143,6 +1145,7 @@ int main(int argc, char** argv) {
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
+        else if (key == "lightpaths") light_paths = uint32_t(atoi(value.c_str()));
         else if (key == "wh") W = uint32_t(atoi(value.c_str())), H = uint32_t(atoi(value.c_str() + value.find('x') + 1));
         else if (key == "cam") camera = value == "blender" ? BLEND_CAMERA : BOX_CAMERA;
         else if (key == "at") at = float(atof(value.c_str()));
@@ -1151,7 +1154,8 @@ int main(int argc, char** argv) {
         else if (key == "out") out = value;
         else if (key == "rows") rows = value;
         else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
-            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [at=X] [out=DIR]\n", argv[0]); return 1; }
+            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] [at=X] "
+            "[out=DIR]\n", argv[0]); return 1; }
     }
     camera.origin = camera.origin + V(at, at, at);
     if (!out.empty()) mkdir(out.c_str(), 0755);
