@@ -179,6 +179,8 @@ __extern_cpp public struct ToonProfile {
 
 // What reads a table is one function in SPIR-V, where every read fills an array of its own with the whole of it: copied into
 // each call, tables came to half a million numbers in a program, and to most of the memory compiling it took
+// Its material stays an argument there, a copy of 176 bytes for each of 161 calls of the bidirectional program: handed over by
+// one place of the thread's, NVIDIA's driver never came back from a coat, a sheen and a brushed metal together (Xid 109)
 #ifdef FK_NOISE_LINKED
 #define TABLED(ELSEWHERE) [noinline]
 #else
