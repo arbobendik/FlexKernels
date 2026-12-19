@@ -2053,6 +2053,9 @@ struct ClosurePick {
     Material material;
     Facets facets;
     float total;
+#ifdef FK_BDPT
+    uint index;
+#endif
     float2 eta; // Its own IOR's
 }
 
@@ -2078,6 +2081,9 @@ struct ClosurePick {
         u -= w;
         pick++;
     }
+#ifdef FK_BDPT
+    picked.index = pick;
+#endif
     let closure: Material = closureMaterial(offset, pick);
     picked.material = pathMaterial(closure, wavelength);
     picked.eta = wavelengthEta(closure, dot(smooth_n, negate(in_dir)), wavelength);
@@ -2123,3 +2129,6 @@ struct ClosurePick {
 #endif
 
 __include walk;
+#ifdef FK_BDPT
+__include bdpt;
+#endif
