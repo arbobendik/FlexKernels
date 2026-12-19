@@ -60,6 +60,12 @@ func bdptLimits<S: IScene>(scene: S) -> uint {
     return limits - select(0u, 1u << BOUNCE_TRANSPARENT, extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u);
 }
 
+// Whether a camera's path may pass no further: past the limit of transparent passes emission is met alone; past a
+// vertex sampling light, no delta, its next vertex tells, as its shadow rays pass without limit
+[ForceInline] func bdptPassed(prev_delta: bool, counts: uint, limits: uint) -> bool {
+    return prev_delta && !withinLimits(counts & (31u << BOUNCE_TRANSPARENT), limits);
+}
+
 // A light subpath's vertex y_index: its hit and point, the unit direction toward y_index-1, the throughput reaching it,
 // its partial weights (y_1's without the light tree's density of y_0) and the noise address it is shaded by; in a
 // medium its phase function's g, no hit
@@ -461,6 +467,60 @@ func bdptLightTerms<S: IScene>(scene: S, vertex: BdptVertex, origin: float3, in_
     return select(6u * k, BOUNCE_VOLUME, medium);
 }
 
+// Light tracing, t = 1: the light vertex seen through a lens point, splatted at its raster position, each kind of
+// bounce of y_j (j >= 2) within the limits
+// C = beta * f(e, l) |ns.l| / |ng.l| * |ng.e| * We / PDF_lens, PDF_lens the lens point's solid-angle density at y
+// w = 1 / (1 + Mis(PDF_camera_area) * (dVCM + dVC * Mis(PDF_reverse)))
+func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale: float, hero: float,
+    spectral_weight: float3, limits: uint) {
+    let seen: CameraSample = scene.sampleCamera(vertex.p, drawPair(vertex.state, NOISE_LENS_X));
+    if (!(seen.importance > 0.0f && seen.pdf > 0.0f)) {
+        return;
+    }
+    let to_camera: float3 = seen.origin - vertex.p;
+    let d2: float = dot(to_camera, to_camera);
+    let e: float3 = to_camera * rsqrt(d2);
+    var forward: float3;
+    var reverse: float3;
+    var nee: BdptNee;
+    let f: float3x3 = bdptLightTerms(scene, vertex, seen.origin, - e, hero, forward, reverse, nee);
+    if (all(f[0] == float3(0.0f)) && all(f[1] == float3(0.0f)) && all(f[2] == float3(0.0f))) {
+        return;
+    }
+    let cos_y: float = select(abs(dot(nee.geometry_n, e)), 1.0f, vertex.medium);
+    // The vertex lifted toward the camera, the camera ray from the near plane short of it
+    let lifted: float3 = offFace(vertex.p + nee.offset * nee.smooth_n * sign(dot(nee.geometry_n, e)),
+        nee.geometry_n * sign(dot(nee.geometry_n, e)), vertex.size + sqrt(d2));
+    let toward: float3 = lifted - seen.start;
+    let ray: Ray = Ray(seen.start, normalize(toward));
+    var filling: uint2;
+    let camera: Medium = scene.cameraMedium(ray.unit_direction, length(toward), filling);
+    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+    let transmitted: float3 = scene.shadowTransmittanceIn(ray, length(toward), camera.extinction, filling,
+        vertex.state, 0u, LOBE_NONE, false, length(toward), 0.0f, noHit(), noHit());
+    if (all(transmitted == float3(0.0f))) {
+        return;
+    }
+    var counts: uint = vertex.counts;
+    for (var passes: uint = select(0u, bdptPasses(scene, seen.start, lifted, noHit()),
+        extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u); passes > 0u; passes--) {
+        counts = counted(counts, BOUNCE_TRANSPARENT);
+    }
+    let camera_area: float = scene.cameraPdf(seen.start, - e).pdf_dir * cos_y / d2;
+    let first: float = bdptFirst(scene, vertex, nee, start);
+    var color: float3 = float3(0.0f);
+    for (var k: uint = 0u; k < select(3u, 1u, vertex.medium); k++) {
+        if (all(f[k] == float3(0.0f)) || !withinLimits(select(counts, counted(counts, bdptKindBits(k, vertex.medium)),
+            vertex.index >= 2u), limits)) {
+            continue;
+        }
+        let w_light: float = bdptMis(camera_area * bdptRoot(first, vertex.dvc * reverse[k]));
+        color += vertex.beta * f[k] * cos_y * seen.importance / seen.pdf * transmitted
+            * bdptSky(scene, start, vertex, k, vertex.index - 1u) * bdptStrategy(1.0f / (1.0f + w_light), 3u);
+    }
+    scene.splat(seen.raster, finite(pathColor(color, spectral_weight, hero) * scale));
+}
+
 // A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares. An emitter's uniform
 // point and a cosine direction about its emitting side; at infinity a direction toward the sky by its CDF or into the
 // sun's cone, from a uniform point of the disk of the scene's bounding sphere across it. PDF_area and PDF_direction
@@ -711,6 +771,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
             pending = false;
             let y: BdptVertex = lights[count - 1u];
             let o: float3 = ray.unit_direction;
+            // The light's own edge: its passes count where y_1's lobe is a delta, whose light no shadow ray brings, but
+            // one, as emission is met past the last pass within the limit
+            if (y.index == 1u) counts = select(counts - min(counts, 1u << BOUNCE_TRANSPARENT), 0u, sampled.pdf > 0.0f);
             var factor: float3 = float3(1.0f);
             if (!y.medium) {
                 let surface: Surface = bdptShade(scene, y, p, - o);
@@ -755,7 +818,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
         var vertex: BdptVertex;
         vertex.p = p;
         vertex.state = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 2u + 2u * step);
-        vertex.counts = counts;
+        vertex.counts = select(counts, 0u, count == 0u);
         var surface: Surface = scene.surfaceAtPath(hit, prev_p, state, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
             ray.unit_direction, float2(-1.0f));
         if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
@@ -790,6 +853,18 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
             picked_weight = 1.0f;
         }
         sampled = sampleBSDF(in_dir, faced.smooth_n, material, eta.x, eta.y, facets, state, float2(0.0f));
+        if (sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
+            // A straight pass is no vertex: the shadow rays' transmittance over the edge through it
+            counts = counted(counts, BOUNCE_TRANSPARENT);
+            if (count > 0u && !withinLimits(counts, limits)) {
+                break;
+            }
+            beta *= sampled.throughput * total;
+            ray.origin = p;
+            left = hit;
+            on_surface = true;
+            continue;
+        }
         // y_count+1: dVCM * Mis(d^2) / Mis(cos), dVC / Mis(cos), from the unlifted neighbour, y_1 of a light at
         // infinity without the first edge's distance
         let cos_in: float = abs(dot(surface.geometry_n, in_dir));
@@ -827,6 +902,11 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, he
             vertex.size + hit.distance), out_dir);
         left = noHit();
         on_surface = false;
+    }
+    // Each vertex traced to the camera, t = 1, from one place: the module's compile inlines bdptSplat (it traces) at
+    // every call
+    for (var j: uint = 0u; j < count; j++) {
+        bdptSplat(scene, lights[j], start, scale, hero, spectral_weight, limits);
     }
     return count;
 }
