@@ -8,10 +8,12 @@
 // dim sky, a small emitter on the right wall; m the back wall a mix of closures, Lambert and rough metal; n smooth normals
 // on a diffuse and a glossy ball; o a half covered Lambert and a tinted pane of IOR 1; p a grey medium of g 0.3 filling
 // the box and the camera, q one of coloured extinction and g -0.5, each also run with Cycles' volume bounces limited
-// to 0 and 1 and with 3 transparent passes (fkBounceLimits); r f's glass dispersive. Each frame renders every pixel
-// once by pt_initial_hook (restir_initial with ReSTIR off, the walk through walkCallable) or bdpt_hook at paths()
-// samples per pixel; a pixel's frame value is its addColor plus the splats landing on it, so that per pixel, per 4 x 4
-// block and over the image the frames give means and standard errors, splats' correlations between pixels included.
+// to 0 and 1 and with 3 transparent passes (fkBounceLimits); r f's glass dispersive; 1 and 2 c's block and the back
+// wall scattering and passing rays straight on, 1 a mix of Lambert, Transparent (0.27) and rough metal, 2 half
+// transmitting at IOR 1. Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the
+// walk through walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the
+// splats landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard
+// errors, splats' correlations between pixels included.
 // Built with -DBDPT_STRATEGY=1, 2 or 3 beside the walk's FK_BDPT_STRATEGY, BDPT is s = 0, s = 1 or t = 1 alone,
 // unweighted: each alone complete on the diffuse scene a. mode=ref (scenes a..i) checks both against a tracer of the test's own
 #include <stdio.h>
@@ -71,6 +73,7 @@ struct Tri {
     V na, nb, nc;
     float coverage;
     uint32_t closures;
+    uint32_t closure_offset = 0;  // Its first closure in fkClosureMaterial's
     bool encloses = false;
     Medium volume = Medium{ZERO, ZERO};
 };
@@ -203,7 +206,8 @@ static void buildLightTree();
 static std::array<V, 2> boundsOf(uint32_t first, uint32_t end);
 static std::vector<Material> closure_materials;
 static std::vector<float> closure_weights;
-// fkClosureMaterial and fkClosureWeight: scene m's back wall, a red Lambert and a rough white metal, half each
+// fkClosureMaterial and fkClosureWeight: scene m's back wall, a red Lambert and a rough white metal, half each; from 2
+// scene x's block, Glass of IOR 1.45 (0.2) and Transparent (0.8), from 4 scene 1's
 static Material mixMaterial(uint32_t offset, uint32_t k) { return closure_materials[offset + k]; }
 static float mixWeight(uint32_t offset, uint32_t k) { return closure_weights[offset + k]; }
 // The box [-1, 1]^3 open toward +z, the light a square of side `side` just below the ceiling facing down; scenes
@@ -369,6 +373,22 @@ static void buildScene(char id) {
             lamps.push_back({V(0.1f, 0.6f, -0.2f), ZERO, ZERO, 0.12f, 3, V(30, 26, 20)});
             lamps.push_back({V(-0.7f, -0.6f, 0.2f), ZERO, ZERO, 0.04f, 3, V(200, 120, 60)});
             addBox(2, V(0.35f, -0.6f, -0.3f), V(0.3f, 0.4f, 0.3f), 0.4f, metal(V(0.9f, 0.8f, 0.6f), 0.25f));
+        }
+        if (id == 'x') {
+            // c's block a mix of Glass of IOR 1.45 (weight 0.2) and Transparent (weight 0.8), each closure refracting
+            // by its own IOR
+            const uint32_t first = uint32_t(tris.size());
+            addBox(2, V(0.3f, -0.65f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, closure_materials[2]);
+            for (uint32_t i = first; i < tris.size(); i++) tris[i].closures = 2, tris[i].closure_offset = 2;
+        }
+        if (id == '1' || id == '2') {
+            // c's block and the back wall
+            Material m = closure_materials[4];
+            m.transmission = id == '1' ? closure_weights[5] : 0.5f;
+            addBox(2, V(0.3f, -0.65f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+            for (Tri& t : tris)
+                if (t.instance == 2 || (t.instance == 0 && t.n.z > 0.5f))
+                    t.m = m, t.closures = id == '1' ? 3 : 0, t.closure_offset = 4;
         }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
@@ -574,10 +594,23 @@ static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_l
 }
 // FK's occluderTransmittance (no coat here): a covered IOR 1 occluder's straightThrough, else none; the uncovered
 // rest passes
-static V occluder(const Tri& t) {
-    const Material& m = t.m;
-    const V through = m.ior == 1.0f ? scaled(V(sqrtf(m.albedo.x), sqrtf(m.albedo.y), sqrtf(m.albedo.z)),
+static V straight(const Material& m) {
+    return m.ior == 1.0f ? scaled(V(sqrtf(m.albedo.x), sqrtf(m.albedo.y), sqrtf(m.albedo.z)),
         m.transmission * (1 - m.metallic)) : ZERO;
+}
+// A mix's: its closures' by their weights' shares, each by its own IOR
+static V occluder(const Tri& t) {
+    V through = straight(t.m);
+    if (t.closures >= 2) {
+        float total = 0;
+        through = ZERO;
+        for (uint32_t k = 0; k < t.closures; k++) {
+            total += closure_weights[t.closure_offset + k];
+            through = through + scaled(straight(closure_materials[t.closure_offset + k]),
+                closure_weights[t.closure_offset + k]);
+        }
+        through = total > 0 ? scaled(through, 1 / total) : ZERO;
+    }
     return scaled(through, t.coverage) + scaled(ONE, 1 - t.coverage);
 }
 
@@ -650,7 +683,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         if (side < 0) s.material = lambert(ZERO);
     }
     s.coverage = t.coverage;
-    s.closure_offset = 0, s.closure_count = t.closures;
+    s.closure_offset = t.closure_offset, s.closure_count = t.closures;
     s.encloses = t.encloses, s.volume = t.volume;
     return s;
 }
@@ -1147,7 +1180,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwyz" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1165,12 +1198,13 @@ int main(int argc, char** argv) {
     }
     camera.origin = camera.origin + V(at, at, at);
     if (!out.empty()) mkdir(out.c_str(), 0755);
-    closure_materials = {lambert(V(0.7f, 0.1f, 0.1f)), metal(V(0.9f, 0.9f, 0.9f), 0.3f)};
-    closure_weights = {0.5f, 0.5f};
+    closure_materials = {lambert(V(0.7f, 0.1f, 0.1f)), metal(V(0.9f, 0.9f, 0.9f), 0.3f), glass(1.45f), glass(1.0f),
+        lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
+    closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if (scene < 'a' || scene > 'z') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
+        if ((scene < 'a' || scene > 'z') && scene != '1' && scene != '2') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
         buildScene(scene);
         printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
             lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);
