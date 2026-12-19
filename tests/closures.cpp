@@ -98,6 +98,7 @@ Medium HookScene_cameraMedium_0(V, float, Vector<uint32_t, 2>* f) { *f = Vector<
 bool fcptVaryingUsed() { return false; }                  bool fcptHairUsed() { return false; }
 bool fcptLampsUsed() { return false; }                    bool fcptDispersionUsed() { return false; }
 bool fcptCameraMediaUsed() { return true; }
+Vector<float, 4> HookScene_sceneSphere_0() { return Vector<float, 4>(0, 0, 0, 0); }
 bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
 Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }

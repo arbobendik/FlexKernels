@@ -282,6 +282,25 @@ __extern_cpp public struct SkySample {
 }
 #endif
 
+#ifdef FK_BDPT
+// A light vertex p seen from the camera for light tracing: the lens point, the near-plane start of the camera ray
+// toward p, p's continuous raster position, the importance We over the whole image (0: p not seen) and the solid-angle
+// density at p of the lens point
+__extern_cpp public struct CameraSample {
+    __extern_cpp public float3 origin;
+    __extern_cpp public float3 start;
+    __extern_cpp public float2 raster;
+    __extern_cpp public float importance;
+    __extern_cpp public float pdf;
+}
+
+// The camera's density of a ray: its lens point and the solid-angle density of its direction over the whole image
+__extern_cpp public struct CameraPdf {
+    __extern_cpp public float3 origin;
+    __extern_cpp public float pdf_dir;
+}
+#endif
+
 #ifdef FK_RESTIR_PASSES
 __extern_cpp public struct ShiftJob {
     __extern_cpp public Domain dom;
@@ -752,6 +771,11 @@ SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
 SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
 #define SCENE_DECL_CUDA(T, N, P, C) public T N P;
+#ifdef FK_BDPT
+#define WGSL_SPHERE "uniforms_float.scene_sphere"
+#else
+#define WGSL_SPHERE "vec4<f32>(0.0)"
+#endif
 #define SCENE_LIST_1(X, XB) \
     /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice; */ \
     /* gone, its way so far since it was last bent (rayLight) */ \
@@ -812,6 +836,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(uint4, lightTrail, (uint j), "access_light_tree(access_light_tree(0u).y + $0)", "fcptLightTrail($0)") \
     X(bool, slotLeaf, (uint n, uint j, uint4 trail_texel), "($2.z == $0)", "fcptSlotLeaf($0, $1)") \
     X(Light, light, (uint index), "lights[$0]", "fcptLight($0)") \
+    /* The sphere bounding the scene's surfaces, radius 0 where the host tells none */ \
+    X(float4, sceneSphere, (), WGSL_SPHERE, "fcptSceneSphere()") \
     X(uint, triangleOffset, (uint instance_index), "(instance_uint[$0 * INSTANCE_UINT_SIZE] / TRIANGLE_SIZE)", \
         "fcptTriangleOffset($0)") \
     X(float3, calculatePointLightContrib, (uint index, float3 dir, uint depth, uint lobe, float length), \
@@ -895,6 +921,19 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptStoreShiftData($0, $1, $2)") \
     X(uint4, reservoirTemporal, (int2 q, uint layer), "textureLoad(reservoir_temp, $0, $1, 0)", \
         "fcptReservoirTemporal($0, $1)")
+#ifdef FK_BDPT
+// The bidirectional walk's camera and film: light tracing's splat, the camera seen from a point, its ray densities,
+// and the starts' lights: the sun lamp (UINT_MAX none), the shares of light subpaths starting from the sky, past the
+// scene's sphere, and from the sun (asuint), whether the scene has volumes; the light slot the rest start from by u, by
+// power past the sun and soft lamps, and its share of them
+#define SCENE_BDPT(X) \
+    X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
+    X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
+    X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
+    X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
+    X(uint, bdptPick, (float u), "bdptPick($0)", "fcptBdptPick($0)") \
+    X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)")
+#endif
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
     public uint bounceLimits();
@@ -925,6 +964,9 @@ public interface IScene {
     SCENE_WAVE(SCENE_DECL_CUDA)
 #endif
     SCENE_LIST_5(SCENE_DECL)
+#ifdef FK_BDPT
+    SCENE_BDPT(SCENE_DECL)
+#endif
 #endif
 }
 
@@ -966,6 +1008,9 @@ public struct HookScene : IScene {
     SCENE_WAVE(SCENE_CUDA)
 #endif
     SCENE_LIST_5(SCENE_HOOK)
+#ifdef FK_BDPT
+    SCENE_BDPT(SCENE_HOOK)
+#endif
 #endif
 }
 
