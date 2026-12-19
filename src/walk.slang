@@ -1,5 +1,9 @@
 implementing pathtracer;
 
+// FK's select(f, t, cond) for the types bsdf.slang and noise.slang give it none, within the walk alone
+[ForceInline] int3 select(int3 f, int3 t, bool3 cond) { return select(cond, t, f); }
+[ForceInline] bool select(bool f, bool t, bool cond) { return select<bool>(cond, t, f); }
+
 #ifdef FK_RESTIR
 
 public static const uint END_NEE = 0u;
@@ -916,14 +920,14 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     const int n = int(c.w);
     const int3 step = int3(sign(d));
     int3 cell = clamp(int3(floor(c.xyz)), int3(0), int3(n - 1));
-    float3 next = select(d != 0, (float3(cell) + float3(d > 0) - c.xyz) / d, delta);
+    float3 next = select(delta, (float3(cell) + float3(d > 0) - c.xyz) / d, d != 0);
     // A varying volume alone adds only inside its own box, its cells' [0, w]: a face of it a ray misses (one within
     // MARGIN of a vertex) leaves its slot set past the box, where it adds nothing
     float enter = 0, leave = 1e30f;
     if (alone) {
         const float4 a = scene.majorantCells(materials.y, origin);
         const float4 b = scene.majorantCells(materials.y, origin + direction);
-        const float3 v = select(b.xyz != a.xyz, b.xyz - a.xyz, float3(1e-30f)), lo = -a.xyz / v, hi = (a.w - a.xyz) / v;
+        const float3 v = select(float3(1e-30f), b.xyz - a.xyz, b.xyz != a.xyz), lo = -a.xyz / v, hi = (a.w - a.xyz) / v;
         if (a.w > 0) enter = max(0.0f, max(min(lo.x, hi.x), max(min(lo.y, hi.y), min(lo.z, hi.z))));
         if (a.w > 0) leave = max(enter, min(max(lo.x, hi.x), min(max(lo.y, hi.y), max(lo.z, hi.z))));
     }
@@ -934,13 +938,13 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         float bound = abs(stored);
         if (within) bound = scene.majorantCell(material, uint((cell.z * n + cell.y) * n + cell.x));
         if (adds) bound += added;
-        float end = select(along < enter, enter, select(along < leave, leave, 1e30f));  // Where the bound changes
+        float end = select(select(1e30f, leave, along < leave), enter, along < enter);  // Where the bound changes
         if (within) end = min(end, first);
         if (end < 1e30f && !(bound * (max(end, along) - along) > depth)) {  // Through the cell or box, no collision
             depth -= bound * (max(end, along) - along), along = max(end, along);
             if (!(along < distance)) return along;
             if (within && end == first)
-                cell += select(next == first, step, int3(0)), next += select(next == first, delta, float3(0));
+                cell += select(int3(0), step, next == first), next += select(float3(0), delta, next == first);
             continue;
         }
         along += depth / bound;
@@ -1577,7 +1581,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, !nee_vertex.none), ray.unit_direction);
     let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
-        , b, prev.lobe | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)
+        , b, prev.lobe | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
         ), spectral_weight, wavelength);
     if (replay) {
         if (b == stop && rc == RC_ENV) {
@@ -1966,8 +1970,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let arrived: bool = replay && rc == RC_SURFACE && b == k;
         // Light sampled once: for the replayed sample at the reconnection vertex, the forced reconnection, or the walk
         let forced: bool = b == stop && rc == RC_LIGHT && !footprint && end_type != END_SKY;
-        let replayed: bool = select(arrived, k == end && end_type == END_NEE && footprint, forced);
-        let samples_light: bool = nee && select(replay, replayed, scatter);
+        let replayed: bool = select(forced, k == end && end_type == END_NEE && footprint, arrived);
+        let samples_light: bool = nee && select(scatter, replayed, replay);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
         var lit: float3 = float3(0.0f);
         var context: ShadowContext = ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false,
@@ -3064,7 +3068,7 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
         }
         wave.x.path_hit = dom.hit;
     }
-    wave.stop = select(resume, max(stop, wave.s.b + 1u), stop);
+    wave.stop = select(stop, max(stop, wave.s.b + 1u), resume);
     wave.resume = resume;
     if (sel.sums) walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave);
     else walkPaths<S, false, true, false>(scene, dom, r, false, scale, sel, wave);
