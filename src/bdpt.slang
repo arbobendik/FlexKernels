@@ -1218,9 +1218,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
     }
     var hit: Hit = dom.hit;
     hit.distance = length(dom.x1 - dom.x0);
-    // No media yet
-    let filling: uint2 = uint2(UINT_MAX);
-    let medium: Medium = Medium(float3(0.0f), float3(0.0f), 0.0f);
+    var filling: uint2;
+    var medium: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
+    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
     var dvcm: float = 1.0f / camera.pdf_dir;
     var dvc: float = 0.0f;
     var beta: float3 = float3(1.0f);
@@ -1261,6 +1261,54 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         let lobe: uint = arrivalLobe(b, prev_lobe);
         let in_dir: float3 = ray.unit_direction;
         let address: uint = noiseAddress(seed, b);
+        // Free flight to the hit from the vertex left (the camera's b - 1 = UINT_MAX), media being closed by surfaces;
+        // a varying medium's emission met, the camera's alone, up to t <= last - 1 as the path tracer's
+        var weight: float3 = float3(1.0f);
+        var glowed: float3 = float3(0.0f);
+        var collision: float = POW32;
+        if (hit.instance_index != UINT_MAX) collision = bdptFlight(scene, ray, hit.distance, medium, filling,
+            3.0f * draw(noiseAddress(seed, b - 1u), NOISE_FLIGHT).value,
+            stream(seed, select(b - 1u + STREAM_MEDIUM, STREAM_CAMERA, b == 0u)),
+            MediumRay(prev_lobe == LOBE_NONE, prev_lobe, select(b - 1u, 0u, b == 0u), hit.distance,
+            0.0f), weight, glowed);
+        if (t + 1u <= last) color += beta * glowed;
+        beta *= weight;
+        if (collision < hit.distance) {
+            // A medium vertex z_t: dVCM * Mis(d^2), its distance density outside the weights
+            if (t + 1u > last || !withinLimits(counts, limits)) {
+                finished = true;
+                continue;
+            }
+            viewed = false;
+            let p: float3 = ray.origin + collision * in_dir;
+            dvcm *= dot(p - prev.p, p - prev.p);
+            let nee: BdptNee = BdptNee(p, float3(0.0f), float3(0.0f), 0.0f, true);
+            let context: ShadowContext = ShadowContext(medium.extinction, medium.extinction, uint4(filling, filling),
+                in_dir, b, lobe, false, collision, 0.0f, noHit(), false);
+            joining = BdptJoining(emptySurface(), true, medium.g, nee, in_dir, context, address, b, lobe, beta, dvcm,
+                dvc, float2(1.0f), false, Facets(float3(0.0f), float3(0.0f)), filling, medium.extinction,
+                counts, t);
+            pending = true;
+            var phase_pdf: float;
+            let out_dir: float3 = samplePhase(medium.g, in_dir, address, phase_pdf);
+            dvc = bdptRoot(dvc * phase_pdf, dvcm) / phase_pdf;
+            dvcm = 1.0f / phase_pdf;
+            let survival: float = survivalProbability(abs(beta), 1.0f);
+            if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) {
+                finished = true;
+                continue;
+            }
+            beta /= survival;
+            prev = nee;
+            prev_delta = false;
+            prev_lobe = LOBE_DIFFUSE;
+            counts_left = counts;
+            counts = counted(counts, BOUNCE_VOLUME);
+            ray = Ray(p, out_dir);
+            t++;
+            hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false, 0.0f);
+            continue;
+        }
         if (hit.instance_index == UINT_MAX) {
             // Escaped after z_t-1: s = 0 against the sky's sample from it and its light subpaths
             if (t <= last && lit) {
@@ -1359,6 +1407,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
             }
             beta *= sampled.throughput * total;
             counts = counted(counts, BOUNCE_TRANSPARENT);
+            bdptCross(scene, surface, hit, in_dir, in_dir, medium, filling);
             hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, gone);
             continue;
         }
@@ -1424,6 +1473,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         prev_lobe = sampled.lobe;
         counts_left = counts;
         counts = counted(counts, kind);
+        bdptCross(scene, surface, hit, in_dir, out_dir, medium, filling);
         let inside_after: bool = is_inside != (sampled.refracted && !through);
         ray = Ray(p + faced.geometry_offset * select(faced.smooth_n, - faced.smooth_n, inside_after != through),
             out_dir);
