@@ -93,7 +93,8 @@ struct BdptStart {
     float3 p;
     uint slot;
     float cos;
-    // 0 an emitter, 1 the sky, 2 the sun, the two at infinity toward omega, 3 a soft lamp, a beam toward -omega
+    // 0 an emitter, omega its normal at y_0, 1 the sky, 2 the sun, the two at infinity toward omega, 3 a soft lamp, a
+    // beam toward -omega
     uint kind;
     float3 omega;
     float4 lamp;  // A soft lamp's centre and radius
@@ -155,9 +156,11 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
 // facets, the coat's the reflective one, 0 for delta lobes
 func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Material, eta: float2, refracted: bool)
     -> float3 {
-    let n_i: float3 = n * sign(dot(n, - in_dir));
-    let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(in_dir, out_dir, n, eta.x, eta.y), refracted);
-    let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted), material.coat > 0.0f);
+    let n_i: float3 = select(n, - n, dot(n, in_dir) > 0.0f);
+    let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(- in_dir, out_dir, n_i, eta.x, eta.y),
+        refracted);
+    let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted),
+        dot(coatFrame(material, n_i).normal, in_dir) < 0.0f);
     var throughputs: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), throughputs, pdfs);
@@ -231,7 +234,14 @@ func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3, own: Hit) -
 // holds the vertex
 func bdptNeePdf<S: IScene>(scene: S, nee: BdptNee, j: uint, light_point: float3) -> float {
     let n: float3 = nee.smooth_n * sign(dot(nee.geometry_n, light_point - nee.p));
-    return lightPdf<S, false>(scene, nee.p, select(n, float3(0.0f), nee.sided), nee.p + nee.offset * n, j, light_point);
+    let start: float3 = nee.p + nee.offset * n;
+    // 0 on the light itself, its limit nearing it, where a path meets the light no distance from its start, up to a few
+    // roundings of the point: not 0 / 0, nor without bound where those leave the two aside in the light's plane
+    let toward: float3 = light_point - start;
+    if (dot(toward, toward) <= 1e-13f * dot(light_point, light_point)) {
+        return 0.0f;
+    }
+    return lightPdf<S, false>(scene, nee.p, select(n, float3(0.0f), nee.sided), start, j, light_point);
 }
 
 // A surface vertex's light sampling as the ray arriving along in_dir faces it
@@ -269,13 +279,14 @@ func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4) -> float {
 }
 
 // The sun's density of a light subpath's direction omega toward it: uniform in the cone it subtends from the scene's
-// centre, 0 outside it
+// centre, 0 outside it, by the sine of the angle between them, as a small sun's cosines all round to 1
 func bdptSunDensity<S: IScene>(scene: S, sun: uint, omega: float3) -> float {
     let light: Light = scene.light(sun);
     let centre: float3 = scene.sceneSphere().xyz;
     let to_sun: float3 = light.position - centre;
-    let cos_max: float = sqrt(max(1.0f - light.variance * light.variance / dot(to_sun, to_sun), 0.0f));
-    return select(0.0f, sphereDensity(light.position, light.variance, centre), dot(omega, normalize(to_sun)) >= cos_max);
+    let across: float3 = cross(omega, normalize(to_sun));
+    return select(0.0f, sphereDensity(light.position, light.variance, centre), dot(omega, to_sun) > 0.0f
+        && dot(across, across) <= light.variance * light.variance / dot(to_sun, to_sun));
 }
 
 // Density of a light subpath from the sky toward omega: P_sky * PDF_environment(omega) / (PI R^2), its origin on the
