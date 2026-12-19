@@ -1317,12 +1317,11 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 // Delta lights or no competing BSDF sample: w_power = 1
 // A light sample through a surface's closures, weighed against sampleClosures' one density as lightBSDF weighs each
 // lobe's: f = sum_k w_k sum_i throughput_ki PDF_ki, times light.density^2 / (light.density^2 + density^2) competing
-func closuresLight(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2,
-    competing: bool) -> float3 {
+func closuresLight(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, competing: bool) -> float3 {
     let refracted: bool = dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, light.dir) <= 0.0f;
     var density: float;
     let f: float3 = closuresBSDF(in_dir, light.dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
-        wavelength, eta.x, eta.y, refracted, surface.random_state, density);
+        wavelength, refracted, surface.random_state, density);
     let weigh: bool = competing && light.density != 0.0f;
     return f * light.radiance * select(1.0f, light.density * light.density / (light.density * light.density
         + density * density), weigh);
@@ -1405,8 +1404,7 @@ func skySeen<S: IScene, let SKIP: uint = 6u>(scene: S, in_dir: float3, dir: floa
     eta: float2, is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint) -> float3 {
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
         return closuresSky(scene, in_dir, dir, surface.smooth_n, surface.geometry_n, surfaceClosureOffset(surface),
-            surfaceClosureCount(surface), wavelength, eta.x, eta.y, is_inside, surface.random_state, pdf, competing,
-            depth);
+            surfaceClosureCount(surface), wavelength, is_inside, surface.random_state, pdf, competing, depth);
     }
     // The material at the path's wavelength, before the shadow ray
     let material: Material = pathMaterial(surface.material, wavelength);
@@ -1489,13 +1487,13 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
 
 // Sky NEE through a surface's closures: weighted BSDF / (mixture density + pdf), matching escapeWeight & skyColor
 [noinline] func closuresSky<S: IScene>(scene: S, in_dir: float3, dir: float3, smooth_n: float3, geometry_n: float3,
-    offset: uint, count: uint, wavelength: float, eta_i: float, eta_o: float, is_inside: bool, random_state: uint,
-    pdf: float, competing: bool , depth: uint) -> float3 {
+    offset: uint, count: uint, wavelength: float, is_inside: bool, random_state: uint, pdf: float, competing: bool,
+    depth: uint) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
     var density: float;
-    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, eta_i, eta_o,
-        wrongSide(is_inside, false, dir, geometry_n), random_state, terms, pdfs, density);
+    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, wrongSide(is_inside, false, dir, geometry_n),
+        random_state, terms, pdfs, density);
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
@@ -1923,7 +1921,7 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
     if (fullTarget() && v.mixed) {
         var density_x: float; var terms: float3[6]; var lobes: float[6];
         closuresLobes(v.in_dir, wi_x, v.surface.smooth_n, surfaceClosureOffset(v.surface), surfaceClosureCount(v.surface),
-            v.wavelength, v.eta.x, v.eta.y, refracted_x, v.surface.random_state, terms, lobes, density_x);
+            v.wavelength, refracted_x, v.surface.random_state, terms, lobes, density_x);
         var f_mixed: float3 = float3(0.0f);
         for (var i: uint = 0u; i < 6u; i++) { if ((slots >> i & 1u) != 0u) f_mixed += terms[i]; }
         return f_mixed;
@@ -2742,7 +2740,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let sided: bool = hair || isTranslucent(material) || material.transmission > 0.0f;
         // The vertex's eta and facets, drawn once for its light, its sky and its bounce; hair's facets for its sky
         // alone
-        let eta: float2 = wavelengthEta(material, n_dot_v, wavelength);
+        var eta: float2 = wavelengthEta(material, n_dot_v, wavelength); // A mix's: its picked closure's for its bounce
         let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
         // Within the bounces: light and a bounce; past them: emission and transparent passes; past those: emission
         let live: bool = b <= last_b && withinLimits(counts, limits);
@@ -2752,8 +2750,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (!hair && !mixed && scatter && (live || passing)) facets = drawFacets(ray.unit_direction, surface.smooth_n,
             material, surface.random_state);
         var nee: bool = scatter && live;
-        if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, n_dot_v, eta.x,
-            eta.y);
+        if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
+            n_dot_v);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         let at_caster: bool = scene.manifoldUsed() && !point_light_lighting && scatter && scene.isManifoldCaster(hit);
         // manifold_state s > 0: chain left x s - 1 casters back; casters s <= MANIFOLD_CHAIN and lights past: SMS only
@@ -2818,7 +2816,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (any(light.radiance != float3(0.0f))) {
                 let competing: bool = b < last_b;
                 if (hair) lit = hairLight(scene, surface, ray.unit_direction, light, competing); else
-                if (mixed) lit = closuresLight(ray.unit_direction, light, surface, wavelength, eta, competing);
+                if (mixed) lit = closuresLight(ray.unit_direction, light, surface, wavelength, competing);
                 else lit = lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y,
                     competing, facets, skip_slot);
             }
@@ -2940,6 +2938,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (closure_total > 0.0f) {
                     material = picked.material;
                     facets = picked.facets;
+                    eta = picked.eta;
                 }
             }
             if (connect) {
@@ -3054,7 +3053,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
                 mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, eta.x, eta.y, mis_refracted, surface.random_state);
+                    surfaceClosureCount(surface), wavelength, mis_refracted, surface.random_state);
             }
             if (nee && !delta && !wrong_side) {
                 let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, through);

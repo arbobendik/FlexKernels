@@ -135,7 +135,7 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
     if ((fullTarget() && surfaceClosureCount(faced) >= 2u)) {
         var density: float;
         closuresLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
-            wavelength, eta.x, eta.y, refracted, faced.random_state, terms, pdfs, density);
+            wavelength, refracted, faced.random_state, terms, pdfs, density);
     } else {
         let material: Material = pathMaterial(faced.material, wavelength);
         BSDF(in_dir, out_dir, faced.smooth_n, material, eta.x, eta.y, refracted,
@@ -184,8 +184,11 @@ func bdptDensity(surface: Surface, in_dir: float3, out_dir: float3, hero: float)
     for (var k: uint = 0u; k < count; k++) {
         let weight: float = closureWeight(offset, k);
         total += weight;
-        density += weight * bdptLobesDensity(in_dir, out_dir, faced.smooth_n,
-            pathMaterial(closureMaterial(offset, k), wavelength), eta, refracted);
+        let closure: Material = closureMaterial(offset, k);
+        // Each closure refracts by its own IOR
+        let closure_eta: float2 = wavelengthEta(closure, dot(faced.smooth_n, - in_dir), wavelength);
+        density += weight * bdptLobesDensity(in_dir, out_dir, faced.smooth_n, pathMaterial(closure, wavelength),
+            closure_eta, refracted);
     }
     return select(float3(0.0f), density / total, total > 0.0f);
 }
@@ -696,7 +699,9 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
     var material: Material = pathMaterial(camera.material, wavelength);
     var reweigh: float = 1.0f;
     if ((fullTarget() && surfaceClosureCount(camera) >= 2u)) {
-        material = pathMaterial(closureMaterial(surfaceClosureOffset(camera), picked), wavelength);
+        let closure: Material = closureMaterial(surfaceClosureOffset(camera), picked);
+        material = pathMaterial(closure, wavelength);
+        eta = wavelengthEta(closure, dot(camera.smooth_n, o), wavelength);  // The picked closure's own IOR's
         reweigh = select(0.0f, closureWeight(surfaceClosureOffset(camera), picked) / picked_weight,
             picked_weight > 0.0f);
     }
@@ -961,6 +966,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
             }
             material = pick.material;
             facets = pick.facets;
+            eta = pick.eta;  // The picked closure's own IOR's, for its sample and its delta
             picked = pick.index;
             picked_weight = closureWeight(surfaceClosureOffset(faced), pick.index);
         } else {
@@ -1436,6 +1442,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
             total = picked.total;
             material = picked.material;
             facets = picked.facets;
+            eta = picked.eta;  // The picked closure's own IOR's
         } else {
             facets = drawFacets(in_dir, faced.smooth_n, material, faced.random_state);
         }
