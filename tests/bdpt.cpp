@@ -1030,3 +1030,103 @@ static int report(const char* what, char scene, const Image& image) {
     if (lamp_surfaces) printf("%s %c: surfaceAtPath asked of a lamp's hit %ld times\n", what, scene, lamp_surfaces);
     lamp_surfaces = 0;
     return failed;
+}
+// Differences b - a in combined standard errors: the image's by channel past 4, blocks' and pixels' past 3
+static int compare(char scene, const Image& a, const Image& b) {
+    auto z = [](const Stat& x, const Stat& y) {
+        const double se = fmax(sqrt(x.se() * x.se() + y.se() * y.se()), 1e-6 * (fabs(x.mean()) + fabs(y.mean())) + 1e-12);
+        return (y.mean() - x.mean()) / se;
+    };
+    char name[64];
+    int failed = 0;
+    const char* channel[4] = {"", " r", " g", " b"};
+    for (int c = 0; c < 4; c++) {
+        const double se = sqrt(a.whole[c].se() * a.whole[c].se() + b.whole[c].se() * b.whole[c].se());
+        snprintf(name, sizeof name, "%s vs pt %c%s%s", BDPT_NAME, scene, row.c_str(), channel[c]);
+        failed += line(name, b.whole[c].mean(), se, a.whole[c].mean(), fabs(z(a.whole[c], b.whole[c])) <= 4);
+    }
+    int blocks = 0, pixels = 0;
+    double worst = 0;
+    for (size_t i = 0; i < a.block.size(); i++) {
+        const double d = z(a.block[i], b.block[i]);
+        blocks += fabs(d) > 3, worst = fmax(worst, fabs(d));
+    }
+    for (size_t i = 0; i < a.pixel.size(); i++) pixels += fabs(z(a.pixel[i], b.pixel[i])) > 3;
+    if (getenv("ZMAP")) for (uint32_t y = 0; y < H; y++) {
+        printf("  ");
+        for (uint32_t x = 0; x < W; x++) {
+            const double d = z(a.pixel[y * W + x], b.pixel[y * W + x]);
+            putchar(d > 3 ? 'P' : d < -3 ? 'N' : d > 2 ? '+' : d < -2 ? '-' : '.');
+        }
+        putchar('\n');
+    }
+    // 0.27% expected beyond 3 SE of each; a single strategy's pixels unasserted, s = 0's rare hits of the light leaving
+    // pixels' standard errors far too small at a test's sample counts
+    const bool ok = blocks <= std::max(2, int(0.02 * a.block.size()))
+        && (BDPT_STRATEGY != 0 || pixels <= 3 + int(0.02 * a.pixel.size()));
+    printf("%s vs pt %c%s: %d of %zu blocks beyond 3 SE (worst %.2f), %d of %zu pixels%s\n", BDPT_NAME, scene,
+        row.c_str(), blocks,
+        a.block.size(), worst, pixels, a.pixel.size(), ok ? "" : "  FAILED");
+    return failed + !ok;
+}
+
+// Scenes r, f and p: the path tracer's 4 x 4 blocks, a few bright paths each, are too skewed at a test's samples for
+// their own standard errors. Both images are checked against tests/bdpt-reference.txt instead, by row: a line for the
+// image, by mean channel, r, g, b the path tracer's means at 65536 samples (p at 32768), their errors (0.06 % of the
+// image, p 0.14 to 0.18 %; under 1 % of any block), and the spreads and skewnesses of one sample, the path tracer's and
+// BDPT's; then for the 36 blocks a line of such means, of errors, of BDPT's spreads and of its skewnesses. So these rows
+// no longer show a path tracer's fault in a single block or pixel, and a wanted change of the picture needs new means.
+// At 128 samples r shows a wrong use of the spectral weight from about 6 % of the image or 9 % of a typical block, not one
+// left out, which averages 1 and moves the image's channels by about 1 %
+static const char* STORED = "rfp";
+// Standard errors of 1 in 1000 over the 8 rows' 8 * (36 + 2 * 4) comparisons, each two-sided
+static const double STORED_LIMIT = 4.68;
+// Off 1 by which the blocks' own spreads, over the stored and on average, tell of a changed BDPT, not a wrong one
+static const double STORED_SPREAD = 0.25;
+static std::map<std::string, std::array<std::vector<double>, 5>> readStored(const char* path) {
+    std::map<std::string, std::array<std::vector<double>, 5>> stored;
+    std::ifstream file(path);
+    std::string name, numbers;
+    while (std::getline(file, name))
+        for (std::vector<double>& v : stored[name]) {
+            std::getline(file, numbers);
+            std::istringstream words(numbers);
+            for (double x; words >> x;) v.push_back(x);
+        }
+    return stored;
+}
+// A mean's difference d from the stored over its limit: STORED_LIMIT standard errors, above the mean the upper limit of
+// a gamma distribution of the mean's skewness k (Wilson and Hilferty)
+static double overLimit(double d, double error, double spread, double skewness, double samples) {
+    const double own = spread / sqrt(samples), se = hypot(own, error);
+    const double k = fmax(skewness, 0.1) / sqrt(samples) * pow(own / se, 3);
+    return fabs(d) / se / (d > 0 ? 2 / k * (pow(1 + k * STORED_LIMIT / 6 - k * k / 36, 3) - 1) : STORED_LIMIT);
+}
+static int compareStored(char scene, const Image& pt, const Image& bd) {
+    static const auto stored = readStored("tests/bdpt-reference.txt");
+    const auto& [whole, block, error, spread, skewness] = stored.at(scene + row);
+    char name[64];
+    int failed = 0, blocks = 0;
+    const char* channel[4] = {"", " r", " g", " b"};
+    for (const Image* image : {&pt, &bd})
+        for (int c = 0; c < 4; c++) {
+            const int at = image == &bd ? 16 + c : 8 + c;
+            const double mean = image->whole[c].mean(), samples = double(image->frames * paths);
+            snprintf(name, sizeof name, "%s vs stored %c%s%s", image == &bd ? BDPT_NAME : "pt", scene, row.c_str(),
+                channel[c]);
+            failed += line(name, mean, hypot(whole[at] / sqrt(samples), whole[4 + c]), whole[c],
+                overLimit(mean - whole[c], whole[4 + c], whole[at], whole[at + 4], samples) <= 1);
+        }
+    double worst = 0, spreads = 0;
+    const double samples = double(bd.frames * paths);
+    for (size_t i = 0; i < block.size(); i++) {
+        const double over = overLimit(bd.block[i].mean() - block[i], error[i], spread[i], skewness[i], samples);
+        blocks += !(over <= 1), worst = fmax(worst, over);
+        spreads += bd.block[i].se() * sqrt(double(bd.block[i].n) * paths) / spread[i] / block.size();
+    }
+    printf("%s vs stored %c%s: %d of %zu blocks beyond their limits (worst %.2f of its)%s\n", BDPT_NAME, scene,
+        row.c_str(), blocks, block.size(), worst, blocks ? "  FAILED" : "");
+    if (fabs(spreads - 1) > STORED_SPREAD) printf("%s %c%s: blocks spread %.2f times the stored, measure the reference "
+        "again\n", BDPT_NAME, scene, row.c_str(), spreads);
+    return failed + (blocks > 0);
+}
