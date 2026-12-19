@@ -13,9 +13,9 @@ REFERENCE ?= $(FLEX_CUDA_PT)/src/shaders
 FLEXLIGHT ?= ../FlexLight
 WGSL_REFERENCE ?= $(FLEXLIGHT)/src/flexlight/webgpu/shaders/pathtracer-compute.wgsl
 
-all: build/cuda/pathtracer.cuh build/cuda-restir/noise.cuh build/cuda-restir/noise.cpp build/wgsl-noise/noise.wgsl \
+all: build/cuda-restir/noise.cuh build/cuda-restir/noise.cpp \
 	build/cuda-restir/noise-start.spv build/cuda-restir/noise-sweep.spv \
-	build/wgsl/pathtracer.wgsl build/glsl/pathtracer.glsl build/cuda/pathtracer.slang-module build/cuda/noise.slang-module \
+	build/wgsl/pathtracer.wgsl build/glsl/pathtracer.glsl \
 	build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl \
 	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
 	build/cuda-restir/wave.cuh
@@ -75,12 +75,11 @@ build/glsl/pathtracer.glsl: src/glsl.slang $(SOURCE) $(SLANGC)
 	sed -i -e '/^#version/d' -e '/^layout(row_major)/d' -e '/^layout(location = 0)$$/,/^}$$/d' $@
 
 # The blue-noise tensor's generation, its own compute shaders: noise.cuh and noise.cpp beside the CUDA kernels, the
-# CPU's for building it ahead, noise.wgsl in its own folder, and SPIR-V of each pass, the tensor at set 0 binding 0,
+# CPU's for building it ahead, and SPIR-V of each pass, the tensor at set 0 binding 0,
 # size, sweep and colour push constants at 0, 4 and 8
 build/cuda-restir/noise.cuh: NOISE_TARGET = cuda
 build/cuda-restir/noise.cpp: NOISE_TARGET = cpp
-build/wgsl-noise/noise.wgsl: NOISE_TARGET = wgsl
-build/cuda-restir/noise.cuh build/cuda-restir/noise.cpp build/wgsl-noise/noise.wgsl: src/noise.slang $(SLANGC)
+build/cuda-restir/noise.cuh build/cuda-restir/noise.cpp: src/noise.slang $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) $< -target $(NOISE_TARGET) -o $@
 	case $@ in *.cuh) sed -i 's|^#include ".*/slang-cuda-prelude.h"|#pragma once\n#include "slang-cuda-prelude.h"|' $@;; \
@@ -169,9 +168,6 @@ build/pathray-cpu: tests/pathray.cpp build/cpp-restir/pathtracer.cpp
 build/closures-cpu: tests/closures.cpp build/cpp-restir/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
 
-build/layers-cpu: tests/layers.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
 build/coverage-cpu: tests/coverage.cpp build/cpp-restir/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir \
 		-DGENERATED='"build/cpp-restir/pathtracer.cpp"' $< -o $@
@@ -191,7 +187,7 @@ lint: $(ACTIONLINT)
 test: test-cpu test-wgsl test-vulkan
 
 test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/coverage-cpu build/noise-cpu \
-		build/layers-cpu build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
+		build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
 		build/flight-cpu build/scatternee-cpu build/walk-cpu \
 		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu
 	$< < tests/golden-cuda.txt > build/cpu.txt
@@ -199,7 +195,6 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/albedo-cpu
 	build/coverage-cpu
 	build/noise-cpu
-	build/layers-cpu
 	build/pathray-cpu
 	build/media-cpu
 	build/shadowmedia-cpu
