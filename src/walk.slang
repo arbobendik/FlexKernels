@@ -1823,9 +1823,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             var ended: Shift = {};
             let unscattered: uint = b;
-            if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling,
-                b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
-                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, ended)) {
+            // A camera in no medium has none to cross
+            let in_medium: bool = any(camera.extinction != float3(0.0f)) || any(filling != uint2(UINT_MAX));
+            if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
+                is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
+                width, spread, prev, nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts,
+                ended)) {
                 if (!REGEN || replay) {
                     return ended;
                 }
