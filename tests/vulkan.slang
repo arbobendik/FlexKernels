@@ -46,6 +46,7 @@ struct TestScene : IScene {
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
     bool passesSeen() { return false; }
+    float4 sceneSphere() { return float4(0.0f, 0.0f, 0.0f, 10.0f); }
     bool flagsEscapes() { return true; }
     Medium outsideMedium(Hit hit) { return Medium(float3(0.125f), float3(0.25f), 0.0f); }
     uint outsideAlone(Hit hit) { return 0xFFFFFFFFu; }
