@@ -1313,6 +1313,16 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         let in_dir: float3 = ray.unit_direction;
         let address: uint = noiseAddress(seed, b);
         if (hit.instance_index == UINT_MAX) {
+            // Escaped after z_t-1: s = 0 against the sky's sample from it and its light subpaths
+            if (t <= last && lit) {
+                var w_camera: float = bdptMis(bdptSkyEmission(scene, in_dir) * dvc);
+                if (!prev_delta && environmentMapped(scene)) {
+                    w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
+                }
+                color += bdptColor(beta * environment(scene, in_dir, b, prev_lobe
+                    | select(0u, LOBE_ESCAPE, scene.flagsEscapes())), wavelength, spectral_weight)
+                    * bdptStrategy(1.0f / (1.0f + w_camera), 1u);
+            }
             finished = true;
             continue;
         }
@@ -1320,6 +1330,25 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         // direction (Backfacing, Fresnel) through it
         let from: float3 = ray.origin;
         ray.origin += hit.distance * in_dir;
+        if (scene.lampsUsed() && hit.is_point_light == 1u) {
+            // A lamp met, emitting and passed through as the path tracer's
+            let emission: float3 = scene.calculatePointLightContrib(hit.instance_index, in_dir, b, lobe, hit.distance);
+            if (any(emission > float3(0.0f))) {
+                if (t == 1u) {
+                    glow += bdptColor(beta * emission, wavelength, spectral_weight);
+                } else if (t <= last && lit) {
+                    color += bdptColor(beta * emission, wavelength, spectral_weight)
+                        * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta);
+                }
+            }
+            if (bdptPassed(prev_delta, counts, limits)) {
+                finished = true;
+                continue;
+            }
+            counts = counted(counts, BOUNCE_TRANSPARENT);
+            hit = scene.traverseInstanceBVH(ray, false, POW32, true, hit, viewed);
+            continue;
+        }
         var surface: Surface = scene.surfaceAtPath(hit, from, address, 0.0f, b, lobe, in_dir,
             select(float2(-1.0f), dom.raster, b == 0u));
         if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
