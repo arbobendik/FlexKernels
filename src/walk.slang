@@ -953,7 +953,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
     X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
     X(uint, bdptPick, (float u), "bdptPick($0)", "fcptBdptPick($0)") \
-    X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)")
+    X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)") \
+    X(uint, lampLimit, (uint index), "lampLimit($0)", "fcptLampLimit($0)")
 #endif
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
