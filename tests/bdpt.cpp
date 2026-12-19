@@ -329,6 +329,22 @@ static void buildScene(char id) {
             addQuad(3, V(0.05f, -1, 0.3f), V(0.75f, -1, 0.3f), V(0.75f, 0.4f, 0.3f), V(0.05f, 0.4f, 0.3f),
                 glass(1.0f, V(0.3f, 0.8f, 0.9f)), V(0, 0, 1));
         }
+        if (id == 'v') {
+            // The lobes of other kinds: a sheen box, a translucent one, a diffuse and a glossy toon ball, a coated
+            // back wall
+            Material sheen = lambert(V(0.3f, 0.5f, 0.7f));
+            sheen.sheen = V(0.9f, 0.8f, 0.6f), sheen.sheen_roughness = 0.4f;
+            addBox(2, V(-0.45f, -0.6f, -0.35f), V(0.3f, 0.4f, 0.3f), 0.4f, sheen);
+            Material translucent = lambert(V(0.2f, 0.2f, 0.2f));
+            translucent.translucent = V(0.6f, 0.7f, 0.3f);
+            addBox(3, V(0.45f, -0.75f, -0.4f), V(0.25f, 0.25f, 0.25f), -0.3f, translucent);
+            Material toon = lambert(V(0.8f, 0.6f, 0.5f)), glossy_toon = metal(V(0.9f, 0.9f, 0.8f), 0.2f);
+            toon.toon = V(0.8f, 0.8f * 0.5f, 0.8f * 0.2f), glossy_toon.toon = V(-0.8f, -0.8f * 0.3f, -0.8f * 0.1f);
+            addBall(4, V(-0.2f, -0.2f, 0.35f), 0.22f, 2, toon, 1);
+            addBall(5, V(0.4f, -0.25f, 0.25f), 0.22f, 2, glossy_toon, 1);
+            for (Tri& t : tris)
+                if (t.instance == 0 && t.n.z > 0.5f) t.m.coat = 0.8f, t.m.coat_roughness = 0.1f;
+        }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
             addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
@@ -1017,7 +1033,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstu" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuv" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1034,7 +1050,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if (scene < 'a' || scene > 'u') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
+        if (scene < 'a' || scene > 'v') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
         buildScene(scene);
         printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
             lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);
@@ -1050,7 +1066,7 @@ int main(int argc, char** argv) {
             limits.push_back({" t1", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 1u << 24}),
                 limits.push_back({" t2", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 2u << 24});
         // Blender's default limits by kind: diffuse 4, glossy 4, transmission 12, volume 0, transparent 8
-        if (std::string("abcmnps").find(scene) != std::string::npos && rows == "all")
+        if (std::string("abcmnpsv").find(scene) != std::string::npos && rows == "all")
             limits.push_back({" bl", 4u | 4u << 6 | 12u << 12 | 0u << 18 | 8u << 24}),
                 limits.push_back({" d1", 1u | 2u << 6 | 31u << 12 | 31u << 18 | 31u << 24});
         for (const auto& [tag, limit] : limits) {
