@@ -1206,6 +1206,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
             }
             break;
         }
+        // The surface shaded as seen from the ray's origin, as the path tracer's: programs reading the incoming
+        // direction (Backfacing, Fresnel) through it
+        let from: float3 = ray.origin;
         ray.origin += hit.distance * in_dir;
         if (scene.lampsUsed() && hit.is_point_light == 1u) {
             // A lamp met, emitting and passed through as the path tracer's
@@ -1222,7 +1225,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
             hit = scene.traverseInstanceBVH(ray, false, POW32, true, hit, viewed);
             continue;
         }
-        var surface: Surface = scene.surfaceAtPath(hit, ray.origin, address, 0.0f, 0u, b, lobe, in_dir,
+        var surface: Surface = scene.surfaceAtPath(hit, from, address, 0.0f, 0u, b, lobe, in_dir,
             select(float2(-1.0f), dom.raster, b == 0u));
         if (coverageUsed() && coverageOf(surface) < 1.0f) {
             uncovered(surface, draw(address, NOISE_COVERAGE).value);

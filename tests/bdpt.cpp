@@ -78,6 +78,7 @@ static V environment_color = ZERO;     // Black world: ambient and missed rays
 static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is in
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
+static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
 static void addTri(uint32_t instance, V a, V b, V c, const Material& m, V hint, const V* normals = nullptr) {
@@ -205,6 +206,7 @@ static float mixWeight(uint32_t offset, uint32_t k) { return closure_weights[off
 static void buildScene(char id) {
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
+    backfacing_black = id == 't';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -212,85 +214,137 @@ static void buildScene(char id) {
         if (id == 's') m.roughness = 0.5f, m.ior = 1.5f;
         return m;
     };
-    const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
-        green = wall(V(0.1f, 0.5f, 0.1f));
-    const bool open = id == 'j' || id == 'l';
-    addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
-    if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
-    addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
-    if (id == 'm') {
-        // The back wall a mix of a red Lambert and a rough white metal, half each
-        tris.back().closures = tris[tris.size() - 2].closures = 2;
-        tris.back().m = tris[tris.size() - 2].m = closure_materials[0];
-    }
-    addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
-    addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
-    const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
-    if (!open && id != 's') addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits),
-        V(0, -1, 0));
-    if (id == 's') {
-        // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
-        lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.25f), V(0.25f, 0, 0), 0, 1, V(15, 15, 15)});
-        addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, wall(V(0.7f, 0.7f, 0.7f)));
-    }
-    if (id == 'b') addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, metal(V(0.9f, 0.7f, 0.5f), 0.3f));
-    if (id == 'c') addBox(2, V(0.3f, -0.65f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
-    if (id == 'r') {
-        Material m = glass(1.5f);
-        m.dispersion = 0.5f;
-        addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
-    }
-    if (id == 'f') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
-    if (id == 'g') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.0f));
-    if (id == 'h') { Material m = glass(1.5f); m.roughness = 0.3f; addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m); }
-    if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
-    if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
-    if (id == 'j') {
-        // The sky alone, bright about +y above the open ceiling
-        setSky(16, 8, V(0.25f, 0.3f, 0.45f));
-        sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
-            sky_texels[4 * 16 + 4] = V(10, 9, 8), sky_texels[4 * 16 + 3] = V(6, 6, 6);
-        p_sky = 1;
-    }
-    if (id == 'k') {
-        // A sphere lamp, a rectangle facing down and an ellipse on the back wall facing the camera
-        lamps.push_back({V(-0.45f, 0.25f, -0.35f), ZERO, ZERO, 0.1f, 0, V(12, 10, 8)});
-        lamps.push_back({V(0.45f, 0.92f, -0.45f), V(0, 0, 0.12f), V(0.18f, 0, 0), 0, 1, V(20, 20, 20)});
-        lamps.push_back({V(0.35f, -0.25f, -0.97f), V(0, 0.15f, 0), V(0.2f, 0, 0), 0, 2, V(4, 8, 14)});
-    }
-    if (id == 'l') {
-        // The sun 1e9 away, 0.5 degrees in radius, a dim sky and a small emitter on the right wall
-        setSky(16, 8, V(0.05f, 0.07f, 0.12f));
-        const V toward = unit(V(0.3f, 1, -0.25f));
-        const float far = 1e9f;
-        lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.5f * PI_F / 180), 0, V(8000, 7000, 5500)});
-        sun = 0, p_sun = 0.5f, p_sky = 0.25f;
-        addQuad(1, V(0.995f, -0.5f, -0.6f), V(0.995f, -0.2f, -0.6f), V(0.995f, -0.2f, -0.3f), V(0.995f, -0.5f, -0.3f),
-            lambert(ZERO, 4), V(-1, 0, 0));
-    }
-    if (id == 'n') {
-        // Smooth normals a few degrees off the faces: a diffuse ball and a glossy one
-        addBall(2, V(-0.4f, -0.6f, -0.3f), 0.38f, 1, lambert(V(0.8f, 0.8f, 0.6f)), 0.25f);
-        addBall(3, V(0.4f, -0.62f, 0.15f), 0.36f, 1, metal(V(0.95f, 0.8f, 0.5f), 0.3f), 0.25f);
-    }
-    if (id == 'o') {
-        // A yellow Lambert half covered before the back wall, a tinted pane of IOR 1 nearer the camera
-        addQuad(2, V(-0.7f, -0.9f, -0.4f), V(-0.1f, -0.9f, -0.4f), V(-0.1f, 0.1f, -0.4f), V(-0.7f, 0.1f, -0.4f),
-            lambert(V(0.8f, 0.7f, 0.1f)), V(0, 0, 1));
-        tris.back().coverage = tris[tris.size() - 2].coverage = 0.5f;
-        addQuad(3, V(0.05f, -1, 0.3f), V(0.75f, -1, 0.3f), V(0.75f, 0.4f, 0.3f), V(0.05f, 0.4f, 0.3f),
-            glass(1.0f, V(0.3f, 0.8f, 0.9f)), V(0, 0, 1));
-    }
-    if (id == 'p' || id == 'q') {
-        // A homogeneous medium filling the box and the camera: a closed volume of IOR 1 faces just inside the walls,
-        // the light within it, reaching past the camera at z = 3.5; past its faces no medium
-        const V extinction = id == 'p' ? V(0.4f, 0.4f, 0.4f) : V(0.2f, 0.4f, 0.6f);
-        Medium medium = Medium{id == 'p' ? V(0.3f, 0.3f, 0.3f) : scaled(extinction, 0.5f), extinction};
-        medium.g = id == 'p' ? 0.3f : -0.5f;
-        const uint32_t first = uint32_t(tris.size());
-        addBox(2, V(0, 0, 1.501f), V(0.998f, 0.998f, 2.499f), 0, glass(1.0f));
-        for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = medium;
-        camera_medium = medium;
+    if (id == 't') {
+        // FCPT's scenes/cornell.blend as Blender has it, its 16 faces' corners and face normals (Blender's x, y, z
+        // to x, z - 1, -y - 1.5, so that the camera at Blender's (0, -5, 1) sits at (0, 0, 3.5)), each quad split
+        // (0, 1, 2), (0, 2, 3) as Blender's loop triangles; its left wall is not flat; the light diffuse as well as
+        // emitting
+        const auto at = [](float x, float y, float z) { return V(x, z - 1, -y - 1.5f); };
+        const Material white = lambert(V(0.725f, 0.71f, 0.68f)), red = lambert(V(0.63f, 0.065f, 0.05f)),
+            green = lambert(V(0.14f, 0.45f, 0.091f));
+        Material light = lambert(V(0.78f, 0.78f, 0.78f));
+        light.emissive = V(17, 12, 4);
+        const float corners[16][12] = {
+            {-1.01f, -0.99f, 0.0f, 1.0f, -0.99f, 0.0f, 1.0f, 1.04f, 0.0f, -0.99f, 1.04f, 0.0f},
+            {-1.02f, -0.99f, 1.99f, -1.02f, 1.04f, 1.99f, 1.0f, 1.04f, 1.99f, 1.0f, -0.99f, 1.99f},
+            {-0.99f, 1.04f, 0.0f, 1.0f, 1.04f, 0.0f, 1.0f, 1.04f, 1.99f, -1.02f, 1.04f, 1.99f},
+            {1.0f, 1.04f, 0.0f, 1.0f, -0.99f, 0.0f, 1.0f, -0.99f, 1.99f, 1.0f, 1.04f, 1.99f},
+            {-1.01f, -0.99f, 0.0f, -0.99f, 1.04f, 0.0f, -1.02f, 1.04f, 1.99f, -1.02f, -0.99f, 1.99f},
+            {0.53f, -0.75f, 0.6f, 0.7f, -0.17f, 0.6f, 0.13f, 0.0f, 0.6f, -0.05f, -0.57f, 0.6f},
+            {-0.05f, -0.57f, 0.0f, -0.05f, -0.57f, 0.6f, 0.13f, 0.0f, 0.6f, 0.13f, 0.0f, 0.0f},
+            {0.53f, -0.75f, 0.0f, 0.53f, -0.75f, 0.6f, -0.05f, -0.57f, 0.6f, -0.05f, -0.57f, 0.0f},
+            {0.7f, -0.17f, 0.0f, 0.7f, -0.17f, 0.6f, 0.53f, -0.75f, 0.6f, 0.53f, -0.75f, 0.0f},
+            {0.13f, 0.0f, 0.0f, 0.13f, 0.0f, 0.6f, 0.7f, -0.17f, 0.6f, 0.7f, -0.17f, 0.0f},
+            {-0.53f, -0.09f, 1.2f, 0.04f, 0.09f, 1.2f, -0.14f, 0.67f, 1.2f, -0.71f, 0.49f, 1.2f},
+            {-0.53f, -0.09f, 0.0f, -0.53f, -0.09f, 1.2f, -0.71f, 0.49f, 1.2f, -0.71f, 0.49f, 0.0f},
+            {-0.71f, 0.49f, 0.0f, -0.71f, 0.49f, 1.2f, -0.14f, 0.67f, 1.2f, -0.14f, 0.67f, 0.0f},
+            {-0.14f, 0.67f, 0.0f, -0.14f, 0.67f, 1.2f, 0.04f, 0.09f, 1.2f, 0.04f, 0.09f, 0.0f},
+            {0.04f, 0.09f, 0.0f, 0.04f, 0.09f, 1.2f, -0.53f, -0.09f, 1.2f, -0.53f, -0.09f, 0.0f},
+            {-0.24f, -0.16f, 1.98f, -0.24f, 0.22f, 1.98f, 0.23f, 0.22f, 1.98f, 0.23f, -0.16f, 1.98f}};
+        for (int f = 0; f < 16; f++) {
+            const float* c = corners[f];
+            const V q[4] = {at(c[0], c[1], c[2]), at(c[3], c[4], c[5]), at(c[6], c[7], c[8]), at(c[9], c[10], c[11])};
+            // Blender's face normal, Newell's, as the hint: each triangle faces as its quad
+            V n = ZERO;
+            for (int i = 0; i < 4; i++) {
+                const V u = q[i], v = q[(i + 1) % 4];
+                n = n + V((u.y - v.y) * (u.z + v.z), (u.z - v.z) * (u.x + v.x), (u.x - v.x) * (u.y + v.y));
+            }
+            const Material& m = f == 15 ? light : f == 3 ? green : f == 4 ? red : white;
+            // Corner normals Blender's face normal, as FCPT exports a flat face's: off the left wall's triangles
+            const V corner[3] = {unit(n), unit(n), unit(n)};
+            addTri(0, q[0], q[1], q[2], m, n, corner), addTri(0, q[0], q[2], q[3], m, n, corner);
+        }
+    } else {
+        const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
+            green = wall(V(0.1f, 0.5f, 0.1f));
+        const bool open = id == 'j' || id == 'l';
+        addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
+        if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
+        addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
+        if (id == 'm') {
+            // The back wall a mix of a red Lambert and a rough white metal, half each
+            tris.back().closures = tris[tris.size() - 2].closures = 2;
+            tris.back().m = tris[tris.size() - 2].m = closure_materials[0];
+        }
+        addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
+        addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
+        const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
+        if (!open && id != 's') addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits),
+            V(0, -1, 0));
+        if (id == 's') {
+            // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
+            lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.25f), V(0.25f, 0, 0), 0, 1, V(15, 15, 15)});
+            addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, wall(V(0.7f, 0.7f, 0.7f)));
+        }
+        if (id == 'b') addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, metal(V(0.9f, 0.7f, 0.5f), 0.3f));
+        if (id == 'c') addBox(2, V(0.3f, -0.65f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
+        if (id == 'r') {
+            Material m = glass(1.5f);
+            m.dispersion = 0.5f;
+            addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+        }
+        if (id == 'f') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
+        if (id == 'g') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.0f));
+        if (id == 'h') {
+            Material m = glass(1.5f);
+            m.roughness = 0.3f;
+            addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+        }
+        if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
+        if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
+        if (id == 'j') {
+            // The sky alone, bright about +y above the open ceiling
+            setSky(16, 8, V(0.25f, 0.3f, 0.45f));
+            sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
+                sky_texels[4 * 16 + 4] = V(10, 9, 8), sky_texels[4 * 16 + 3] = V(6, 6, 6);
+            p_sky = 1;
+        }
+        if (id == 'k') {
+            // A sphere lamp, a rectangle facing down and an ellipse on the back wall facing the camera
+            lamps.push_back({V(-0.45f, 0.25f, -0.35f), ZERO, ZERO, 0.1f, 0, V(12, 10, 8)});
+            lamps.push_back({V(0.45f, 0.92f, -0.45f), V(0, 0, 0.12f), V(0.18f, 0, 0), 0, 1, V(20, 20, 20)});
+            lamps.push_back({V(0.35f, -0.25f, -0.97f), V(0, 0.15f, 0), V(0.2f, 0, 0), 0, 2, V(4, 8, 14)});
+        }
+        if (id == 'l') {
+            // The sun 1e9 away, 0.5 degrees in radius, a dim sky and a small emitter on the right wall
+            setSky(16, 8, V(0.05f, 0.07f, 0.12f));
+            const V toward = unit(V(0.3f, 1, -0.25f));
+            const float far = 1e9f;
+            lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.5f * PI_F / 180), 0, V(8000, 7000, 5500)});
+            sun = 0, p_sun = 0.5f, p_sky = 0.25f;
+            addQuad(1, V(0.995f, -0.5f, -0.6f), V(0.995f, -0.2f, -0.6f), V(0.995f, -0.2f, -0.3f),
+                V(0.995f, -0.5f, -0.3f), lambert(ZERO, 4), V(-1, 0, 0));
+        }
+        if (id == 'n') {
+            // Smooth normals a few degrees off the faces: a diffuse ball and a glossy one
+            addBall(2, V(-0.4f, -0.6f, -0.3f), 0.38f, 1, lambert(V(0.8f, 0.8f, 0.6f)), 0.25f);
+            addBall(3, V(0.4f, -0.62f, 0.15f), 0.36f, 1, metal(V(0.95f, 0.8f, 0.5f), 0.3f), 0.25f);
+        }
+        if (id == 'o') {
+            // A yellow Lambert half covered before the back wall, a tinted pane of IOR 1 nearer the camera
+            addQuad(2, V(-0.7f, -0.9f, -0.4f), V(-0.1f, -0.9f, -0.4f), V(-0.1f, 0.1f, -0.4f), V(-0.7f, 0.1f, -0.4f),
+                lambert(V(0.8f, 0.7f, 0.1f)), V(0, 0, 1));
+            tris.back().coverage = tris[tris.size() - 2].coverage = 0.5f;
+            addQuad(3, V(0.05f, -1, 0.3f), V(0.75f, -1, 0.3f), V(0.75f, 0.4f, 0.3f), V(0.05f, 0.4f, 0.3f),
+                glass(1.0f, V(0.3f, 0.8f, 0.9f)), V(0, 0, 1));
+        }
+        if (id == 'u') {
+            // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
+            addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
+                V(0, -1, 0));
+        }
+        if (id == 'p' || id == 'q') {
+            // A homogeneous medium filling the box and the camera: a closed volume of IOR 1 faces just inside the
+            // walls, the light within it, reaching past the camera at z = 3.5; past its faces no medium
+            const V extinction = id == 'p' ? V(0.4f, 0.4f, 0.4f) : V(0.2f, 0.4f, 0.6f);
+            Medium medium = Medium{id == 'p' ? V(0.3f, 0.3f, 0.3f) : scaled(extinction, 0.5f), extinction};
+            medium.g = id == 'p' ? 0.3f : -0.5f;
+            const uint32_t first = uint32_t(tris.size());
+            addBox(2, V(0, 0, 1.501f), V(0.998f, 0.998f, 2.499f), 0, glass(1.0f));
+            for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = medium;
+            camera_medium = medium;
+        }
     }
     offsets.push_back(uint32_t(tris.size()));
     boxes.clear();
@@ -480,8 +534,10 @@ static V occluder(const Tri& t) {
 static std::vector<uint32_t> trace_log;
 static bool trace_on = false;
 static long lamp_surfaces = 0;  // surfaceAt asked of a lamp's hit, which the walks never should
+static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
     const Hit hit = intersect(ray, max_len, surface, left);
+    last_dir = ray.unit_direction;
     if (trace_on) trace_log.push_back(hit.instance_index == NONE ? 0x80000000u : hit.is_point_light ?
         0x40000000u | hit.instance_index : hit.triangle_index);
     return hit;
@@ -522,7 +578,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t
     }
     return attenuated(through, extinction, l - before);
 }
-Surface HookScene_surfaceAtPath_0(Hit hit, V, uint32_t state, float, uint32_t, uint32_t, uint32_t, V, V2) {
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t, uint32_t, V dir, V2) {
     if (hit.is_point_light) {
         lamp_surfaces++;
         Surface none = {};
@@ -533,6 +589,15 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V, uint32_t state, float, uint32_t, u
     const float u = hit.uv.x, v = hit.uv.y;
     const V smooth = unit(scaled(t.na, 1 - u - v) + scaled(t.nb, u) + scaled(t.nc, v));
     Surface s = Surface{smooth, t.n, 1e-4f, t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
+    // Scene t's light, Blender's Mix Shader by Backfacing: its back no closure, black and not emitting. Seen along
+    // dir as FCPT's surfaceAtPath, else from origin as its surfaceAt; the path tracer's surfaceAt on cpp (no cones)
+    // gives the hit itself, its view then the ray just traced, as FCPT's surfaceAtPath has it
+    if (backfacing_black && emissive(t)) {
+        float side = -dotv(dir, t.n);
+        if (side == 0) side = dotv(origin - t.a, t.n);
+        if (fabsf(side) < 1e-5f) side = -dotv(last_dir, t.n);
+        if (side < 0) s.material = lambert(ZERO);
+    }
     s.coverage = t.coverage;
     s.closure_offset = 0, s.closure_count = t.closures;
     s.encloses = t.encloses, s.volume = t.volume;
@@ -553,7 +618,8 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
         lamp.random_state = state;
         return lamp;
     }
-    return HookScene_surfaceAt_0(hit, point, state);
+    // Seen along dir: from in front where dir runs against the face
+    return HookScene_surfaceAt_0(hit, point - dir, state);
 }
 SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return SampleBSDF{}; }
 SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return SampleBSDF{}; }
@@ -783,8 +849,10 @@ static V refTrace(V origin, V dir, Hit hit) {
         const Tri& t = tris[hit.triangle_index];
         const V p = origin + scaled(dir, hit.distance);
         static const int only = getenv("REFK") ? atoi(getenv("REFK")) : 0;
-        if (emissive(t) && (only == 0 || int(edges) == only))
+        const bool behind = backfacing_black && emissive(t) && dotv(dir, t.n) > 0;  // Scene t's light from behind
+        if (emissive(t) && !behind && (only == 0 || int(edges) == only))
             color = color + V(beta.x * t.m.emissive.x, beta.y * t.m.emissive.y, beta.z * t.m.emissive.z);
+        if (behind) break;
         V n = t.n;
         if (t.m.transmission > 0) {
             const double c = -dotv(dir, n);
@@ -949,7 +1017,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrs" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstu" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -966,7 +1034,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if (scene < 'a' || scene > 's') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
+        if (scene < 'a' || scene > 'u') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
         buildScene(scene);
         printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
             lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);
@@ -977,6 +1045,10 @@ int main(int argc, char** argv) {
             limits.push_back({" v0", 0x1F7DF7DFu & ~(0x1Fu << 18)}),
                 limits.push_back({" v1", (0x1F7DF7DFu & ~(0x1Fu << 18)) | 1u << 18}),
                 limits.push_back({" t3", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 3u << 24});
+        // Scenes o's and u's panes under 1 and 2 transparent passes
+        if ((scene == 'o' || scene == 'u') && rows == "all")
+            limits.push_back({" t1", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 1u << 24}),
+                limits.push_back({" t2", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 2u << 24});
         // Blender's default limits by kind: diffuse 4, glossy 4, transmission 12, volume 0, transparent 8
         if (std::string("abcmnps").find(scene) != std::string::npos && rows == "all")
             limits.push_back({" bl", 4u | 4u << 6 | 12u << 12 | 0u << 18 | 8u << 24}),
@@ -1015,6 +1087,7 @@ int main(int argc, char** argv) {
                 // The reference against both: "bdpt vs pt" lines read "pt vs ref" and "bdpt vs ref"
                 const Image ref = render(2, spp);
                 failed += report("ref", scene, ref);
+                if (!out.empty()) writePFM(stem + "ref.pfm", ref);
                 pt = render(0, spp);
                 printf("-- pt vs ref\n");
                 failed += compare(scene, ref, pt);

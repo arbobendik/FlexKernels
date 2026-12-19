@@ -239,6 +239,8 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/dispersion-cpu
 	build/closures-cpu
 	build/bdpt-cpu scene=acfjkm spp=128 out=
+	# Sun, closures, alpha and panes, media, dispersion, Principled walls, cornell.blend, limits by kind and passes
+	build/bdpt-cpu scene=lnopqrstu spp=128 out=
 	build/bdpt-s1-cpu scene=a spp=256 out=
 	build/bdpt-s3-cpu scene=a spp=256 out=
 	node tests/compare.mjs tests/golden-cuda.txt build/cpu.txt
