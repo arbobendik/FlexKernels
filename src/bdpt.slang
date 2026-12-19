@@ -1288,6 +1288,16 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         let in_dir: float3 = ray.unit_direction;
         let address: uint = noiseAddress(seed, b);
         if (hit.instance_index == UINT_MAX) {
+            // Escaped after z_t-1: s = 0 against the sky's sample from it and its light subpaths
+            if (t <= last && lit) {
+                var w_camera: float = bdptMis(bdptSkyEmission(scene, in_dir) * dvc);
+                if (!prev_delta && environmentMapped(scene)) {
+                    w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
+                }
+                color += beta * environment(scene, in_dir, b - 1u, lobeRead(prev_lobe)
+                    | select(0u, LOBE_ESCAPE, scene.flagsEscapes()))
+                    * bdptStrategy(1.0f / (1.0f + w_camera), 1u);
+            }
             finished = true;
             continue;
         }
@@ -1295,6 +1305,28 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
         // direction (Backfacing, Fresnel) through it
         let from: float3 = ray.origin;
         ray.origin += hit.distance * in_dir;
+        let gone: float = select(0.0f, distance(prev.p, ray.origin), scene.lampsUsed());
+        if (scene.lampsUsed() && hit.is_point_light == 1u) {
+            // A lamp met, emitting and passed through as the path tracer's
+            let emission: float3 = scene.calculatePointLightContrib(hit.instance_index, in_dir, b, lobe, hit.distance);
+            let left: bool = lamps_t == t && lampLeft(scene, hit, ray.origin, in_dir, prev.p);
+            lamps_t = t;
+            if (!left && any(emission > float3(0.0f))) {
+                if (t == 1u) {
+                    glow += beta * emission;
+                } else if (t <= last && lit) {
+                    color += beta * emission
+                        * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta);
+                }
+            }
+            if (bdptPassed(prev_delta, counts, limits)) {
+                finished = true;
+                continue;
+            }
+            counts = counted(counts, BOUNCE_TRANSPARENT);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, false, hit, viewed, gone);
+            continue;
+        }
         var surface: Surface = scene.surfaceAtPath(hit, from, address, 0.0f, b, lobe, in_dir,
             select(float2(-1.0f), dom.raster, b == 0u));
         if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
@@ -1325,7 +1357,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
                 continue;
             }
             counts = counted(counts, BOUNCE_TRANSPARENT);
-            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, 0.0f);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, gone);
             continue;
         }
         let turned: bool = facingSign(surface.material.transmission, surface.geometry_n, in_dir) < 0.0f;
@@ -1355,7 +1387,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, hero
             }
             beta *= sampled.throughput * total;
             counts = counted(counts, BOUNCE_TRANSPARENT);
-            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, 0.0f);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, gone);
             continue;
         }
         if (!withinLimits(counts, limits)) {
