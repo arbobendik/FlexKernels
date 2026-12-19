@@ -1568,21 +1568,91 @@ int main() {
         failed += !ok3;
         printf("manifold wavy multi-sol: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f)%s\n",
             w_pt, p_se, w_sms, s_se, w_z, ok3 ? "" : "  FAILED");
-        // Each channel's mean, standard error and SD over N paths from cam along dir, seeds offset by off
-        auto runRay3 = [](V cam, V dir, int N, double mean[3], double se[3], double sd[3], uint32_t off = 0) {
+        // 4. Glass ball (a closed mesh: two refractions, a chain of 2) under the HDRI sun onto a diffuse floor
+        auto buildBall = [](V c, float r, int nt, int np) {
+            mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+            auto at = [&](int it, int ip) {
+                const float t = 3.14159265f * it / nt, q = 6.2831853f * ip / np;
+                return V(sinf(t) * cosf(q), sinf(t) * sinf(q), cosf(t));
+            };
+            auto tri = [&](V a, V b, V d) {
+                mesh.push_back({{c + scaled(a, r), c + scaled(b, r), c + scaled(d, r)}, {a, b, d}});
+                for (const V& u : {a, b, d}) for (int k = 0; k < 3; k++)
+                    mesh_lo[k] = fminf(mesh_lo[k], c[k] + r * u[k] - 1e-4f), mesh_hi[k] = fmaxf(mesh_hi[k], c[k] + r * u[k] + 1e-4f);
+            };
+            // Wound outward: d(theta) x d(phi) is the outward normal
+            for (int it = 0; it < nt; it++) for (int ip = 0; ip < np; ip++) {
+                if (it > 0) tri(at(it, ip), at(it + 1, ip), at(it, ip + 1));
+                if (it < nt - 1) tri(at(it, ip + 1), at(it + 1, ip), at(it + 1, ip + 1));
+            }
+        };
+        mesh_mat = dielectric(1.5f); sun_row = 0; bounces = 8;
+        buildBall(V(0, 0, 1), 0.5f, 24, 48);
+        const V ball_cam(2.0f, 0, 0.2f), ball_dir = normv(V(0.1f, 0, 0) - ball_cam);
+        manifold_on = false; const double b_pt = runRay(ball_cam, ball_dir, 1 << 19, p_se, p_sd);
+        manifold_on = true; const double b_sms = runRay(ball_cam, ball_dir, 1 << 14, s_se, s_sd);
+        const double b_z = fabs(b_sms - b_pt) / sqrt(s_se * s_se + p_se * p_se);
+        const bool ok4 = b_z <= 2.0 && s_sd < 0.5 * p_sd;
+        failed += !ok4;
+        printf("manifold glass ball: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
+            b_pt, p_se, p_sd, b_sms, s_se, s_sd, b_z, ok4 ? "" : "  FAILED");
+        // 5. Dispersive glass prism (flat faces, Abbe 20) under the HDRI sun: the wavelength drawn at the chain's caster
+        auto buildPrism = [](std::initializer_list<V> section, float y0, float y1) {
+            mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+            const std::vector<V> q(section); V mid = ZERO;
+            for (const V& a : q) mid = mid + scaled(a, 1.0f / q.size());
+            mid.y = 0.5f * (y0 + y1);
+            // Flat, wound outward from the middle
+            auto tri = [&](V a, V b, V d) {
+                V n = normv(crossv(b - a, d - a));
+                if (dotv(n, a + b + d - scaled(mid, 3)) < 0) std::swap(b, d), n = scaled(n, -1);
+                mesh.push_back({{a, b, d}, {n, n, n}});
+                for (const V& u : {a, b, d}) for (int k = 0; k < 3; k++)
+                    mesh_lo[k] = fminf(mesh_lo[k], u[k] - 1e-4f), mesh_hi[k] = fmaxf(mesh_hi[k], u[k] + 1e-4f);
+            };
+            auto at = [](V a, float y) { return V(a.x, y, a.z); };
+            for (size_t i = 0; i < q.size(); i++) {
+                const V a = q[i], b = q[(i + 1) % q.size()];
+                tri(at(a, y0), at(b, y0), at(b, y1)); tri(at(a, y0), at(b, y1), at(a, y1));
+            }
+            tri(at(q[0], y0), at(q[1], y0), at(q[2], y0)); tri(at(q[0], y1), at(q[1], y1), at(q[2], y1));
+        };
+        mesh_mat = dielectric(1.5f); mesh_mat.dispersion = 0.05f; bounces = 8;
+        buildPrism({V(0, 0, 1.3f), V(-0.4f, 0, 0.7f), V(0.4f, 0, 0.7f)}, -1.0f, 1.0f);
+        const V prism_cam(2.0f, 0, 0.2f), prism_dir = normv(V(0.15f, 0, 0) - prism_cam);
+        manifold_on = false; const double d_pt = runRay(prism_cam, prism_dir, 1 << 19, p_se, p_sd);
+        manifold_on = true; const double d_sms = runRay(prism_cam, prism_dir, 1 << 14, s_se, s_sd);
+        const double d_z = fabs(d_sms - d_pt) / sqrt(s_se * s_se + p_se * p_se);
+        const bool ok5 = d_pt > 0 && d_z <= 2.0;
+        failed += !ok5;
+        printf("manifold dispersive prism: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
+            d_pt, p_se, p_sd, d_sms, s_se, s_sd, d_z, ok5 ? "" : "  FAILED");
+        // Each channel's mean, standard error and SD over N paths from cam along dir, seeds offset by off: mode 0 the
+        // summed colour; with sums off, 1 the resampled f * W and 2 the offered colour, each plus the glow SMS adds
+        // unresampled. With replayed, mode 1's kept paths replayed onto their own domain: counted, and those of
+        // another f
+        auto runRay3 = [](V cam, V dir, int N, double mean[3], double se[3], double sd[3], uint32_t off = 0,
+            int mode = 0, int* replayed = nullptr, int* differ = nullptr) {
             const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
             const Domain dom = {cam, cam + scaled(dir, h.distance), h};
             double sum[3] = {0, 0, 0}, sum2[3] = {0, 0, 0};
             for (int i = 0; i < N; i++) {
                 const uint32_t k = uint32_t(i) + off;
                 Reservoir path = {}; path.seed = hash(3 * k + 101);
-                Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = true;
+                Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = mode == 0;
                 const long drawn = caster_draws;
                 walk_hook(dom, path, false, 1, &sel);
                 caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
                 sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
+                const Reservoir kept = finalize(sel, 1);
+                if (mode == 1 && replayed && kept.f[0] > 0 && kept.w > 0) {
+                    Selection again = {};
+                    const Shift shift = walk_hook(dom, kept, true, 1, &again);
+                    ++*replayed, *differ += !(fabsf(shift.f[0] - kept.f[0]) <= 1e-3f * kept.f[0]);
+                }
                 for (int c = 0; c < 3; c++) {
-                    const double y = sel.color[c];
+                    const double y = mode == 0 ? sel.color[c]
+                        : (mode == 1 ? double(kept.f[c]) * kept.w : double(sel.color[c])) + sel.glow[c];
                     sum[c] += y, sum2[c] += y * y;
                 }
             }
@@ -1596,9 +1666,10 @@ int main() {
             const double d = fabs(a - b), s = sqrt(sa * sa + sb * sb);
             return s > 0 ? d / s : (d == 0 ? 0.0 : INFINITY);
         };
-        // PT of 2^19 paths against SMS of ns paths, seeds of its own, on channels 0 .. channels - 1: PT > 0 and z <= 3
-        // on each; where measured, printed alone
-        auto check = [&](const char* name, V cam, V dir, int channels = 1, int ns = 1 << 14, bool measured = false) {
+        // PT of 2^19 paths against SMS of ns paths, seeds of its own, on channels 0 .. channels - 1: PT > 0 (or, where
+        // dark, both exactly 0) and z <= 3 on each; where measured, printed alone
+        auto check = [&](const char* name, V cam, V dir, int channels = 1, int ns = 1 << 14, bool dark = false,
+            bool measured = false) {
             const clock_t t0 = clock();
             double pm[3], pse[3], psd[3], sm[3], sse[3], ssd[3];
             manifold_on = false; runRay3(cam, dir, 1 << 19, pm, pse, psd);
@@ -1607,7 +1678,7 @@ int main() {
             printf("manifold %s:", name);
             for (int c = 0; c < channels; c++) {
                 const double z = zOf(sm[c], sse[c], pm[c], pse[c]);
-                ok = ok && pm[c] > 0 && z <= 3;
+                ok = ok && (pm[c] > 0 || (dark && pm[c] == 0 && sm[c] == 0)) && z <= 3;
                 printf("%s%s PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)", c ? ";" : "",
                     channels > 1 ? (c == 0 ? " R" : c == 1 ? " G" : " B") : "", pm[c], pse[c], psd[c], sm[c], sse[c],
                     ssd[c], z);
@@ -1616,6 +1687,10 @@ int main() {
             failed += !ok && !measured;
             return ok;
         };
+        // 5a. The prism channel by channel, the wavelength drawn at its caster; and undispersed
+        check("dispersive prism by channel", prism_cam, prism_dir, 3);
+        mesh_mat.dispersion = 0;
+        check("prism, dispersion off", prism_cam, prism_dir, 3);
         // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period
         // seen by the floor below, each found by a few percent of seeds; SMS's variance finite, its SD alike at 2^12
         // and 2^15 paths
@@ -1718,6 +1793,79 @@ int main() {
         mesh_mat.roughness = 0.1f, mesh_mat.albedo = V(1.0f, 0.78f, 0.34f);
         check("light facing away past a rough gold mirror", V(1.2f, 0, 0), V(-1, 0, 0), 3);
         mesh_mat.roughness = 0, mesh_mat.albedo = ONE;
+        // 5e. An unmapped world: a constant sky 0.5 of no distribution past a glass ball (coarser than 4's, for time),
+        // which SMS cannot sample and the path tracer keeps
+        mesh_mat = dielectric(1.5f);
+        buildBall(V(0, 0, 1), 0.5f, 12, 24);
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        sun_rad = 0, cdf = false, sky = 0.5f, sun_row = 0, sun_col = 4;
+        check("unmapped sky past a glass ball", ball_cam, ball_dir);
+        sun_rad = 50, cdf = true, sky = 0;
+        // 5f. The glass ball at low bounce limits: at 1 its chain of 2 cut short, the caustic dark (both exactly 0
+        // allowed there alone); at 2 and 3 lit
+        for (const uint32_t most : {1u, 2u, 3u}) {
+            bounces = most;
+            char name[64];
+            snprintf(name, sizeof name, "glass ball, %u bounces", most);
+            check(name, ball_cam, ball_dir, 1, 1 << 14, most == 1);
+        }
+        bounces = 8;
+        // 5g. An axis-aligned glass box, normals exactly +-x, +-y, +-z: the sun near overhead through its top and
+        // bottom; low from +y (row 3, column 4) through its sides and bottom, and from +x (column 8)
+        buildBox(V(-0.3f, -0.4f, 0.6f), V(0.5f, 0.4f, 1.0f));
+        check("axis-aligned box, sun overhead", V(0, 0, 0.5f), V(0, 0, -1));
+        buildBox(V(-0.3f, -0.4f, 0.1f), V(0.5f, 0.4f, 0.7f));
+        sun_row = 3, sun_col = 4;
+        check("axis-aligned box, sun from +y", V(0.1f, -0.8f, 0.3f), V(0, 0, -1));
+        sun_col = 8;
+        check("axis-aligned box, sun from +x", V(-0.7f, 0.05f, 0.3f), V(0, 0, -1));
+        sun_row = 0, sun_col = 4;
+        // The point lamp exactly overhead, light along -z through faces of normal +-z: no path meets a point lamp, so
+        // against the slab's paraxial irradiance on its axis, (0.8 / PI) T^2 I / (a + t / n + c)^2
+        {
+            buildBox(V(-0.3f, -0.4f, 0.6f), V(0.5f, 0.4f, 1.0f));
+            bounces = 3, cdf = false, sun_rad = 0, sun = true, sun_pos = V(0, 0, 5), sun_intensity = 10;
+            const double truth = 0.8 / 3.141592653589793 * 0.96 * 0.96 * 10 / pow(4 + 0.4 / 1.5 + 0.6, 2);
+            double m[3], se[3], sd[3];
+            manifold_on = true; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 15, m, se, sd, 1u << 20);
+            const bool ok = fabs(m[0] - truth) <= fmax(3 * se[0], 1e-3 * truth);
+            failed += !ok;
+            printf("manifold axis-aligned box, lamp overhead: analytic %.5f, SMS %.5f +- %.5f%s\n", truth, m[0], se[0],
+                ok ? "" : "  FAILED");
+            sun = false, sun_pos = SUN, sun_intensity = 1e8f, cdf = true, sun_rad = 50, bounces = 8;
+        }
+        // 5h. ReSTIR: SMS added unresampled as glow with sums off. The glass ball under the sun: the resampled f * W
+        // plus the glow, of seeds of its own, as the summed colour; the offered colour plus the glow, of the same
+        // seeds, the summed colour within 1e-3; each kept path replayed onto its own domain, the same f
+        {
+            const clock_t t0 = clock();
+            buildBall(V(0, 0, 1), 0.5f, 12, 24);
+            double tm[3], tse[3], tsd[3], rm[3], rse[3], rsd[3], om[3], ose[3], osd[3];
+            int replayed = 0, differ = 0;
+            manifold_on = true;
+            runRay3(ball_cam, ball_dir, 1 << 14, tm, tse, tsd, 1u << 20, 0);
+            runRay3(ball_cam, ball_dir, 1 << 14, rm, rse, rsd, 1u << 22, 1, &replayed, &differ);
+            runRay3(ball_cam, ball_dir, 1 << 14, om, ose, osd, 1u << 20, 2);
+            const double z = zOf(rm[0], rse[0], tm[0], tse[0]);
+            const bool ok = tm[0] > 0 && z <= 3 && fabs(om[0] - tm[0]) <= 1e-3 * tm[0] && replayed > 0 && differ == 0;
+            failed += !ok;
+            printf("manifold ReSTIR glass ball: summed %.5f +- %.5f, resampled + glow %.5f +- %.5f (z=%.2f), offered + "
+                "glow %.5f, %d replayed, %d differ [%.1f s]%s\n", tm[0], tse[0], rm[0], rse[0], z, om[0], replayed, differ,
+                double(clock() - t0) / CLOCKS_PER_SEC, ok ? "" : "  FAILED");
+        }
+        // 5h2. The glass ball in a homogeneous fog (scatter 0.08, extinction 0.1, the medium_caustic scene's) bounded by
+        // a clear sphere of radius 4 about it, the camera and the ball's inside in it: every segment of the chain
+        // attenuated
+        {
+            const Medium haze = {scaled(ONE, 0.08f), scaled(ONE, 0.1f), 0};
+            buildBall(V(0, 0, 1), 0.5f, 12, 24);
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none},
+                {V(0, 0, 1), 4, false, dielectric(1.0f), 1, true, haze}};
+            camera_fog = haze;
+            check("glass ball in fog", ball_cam, ball_dir);
+            camera_fog = none;
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        }
         // 5i. Contact caustics: x 1e-3 below a flat glass sheet at the origin, 1e-2 and 0.5 below it at (1000, 1000, 0)
         // (|p| ~ 1.4e3, a float's ulp 6e-5 to 1.2e-4 there: a 1e-3 gap is 8-16 ulps, its directions quantized by ~10%
         // in PT and SMS alike); the sun overhead. With the seeds SMS drew per path, its trials included, and the share
@@ -1731,7 +1879,7 @@ int main() {
                 [](float, float) { return Vector<float, 2>(0, 0); });
             scene = {{V(at.x, at.y, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
             caster_draws = caster_draws_max = sms_lit = 0;
-            check(name, V(at.x, at.y, 0.5f * fminf(gap, 1e-3f)), V(0, 0, -1), 1, 1 << 14, measured);
+            check(name, V(at.x, at.y, 0.5f * fminf(gap, 1e-3f)), V(0, 0, -1), 1, 1 << 14, false, measured);
             seeds();
         };
         sun_row = 0, sun_col = 4, mesh_mat = dielectric(1.5f);
@@ -1740,6 +1888,15 @@ int main() {
         contact("0.5 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 0.5f);
         // The float32 geometry limit: 1e-3 below it there, 8-16 ulps, measured alone
         contact("float32 geometry limit, contact 1e-3 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-3f, true);
+        // 5j. A chain of 2 with d2 >> d1: x 1e-3 below a glass slab 1 thick (its faces' diagonals clear of x's
+        // solutions), the sun overhead
+        buildBox(V(-1.7f, -2, 1e-3f), V(2.3f, 2, 1.001f));
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        caster_draws = caster_draws_max = sms_lit = 0;
+        check("chain of 2, d1 1e-3 under a slab 1 thick", V(0, 0, 5e-4f), V(0, 0, -1));
+        seeds();
+        mesh_mat.dispersion = 0;
+        bounces = 2;
         mesh.clear(); manifold_on = false; sun_rad = 0; sun_pos = SUN; sun_intensity = 1e8f;
     }
     return failed;
