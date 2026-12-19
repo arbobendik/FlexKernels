@@ -927,6 +927,14 @@ int main() {
     scatters_checked = true;
     furnace("medium of albedo 1", camera, center, 0.3f, 1, failed);
     scatters_checked = false;
+    // A scattering vertex samples no sky: the last one's phase ray takes it, bounces 0 as volume limit 0
+    bounces = 0, skyward.clear(), keeping = &skyward;
+    const double once = furnace("  bounces 0", camera, center, 0.3f, NAN, failed);
+    keeping = nullptr;
+    escapesReplayed("  sky past the last scattering vertex", skyward, failed);
+    bounces = 64, fkBounceLimits = 0x1F01F7DFu;
+    furnace("  volume limit 0", camera, center, 0.3f, once, failed);
+    fkBounceLimits = 0x1F7DF7DFu;
     scene[0].volume.g = 0.8f;
     furnace("medium of albedo 1 scattering forward", camera, center, 0.3f, 1, failed);
     scene = {{center, 1, false, dielectric(1), 1, false, none}, {center, 0.5f, false, lambert(1, 0), 1, false,
