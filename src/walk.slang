@@ -2582,6 +2582,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #endif
     var raster: float2 = dom.raster;
     var path_done: bool = false;
+    // The shift a replay or a walk without regeneration returns at its path's end
+    var ended: Shift = fail;
 #ifdef FK_WAVE
     if (wave.resume) {
         viewed = wave.s.viewed;
@@ -2592,11 +2594,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #else
     for (var b: uint = camera_b + 1u; ; b++) {
 #endif
-        if (REGEN && path_done) {
+        if (path_done) {
 #ifdef FK_RESTIR_PASSES
-            if (replay || !sel.sums || !scene.regenerates() || scene.samples() != 1u
+            if (!REGEN || replay || !sel.sums || !scene.regenerates() || scene.samples() != 1u
                 || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
-                break;
+                return ended;
             }
             pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
                 throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, sky_pdf,
@@ -2611,7 +2613,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             manifold_state = 0u;
             path_done = false;
 #else
-            break;
+            return ended;
 #endif
         }
         if (camera_pending) {
@@ -2628,7 +2630,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (coneUsed()) {
                 width = dom.width;
             }
-            var ended: Shift = {};
             let unscattered: uint = b;
             // A camera in no medium has none to cross, nor, in a scene of none, its escape before the walk's own
             let in_medium: bool = scene.cameraMediaUsed()
@@ -2637,20 +2638,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
                 width, spread, prev, nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts,
                 manifold_state, ended)) {
-                if (!REGEN || replay) {
-                    return ended;
-                }
                 path_done = true;
                 continue;
             }
             viewed = viewed && b == unscattered;
             if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
-                let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata,
-                    chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight,
+                ended = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata, chain,
+                    chain_throughput, b, ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight,
                     wavelength, counts, sel);
-                if (!REGEN || replay) {
-                    return escaped;
-                }
                 path_done = true;
                 continue;
             }
@@ -2958,9 +2953,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     surface.random_state, float2(0.0f));
                 // No closure of any weight, or a hair sample of no density: the path ends
                 if (!(select(closure_total, bsdf_sampled.pdf, hair) > 0.0f)) {
-                    if (!REGEN || replay) {
-                        return fail;
-                    }
                     path_done = true;
                     continue;
                 }
@@ -3021,9 +3013,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             straight = !hair && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
             viewed = viewed && !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             if (!live && !straight) {
-                if (!REGEN || replay) {
-                    return fail;
-                }
                 path_done = true;
                 continue;
             }
@@ -3163,9 +3152,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 survival_probability = survivalProbability(abs(throughput), density);
             }
             if (last || (survival_probability < 1.0f && survival_probability < draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
-                if (!REGEN) {
-                    break;
-                }
                 path_done = true;
                 continue;
             }
@@ -3185,28 +3171,20 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             return fail;
         }
         if (mediaUsed()) {
-            var ended: Shift = {};
             let unscattered: uint = b;
             if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, ended)) {
-                if (!REGEN || replay) {
-                    return ended;
-                }
                 path_done = true;
                 continue;
             }
             viewed = viewed && b == unscattered;
         }
         if (hit.instance_index == UINT_MAX) {
-            var escaped: Shift = fail;
             if ((b <= last_b || straight) && !(scene.manifoldUsed() && manifold_state >= 2u
                 && environmentMapped(scene))) {
-                escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
+                ended = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
-            }
-            if (!REGEN || replay) {
-                return escaped;
             }
             path_done = true;
             continue;
