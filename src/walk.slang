@@ -515,13 +515,6 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
     }
 }
 
-float interpolate(float a, float b, float t) {
-    __target_switch {
-    case wgsl: __intrinsic_asm "mix($0, $1, $2)";
-    default: return a + (b - a) * t;
-    }
-}
-
 
 // cos(max(0, a - b)) = cos_a * cos_b + sin_a * sin_b, 1 for a < b
 [CudaDeviceExport] public func cosSubClamped(sin_a: float, cos_a: float, sin_b: float, cos_b: float) -> float {
@@ -3625,7 +3618,7 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         var c_t: float = min(temporal.c, RESTIR_CAP);
         if (scene.restirDecorrelation() == 1u) {
             let duplicated: float = asfloat(scene.duplication(q).x);
-            c_t = min(temporal.c, interpolate(RESTIR_CAP, RESTIR_CAP_MIN, pow(duplicated, RESTIR_DUPLICATION_ALPHA)));
+            c_t = min(temporal.c, lerp(RESTIR_CAP, RESTIR_CAP_MIN, pow(duplicated, RESTIR_DUPLICATION_ALPHA)));
         }
         // Unchanged view: both samples keep their domains; else the round's shifts, zero where none ran
         let unchanged: bool = scene.sceneUnchanged();
