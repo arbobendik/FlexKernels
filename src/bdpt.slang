@@ -575,7 +575,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
         let sphere: float4 = scene.sceneSphere();
         if (pick < sky) {
             start.kind = 1u;
-            start.omega = skyDirection(scene, address);
+            start.omega = skyDirection(scene, drawPair(address, NOISE_SKY_ROW), drawPair(address, NOISE_SKY_U));
             pdf_dir = sky * environmentPdf(scene, start.omega);
             radiance = scene.env_map_sample(start.omega, 0u, LOBE_NONE);
         } else {
@@ -1076,7 +1076,7 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
         var dir: float3;
         var radiance: float3 = float3(0.0f);
         if (medium) {
-            dir = skyDirection(scene, address);
+            dir = skyDirection(scene, drawPair(address, NOISE_SKY_ROW), drawPair(address, NOISE_SKY_U));
             radiance = scene.env_map_sample(dir, 0u, LOBE_NONE) * scene.shadowTransmittanceIn(Ray(p, dir), POW32,
                 extinction, filling, address, b, lobe, false, context.length, 0.0f, noHit(), noHit());
         } else {
