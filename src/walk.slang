@@ -960,6 +960,8 @@ public struct HookScene : IScene {
 #endif
 }
 
+#define HOOK_EXPORT(N, P, R, ...) [CudaDeviceExport] public func N##_hook P -> R { \
+    HookScene scene; return N(scene, __VA_ARGS__); }
 #ifndef FK_CPU
 [CudaDeviceExport]
 #endif
@@ -1252,10 +1254,7 @@ public func meanEmission<S: IScene>(scene: S, light: uint, emitted: float) -> fl
     return max(mean, emitted * 0.001f);
 }
 #ifndef FK_PASS_KERNELS
-[CudaDeviceExport] public func meanEmission_hook(light: uint, emitted: float) -> float {
-    HookScene scene;
-    return meanEmission(scene, light, emitted);
-}
+HOOK_EXPORT(meanEmission, (light: uint, emitted: float), float, light, emitted)
 #endif
 
 // PDF = solidAngle(P(light)) or P(light) * sphereDensity, P(light) the product of child shares down the trail
@@ -3798,15 +3797,12 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 }
 #endif
 
-#define HOOK_EXPORT(N, P, ...) [CudaDeviceExport] public func N##_hook P { HookScene scene; N(scene, __VA_ARGS__); }
 #ifdef FK_RESTIR
 #ifndef FK_PASS_KERNELS
 // A consumer's shadow ray through a varying medium's segment from to to, as the walk tracks it
-[CudaDeviceExport] public func passing_hook(medium: Medium, material: uint2, origin: float3, direction: float3,
-    from: float, to: float, inout state: uint, ray: MediumRay, absorbing: bool, inout glowed: float3) -> float3 {
-    HookScene scene;
-    return passing(scene, medium, material, origin, direction, from, to, state, ray, absorbing, glowed);
-}
+HOOK_EXPORT(passing, (medium: Medium, material: uint2, origin: float3, direction: float3, from: float, to: float,
+    inout state: uint, ray: MediumRay, absorbing: bool, inout glowed: float3), float3, medium, material, origin,
+    direction, from, to, state, ray, absorbing, glowed)
 // SMS at vertex v, the scene's manifoldCallable on HookScene: CUDA's direct callable runs it
 [CudaDeviceExport] public func manifold_hook(v: ManifoldVertex, seed: uint, throughput: float3, spectral_weight: float3)
     -> float3 {
@@ -3819,17 +3815,15 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
     }
 }
 #ifndef FK_REGEN_ALONE
-[CudaDeviceExport] public func walk_hook(dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection) -> Shift {
-    HookScene scene;
-    return walk(scene, dom, r, replay, scale, sel);
-}
+HOOK_EXPORT(walk, (dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection), Shift, dom, r, replay,
+    scale, sel)
 #endif
 #if defined(FK_REGEN) && !defined(FK_WAVE_ALONE)
 [CudaDeviceExport] public func walk_regen_hook(dom: Domain, r: Reservoir, scale: float, inout sel: Selection) -> Shift {
     HookScene scene;
     return walk<HookScene, false, true>(scene, dom, r, false, scale, sel);
 }
-HOOK_EXPORT(restir_initial_regen, (global_invocation_id: uint3), global_invocation_id)
+HOOK_EXPORT(restir_initial_regen, (global_invocation_id: uint3), void, global_invocation_id)
 #endif
 #ifdef FK_WAVE
 func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
@@ -3889,30 +3883,31 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     }
     scene.waveSave(path, wave.s, UINT_MAX);
 }
-HOOK_EXPORT(wave, (path: uint, resume: bool, stop: uint), path, resume, stop)
+HOOK_EXPORT(wave, (path: uint, resume: bool, stop: uint), void, path, resume, stop)
 #endif
 #if defined(FK_RESTIR_PASSES) && !defined(FK_REGEN_ALONE)
-[CudaDeviceExport] public func restir_initial_hook(global_invocation_id: uint3) { HookScene scene; restir_initial(scene, global_invocation_id); }
-[CudaDeviceExport] public func restir_temporal_hook(global_invocation_id: uint3) { HookScene scene; restir_temporal(scene, global_invocation_id); }
-HOOK_EXPORT(restir_temporal_shift, (workgroup_id: uint3, local_invocation_index: uint),
-    workgroup_id, local_invocation_index)
-HOOK_EXPORT(restir_shift, (workgroup_id: uint3, local_invocation_index: uint), workgroup_id, local_invocation_index)
-HOOK_EXPORT(restir_spatial, (global_invocation_id: uint3), global_invocation_id)
+HOOK_EXPORT(restir_initial, (global_invocation_id: uint3), void, global_invocation_id)
+HOOK_EXPORT(restir_temporal, (global_invocation_id: uint3), void, global_invocation_id)
+HOOK_EXPORT(restir_temporal_shift, (workgroup_id: uint3, local_invocation_index: uint), void, workgroup_id,
+    local_invocation_index)
+HOOK_EXPORT(restir_shift, (workgroup_id: uint3, local_invocation_index: uint), void, workgroup_id,
+    local_invocation_index)
+HOOK_EXPORT(restir_spatial, (global_invocation_id: uint3), void, global_invocation_id)
 #endif
 #endif
 #if defined(FK_RESTIR_PASSES) && !defined(FK_RAYGEN_PASSES)
 #ifndef FK_PASS_KERNELS
 [CudaDeviceExport] public func pt_initial_hook(id: uint3) { restir_initial<HookScene, false>(HookScene(), id); }
-HOOK_EXPORT(restir_temporal_count, (global_invocation_id: uint3, local_invocation_index: uint),
+HOOK_EXPORT(restir_temporal_count, (global_invocation_id: uint3, local_invocation_index: uint), void,
     global_invocation_id, local_invocation_index)
-HOOK_EXPORT(restir_temporal_prepass, (global_invocation_id: uint3, local_invocation_index: uint),
+HOOK_EXPORT(restir_temporal_prepass, (global_invocation_id: uint3, local_invocation_index: uint), void,
     global_invocation_id, local_invocation_index)
 #endif
-HOOK_EXPORT(restir_count, (global_invocation_id: uint3, local_invocation_index: uint),
+HOOK_EXPORT(restir_count, (global_invocation_id: uint3, local_invocation_index: uint), void,
     global_invocation_id, local_invocation_index)
-HOOK_EXPORT(restir_prepass, (global_invocation_id: uint3, local_invocation_index: uint),
+HOOK_EXPORT(restir_prepass, (global_invocation_id: uint3, local_invocation_index: uint), void,
     global_invocation_id, local_invocation_index)
 HOOK_EXPORT(restir_duplicates, (global_invocation_id: uint3, local_invocation_id: uint3, local_invocation_index: uint),
-    global_invocation_id, local_invocation_id, local_invocation_index)
+    void, global_invocation_id, local_invocation_id, local_invocation_index)
 #endif
 #endif
