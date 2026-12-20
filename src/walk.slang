@@ -84,6 +84,10 @@ static const float RESTIR_ROUGHNESS = 0.2;
 static const float RESTIR_FOOTPRINT = 0.0025132741228718345;
 // Samples of a light's mean emission over its triangle
 static const uint LIGHT_SAMPLES = 256u;
+// Least solid angle a rectangle is sampled within, below which float's 2 * PI cancellation leaves too few bits of it
+static const float RECTANGLE_SOLID_LEAST = 1e-3f;
+// Largest cosine between a rectangle's axes sampled in solid angle: a sheared lamp's (matrix_world columns) is no rectangle
+static const float RECTANGLE_SKEW_MOST = 1e-4f;
 // Temporal confidence cap and its duplication-driven reduction (Sec. 5)
 static const float RESTIR_CAP = 20.0;
 static const float RESTIR_CAP_MIN = 1.0;
@@ -1130,9 +1134,71 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     return select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
 }
 
+// Angle between unit vectors a and b, by the half chord, exact near 0 and PI
+float unitAngle(float3 a, float3 b) {
+    return select(2.0f * asin(min(length(b - a) * 0.5f, 1.0f)), PI - 2.0f * asin(min(length(a + b) * 0.5f, 1.0f)),
+        dot(a, b) < 0.0f);
+}
+
+// A rectangle's (shapePoint's shape 1) point of random_uv uniform in the solid angle it subtends at o (Urena et al. 2013,
+// "An Area-Preserving Parametrization for Spherical Rectangles"), uv out as shapePoint's; solid_angle 0 where it is
+// below RECTANGLE_SOLID_LEAST, o is in its plane or its axes are skewed past RECTANGLE_SKEW_MOST, the point then shapePoint's
+func sphericalRectangle(t: float3x3, o: float3, random_uv: float2, out uv: float2, out solid_angle: float) -> float3 {
+    let corner: float3 = 3.0f * t[0] - t[1] - t[2];
+    let ex: float3 = 2.0f * (t[1] - t[0]);
+    let ey: float3 = 2.0f * (t[2] - t[0]);
+    let exl: float = length(ex);
+    let eyl: float = length(ey);
+    let x: float3 = ex / exl;
+    let y: float3 = ey / eyl;
+    var z: float3 = cross(x, y);
+    let d: float3 = corner - o;
+    var z0: float = dot(d, z);
+    // z away from the rectangle, z0 <= 0
+    z = select(z, - z, z0 > 0.0f);
+    z0 = - abs(z0);
+    let x0: float = dot(d, x);
+    let y0: float = dot(d, y);
+    let x1: float = x0 + exl;
+    let y1: float = y0 + eyl;
+    // The four planes through o and an edge, normals inward
+    let n0: float3 = normalize(cross(float3(x0, y0, z0), float3(x1, y0, z0)));
+    let n1: float3 = normalize(cross(float3(x1, y0, z0), float3(x1, y1, z0)));
+    let n2: float3 = normalize(cross(float3(x1, y1, z0), float3(x0, y1, z0)));
+    let n3: float3 = normalize(cross(float3(x0, y1, z0), float3(x0, y0, z0)));
+    let g0: float = unitAngle(- n0, n1);
+    let g1: float = unitAngle(- n1, n2);
+    let g2: float = unitAngle(- n2, n3);
+    let g3: float = unitAngle(- n3, n0);
+    solid_angle = g0 + g1 + g2 + g3 - 2.0f * PI;
+    if (!(solid_angle >= RECTANGLE_SOLID_LEAST) || !(z0 < 0.0f) || !(abs(dot(x, y)) <= RECTANGLE_SKEW_MOST)) {
+        solid_angle = 0.0f;
+        return shapePoint(t, 1u, random_uv, uv);
+    }
+    // x by the solid angle's share left of it, then y uniform in the cosine of its angle from the plane at x
+    let au: float = random_uv.x * (g0 + g1 - 2.0f * PI) + (random_uv.x - 1.0f) * (g2 + g3);
+    let fu: float = (cos(au) * n0.z - n2.z) / sin(au);
+    let cu: float = clamp(sign(fu) * rsqrt(fu * fu + n0.z * n0.z), -0.99999994f, 0.99999994f);
+    let xu: float = clamp(- cu * z0 * rsqrt(1.0f - cu * cu), x0, x1);
+    let dd: float = sqrt(xu * xu + z0 * z0);
+    let h0: float = y0 * rsqrt(dd * dd + y0 * y0);
+    let h1: float = y1 * rsqrt(dd * dd + y1 * y1);
+    let hv: float = h0 + random_uv.y * (h1 - h0);
+    let yv: float = select(hv * dd * rsqrt(max(1.0f - hv * hv, 0.0f)), y1, hv * hv >= 0.99999994f);
+    uv = float2(2.0f * (xu - x0) / exl - 1.0f, 2.0f * (yv - y0) / eyl - 1.0f);
+    return o + xu * x + yv * y + z0 * z;
+}
+
+// PDF at start of a point p drawn uniform in solid_angle about o: PDF_area = |cos_o| / (d_o^2 * solid_angle), taken to
+// start as solidAngle takes an area PDF; normal's length cancels
+func rectangleDensity(probability: float, normal: float3, p: float3, o: float3, start: float3, solid_angle: float) -> float {
+    let d2: float = dot(p - o, p - o);
+    return solidAngle(probability, normal, p - start) * abs(dot(normal, p - o)) / (2.0f * d2 * sqrt(d2) * solid_angle);
+}
+
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
 // Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
-// PDF = solidAngle(P(light))
+// PDF = solidAngle(P(light)); a rectangle uniform in its solid angle at origin, PDF = rectangleDensity
 // Sphere: uniform in its cone, PDF = P(light) * sphereDensity
 // radiance = L * T / PDF; sided: light all around, origin lifted to the light's side of the face
 [noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
@@ -1195,7 +1261,10 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         // (2 * u - 1, 2 * v - 1), on an ellipse at sqrt(u) (cos, sin)(2 * PI * v)
         let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
         var uv: float2;
-        let point: float3 = shapePoint(t, shape, random_uv, uv);
+        var solid_angle: float = 0.0f;
+        var point: float3;
+        if (shape == 1u) point = sphericalRectangle(t, origin, random_uv, uv, solid_angle);
+        else point = shapePoint(t, shape, random_uv, uv);
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
         if (lamp && !(dot(normal, point - origin) > 0.0f)) {
             return sample;
@@ -1209,7 +1278,8 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
         emitter_point = point;
         sample.dir = normalize(point - start);
-        sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
+        sample.density = select(solidAngle(probability, normal * areaOver(shape), point - start),
+            rectangleDensity(probability, normal, point, origin, start, solid_angle), solid_angle > 0.0f);
         shadow = point - start;
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
@@ -1286,7 +1356,13 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
         triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
     }
     let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
-    return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
+    let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
+    // A rectangle's solid angle at origin, as sampleLightTree drew it
+    var solid_angle: float = 0.0f;
+    var uv: float2;
+    if (shape == 1u) sphericalRectangle(t, origin, float2(0.0f), uv, solid_angle);
+    return select(solidAngle(probability, normal * areaOver(shape), light_point - start),
+        rectangleDensity(probability, normal, light_point, origin, start, solid_angle), solid_angle > 0.0f);
 }
 
 // throughput * PDF_hair = f * cos, radiance = L / PDF_light
