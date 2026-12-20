@@ -2449,30 +2449,6 @@ struct ClosurePick {
     }
     return nee;
 }
-
-// One closure picked by its share of the weights, its sampleBSDF's direction and throughput, the one-sample estimate
-// of the weighted closures, exact for the way it samples: closure k picked with w_k / W, then its lobe and direction
-// as sampleBSDF picks them. The pdf closuresBSDF's density for MIS where a mix's direction isn't a delta lobe's; a
-// single closure exactly sampleBSDF's sample, its throughput times W
-// => throughput = W * f_k / PDF_k, sampleBSDF's f_k / PDF_k
-[CudaDeviceExport] public func sampleClosures(in_dir: float3, n: float3, offset: uint, count: uint, wavelength: float,
-    random_init: uint) -> SampleBSDF {
-    let picked: ClosurePick = closuresPick(in_dir, n, offset, count, wavelength, random_init);
-    var sample: SampleBSDF = {};
-    if (!(picked.total > 0.0f)) {
-        return sample;
-    }
-    sample = sampleBSDF(in_dir, n, picked.material, picked.eta.x, picked.eta.y, picked.facets, random_init,
-        float2(0.0f));
-    sample.throughput *= picked.total;
-    if (count > 1u && sample.pdf > 0.0f) {
-        var density: float;
-        closuresBSDF(in_dir, sample.unit_direction, n, offset, count, wavelength, sample.refracted, random_init,
-            density);
-        sample.pdf = density;
-    }
-    return sample;
-}
 #endif
 
 __include walk;
