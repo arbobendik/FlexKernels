@@ -312,12 +312,10 @@ __extern_cpp public struct ShiftJob {
 }
 #endif
 
-[ForceInline] public Selection emptySelection() {
-    __target_switch {
-    case cuda: __intrinsic_asm "Selection{}";
-    default: return {};
-    }
-}
+// The zero T, on CUDA the consumer's own type's
+#define EMPTY(V, T, F, CUDA) [ForceInline] V T F() { __target_switch { case cuda: __intrinsic_asm CUDA; \
+    default: return {}; } }
+EMPTY(public, Selection, emptySelection, "Selection{}")
 
 #ifdef FK_RESTIR
 [ForceInline] Hit noHit() { return Hit(float2(0.0f), UINT_MAX, 0u, 0u, 0.0f); }
@@ -328,12 +326,7 @@ __extern_cpp public struct ShiftJob {
     default: return Hit(asfloat(r.rc.zw), r.rc.x, r.rc.y, 0u, 0.0f);
     }
 }
-[ForceInline] public Reservoir emptyReservoir() {
-    __target_switch {
-    case cuda: __intrinsic_asm "Reservoir{}";
-    default: return {};
-    }
-}
+EMPTY(public, Reservoir, emptyReservoir, "Reservoir{}")
 [ForceInline] public void withReservoirHit(inout Reservoir r, __constref Hit hit) {
     __target_switch {
     case cuda: __intrinsic_asm "fcptWithReservoirHit($0, $1)";
@@ -3300,12 +3293,7 @@ public func sameDomain(a: Domain, b: Domain) -> bool {
     return all(a.x0 == b.x0) && a.hit.instance_index == b.hit.instance_index && a.hit.triangle_index == b.hit.triangle_index && all(a.hit.uv == b.hit.uv);
 }
 
-[ForceInline] ShiftJob emptyShiftJob() {
-    __target_switch {
-    case cuda: __intrinsic_asm "ShiftJob{}";
-    default: return {};
-    }
-}
+EMPTY(, ShiftJob, emptyShiftJob, "ShiftJob{}")
 
 // Temporal round job t of p: previous sample into its current domain (t = 0), current into its previous (t = 1);
 // none in an unchanged view, where both keep their domains, or off the image
