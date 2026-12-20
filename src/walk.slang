@@ -1129,6 +1129,7 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         }
         weight = weight * (float3(1, 1, 1) * bound - at.extinction + select(float3(0, 0, 0), at.scatter, absorbing))
             / (bound - mean);
+        if (passing && all(weight == float3(0, 0, 0))) return distance;  // Ratio tracking passes nothing past a weight of 0
         depth = -log(1 - random(state));
     }
 }
