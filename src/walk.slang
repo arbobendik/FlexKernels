@@ -1161,6 +1161,12 @@ func sphericalRectangle(t: float3x3, o: float3, random_uv: float2, out uv: float
     let y0: float = dot(d, y);
     let x1: float = x0 + exl;
     let y1: float = y0 + eyl;
+    // Its solid angle at most area / z0^2, every point of its plane at least |z0| from o: a lamp surely below
+    // RECTANGLE_SOLID_LEAST, or a skewed one, falls back before the planes' trigonometry
+    if (exl * eyl < RECTANGLE_SOLID_LEAST * z0 * z0 || !(abs(dot(x, y)) <= RECTANGLE_SKEW_MOST)) {
+        solid_angle = 0.0f;
+        return shapePoint(t, 1u, random_uv, uv);
+    }
     // The four planes through o and an edge, normals inward
     let n0: float3 = normalize(cross(float3(x0, y0, z0), float3(x1, y0, z0)));
     let n1: float3 = normalize(cross(float3(x1, y0, z0), float3(x1, y1, z0)));
@@ -1171,7 +1177,7 @@ func sphericalRectangle(t: float3x3, o: float3, random_uv: float2, out uv: float
     let g2: float = unitAngle(- n2, n3);
     let g3: float = unitAngle(- n3, n0);
     solid_angle = g0 + g1 + g2 + g3 - 2.0f * PI;
-    if (!(solid_angle >= RECTANGLE_SOLID_LEAST) || !(z0 < 0.0f) || !(abs(dot(x, y)) <= RECTANGLE_SKEW_MOST)) {
+    if (!(solid_angle >= RECTANGLE_SOLID_LEAST) || !(z0 < 0.0f)) {
         solid_angle = 0.0f;
         return shapePoint(t, 1u, random_uv, uv);
     }
