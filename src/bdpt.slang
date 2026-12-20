@@ -848,37 +848,22 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
             upsample(weight, hero), scene.varyingUsed() && any(filling != UINT_MAX));
         part *= weight;
         let to_prev: float3 = p - prev_p;
-        var vertex: BdptVertex;
-        vertex.p = p;
-        vertex.state = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 2u + 2u * step);
-        vertex.split = split;
-        vertex.held = held;
-        vertex.counts = counts;
+        let shading: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 2u + 2u * step);
         if (scattered) {
             // y_count+1 in the medium: dVCM * Mis(d^2), its distance density outside the weights
             if (count > 0u || start.kind == 0u) dvcm *= bdptMis(dot(to_prev, to_prev));
-            vertex.hit = noHit();
-            vertex.l = - ray.unit_direction;
-            vertex.beta = beta;
-            vertex.spectral = spectral;
-            vertex.part = select(beta, part, split);
-            vertex.dvcm = dvcm;
-            vertex.dvc = dvc;
-            vertex.medium = true;
-            vertex.g = medium.g;
-            vertex.dispersive = false;
             if (count == 0u && start.kind == 3u && !bdptSoftSends(start, p)) {
                 break;
             }
+            lights[count] = BdptVertex(noHit(), p, - ray.unit_direction, beta, dvcm, dvc, shading, count + 1u, true,
+                medium.g, spectral, false, split, select(beta, part, split), held, counts);
             count++;
-            vertex.index = count;
-            lights[count - 1u] = vertex;
             if (count >= most) {
                 break;
             }
             var phase_pdf: float;
-            let out_dir: float3 = samplePhase(medium.g, ray.unit_direction, vertex.state, phase_pdf);
-            sampled = SampleBSDF(out_dir, float3(1.0f), vertex.state, false, LOBE_DIFFUSE, phase_pdf);
+            let out_dir: float3 = samplePhase(medium.g, ray.unit_direction, shading, phase_pdf);
+            sampled = SampleBSDF(out_dir, float3(1.0f), shading, false, LOBE_DIFFUSE, phase_pdf);
             pending = true;
             prev_p = p;
             ray = Ray(p, out_dir);
@@ -959,23 +944,13 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         if (count > 0u || start.kind == 0u) dvcm *= bdptMis(dot(to_prev, to_prev));
         dvcm /= bdptMis(cos_in);
         dvc /= bdptMis(cos_in);
-        vertex.hit = hit;
-        vertex.l = - in_dir;
-        vertex.beta = beta;
-        vertex.spectral = spectral;
-        vertex.part = select(beta, part, split);
-        vertex.dvcm = dvcm;
-        vertex.dvc = dvc;
-        vertex.medium = false;
-        vertex.g = 0.0f;
-        vertex.dispersive = disperses;
         // A soft lamp's beam lights y_1 only where y_1's disk takes the ray back
         if (count == 0u && start.kind == 3u && !bdptSoftSends(start, p)) {
             break;
         }
+        lights[count] = BdptVertex(hit, p, - in_dir, beta, dvcm, dvc, shading, count + 1u, false, 0.0f, spectral,
+            disperses, split, select(beta, part, split), held, counts);
         count++;
-        vertex.index = count;
-        lights[count - 1u] = vertex;
         let out_dir: float3 = sampled.unit_direction;
         if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
             break;
