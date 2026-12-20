@@ -18,6 +18,26 @@ struct Sphere { V center; float radius; Material mat; uint32_t offset, count; };
 static Sphere SPHERES[4]; static uint32_t SPHERE_COUNT = 0, MAX_BOUNCES = 2;
 static bool USE_CDF = true, LOBE_WORLD = false; static int SKY_SHADOWS = 0;
 static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+// One closure picked by its share of the weights, its sampleBSDF's direction and throughput, the one-sample estimate
+// of the weighted closures, exact for the way it samples: closure k picked with w_k / W, then its lobe and direction
+// as sampleBSDF picks them. The pdf closuresBSDF's density for MIS where a mix's direction isn't a delta lobe's; a
+// single closure exactly sampleBSDF's sample, its throughput times W
+// => throughput = W * f_k / PDF_k, sampleBSDF's f_k / PDF_k
+static SampleBSDF sampleClosures(V in_dir, V n, uint32_t offset, uint32_t count, float wavelength,
+    uint32_t random_init) {
+    const ClosurePick_0 picked = closuresPick_0(in_dir, n, offset, count, wavelength, random_init);
+    if (!(picked.total_0 > 0)) return SampleBSDF{};
+    SampleBSDF sample = sampleBSDF(in_dir, n, picked.material_1, picked.eta_1.x, picked.eta_1.y, picked.facets_1,
+        random_init, F2(0, 0));
+    sample.throughput = sample.throughput * V(picked.total_0, picked.total_0, picked.total_0);
+    if (count > 1 && sample.pdf > 0) {
+        float density;
+        closuresBSDF(in_dir, sample.unit_direction, n, offset, count, wavelength, sample.refracted, random_init,
+            &density);
+        sample.pdf = density;
+    }
+    return sample;
+}
 static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
     Hit hit = {F2(0, 0), 0xFFFFFFFFu, 0, 0, max_len};
