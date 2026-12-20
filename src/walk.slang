@@ -1000,10 +1000,12 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     }
     // Of a medium with majorant cells, each cell's own bound along the ray's walk through them (Amanatides-Woo), the
     // whole's past them; a free flight's optical depth carried across cells
-    float4 c = float4(0, 0, 0, 0), e = c;  // Of no key (a volume alone in a medium of none), no cells asked
-    if (material != UINT_MAX) {
-        c = scene.majorantCells(material, origin);
-        e = scene.majorantCells(material, origin + direction);
+    // In a medium of no key, the volume alone's cells, the medium's constant bound added in each
+    const uint keyed = select(materials.y, material, material != UINT_MAX);
+    float4 c = float4(0, 0, 0, 0), e = c;  // Of no key either (none alone in a medium of none), no cells asked
+    if (keyed != UINT_MAX) {
+        c = scene.majorantCells(keyed, origin);
+        e = scene.majorantCells(keyed, origin + direction);
     }
     const float3 d = e.xyz - c.xyz, delta = abs(1 / d);
     const int n = int(c.w);
@@ -1025,8 +1027,9 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         const float first = min(next.x, min(next.y, next.z));
         // Each cell's bound, and the whole's past them, with the volume alone's majorant added inside its box
         float bound = abs(stored);
-        if (within) bound = scene.majorantCell(material, uint((cell.z * n + cell.y) * n + cell.x));
-        if (adds) bound += added;
+        if (within) bound = scene.majorantCell(keyed, uint((cell.z * n + cell.y) * n + cell.x))
+            + select(0.0f, abs(stored), material == UINT_MAX);
+        if (adds && !(within && material == UINT_MAX)) bound += added;
         float end = select(select(1e30f, leave, along < leave), enter, along < enter);  // Where the bound changes
         if (within) end = min(end, first);
         if (end < 1e30f && !(bound * (max(end, along) - along) > depth)) {  // Through the cell or box, no collision
