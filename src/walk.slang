@@ -1027,8 +1027,10 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     const Medium around = medium;
     float stored = max(around.extinction.x, max(around.extinction.y, around.extinction.z));
     if (material != UINT_MAX) stored = scene.majorant(material);
-    float added = 0;  // The volume alone's majorant, added to the bound of each cell
-    if (alone) added = abs(scene.majorant(materials.y));
+    float added = 0;  // The volume alone's majorant, added to the bound of each cell; stored negative, a constant one's
+    if (alone) added = scene.majorant(materials.y);
+    const bool varies = added > 0;  // A varying volume alone, which its own cells bound
+    added = abs(added);
     const float majorant = abs(stored) + added;
     // majorant = extinction, every collision real: weight *= at.scatter / majorant, glowed += weight * glow / majorant
     // passing => weight *= exp(-majorant * distance)
@@ -1046,10 +1048,13 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     }
     // Of a medium with majorant cells, each cell's own bound along the ray's walk through them (Amanatides-Woo), the
     // whole's past them; a free flight's optical depth carried across cells
-    float4 c = float4(0, 0, 0, 0), e = c;  // Of no key (a volume alone in a medium of none), no cells asked
-    if (material != UINT_MAX) {
-        c = scene.majorantCells(material, origin);
-        e = scene.majorantCells(material, origin + direction);
+    // In a medium of no key, a varying volume alone's cells, the medium's constant bound added in each; a constant one
+    // keeps its whole majorant, which each of its cells would equal
+    const uint keyed = select(select(UINT_MAX, materials.y, varies), material, material != UINT_MAX);
+    float4 c = float4(0, 0, 0, 0), e = c;  // Of no key either (none alone in a medium of none), no cells asked
+    if (keyed != UINT_MAX) {
+        c = scene.majorantCells(keyed, origin);
+        e = scene.majorantCells(keyed, origin + direction);
     }
     const float3 d = e.xyz - c.xyz, delta = abs(1 / d);
     const int n = int(c.w);
@@ -1071,8 +1076,9 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         const float first = min(next.x, min(next.y, next.z));
         // Each cell's bound, and the whole's past them, with the volume alone's majorant added inside its box
         float bound = abs(stored);
-        if (within) bound = scene.majorantCell(material, uint((cell.z * n + cell.y) * n + cell.x));
-        if (adds) bound += added;
+        if (within) bound = scene.majorantCell(keyed, uint((cell.z * n + cell.y) * n + cell.x))
+            + select(0.0f, abs(stored), material == UINT_MAX);
+        if (adds && !(within && material == UINT_MAX)) bound += added;
         float end = select(select(1e30f, leave, along < leave), enter, along < enter);  // Where the bound changes
         if (within) end = min(end, first);
         if (end < 1e30f && !(bound * (max(end, along) - along) > depth)) {  // Through the cell or box, no collision
