@@ -524,13 +524,8 @@ func finite(f: float3) -> float3 { return select(float3(0.0f), f, resamplingTarg
 
 // Russian roulette: q = min(max(throughput) / density, 1)
 [CudaDeviceExport] public func survivalProbability(throughput: float3, density: float) -> float {
-    __target_switch {
-    case wgsl:
     let importancy_factor: float3 = throughput / density;
     return clamp(max(importancy_factor.x, max(importancy_factor.y, importancy_factor.z)), 0.0f, 1.0f);
-    default:
-    return min(max(max(throughput.x, max(throughput.y, throughput.z)) / density, 0.0f), 1.0f);
-    }
 }
 
 float interpolate(float a, float b, float t) {
