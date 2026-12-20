@@ -285,14 +285,6 @@ func bdptSkyEmission<S: IScene>(scene: S, omega: float3) -> float {
     return share * environmentPdf(scene, omega) / (PI * radius * radius);
 }
 
-// An emitter's shape: a lamp's (c, c + a, c + b), a triangle's corners
-func bdptShape<S: IScene>(scene: S, leaf: uint4, lamp: bool) -> float3x3 {
-    if (lamp) {
-        return scene.worldTriangle(leaf.y, UINT_MAX);
-    }
-    return scene.worldTriangle(leaf.y, scene.triangleOffset(leaf.y) + leaf.z);
-}
-
 // Density of a light subpath starting at the light point of the emitter hit leaving along out_dir: PDF_area *
 // PDF_direction, cosine-distributed about the emitting side's normal, either side of a two-sided triangle by half, a
 // soft lamp's its beam's through the light point; cos_light out, the emitting normal's, 1 at infinity and for a soft
@@ -330,7 +322,8 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: f
         return select(0.0f, probability / (PI * light.variance * light.variance) * 0.25f * INV_PI,
             dot(across, across) <= light.variance * light.variance);
     }
-    let t: float3x3 = bdptShape(scene, leaf, lamp);
+    var triangle_index: uint;
+    let t: float3x3 = lightShape(scene, leaf, lamp, shape, light_point, triangle_index);
     let face: float3 = cross(t[1] - t[0], t[2] - t[0]);
     cos_light = dot(normalize(face), out_dir);
     // Lamps emit toward -(a x b), triangles about their face, both sides by half where two-sided
@@ -660,7 +653,8 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
         pdf_area = probability / (4.0f * PI * light.variance * light.variance);
         emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
     } else {
-        let t: float3x3 = bdptShape(scene, leaf, lamp);
+        var triangle_index: uint;
+        let t: float3x3 = lightShape(scene, leaf, lamp, shape, float3(0.0f), triangle_index);
         var uv: float2;
         start.p = shapePoint(t, shape, random_uv, uv);
         let face: float3 = cross(t[1] - t[0], t[2] - t[0]);
@@ -672,8 +666,6 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
             normal = select(normal, - normal, draw(address, NOISE_LOBE).value < 0.5f);
             pdf_dir *= 0.5f;
         }
-        var triangle_index: uint = UINT_MAX;
-        if (!lamp) triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
     }
     dir = tangentToWorld(local, normal);

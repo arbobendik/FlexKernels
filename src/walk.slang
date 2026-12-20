@@ -1119,8 +1119,11 @@ public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 
 
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
 // its disk facing p, sampled and weighed as an ellipse: emitting its radiance toward p, the pdf alone carrying the
-// disk's cosine, as Cycles' (Ng = -D)
-func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: uint, p: float3) -> float3x3 {
+// disk's cosine, as Cycles' (Ng = -D); a triangle's index out, UINT_MAX for a lamp
+func lightShape<S: IScene>(scene: S, leaf: uint4, lamp: bool, shape: uint, p: float3, out triangle_index: uint)
+    -> float3x3 {
+    triangle_index = UINT_MAX;
+    if (!lamp) triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
     if (shape == 3u) {
         let light: Light = scene.light(leaf.y);
         return softDisk(light.position, light.variance, p);
@@ -1197,11 +1200,8 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
             emitter_point = start + shadow;
         }
     } else {
-        var triangle_index: uint = UINT_MAX;
-        if (!lamp) {
-            triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-        }
-        let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
+        var triangle_index: uint;
+        let t: float3x3 = lightShape(scene, leaf, lamp, shape, start, triangle_index);
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v); about t[0] on a rectangle at
         // (2 * u - 1, 2 * v - 1), on an ellipse at sqrt(u) (cos, sin)(2 * PI * v)
         let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
@@ -1295,11 +1295,8 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
         let light: Light = scene.light(leaf.y);
         return probability * sphereDensity(light.position, light.variance, start);
     }
-    var triangle_index: uint = UINT_MAX;
-    if (!lamp) {
-        triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-    }
-    let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
+    var triangle_index: uint;
+    let t: float3x3 = lightShape(scene, leaf, lamp, shape, start, triangle_index);
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
@@ -2193,9 +2190,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                         L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
                     }
                 } else {
-                    var tri_idx: uint = UINT_MAX;
-                    if (!lamp) tri_idx = scene.triangleOffset(leaf.y) + leaf.z;
-                    let t: float3x3 = lightShape(scene, leaf, tri_idx, shape, v.x);
+                    var tri_idx: uint;
+                    let t: float3x3 = lightShape(scene, leaf, lamp, shape, v.x, tri_idx);
                     let u1: float = random(rng); let u2: float = random(rng); let side: float = sqrt(u1);
                     var uv: float2 = float2(side * (1.0f - u2), side * u2);
                     if (shape == 1u) uv = float2(2.0f * u1 - 1.0f, 2.0f * u2 - 1.0f);
