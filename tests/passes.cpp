@@ -15,10 +15,8 @@ static uint32_t frame_number = 3;
 uint32_t HookScene_frame_0() { return frame_number; }
 uint32_t HookScene_restirNeighbours_0() { return 3; }
 // A mutual pairing texture: each even column paired with the next, the sizes 254, 230 and 210 even
-static bool mutual = false;
 Vector<int32_t, 4> HookScene_pairing_0(Vector<int32_t, 2> texel, uint32_t t) {
-    if (mutual) return Vector<int32_t, 4>(texel.x % 2 == 0 ? 1 : -1, 0, 0, 0);
-    return Vector<int32_t, 4>(int(t) + 1 - texel.x % 3, texel.y % 2 - 1, 0, 0);
+    return Vector<int32_t, 4>(texel.x % 2 == 0 ? 1 : -1, 0, 0, 0);
 }
 Reservoir HookScene_loadReservoirTemporal_0(Vector<int32_t, 2> p) { return temporal[p.y * W + p.x]; }
 // Domain of the sample of seed at p: x0 its seed, x1 on the pixel's center at depth 1 under a still pinhole, off it
@@ -144,7 +142,11 @@ uint32_t HookScene_queueCursorAdd_0(uint32_t bin, uint32_t jobs) { return (queue
 void HookScene_queueJobStore_0(uint32_t index, uint32_t job) { queue[3 + 2 * BINS + index] = job; }
 void HookScene_queueDispatchStore_0(uint32_t x, uint32_t y, uint32_t z) { queue[0] = x, queue[1] = y, queue[2] = z; }
 uint32_t HookScene_queuedShifts_0(uint32_t index) { return queue[index]; }
-void HookScene_storeShiftData_0(Vector<int32_t, 2>, uint32_t, Vector<uint32_t, 4>) {}
+// Shifts stored per pixel and neighbour this frame
+static int shift_writes[3][W * H];
+void HookScene_storeShiftData_0(Vector<int32_t, 2> p, uint32_t t, Vector<uint32_t, 4>) {
+    if (inside(p)) shift_writes[t][p.y * W + p.x]++;
+}
 Vector<uint32_t, 4> HookScene_shiftData_0(Vector<int32_t, 2>, uint32_t) { return Vector<uint32_t, 4>(0); }
 Vector<uint32_t, 4> HookScene_reservoirTemporal_0(Vector<int32_t, 2> q, uint32_t) {
     const Reservoir& r = temporal[q.y * W + q.x];
@@ -157,7 +159,6 @@ int main() {
     int failed = 0;
     // Over a mutual pairing texture every flip and transpose pairs both ways: partner(partner(p)) = p, for pixels
     // across the texture's wrap
-    mutual = true;
     int unpaired = 0, flips = 0, pairs = 0;
     for (frame_number = 0; frame_number < 64; frame_number++) for (uint32_t t = 0; t < 3; t++) {
         flips |= 1 << (hash(frame_number * 3 + t) & 7);
@@ -169,7 +170,7 @@ int main() {
             unpaired += back.x != p.x || back.y != p.y, pairs++;
         }
     }
-    mutual = false, frame_number = 3;
+    frame_number = 3;
     failed += unpaired > 0 || flips != 255 || pairs == 0;
     printf("mutual pairing: %d of %d pairs over every flip and transpose unpaired%s\n", unpaired, pairs,
         unpaired > 0 || flips != 255 ? "  FAILED" : "");
@@ -187,7 +188,10 @@ int main() {
     std::vector<uint32_t> run, expected;
     for (uint32_t group = 0; group < queue[0] * queue[1]; group++) for (uint32_t local = 0; local < 64; local++) {
         const uint32_t job = queuedShift_0(Vector<uint32_t, 3>(group % 65535, group / 65535, 0), local);
-        if (job != 0xFFFFFFFFu) run.push_back(job);
+        if (job == 0xFFFFFFFFu) continue;
+        // Queued by the pixel whose domain it replays in, its sample's pixel the partner
+        const Vector<int32_t, 2> p = partner_0(Vector<int32_t, 2>(job & 16383, job >> 14 & 16383), job >> 28);
+        run.push_back(p.x | p.y << 14 | job >> 28 << 28);
     }
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) for (uint32_t t = 0; t < 3; t++) {
         ShiftJob job = {};
@@ -268,17 +272,21 @@ int main() {
     drain(restir_temporal_count_hook, restir_temporal_prepass_hook, restir_temporal_shift_hook);
     const int temporal_walked = walked;
     walked = 0;
+    memset(shift_writes, 0, sizeof(shift_writes));
     drain(restir_count_hook, restir_prepass_hook, restir_shift_hook);
+    int rewritten = 0;
+    for (const auto& writes : shift_writes) for (const int count : writes) rewritten += count != 1;
     // The spatial round walks the jobs whose partner's domain the shift pass finds
     int found = 0;
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) for (uint32_t t = 0; t < 3; t++) {
         ShiftJob job = {};
         found += spatialJob_0(Vector<int32_t, 2>(x, y), t, &job, true);
     }
-    const bool through = shifted_previous == W * H && temporal_walked == W * H && walked == found;
+    const bool through = shifted_previous == W * H && temporal_walked == W * H && walked == found
+        && rewritten == 0;
     failed += !through;
-    printf("shift passes: %d previous-scene shifts, %d walks in the temporal and %d in the spatial round%s\n",
-        shifted_previous, temporal_walked, walked, through ? "" : "  FAILED");
+    printf("shift passes: %d previous-scene shifts, %d walks in the temporal and %d in the spatial round, %d shifts not "
+        "stored once%s\n", shifted_previous, temporal_walked, walked, rewritten, through ? "" : "  FAILED");
     // Reprojection by the consumer's pixelOf; a missed sample keeps no neighbour but its own pixel's
     asked[0] = asked[1] = 0;
     int kept = 0, lost = 0;
