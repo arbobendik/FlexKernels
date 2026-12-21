@@ -345,8 +345,6 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
     return select(LOBE_NONE, prev_lobe, b > 0u);
 }
 
-[ForceInline] public bool mediaUsed() { return fullTarget(); }
-
 // A volume alone's face: the second slot alone, leaving into the volume alone around it
 func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3,
     hit: Hit) -> MediumSides {
@@ -739,6 +737,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, dispersionUsed, (), dispersiveUsed(), "fcptDispersionUsed()") \
     XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
+    XB(bool, mediaUsed, (), false, "fcptMediaUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
     XB(bool, worldReadsPath, (), false, "fcptWorldReadsPath()") \
     /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
@@ -1101,7 +1100,7 @@ public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 
 }
 public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 origin, float3 direction, float from,
     float to, inout uint state, MediumRay ray, bool absorbing, inout float3 glowed) {
-    if (!mediaUsed() || !scene.varyingUsed() || all(material == UINT_MAX))
+    if (!scene.mediaUsed() || !scene.varyingUsed() || all(material == UINT_MAX))
         return exp(select(medium.extinction * (from - to), (medium.scatter - medium.extinction) * (to - from),
             absorbing));
     float3 passed = float3(1, 1, 1);
@@ -2390,7 +2389,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     wavelength: float, inout ray: Ray, inout throughput: float3, inout width: float, inout sel: Selection) {
     // Project ray origin to hit point
     ray.origin += hit.distance * ray.unit_direction;
-    if (mediaUsed()) {
+    if (scene.mediaUsed()) {
         // Medium transmittance to the hit, and a varying medium's emission
         if (scene.varyingUsed() && any(filling != UINT_MAX)) {
             if (!replay) {
@@ -2557,6 +2556,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #define WAVE_LOAD(T, n) n = wave.s.n;
 #define WAVE_KEEP(T, n) if (RESAMPLE) n = wave.x.n;
         WAVE_LOCALS(WAVE_LOAD) WAVE_RESTIR(WAVE_KEEP)
+        // Constant where the scene has no volume or dispersion, a resumed path's too
+        if (!scene.mediaUsed()) { scatter_in = float3(0.0f); extinction_in = float3(0.0f); g_in = 0.0f; }
+        if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+        if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight = float3(1.0f); }
     } else
 #endif
     pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
@@ -2575,7 +2578,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         limits -= 1u << BOUNCE_TRANSPARENT;
     }
     // The camera's segment through its medium is still to cross, at each path's start
-    var camera_pending: bool = mediaUsed();
+    var camera_pending: bool = fullTarget();
 #ifdef FK_WAVE
     if (wave.resume) {
         last_b = wave.s.last_b; counts = wave.s.counts;
@@ -2605,7 +2608,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, sky_pdf,
                 chain, strata, chain_throughput);
             viewed = true;
-            camera_pending = mediaUsed();
+            camera_pending = fullTarget();
             raster = dom.raster;
             b = 0u;
             last_b = scene.maxBounces();
@@ -2697,7 +2700,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
             }
             front_n = surface.smooth_n;
-            if (mediaUsed()) {
+            if (scene.mediaUsed()) {
                 turned = facingSign(surface.material.transmission, surface.geometry_n, ray.unit_direction) < 0.0f;
             }
             is_inside = surface.material.transmission > 0.0f && arrivesBehind(ray.unit_direction, surface.geometry_n);
@@ -3111,7 +3114,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (refracted && !through) {
                 is_inside = !is_inside;
             }
-            if (mediaUsed() && surfaceEncloses(surface)) {
+            if (scene.mediaUsed() && surfaceEncloses(surface)) {
                 // Into the medium on the side the ray leaves by
                 let faced_n: float3 = select(surface.geometry_n, - surface.geometry_n, turned);
                 let sides: MediumSides = mediumSides(scene, surface, faced_n, Medium(scatter_in, extinction_in, g_in),
@@ -3190,7 +3193,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (replay && b == stop && rc == RC_ENV && hit.instance_index != UINT_MAX) {
             return fail;
         }
-        if (mediaUsed()) {
+        if (scene.mediaUsed()) {
             var ended: Shift = {};
             let unscattered: uint = b;
             if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
