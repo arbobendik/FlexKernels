@@ -351,31 +351,32 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
 
 [ForceInline] public bool mediaUsed() { return fullTarget(); }
 
-// A volume alone's face: the second slot alone, leaving into the volume alone around it (outer)
-func mediumSides(surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3, outside: Medium,
-    outer: uint) -> MediumSides {
+// A volume alone's face: the second slot alone, leaving into the volume alone around it
+func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3,
+    hit: Hit) -> MediumSides {
     var sides: MediumSides = MediumSides(medium, medium, uint4(filling, filling), n);
     // Its face is a vertex as any other's, spending one of the path's bounces (LAST_VERTEX)
     if (surfaceEncloses(surface) && surface.alone) {
         // One slot: a volume alone entered inside another replaces it, the outer's medium dropped inside the inner
         sides.fillings.y = surfaceFills(surface);
-        if (dot(dir, n) > 0.0f) sides.fillings.w = outer;
+        if (dot(dir, n) > 0.0f) sides.fillings.w = scene.outsideAlone(hit);
     } else if (surfaceEncloses(surface)) {
         sides.behind = surfaceVolume(surface);
         sides.fillings.x = surfaceFills(surface);
         if (dot(dir, n) > 0.0f) {
-            sides.front = outside;
+            sides.front = scene.outsideMedium(hit);
             sides.fillings.z = UINT_MAX;
+            if (scene.varyingUsed()) sides.fillings.z = scene.outsideFills(hit);
         }
     }
     return sides;
 }
 
-func shadowContext(surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, own: Hit, fiber: bool, outside: Medium, outer: uint) -> ShadowContext {
+func shadowContext<S: IScene>(scene: S, surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, own: Hit, fiber: bool) -> ShadowContext {
     var context: ShadowContext = ShadowContext(extinction, extinction, uint4(filling, filling), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
     if (surfaceEncloses(surface)) {
-        let sides: MediumSides = mediumSides(surface, select(surface.geometry_n, - surface.geometry_n, turned),
-            Medium(float3(0.0f), extinction, 0.0f), filling, dir, outside, outer);
+        let sides: MediumSides = mediumSides(scene, surface, select(surface.geometry_n, - surface.geometry_n, turned),
+            Medium(float3(0.0f), extinction, 0.0f), filling, dir, own);
         context = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
         if (turned) {
             context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.zwxy, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
@@ -814,7 +815,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* SMS at a vertex (manifoldSample), its one compiled copy: on CUDA a direct callable of the host's */ \
     X(float3, manifoldCallable, (ManifoldVertex v, uint seed, float3 throughput, float3 spectral_weight), \
         "vec3<f32>(0.0)", "fcptManifoldCallable($0, $1, $2, $3)") \
+    /* The medium a ray leaving a volume through the face of hit enters, and its key where it varies, else UINT_MAX */ \
     X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
+    X(uint, outsideFills, (Hit hit), "0xFFFFFFFFu", "fcptOutsideFills($0)") \
     /* Of a volume alone's face, the volume alone a ray leaving it enters, else UINT_MAX */ \
     X(uint, outsideAlone, (Hit hit), "0xFFFFFFFFu", "fcptOutsideAlone($0)") \
     /* Medium the camera is in, its varying material key and its volume alone's, each else UINT_MAX */ \
@@ -2222,8 +2225,8 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             if (i <= split) pre = pre * t1 * beer; else post = post * t1 * beer;
             if (i < split) pre = pre * (w_p * g_gen); else post = post * (w_p * g_gen);
             let faced_n: float3 = select(st.n_g, -st.n_g, facingSign(mat_p.transmission, st.n_g, wi_x) < 0.0f);
-            let sides: MediumSides = mediumSides(surf_p, faced_n, Medium(float3(0.0f), ext_1, 0.0f), fill_1, wi_x,
-                scene.outsideMedium(hit_star), scene.outsideAlone(hit_star));
+            let sides: MediumSides = mediumSides(scene, surf_p, faced_n, Medium(float3(0.0f), ext_1, 0.0f), fill_1, wi_x,
+                hit_star);
             let front_p: bool = (dot(st.wo_p, st.n_g) > 0.0f) == (dot(st.n_g, faced_n) > 0.0f);
             ext_1 = select(sides.behind.extinction, sides.front.extinction, front_p);
             ext_1 = select(ext_1, float3(upsample(ext_1, wavelength)), wavelength > 0.0f);
@@ -2937,9 +2940,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var context: ShadowContext = ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false,
             0.0f, 0.0f, noHit(), false);
         if (nee && used) {
-            context = shadowContext(surface, turned, extinction_in, filling, ray.unit_direction, b,
-                arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair, scene.outsideMedium(hit),
-                scene.outsideAlone(hit));
+            context = shadowContext(scene, surface, turned, extinction_in, filling, ray.unit_direction, b,
+                arrivalLobe(b, prev.lobe), hit.distance, width, hit, hair);
         }
         if (samples_light) {
             let light_n: float3 = select(surface.smooth_n, float3(0.0f), hair);
@@ -3247,8 +3249,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (mediaUsed() && surfaceEncloses(surface)) {
                 // Into the medium on the side the ray leaves by
                 let faced_n: float3 = select(surface.geometry_n, - surface.geometry_n, turned);
-                let sides: MediumSides = mediumSides(surface, faced_n, Medium(scatter_in, extinction_in, g_in), filling,
-                    ray.unit_direction, scene.outsideMedium(hit), scene.outsideAlone(hit));
+                let sides: MediumSides = mediumSides(scene, surface, faced_n, Medium(scatter_in, extinction_in, g_in),
+                    filling, ray.unit_direction, hit);
                 let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced_n) > 0.0f);
                 scatter_in = select(sides.behind.scatter, sides.front.scatter, front);
                 scatter_in = select(scatter_in, float3(upsample(scatter_in, wavelength)), wavelength > 0.0f);
