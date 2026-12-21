@@ -471,6 +471,16 @@ public float inverseSqrt(float x) {
     default: return true;
     }
 }
+// Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
+[ForceInline] public bool absorptiveUsed() {
+    __target_switch {
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(ABSORPTION)";
+#endif
+    case cpp: return true;
+    default: return false;
+    }
+}
 public float unshared(float x) {
     __target_switch {
     case wgsl: __intrinsic_asm "$0";
