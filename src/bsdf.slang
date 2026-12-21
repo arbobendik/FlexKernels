@@ -445,6 +445,23 @@ public float inverseSqrt(float x) {
     default: return true;
     }
 }
+[ForceInline] public bool coatUsed() {
+    __target_switch {
+    case glsl: __intrinsic_asm "(COAT)";
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(COAT)";
+#endif
+    default: return true;
+    }
+}
+[ForceInline] public bool dispersiveUsed() {
+    __target_switch {
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(DISPERSION)";
+#endif
+    default: return true;
+    }
+}
 // Whether any surface is both rough and clear
 [ForceInline] public bool roughClearUsed() {
     __target_switch {
@@ -839,7 +856,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 [CudaDeviceExport] public func coatFrame(material: Material, n: float3) -> CoatFrame {
     var frame: CoatFrame = CoatFrame(float3(0.0f), 0.0f, 0.0f);
-    if (material.coat > 0.0f) {
+    if (coatUsed() && material.coat > 0.0f) {
         let given: bool = dot(material.coat_normal, material.coat_normal) > 0.0f;
         var n_c: float3 = n;
         if (given) {
@@ -995,7 +1012,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let v: float3 = negate(in_dir);
     let n_i: float3 = facing(n, v);
     let coat_frame: CoatFrame = coatFrame(material, n_i);
-    let coat_h: float3 = select(float3(0.0f), coat_frame.normal, material.coat > 0.0f);
+    let coat_h: float3 = select(float3(0.0f), coat_frame.normal, coatUsed() && material.coat > 0.0f);
     return lobeWeights(in_dir, v, n_i, n_i, coat_h, n_i, coat_h, anisotropicFrame(material, n_i),
         sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material), material, eta_i, eta_o);
 }
