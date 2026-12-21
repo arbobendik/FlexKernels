@@ -616,12 +616,27 @@ func bundlePoint(origin: float2, cell: uint, jitter: float2, width: float) -> fl
     return select(folded > 1.0f, 2.0f - folded, folded);
 }
 
-// The width, in random numbers, of a bundle's patch of start points
+// The width, in random numbers, of a bundle's square of directions and of an emitter's patch of start points
+static const float BDPT_SPREAD = 0.02f;
 static const float BDPT_PATCH = 0.125f;
+
+// The random numbers (side^2, angle / 2 PI) of q's point on the unit disk by the concentric map (Shirley and Chiu),
+// uniform as q is: a square of q a square patch of the disk, or of an ellipse through shapePoint
+func bdptConcentric(q: float2) -> float2 {
+    let a: float2 = 2.0f * q - float2(1.0f);
+    let wide: bool = abs(a.x) > abs(a.y);
+    let r: float = select(a.x, a.y, !wide);
+    let phi: float = select(0.25f * PI * a.y / a.x, 0.5f * PI - 0.25f * PI * a.x / a.y, !wide);
+    let d: float2 = select(r == 0.0f, float2(0.0f), r * float2(cos(phi), sin(phi)));
+    let turn: float = atan2(d.y, d.x) * 0.5f * INV_PI;
+    return float2(dot(d, d), turn - floor(turn));
+}
 
 // A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares, the pick the
 // bundle's (bundle.x the noise origin of its tile's first pixel, bundle.y the ray's cell). An emitter's uniform point
-// and a cosine direction about its emitting side; at infinity the bundle's direction toward the sky by its CDF or into
+// and a cosine direction about its emitting side, a triangle's, a rectangle's or an ellipse's on the bundle's grids:
+// points over a patch BDPT_PATCH wide, directions over a square BDPT_SPREAD wide, both placed by the bundle, a
+// two-sided triangle's side the bundle's; at infinity the bundle's direction toward the sky by its CDF or into
 // the sun's cone, from a uniform point of the scene's box seen along it, a patch BDPT_PATCH wide of one of the faces it
 // shows, the bundle's rays parallel. PDF_area and PDF_direction carry the share; false where none starts
 func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: BdptStart, out dir: float3,
@@ -660,7 +675,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
     let shared: uint = noiseAddress(bundle.x, BDPT_LIGHT_ADDRESS);
     let pick: float = draw(shared, NOISE_LIGHT_PICK).value;
     var random_uv: float2 = drawPair(address, NOISE_LIGHT_U);
-    let random_dir: float2 = drawPair(address, NOISE_DIR_1);
+    var random_dir: float2 = drawPair(address, NOISE_DIR_1);
     if (pick < sky + sun) {
         let center: float3 = scene.sceneCenter();
         let extent: float3 = scene.sceneExtent();
@@ -705,6 +720,11 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+    if (!lamp || shape == 1u || shape == 2u) {
+        random_uv = bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y, random_uv, BDPT_PATCH);
+        if (lamp && shape == 2u) random_uv = bdptConcentric(random_uv);
+        random_dir = bundlePoint(2.0f * drawPair(shared, NOISE_LENS_X), bundle.y, random_dir, BDPT_SPREAD);
+    }
     // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / PI
     let cos_light: float = sqrt(1.0f - random_dir.x);
     let local: float3 = float3(sqrt(random_dir.x) * cos(2.0f * PI * random_dir.y), cos_light,
@@ -760,7 +780,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
         if (lamp) {
             normal = - normal;
         } else if (scene.twoSided()) {
-            normal = select(normal, - normal, draw(address, NOISE_LOBE).value < 0.5f);
+            normal = select(normal, - normal, draw(shared, NOISE_LOBE).value < 0.5f);
             pdf_dir *= 0.5f;
         }
         var triangle_index: uint = UINT_MAX;
