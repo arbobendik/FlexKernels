@@ -712,6 +712,7 @@ Vector<float, 4> HookScene_majorantCells_0(uint32_t, V) { return Vector<float, 4
 float HookScene_majorantCell_0(uint32_t, uint32_t) { return 0; }
 Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
 uint32_t HookScene_outsideAlone_0(Hit) { return NONE; }
+uint32_t HookScene_outsideFills_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_cameraMedium_0(V, float, U2* filling) { *filling = U2(NONE, NONE); return camera_medium; }
 Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }
 void HookScene_scattered_0(V, V) {}
