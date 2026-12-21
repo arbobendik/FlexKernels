@@ -24,12 +24,14 @@ Light HookScene_light_0(uint32_t) { return Light{lamp_at, 0, V(1, 1, 1), 1, 0}; 
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptShadowFirst() { return true; }
+static Medium outside = {V(0, 0, 0), V(0.7f, 0.8f, 0.9f)};  // Medium outside all volumes
+Medium HookScene_outsideMedium_0(Hit) { return outside; }
+uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 
 int main() {
     const V up(0, 0, 1), ZERO(0, 0, 0), ONE(1, 1, 1);
     const unsigned NONE = 0xFFFFFFFFu, FILLS = 7, AIR = 3;
     const V carried(0.2f, 0.2f, 0.2f), extinct(4, 5, 6);
-    Medium outside = {ZERO, V(0.7f, 0.8f, 0.9f)};  // Medium outside all volumes
     int cases = 0, differ = 0;
     for (const bool encloses : {false, true})
         for (const float arriving : {-1.0f, 1.0f})
@@ -41,7 +43,7 @@ int main() {
                         Surface faced = {up, g, 0, {ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 1}, false, 0, 1, encloses,
                             {ONE, extinct}, FILLS};
                         ShadowContext context = shadowContext_0(&faced, turned, carried, Vector<uint32_t, 2>(AIR, 0xFFFFFFFFu), in, 5, 2,
-                            0.75f, 0.125f, &none, false, &outside, 0xFFFFFFFFu);
+                            0.75f, 0.125f, &none, false);
                         lamp_at = light;
                         sampleLightTree_0(ZERO, light, light, 0, false, 77, &context);
                         V ext[2] = {carried, carried};
