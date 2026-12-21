@@ -239,8 +239,8 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# more samples (31 of 576 at 512 before bundles), until each scene gets a stored reference
 	build/bdpt-cpu scene=acjkm spp=512 out=
 	# Sun, smooth normals, alpha and panes, media, Principled walls, cornell.blend, sheen, translucent, toon,
-	# coat and soft lamps, limits by kind and passes
-	build/bdpt-cpu scene=lnopqstuvwx spp=512 out=
+	# coat and soft lamps, spots, limits by kind and passes
+	build/bdpt-cpu scene=lnopqstuvwxy spp=512 out=
 	build/bdpt-cpu scene=fr spp=128 out=
 	build/bdpt-s1-cpu scene=a spp=256 out=
 	build/bdpt-s3-cpu scene=a spp=256 out=
