@@ -119,6 +119,7 @@ bool fcptVaryingUsed() { return false; }                  bool fcptHairUsed() { 
 bool fcptLampsUsed() { return false; }                    bool fcptDispersionUsed() { return false; }
 bool fcptCameraMediaUsed() { return true; }
 Vector<float, 4> HookScene_sceneSphere_0() { return Vector<float, 4>(0, 0, 0, 0); }
+bool fcptMediaUsed() { return true; }
 bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
 bool fcptManifoldUsed() { return false; }
