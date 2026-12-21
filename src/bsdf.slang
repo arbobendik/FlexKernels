@@ -454,6 +454,23 @@ public float inverseSqrt(float x) {
     default: return true;
     }
 }
+[ForceInline] public bool coatUsed() {
+    __target_switch {
+    case glsl: __intrinsic_asm "(COAT)";
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(COAT)";
+#endif
+    default: return true;
+    }
+}
+[ForceInline] public bool dispersiveUsed() {
+    __target_switch {
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(DISPERSION)";
+#endif
+    default: return true;
+    }
+}
 // Whether any surface is both rough and clear
 [ForceInline] public bool roughClearUsed() {
     __target_switch {
@@ -847,7 +864,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 [CudaDeviceExport] public func coatFrame(material: Material, n: float3) -> CoatFrame {
     var frame: CoatFrame = CoatFrame(float3(0.0f), 0.0f, 0.0f, 0.0f);
-    if (material.coat > 0.0f) {
+    if (coatUsed() && material.coat > 0.0f) {
         let given: bool = dot(material.coat_normal, material.coat_normal) > 0.0f;
         var n_c: float3 = n;
         if (given) {
@@ -970,7 +987,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var F_gloss: float3 = half.F_dielectric;
     var F_clear: float3 = half.F_dielectric;
     if (layered) {
-        let crossed: float3 = select(float3(1.0f), material.coat_tint * material.coat_tint, material.coat > 0.0f);
+        let crossed: float3 = select(float3(1.0f), material.coat_tint * material.coat_tint, coatUsed() && material.coat > 0.0f);
         again = layerAgain(half.F_dielectric * half.G1_l * crossed, half.over);
         if (material.transmission > 0.0f) clear = layerAgain(half.F_dielectric * crossed, half.over);
         F_clear *= half.over * layer.gloss * clear;
@@ -1029,7 +1046,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let v: float3 = negate(in_dir);
     let n_i: float3 = facing(n, v);
     let coat_frame: CoatFrame = coatFrame(material, n_i);
-    let coat_h: float3 = select(float3(0.0f), coat_frame.normal, material.coat > 0.0f);
+    let coat_h: float3 = select(float3(0.0f), coat_frame.normal, coatUsed() && material.coat > 0.0f);
     return lobeWeights(in_dir, v, n_i, n_i, coat_h, n_i, coat_h, anisotropicFrame(material, n_i),
         sheenProfile(v, n_i, material), coat_frame, material, eta_i, eta_o);
 }
@@ -1109,7 +1126,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let mu: float = max(dot(n_i, l), 0.0f);
     var pass: float3 = float3(1.0f);
     if (sheenUsed()) pass = sheenPass(mu, n_i, material);
-    if (coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame).x;
+    if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame).x;
     return pass;
 }
 
@@ -1157,7 +1174,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
         toward = stretchedAlpha(frame.alphas, x2 / max(x2 + w.y * w.y, LEAST_NORMAL), mu);
         even = float2(stretchedAlpha(frame.alphas, 0.8535534f, 0.5f), stretchedAlpha(frame.alphas, 0.1464466f, 0.5f));
     }
-    {
+    if (sheenUsed() || coatUsed()) {
         var coat_frame: CoatFrame = coatFrame(material, n_i);
         if (r < 0.0f) coat_frame.ior = 0.0f;
         let coated: bool = coat_frame.ior > 0.0f;

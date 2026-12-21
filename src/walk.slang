@@ -808,7 +808,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, varyingUsed, (), false, "fcptVaryingUsed()") \
     XB(bool, subsurfaceUsed, (), false, "fcptSubsurfaceUsed()") \
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
-    XB(bool, dispersionUsed, (), true, "fcptDispersionUsed()") \
+    XB(bool, dispersionUsed, (), dispersiveUsed(), "fcptDispersionUsed()") \
     XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     /* Whether any surface is both rough and clear: any closure, texel and kind of ray by itself, as a wrong no */ \
@@ -2019,7 +2019,7 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> fl
     if (!refracting && (!same_geom || !(n_i_dot_l > 0.0f))) return float3(0.0f);
     if (refracting && st.eta.x * st.eta.x * (1.0f - v_dot_h * v_dot_h) >= st.eta.y * st.eta.y) return float3(0.0f);
     let alpha: float = mat.roughness * mat.roughness; let frame: AnisotropicFrame = anisotropicFrame(mat, st.n_i);
-    let coat_frame: CoatFrame = coatFrame(mat, st.n_i); let coat_h: float3 = select(float3(0.0f), coat_frame.normal, mat.coat > 0.0f);
+    let coat_frame: CoatFrame = coatFrame(mat, st.n_i); let coat_h: float3 = select(float3(0.0f), coat_frame.normal, coatUsed() && mat.coat > 0.0f);
     let w: Weights = lobeWeights(-st.v_p, st.v_p, st.n_i, st.h, coat_h, st.h, coat_h, frame,
         sheenProfile(st.v_p, st.n_i, mat), coat_frame, mat, st.eta.x, st.eta.y);
     let g1_v: float = maskingG1(st.v_p, st.n_i, 1.0f, alpha, frame);
