@@ -560,12 +560,13 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
     scene.splat(seen.raster, color * scale);
 }
 
-// A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares. An emitter's uniform
-// point and a cosine direction about its emitting side; at infinity a direction toward the sky by its CDF or into the
-// sun's cone, from a uniform point of the disk of the scene's bounding sphere across it. PDF_area and PDF_direction
-// carry the share; false where none starts
-func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir: float3, out pdf_area: float,
-    out pdf_dir: float, out radiance: float3, out emitter: Hit) -> bool {
+// A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares, the pick the
+// bundle's (bundle.x the noise origin of its tile's first pixel, bundle.y the ray's cell). An emitter's uniform point
+// and a cosine direction about its emitting side; at infinity a direction toward the sky by its CDF or into the sun's
+// cone, from a uniform point of the disk of the scene's bounding sphere across it. PDF_area and PDF_direction carry the
+// share; false where none starts
+func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: BdptStart, out dir: float3,
+    out pdf_area: float, out pdf_dir: float, out radiance: float3, out emitter: Hit) -> bool {
     start = BdptStart(float3(0.0f), UINT_MAX, 0.0f, 0u, float3(0.0f), float4(0.0f));
     dir = float3(0.0f);
     pdf_area = 0.0f;
@@ -575,7 +576,8 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
     let lights: uint4 = scene.bdptLights();
     let sky: float = asfloat(lights.y);
     let sun: float = asfloat(lights.z);
-    let pick: float = draw(address, NOISE_LIGHT_PICK).value;
+    // The bundle's pick, its first pixel's own
+    let pick: float = draw(noiseAddress(bundle.x, BDPT_LIGHT_ADDRESS), NOISE_LIGHT_PICK).value;
     let random_uv: float2 = drawPair(address, NOISE_LIGHT_U);
     let random_dir: float2 = drawPair(address, NOISE_DIR_1);
     if (pick < sky + sun) {
@@ -723,7 +725,7 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
 // Up to last - 1 vertices past y_0: paths of k = s + t - 1 <= last edges, t >= 1. Its throughput in RGB and at the
 // sample's wavelength hero, the dispersive vertices sampled at hero; past one, its RGB part from there and its
 // spectral part up to there
-func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, share: float, hero: float,
+func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float,
     spectral_weight: float3,
     inout lights: BdptVertex[BDPT_VERTICES], out start: BdptStart) -> uint {
     let address: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS);
@@ -732,7 +734,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
     var pdf_dir: float;
     var radiance: float3;
     var emitter: Hit;
-    if (!bdptEmit(scene, address, start, dir, pdf_area, pdf_dir, radiance, emitter)) {
+    if (!bdptEmit(scene, address, bundle, start, dir, pdf_area, pdf_dir, radiance, emitter)) {
         return 0u;
     }
     // dVCM = Mis(PDF_direct_area / PDF_emission), PDF_direct_area of the light tree from y_1 alone, at its use
@@ -1201,14 +1203,14 @@ struct BdptJoining {
 // One camera sample: its light subpath, then its camera subpath from the domain met, segment by segment through the
 // media, RGB up to its first dispersive vertex and at the sample's wavelength hero past it as the path tracer's, every
 // strategy's contribution to color (the glow of emission seen directly apart), splats to the film
-func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, share: float, paired: bool, hero: float,
-    spectral_weight: float3, inout color: float3, inout glow: float3) {
+func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, bundle: uint2, scale: float, share: float, paired: bool,
+    hero: float, spectral_weight: float3, inout color: float3, inout glow: float3) {
     let last: uint = min(scene.maxBounces() + 2u, BDPT_VERTICES + 1u);
     var lights: BdptVertex[BDPT_VERTICES];
     var start: BdptStart;
     var count: uint = 0u;
-    if (FK_BDPT_STRATEGY != 1 && paired) count = bdptLightPath(scene, seed, last, scale, share, hero, spectral_weight,
-        lights, start);
+    if (FK_BDPT_STRATEGY != 1 && paired) count = bdptLightPath(scene, seed, bundle, last, scale, share, hero,
+        spectral_weight, lights, start);
     // The camera: dVCM = Mis(1 / PDF_camera), dVC = 0, its segment from the near plane in the camera's medium
     var ray: Ray = Ray(dom.x0, normalize(dom.x1 - dom.x0));
     let camera: CameraPdf = scene.cameraPdf(dom.x0, ray.unit_direction);
@@ -1517,13 +1519,17 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     }
     let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     let scale: float = 1.0f / float(scene.samples());
-    // Light subpaths per sample (a pass over the image), all lights together: exactly that many camera paths pair with
-    // one each, those whose pixel's rank in the pass's hashed permutation of the pixels is below it, at most one each
-    // (0: every one); share, the chance of a pixel's, the light-subpath strategies' count against the camera's
-    let pixels: uint = scene.renderSize().x * scene.renderSize().y;
+    // Light subpaths per sample (a pass over the image), all lights together, in bundles of 64: the camera paths of
+    // the 8 x 8 tiles of pixels whose tile's rank in the pass's hashed permutation of the tiles is below the asked
+    // count / 64 pair with one each (0: every one), a bundle each tile; share, the chance of a pixel's, the
+    // light-subpath strategies' count against the camera's
+    let tiles_x: uint = (scene.renderSize().x + 7u) / 8u;
+    let tiles: uint = tiles_x * ((scene.renderSize().y + 7u) / 8u);
     let asked: uint = scene.bdptLights().w >> 1u;
-    let light_paths: uint = select(pixels, min(asked, pixels), asked > 0u);
-    let share: float = float(light_paths) / float(pixels);
+    let bundles: uint = select(tiles, min(asked / 64u, tiles), asked > 0u);
+    let share: float = float(bundles) / float(tiles);
+    let tile: uint2 = global_invocation_id.xy / 8u;
+    let cell: uint = (global_invocation_id.x & 7u) | (global_invocation_id.y & 7u) << 3u;
     let last: uint = min(scene.maxBounces() + 2u, BDPT_VERTICES + 1u);
     var seen: float3 = float3(0.0f);
     var color: float3 = float3(0.0f);
@@ -1540,16 +1546,18 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
             hero = drawn.x;
             spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
         }
-        let paired: bool = light_paths >= pixels || bdptRank(pixel, pixels, pcg(k ^ 0x9E3779B9u).state) < light_paths;
+        let paired: bool = bundles >= tiles || bdptRank(tile.x + tiles_x * tile.y, tiles, pcg(k ^ 0x9E3779B9u).state)
+            < bundles;
+        let bundle: uint2 = uint2(noiseOrigin(tile * 8u, k), cell);
         var path: Domain = dom;
         if (seedDomain(scene, p, seed, path)) {
-            bdptSample(scene, path, seed, scale, share, paired, hero, spectral_weight, color, glow);
+            bdptSample(scene, path, seed, bundle, scale, share, paired, hero, spectral_weight, color, glow);
         } else {
             seen += scene.missed(p, path, scale);
             // The light subpath of a camera sample that met nothing traced all the same
             var lights: BdptVertex[BDPT_VERTICES];
             var start: BdptStart;
-            if (paired) bdptLightPath(scene, seed, last, scale, share, hero, spectral_weight, lights, start);
+            if (paired) bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, lights, start);
         }
     }
     scene.addColor(p, float4(seen + (color + glow) * scale, 1.0f));

@@ -816,7 +816,7 @@ void HookScene_splat_0(V2 raster, V value) {
 }
 static uint32_t asuint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 // w: whether the scene has volumes, where light subpaths may start in a medium; past it the light subpaths per sample
-// (lightpaths=N, 0 for one per pixel)
+// (lightpaths=N, 0 for one per pixel), traced in bundles of 64, one per 8 x 8 tile of pixels
 static uint32_t light_paths = 0;
 Vector<uint32_t, 4> HookScene_bdptLights_0() {
     return Vector<uint32_t, 4>(sun, asuint(p_sky), asuint(p_sun), (volumes ? 1u : 0u) | light_paths << 1);
@@ -1129,8 +1129,12 @@ int main(int argc, char** argv) {
         if (std::string("abcmnpsv").find(scene) != std::string::npos && rows == "all")
             limits.push_back({" bl", 4u | 4u << 6 | 12u << 12 | 0u << 18 | 8u << 24}),
                 limits.push_back({" d1", 1u | 2u << 6 | 31u << 12 | 31u << 18 | 31u << 24});
+        // Scenes a's emitting triangles and k's lamps lit by 3 bundles of light subpaths per sample, the camera paths of
+        // the other tiles pairing with none: 3 of 9 tiles at the default size
+        if ((scene == 'a' || scene == 'k') && rows == "all") limits.push_back({" b3", 0x1F7DF7DFu});
+        const uint32_t asked = light_paths;
         for (const auto& [tag, limit] : limits) {
-            row = tag, fkBounceLimits = limit;
+            row = tag, fkBounceLimits = limit, light_paths = tag == " b3" ? 3u * 64u : asked;
             if (!tag.empty()) printf("scene %c%s: fkBounceLimits 0x%08X\n", scene, tag.c_str(), limit);
             std::string stem = out + "/" + scene + tag + "-";
             std::replace(stem.begin(), stem.end(), ' ', '-');
@@ -1186,7 +1190,7 @@ int main(int argc, char** argv) {
             }
             if (mode == "compare") failed += compare(scene, pt, bd);
         }
-        row = "", fkBounceLimits = 0x1F7DF7DFu;
+        row = "", fkBounceLimits = 0x1F7DF7DFu, light_paths = asked;
     }
     return failed;
 }
