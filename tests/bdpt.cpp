@@ -709,8 +709,31 @@ static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which th
 static long crooked_surfaces = 0;  // Asked along no unit direction, as one of two points rounding to one is
 static long transmitted = 0, met = 0;  // Surfaces a transmitted ray met, of all met by paths
 static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
+// Sky and sun starts: rays from over 1e-3 R outside the scene's bounding box, R half its diagonal, toward the side of
+// its centre, the camera's aside, which none leaving a surface or passing the sun is; of them those that, R along them,
+// lie on no face of the box they enter it by (to 1e-4 R) and those not exactly parallel to their bundle's first, a
+// bundle the light subpaths of an 8 x 8 pixel tile in a frame (none may be either)
+static V start_center, start_extent;       // The scene's bounding box, set once its scene is built
+static V start_camera;                     // The camera's origin, set with it
+static std::array<uint32_t, 3> bundle_key;  // Frame and tile of the pixel bdpt_hook runs, set by render
+static std::map<std::array<uint32_t, 3>, V> bundle_dirs;
+static long far_starts = 0, far_off = 0, far_unparallel = 0;
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
     const Hit hit = intersect(ray, max_len, surface, left);
+    const V d = ray.unit_direction, h = start_extent, o = ray.origin - start_center;
+    const float r = lengthv(h), at[3] = {o.x, o.y, o.z}, to[3] = {d.x, d.y, d.z}, half[3] = {h.x, h.y, h.z};
+    bool outside = false, on = true, entered = false;
+    for (int k = 0; k < 3; k++) {
+        const float q = at[k] + r * to[k], over = fabsf(q) - half[k];
+        outside |= fabsf(at[k]) > half[k] + 1e-3f * r;
+        on &= over <= 1e-4f * r, entered |= fabsf(over) <= 1e-4f * r && q * to[k] < 0;
+    }
+    if (outside && dotv(o, d) < 0 && lengthv(ray.origin - start_camera) > 1e-3f * r) {
+        far_starts++;
+        far_off += !on || !entered;
+        const auto [first, fresh] = bundle_dirs.emplace(bundle_key, d);
+        far_unparallel += !fresh && !(first->second.x == d.x && first->second.y == d.y && first->second.z == d.z);
+    }
     last_dir = ray.unit_direction;
     if (trace_on) trace_log.push_back(hit.instance_index == NONE ? 0x80000000u : hit.is_point_light ?
         0x40000000u | hit.instance_index : hit.triangle_index);
@@ -787,8 +810,38 @@ V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t, uint32_t, 
     if (l.shape == 0 || l.shape == 3) return dotv(scaled(dir, -1), l.axis) >= l.cone ? l.L : ZERO;
     return dotv(dir, crossv(l.a, l.b)) > 0 ? l.L : ZERO;
 }
+// Lamps' points asked of: off their lamp (none may be: a sphere's off its sphere, a soft lamp's farther than r from c and
+// a start's off the disk across its direction), and light subpaths' starts (bdptEmit's, depth 0 and length 1) and those
+// of them leaving a rectangle's or an ellipse's back, against its emitting side -(a x b), or outside a spot's cone (none
+// may); the sun aside, its starts on the scene's bounding box; of emissive triangles (two-sided on the CPU) likewise the
+// points off their triangle and the starts
+static long lamp_off = 0, lamp_starts = 0, lamp_behind = 0, tri_off = 0, tri_starts = 0;
 // A lamp's: its emission alone toward dir, as FCPT's fcptLightSurfaceAt
 Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint32_t depth, float length) {
+    if (hit.is_point_light && hit.instance_index != sun) {
+        const Lamp& l = lamps[hit.instance_index];
+        const bool start = depth == 0 && length == 1.0f;
+        const V d = point - l.c, n = crossv(l.a, l.b);
+        if (l.shape == 1 || l.shape == 2) {
+            const float u = dotv(d, l.a) / dotv(l.a, l.a), v = dotv(d, l.b) / dotv(l.b, l.b);
+            lamp_off += fabsf(dotv(d, unit(n))) > 1e-5f
+                || (l.shape == 1 ? fmaxf(fabsf(u), fabsf(v)) : u * u + v * v) > 1 + 1e-5f;
+            lamp_behind += start && dotv(dir, n) <= 0;
+        } else {
+            lamp_behind += start && dotv(scaled(dir, -1), l.axis) < l.cone - 1e-5f;
+            lamp_off += l.shape == 0 ? fabsf(lengthv(d) - l.r) > 1e-4f * l.r
+                : lengthv(d) > l.r * (1 + 1e-5f) || start && fabsf(dotv(d, unit(dir))) > 1e-4f * l.r;
+        }
+        lamp_starts += start;
+    }
+    if (!hit.is_point_light) {
+        const Tri& t = tris[hit.triangle_index];
+        const V e1 = t.b - t.a, e2 = t.c - t.a, d = point - t.a;
+        const float d11 = dotv(e1, e1), d12 = dotv(e1, e2), d22 = dotv(e2, e2), det = d11 * d22 - d12 * d12;
+        const float u = (d22 * dotv(d, e1) - d12 * dotv(d, e2)) / det, v = (d11 * dotv(d, e2) - d12 * dotv(d, e1)) / det;
+        tri_off += fabsf(dotv(d, t.n)) > 1e-5f || u < -1e-5f || v < -1e-5f || u + v > 1 + 1e-5f;
+        tri_starts += depth == 0 && length == 1.0f;
+    }
     if (hit.is_point_light) {
         Surface lamp = {};
         lamp.material.emissive = HookScene_calculatePointLightContrib_0(hit.instance_index, dir, depth + 1, 0, length);
@@ -1119,6 +1172,7 @@ static Image render(int which, uint32_t spp) {
         frame_color.assign(3 * W * H, 0), frame_splat.assign(3 * W * H, 0);
         for (uint32_t y = 0; y < H; y++)
             for (uint32_t x = 0; x < W; x++) {
+                bundle_key = {frame_index, x / 8, y / 8};
                 if (which == 1) bdpt_hook(Vector<uint32_t, 3>(x, y, 0));
                 else if (which == 2) refPixel(x, y);
                 else pt_initial_hook(Vector<uint32_t, 3>(x, y, 0));
@@ -1320,6 +1374,8 @@ int main(int argc, char** argv) {
             continue;
         }
         buildScene(scene);
+        start_center = HookScene_sceneCenter_0(), start_extent = HookScene_sceneExtent_0();
+        start_camera = camera.origin, bundle_dirs.clear();
         printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
             lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);
         // The media scenes' rows: Cycles' volume bounces 0 and 1, 3 transparent passes, besides no limits; Blender's
@@ -1435,6 +1491,18 @@ int main(int argc, char** argv) {
                 failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);
         }
         row = "", fkBounceLimits = 0x1F7DF7DFu, light_paths = asked, light_bounces = most;
+        // Scene k's rectangle and ellipse lamps, every scene's emissive triangles and scenes j's and l's sky and sun
+        // start light subpaths wherever BDPT ran, but for s = 0 alone, which traces none
+        const bool glowing = std::any_of(tris.begin(), tris.end(), [](const Tri& t) { return dotv(t.m.emissive, ONE) > 0; });
+        const bool unstarted = mode != "pt" && mode != "trace" && BDPT_STRATEGY != 1 && (scene == 'k' && !lamp_starts || glowing && !tri_starts
+            || (scene == 'j' || scene == 'l') && !far_starts);
+        const bool bad = lamp_off || lamp_behind || tri_off || far_off || far_unparallel || unstarted;
+        printf("scene %c emitters: %ld light subpaths started on lamps, %ld leaving a lamp's back or outside a spot's cone, "
+            "%ld points off their lamp; %ld started on emissive triangles, %ld points off their triangle; %ld from the sky "
+            "and sun, %ld off the scene's box, %ld not parallel to their bundle%s\n", scene, lamp_starts, lamp_behind,
+            lamp_off, tri_starts, tri_off, far_starts, far_off, far_unparallel, bad ? "  FAILED" : "");
+        failed += bad;
+        lamp_off = lamp_starts = lamp_behind = tri_off = tri_starts = far_starts = far_off = far_unparallel = 0;
     }
     return failed;
 }
