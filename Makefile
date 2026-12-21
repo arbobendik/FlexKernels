@@ -154,6 +154,9 @@ build/cpp-bdpt/pathtracer.cpp: $(SOURCE) $(SLANGC)
 build/bdpt-cpu: tests/bdpt.cpp build/cpp-bdpt/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-bdpt $< -o $@
 
+build/bundles-cpu: tests/bundles.cpp build/cpp-bdpt/pathtracer.cpp
+	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-bdpt $< -o $@
+
 # BDPT's single strategies, unweighted (FK_BDPT_STRATEGY 1 s = 0 alone, 2 s = 1 alone, 3 t = 1 alone), each complete
 # for a scene of no delta lobes and so against the path tracer
 build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s2/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: \
@@ -218,7 +221,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 		build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
 		build/flight-cpu build/scatternee-cpu build/walk-cpu \
 		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu \
-		build/bdpt-cpu build/bdpt-s1-cpu build/bdpt-s3-cpu
+		build/bdpt-cpu build/bdpt-s1-cpu build/bdpt-s3-cpu build/bundles-cpu
 	$< < tests/golden-cuda.txt > build/cpu.txt
 	build/parity-untoon-cpu < tests/golden-cuda.txt | cmp - build/cpu.txt
 	build/albedo-cpu
@@ -234,6 +237,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/passes-cpu
 	build/dispersion-cpu
 	build/closures-cpu
+	build/bundles-cpu
 	build/bdpt-cpu scene=acfjkm spp=128 out=
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
