@@ -362,8 +362,6 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
     return select(LOBE_NONE, lobeRead(prev_lobe), b > 0u);
 }
 
-[ForceInline] public bool mediaUsed() { return fullTarget(); }
-
 // A volume alone's face: the second slot alone, leaving into the volume alone around it
 func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3,
     hit: Hit) -> MediumSides {
@@ -385,6 +383,15 @@ func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Mediu
     return sides;
 }
 
+// Whether a surface bounds glass absorbing by its material: closed (encloses), as a pane built as one plane has no way through it
+[ForceInline] func absorbs<S: IScene>(scene: S, surface: Surface) -> bool {
+    return absorptiveUsed() && !scene.mediaUsed() && surface.material.transmission > 0.0f && surface.encloses;
+}
+// Its extinction: beerLambert's sigma_a = -ln(absorption)
+func glassExtinction(material: Material) -> float3 {
+    return - log(max(material.absorption, float3(BIAS)));
+}
+
 func shadowContext<S: IScene>(scene: S, HELD surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, HELD own: Hit, fiber: bool) -> ShadowContext {
     var context: ShadowContext = ShadowContext(extinction, extinction, uint4(filling, filling), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
     if (surfaceEncloses(surface)) {
@@ -394,6 +401,10 @@ func shadowContext<S: IScene>(scene: S, HELD surface: Surface, turned: bool, ext
         if (turned) {
             context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.zwxy, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
         }
+    }
+    if (absorbs(scene, surface)) {
+        context.extinction_behind = glassExtinction(surface.material);
+        if (dot(dir, surface.geometry_n) > 0.0f) context.extinction_front = float3(0.0f);
     }
     return context;
 }
@@ -797,7 +808,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint2 filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
-        "shadowTransmittance($0, $1)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
+        "shadowTransmittance($0, $1, $2)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
     /* Hair's tables: a record texel by index, and a texel of baked sums by image at uv */ \
     X(float4, hairRecord, (uint index), "vec4<f32>(0.0)", "fcptHairRecord($0)") \
     X(float4, hairTexel, (uint image, float2 uv), "vec4<f32>(0.0)", "fcptHairTexel($0, $1)") \
@@ -816,6 +827,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, dispersionUsed, (), dispersiveUsed(), "fcptDispersionUsed()") \
     XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
+    XB(bool, mediaUsed, (), false, "fcptMediaUsed()") \
     /* Whether any surface is both rough and clear: any closure, texel and kind of ray by itself, as a wrong no */ \
     /* turns its rays back whole */ \
     XB(bool, roughGlassUsed, (), roughClearUsed(), "fcptRoughGlassUsed()") \
@@ -1212,7 +1224,7 @@ public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 
 }
 public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 origin, float3 direction, float from,
     float to, inout uint state, MediumRay ray, bool absorbing, inout float3 glowed) {
-    if (!mediaUsed() || !scene.varyingUsed() || all(material == UINT_MAX))
+    if (!scene.mediaUsed() || !scene.varyingUsed() || all(material == UINT_MAX))
         return exp(select(medium.extinction * (from - to), (medium.scatter - medium.extinction) * (to - from),
             absorbing));
     float3 passed = float3(1, 1, 1);
@@ -2634,7 +2646,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     wavelength: float, inout ray: Ray, inout throughput: float3, inout width: float, inout sel: Selection) {
     // Project ray origin to hit point
     ray.origin += hit.distance * ray.unit_direction;
-    if (mediaUsed()) {
+    if (scene.mediaUsed()) {
         // Medium transmittance to the hit, and a varying medium's emission
         if (scene.varyingUsed() && any(filling != UINT_MAX)) {
             if (!replay) {
@@ -2645,6 +2657,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             throughput *= flightWeight(scatter_in, extinction_in, hit.distance, false,
                 flightShares(withinSubsurface(scene, g_in), throughput));
         }
+    } else if (absorptiveUsed()) {
+        throughput *= exp(- extinction_in * hit.distance);
     }
     if (coneUsed()) {
         width += spread * hit.distance;
@@ -2802,6 +2816,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #define WAVE_LOAD(T, n) n = wave.s.n;
 #define WAVE_KEEP(T, n) if (RESAMPLE) n = wave.x.n;
         WAVE_LOCALS(WAVE_LOAD) WAVE_RESTIR(WAVE_KEEP)
+        // Constant where the scene has no volume or dispersion, a resumed path's too
+        if (!scene.mediaUsed()) { scatter_in = float3(0.0f); extinction_in = float3(0.0f); g_in = 0.0f; }
+        if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+        if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight = float3(1.0f); }
     } else
 #endif
     pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
@@ -2820,7 +2838,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         limits -= 1u << BOUNCE_TRANSPARENT;
     }
     // The camera's segment through its medium is still to cross, at each path's start
-    var camera_pending: bool = mediaUsed();
+    var camera_pending: bool = fullTarget();
 #ifdef FK_WAVE
     if (wave.resume) {
         last_b = wave.s.last_b; counts = wave.s.counts;
@@ -2859,7 +2877,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, sky_pdf,
                 chain, strata, chain_throughput);
             viewed = true;
-            camera_pending = mediaUsed();
+            camera_pending = fullTarget();
             raster = dom.raster;
             b = 0u;
             last_b = scene.maxBounces();
@@ -2959,7 +2977,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
             }
             front_n = surface.smooth_n;
-            if (mediaUsed()) {
+            if (scene.mediaUsed()) {
                 turned = facingSign(surface.material.transmission, surface.geometry_n, ray.unit_direction) < 0.0f;
             }
             is_inside = surface.material.transmission > 0.0f && arrivesBehind(ray.unit_direction, surface.geometry_n);
@@ -2969,7 +2987,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 last_b++;
             }
             facingRay(surface, ray.unit_direction);
-            if (is_inside) {
+            // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
+            if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(extinction_in == float3(0.0f)))) {
                 throughput *= beerLambert(hit.distance, surface.material.absorption);
             }
             scatter = !surface.skip;
@@ -3379,7 +3398,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (refracted && !through) {
                 is_inside = !is_inside;
             }
-            if (mediaUsed() && surfaceEncloses(surface)) {
+            if (absorbs(scene, surface)) {
+                // The glass's behind its face; before it, what the path came through, unknown where it came from behind
+                if (dot(dir, surface.geometry_n) < 0.0f) extinction_in = glassExtinction(material);
+                else if (dot(ray.unit_direction, surface.geometry_n) > 0.0f) extinction_in = float3(0.0f);
+            }
+            if (scene.mediaUsed() && surfaceEncloses(surface)) {
                 // Into the medium on the side the ray leaves by
                 let faced_n: float3 = select(surface.geometry_n, - surface.geometry_n, turned);
                 let sides: MediumSides = mediumSides(scene, surface, faced_n, Medium(scatter_in, extinction_in, g_in),
@@ -3460,7 +3484,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (replay && b == stop && rc == RC_ENV && hit.instance_index != UINT_MAX) {
             return fail;
         }
-        if (mediaUsed()) {
+        if (scene.mediaUsed()) {
             var ended: Shift = {};
             let unscattered: uint = b;
             if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,

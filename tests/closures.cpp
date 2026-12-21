@@ -118,6 +118,7 @@ Medium HookScene_cameraMedium_0(V, float, Vector<uint32_t, 2>* f) { *f = Vector<
 bool fcptVaryingUsed() { return false; }                  bool fcptHairUsed() { return false; }
 bool fcptLampsUsed() { return false; }                    bool fcptDispersionUsed() { return false; }
 bool fcptCameraMediaUsed() { return true; }
+bool fcptMediaUsed() { return true; }
 bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
 bool fcptManifoldUsed() { return false; }
