@@ -1525,6 +1525,65 @@ int main() {
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO, stepped = celled = false;
     }
     {
+        // The stepped fog a volume alone, glowing 1, in a constant medium around it of scatter s and extinction e, both
+        // colored: along the same ray over d = 3, 0.5 past the fog's box [0, 2]^3, against midpoint sums of
+        // T = exp(-e t - tau(t)): T(d) passed and as many flights through, T glow gathered in the box, T (s + the fog's)
+        // scattered, T (s + the fog's) t their distances. Controls: the same sums with its absorption left out of T, and
+        // with its scattering's color left out, must miss
+        const V s = V(0.4f, 0.1f, 0.01f), e = V(0.45f, 0.2f, 0.05f), mean = scaled(ONE, (s.x + s.y + s.z) / 3);
+        const V dir = V(0.48f, 0.36f, 0.8f);
+        const float d = 3;
+        const Vector<uint32_t, 2> alone(0xFFFFFFFFu, 0);
+        auto sums = [&](V s, V e, int c, double (&out)[4]) {
+            const int N = 30000;
+            double tau = 0;
+            out[1] = out[2] = out[3] = 0;
+            for (int k = 0; k < N; k++) {
+                const double dt = double(d) / N, t = (k + 0.5) * dt, z = 0.8 * t, x = 0.48 * t;
+                const double fog = z < 2 ? 0.3 * (1 + floor(z) + 2 * floor(x)) : 0, T = exp(-e[c] * t - tau - fog * dt / 2);
+                out[1] += z < 2 ? T * dt : 0, out[2] += T * (s[c] + fog) * dt, out[3] += T * (s[c] + fog) * t * dt;
+                tau += fog * dt;
+            }
+            out[0] = exp(-e[c] * d - tau);
+        };
+        camera_fog = {ZERO, scaled(ONE, 1.5f)}, fog_glow = ONE, stepped = celled = true;
+        const unsigned N = 1u << 20;
+        double met[3][4] = {}, passed[3] = {}, lit[3] = {};
+        bool kept = true;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO, weight = ONE, glowing = ZERO;
+            MediumRay ray = {false, 0, 0, d};
+            const V through = passing_hook(Medium{s, e}, alone, ZERO, dir, 0, d, &state, ray, false, &glow);
+            Medium at = {s, e};
+            state = hash(i + N);
+            const float along = track_0(&at, alone, ZERO, dir, d, &state, &weight, &glowing, &ray, false, false);
+            kept &= at.extinction.x == e.x && at.scatter.z == s.z;
+            for (int c = 0; c < 3; c++) {
+                passed[c] += double(through[c]) / N, lit[c] += double(glow[c]) / N, met[c][1] += double(glowing[c]) / N;
+                met[c][0] += double(along < d ? 0 : weight[c]) / N, met[c][2] += double(along < d ? weight[c] : 0) / N;
+                met[c][3] += double(along < d ? weight[c] * along : 0) / N;
+            }
+        }
+        bool off = !kept, missed[2] = {};
+        for (int c = 0; c < 3; c++) {
+            double of[3][4];
+            sums(s, e, c, of[0]), sums(s, s, c, of[1]), sums(mean, e, c, of[2]);
+            off |= fabs(passed[c] - of[0][0]) > 0.003 || fabs(lit[c] - of[0][1]) > 0.006;
+            for (int k = 0; k < 4; k++) {
+                off |= fabs(met[c][k] - of[0][k]) > 0.006;
+                for (int left = 0; left < 2; left++) missed[left] |= fabs(met[c][k] - of[left + 1][k]) > 0.03;
+            }
+            printf("volume alone in a colored medium, %c: passed %.4f, through %.4f of %.4f; glow %.4f, %.4f of %.4f; "
+                "scattered %.4f of %.4f, at %.4f of %.4f\n", "rgb"[c], passed[c], met[c][0], of[0][0], lit[c], met[c][1],
+                of[0][1], met[c][2], of[0][2], met[c][3], of[0][3]);
+        }
+        off |= !missed[0] || !missed[1], failed += off;
+        printf("volume alone in a colored medium: medium kept %d, controls missed %d %d%s\n", kept, missed[0], missed[1],
+            off ? "  FAILED" : "");
+        camera_fog = {ZERO, ZERO}, fog_glow = ZERO, stepped = celled = false;
+    }
+    {
         auto buildSheet = [](int nx, int ny, float x0, float x1, float y0, float y1, auto hz, auto grad) {
             mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
             auto vtx = [&](int ix, int iy, V& p, V& n) {
