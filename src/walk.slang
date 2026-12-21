@@ -3512,7 +3512,7 @@ func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
 public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob
     , target: bool
     ) -> bool {
-    if (t > 2u || any(p >= int2(scene.renderSize()))) {
+    if (t > 2u || any(p < int2(0)) || any(p >= int2(scene.renderSize()))) {
         return false;
     }
     let head: uint4 = scene.reservoirTemporal(p, 0u);
@@ -3552,7 +3552,8 @@ public func spatialBins<S: IScene>(scene: S, p: int2) -> uint[3] {
     var bins: uint[3] = { SHIFT_BINS, SHIFT_BINS, SHIFT_BINS };
     for (var t: uint = 0u; t < min(scene.restirNeighbours(), 3u); t++) {
         var job: ShiftJob = emptyShiftJob();
-        if (spatialJob(scene, p, t, job, false)) {
+        // The job replayed in p's domain, its partner's sample, so that a group's jobs start at neighbouring pixels
+        if (spatialJob(scene, partner(scene, p, t), t, job, false)) {
             bins[t] = shiftBin(job.r);
         }
     }
@@ -3868,7 +3869,10 @@ public func restir_prepass<S: IScene>(scene: S, global_invocation_id: uint3, loc
     let bins: uint[3] = spatialBins(scene, p);
     for (var t: uint = 0u; t < 3u; t++) {
         if (bins[t] == SHIFT_BINS) {
-            scene.storeShiftData(p, t, uint4(0u));
+            // Its partner's shift; off the image, where no pixel stands for it, p's own
+            let q: int2 = partner(scene, p, t);
+            let seen: bool = all(q >= int2(0)) && all(q < int2(scene.renderSize()));
+            scene.storeShiftData(select(p, q, seen), t, uint4(0u));
         }
     }
     queueShifts<S, false>(scene, p, bins, global_invocation_id, local_invocation_index);
@@ -3877,7 +3881,7 @@ public func restir_prepass<S: IScene>(scene: S, global_invocation_id: uint3, loc
 public func restir_shift<S: IScene>(scene: S, workgroup_id: uint3, local_invocation_index: uint) {
     let job: uint = queuedShift(scene, workgroup_id, local_invocation_index);
     if (job != UINT_MAX) {
-        let p: int2 = int2(uint2(job, job >> 14u) & uint2(16383u));
+        let p: int2 = partner(scene, int2(uint2(job, job >> 14u) & uint2(16383u)), job >> 28u);
         var shift_job: ShiftJob = emptyShiftJob();
         var shifted: Shift = Shift(float3(0.0f), 0.0f);
         if (spatialJob(scene, p, job >> 28u, shift_job, true)) {
