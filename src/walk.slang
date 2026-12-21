@@ -963,7 +963,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 // (UINT_MAX none), the shares of light subpaths starting from the sky and from the sun (asuint), whether the scene has
 // volumes (bit 0) and, past it, the light subpaths per sample asked (0: one per pixel); the light slot the rest
 // start from by u, by power past the sun and soft lamps, and its share of them; the bounces a lamp's light takes at
-// most, straight passes uncounted, UINT_MAX without a limit
+// most, straight passes uncounted, UINT_MAX without a limit; the most bounces a light subpath makes
 #define SCENE_BDPT(X) \
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
@@ -973,7 +973,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
     X(uint, bdptPick, (float u), "bdptPick($0)", "fcptBdptPick($0)") \
     X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)") \
-    X(uint, lampLimit, (uint index), "lampLimit($0)", "fcptLampLimit($0)")
+    X(uint, lampLimit, (uint index), "lampLimit($0)", "fcptLampLimit($0)") \
+    X(uint, lightBounces, (), "uniforms_uint.light_bounces", "fcptLightBounces()")
 #endif
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
