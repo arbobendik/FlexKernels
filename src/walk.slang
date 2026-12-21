@@ -1387,12 +1387,15 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
     let front: bool = dot(context.side, dir) > 0.0f;
-    var world: float3;
-    if (scene.worldReadsPath()) world = float3(1.0f); else world = scene.env_map_sample(dir, 0u, LOBE_NONE);
-    return world * scene.shadowTransmittanceIn(ray, POW32,
+    let transmitted: float3 = scene.shadowTransmittanceIn(ray, POW32,
         select(context.extinction_behind, context.extinction_front, front),
         select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe,
         context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
+    // The world shaded only where its light gets through
+    if (scene.worldReadsPath() || all(transmitted == float3(0.0f))) {
+        return transmitted;
+    }
+    return scene.env_map_sample(dir, 0u, LOBE_NONE) * transmitted;
 }
 
 // SKIP: the BSDF slot of the caster lobe SMS takes, none (6) where SMS is off; a constant, so that a walk without SMS
