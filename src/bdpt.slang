@@ -262,10 +262,11 @@ func bdptSurfaceNee(surface: Surface, p: float3, in_dir: float3) -> BdptNee {
     return BdptNee(p, faced.smooth_n, faced.geometry_n, faced.geometry_offset, bdptSided(surface));
 }
 
-// The share of light subpaths starting from slot j of the light tree, its leaf out, 0 where none: of the starts past
-// the sky's and the sun's, the host's by power
-func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4) -> float {
+// The share of light subpaths starting from slot j of the light tree, its leaf and the leaf's node out, 0 where none:
+// of the starts past the sky's and the sun's, the host's by power
+func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4, out n: uint) -> float {
     leaf = uint4(0u);
+    n = 0u;
     if (j == UINT_MAX) {
         return 0.0f;
     }
@@ -275,7 +276,6 @@ func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4) -> float {
     }
     let trail_texel: uint4 = scene.lightTrail(j);
     var trail: uint2 = trail_texel.xy;
-    var n: uint = 0u;
     leaf = scene.lightNode(0u);
     while (leaf.x == 0u) {
         n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
@@ -345,19 +345,24 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: f
         return asfloat(scene.bdptLights().z) * bdptSunDensity(scene, sun, - out_dir) * bdptBoxPdf(scene, out_dir);
     }
     var leaf: uint4;
-    let probability: float = bdptTreeShare(scene, scene.lightSlot(hit), leaf);
+    var node: uint;
+    let probability: float = bdptTreeShare(scene, scene.lightSlot(hit), leaf, node);
     if (!(probability > 0.0f)) {
         return 0.0f;
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+    // A spot's directions (its leaf's cone of cosine cos_o about w, -1 for a point lamp's) inside its cone alone, over
+    // its share 2 PI (1 - cos_o) / (4 PI) of them all
+    let cone: LightBounds = scene.lightBounds(node);
+    let within: float = select(0.0f, 2.0f / (1.0f - cone.cos_theta_o), dot(out_dir, cone.w) >= cone.cos_theta_o);
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
         if (!(light.variance > 0.0f && light.variance < BDPT_SUN)) {
             return 0.0f;
         }
         cos_light = dot(normalize(light_point - light.position), out_dir);
-        return select(0.0f, probability / (4.0f * PI * light.variance * light.variance) * cos_light * INV_PI,
+        return select(0.0f, probability / (4.0f * PI * light.variance * light.variance) * cos_light * INV_PI * within,
             cos_light > 0.0f);
     }
     if (lamp && shape == 3u) {
@@ -365,7 +370,7 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: f
         let light: Light = scene.light(leaf.y);
         let across: float3 = light_point + dot(light.position - light_point, out_dir) * out_dir - light.position;
         cos_light = 1.0f;
-        return select(0.0f, probability / (PI * light.variance * light.variance) * 0.25f * INV_PI,
+        return select(0.0f, probability / (PI * light.variance * light.variance) * 0.25f * INV_PI * within,
             dot(across, across) <= light.variance * light.variance);
     }
     let t: float3x3 = bdptShape(scene, leaf, lamp);
@@ -652,6 +657,18 @@ func bdptConcentric(q: float2) -> float2 {
     return float2(dot(d, d), turn - floor(turn));
 }
 
+// A cell's direction of a bundle's grid in a spot's cone of cosine cos_o about w: uniform in the cone (PDF 1 / Omega,
+// Omega = 2 PI (1 - cos_o)), the bundle's on a square BDPT_ARC across through the concentric map, mirrored back at the
+// cone's edge, turned about w at random
+func bdptCone(cone: LightBounds, address: uint, cell: uint, jitter: float2) -> float3 {
+    let turn: float2 = bdptConcentric(bundlePoint(2.0f * drawPair(address, NOISE_LENS_X), cell, jitter,
+        min(BDPT_ARC / (2.0f * acos(cone.cos_theta_o)), 1.0f)));
+    let rise: float = turn.x * (1.0f - cone.cos_theta_o);
+    let sin_t: float = sqrt(max(rise * (2.0f - rise), 0.0f));
+    let phi: float = 2.0f * PI * (turn.y + draw(address, NOISE_SELECT).value);
+    return tangentToWorld(float3(sin_t * cos(phi), 1.0f - rise, sin_t * sin(phi)), cone.w);
+}
+
 // A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares, the pick the
 // bundle's (bundle.x the noise origin of its tile's first pixel, bundle.y the ray's cell). An emitter's uniform point
 // and a cosine direction about its emitting side, a triangle's, a rectangle's or an ellipse's on the bundle's grids:
@@ -735,7 +752,8 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
     }
     let j: uint = scene.bdptPick((pick - sky - sun) / (1.0f - sky - sun));
     var leaf: uint4;
-    let probability: float = bdptTreeShare(scene, j, leaf);
+    var node: uint;
+    let probability: float = bdptTreeShare(scene, j, leaf, node);
     if (!(probability > 0.0f)) {
         return false;
     }
@@ -749,7 +767,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
         random_dir = bundlePoint(2.0f * drawPair(shared, NOISE_LENS_X), bundle.y, random_dir, BDPT_SPREAD);
     }
     // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / PI
-    let cos_light: float = sqrt(1.0f - random_dir.x);
+    var cos_light: float = sqrt(1.0f - random_dir.x);
     let local: float3 = float3(sqrt(random_dir.x) * cos(2.0f * PI * random_dir.y), cos_light,
         sqrt(random_dir.x) * sin(2.0f * PI * random_dir.y));
     pdf_dir = cos_light * INV_PI;
@@ -758,14 +776,20 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
     if (lamp && shape == 0u && !(scene.light(leaf.y).variance > 0.0f && scene.light(leaf.y).variance < BDPT_SUN)) {
         return false;
     }
+    let cone: LightBounds = scene.lightBounds(node);
     if (lamp && shape == 3u) {
         // A soft lamp (Cycles' soft falloff): its emitter is the disk facing each receiver, of its radius r about its
         // centre c, so no surface. A beam instead: omega uniform on the sphere (PDF 1 / (4 PI)) from a uniform point of
         // the disk across it at c (PDF_area 1 / (PI r^2), cos 1), as the sun's but near; its first vertex keeps it only
         // where the ray back from there toward -omega meets that vertex's own disk, the light the lamp sends it there
-        // The bundle's omegas its 8 x 8 grid about +z turned by its turn, each uniform, its disks' points its patch
+        // The bundle's omegas its 8 x 8 grid about +z turned by its turn, each uniform, its disks' points its patch;
+        // a soft spot's uniform in its cone instead (bdptCone): it shines by omega alone, wherever on the disk
         let light: Light = scene.light(leaf.y);
-        dir = mul(bdptCap(bundle.y, random_dir), bdptTurn(shared));
+        if (cone.cos_theta_o > -1.0f) {
+            dir = bdptCone(cone, shared, bundle.y, random_dir);
+        } else {
+            dir = mul(bdptCap(bundle.y, random_dir), bdptTurn(shared));
+        }
         let rho: float = light.variance * sqrt(random_uv.x);
         start.p = light.position + tangentToWorld(float3(rho * cos(2.0f * PI * random_uv.y), 0.0f,
             rho * sin(2.0f * PI * random_uv.y)), dir);
@@ -775,7 +799,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
         start.cos = 1.0f;
         start.slot = j;
         pdf_area = probability / (PI * light.variance * light.variance);
-        pdf_dir = 0.25f * INV_PI;
+        pdf_dir = 0.5f * INV_PI / (1.0f - cone.cos_theta_o);
         emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
         at = start.p;
         span = 1.0f;
@@ -783,12 +807,26 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
     }
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
-        // Uniform on the sphere: the bundle's 8 x 8 grid of points about +z and each one's direction about it turned
-        // by its turn, each point uniform, each direction cosine about its point's normal
-        let turn: float3x3 = bdptTurn(shared);
-        let q: float3 = bdptCap(bundle.y, random_uv);
-        normal = mul(q, turn);
-        dir = mul(tangentToWorld(local, q), turn);
+        if (cone.cos_theta_o > -1.0f) {
+            // A spot lamp, shining into its leaf's cone alone: omega uniform in the cone (bdptCone), from a uniform
+            // point of the disk across omega at the centre, the bundle's on a patch BDPT_ARC / 2 wide, carried along
+            // omega onto the sphere: PDF_area * PDF_direction = 1 / (4 PI r^2) * 4 PI / Omega * cos / PI, the sphere's
+            // in the cone
+            dir = bdptCone(cone, shared, bundle.y, drawPair(address, NOISE_DIR_1));
+            let across: float2 = bdptConcentric(bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y,
+                random_uv, 0.5f * BDPT_ARC));
+            cos_light = sqrt(max(1.0f - across.x, 0.0f));
+            normal = tangentToWorld(float3(sqrt(across.x) * cos(2.0f * PI * across.y), cos_light,
+                sqrt(across.x) * sin(2.0f * PI * across.y)), dir);
+            pdf_dir = 2.0f * cos_light * INV_PI / (1.0f - cone.cos_theta_o);
+        } else {
+            // Uniform on the sphere: the bundle's 8 x 8 grid of points about +z and each one's direction about it
+            // turned by its turn, each point uniform, each direction cosine about its point's normal
+            let turn: float3x3 = bdptTurn(shared);
+            let q: float3 = bdptCap(bundle.y, random_uv);
+            normal = mul(q, turn);
+            dir = mul(tangentToWorld(local, q), turn);
+        }
         // Within the lamp, which blocks nothing, by the rounding its ray's start is lifted by and as much again: a wall
         // touching it lies past the start
         start.p = offFace(light.position + light.variance * normal, -2.0f * normal, 0.0f);
