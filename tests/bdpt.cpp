@@ -25,7 +25,8 @@
 // in a row, V the first two in one another, a ball lamp cutting
 // them and one about all and the camera, before a mirror; S a floor below a tinted pane that parts light a little, below
 // one of another tint, below a ball lamp; W a ball lamp of a limit of bounces of its
-// own, none, 0, 1 and 3, beside a rectangle of none, X j's sky limited so, a clear pane in both, no bounce.
+// own, none, 0, 1 and 3, beside a rectangle of none, X j's sky limited so, a clear pane in both, no bounce;
+// U two spot lamps and a soft one.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -168,8 +169,9 @@ static void addBall(uint32_t instance, V center, float radius, int levels, const
 
 // ---- Lamps (FCPT's, leaf.x 2): shape 0 a sphere of radius r about c, 1 a rectangle c + u a + v b, |u|, |v| <= 1, 2 an
 // ellipse, u^2 + v^2 <= 1, 3 a soft lamp, the disk of radius r about c facing each point it lights; rectangles and
-// ellipses emit toward -(a x b), radiance L
-struct Lamp { V c, a, b; float r; uint32_t shape; V L; };
+// ellipses emit toward -(a x b), radiance L; a sphere or soft lamp a spot where cone > -1, emitting toward directions
+// within the cone of that cosine about axis alone
+struct Lamp { V c, a, b; float r; uint32_t shape; V L; V axis = V(0, 0, 1); float cone = -1; };
 static std::vector<Lamp> lamps;
 static uint32_t sun = NONE;  // The lamp at infinity, else NONE
 static float area(const Lamp& l) {
@@ -432,6 +434,16 @@ static void buildScene(char id) {
             lamps.push_back({V(-0.7f, -0.6f, 0.2f), ZERO, ZERO, 0.04f, 3, V(200, 120, 60)});
             addBox(2, V(0.35f, -0.6f, -0.3f), V(0.3f, 0.4f, 0.3f), 0.4f, metal(V(0.9f, 0.8f, 0.6f), 0.25f));
         }
+        if (id == 'U') {
+            // Spot lamps: a wide one high on the left toward the floor's right, a narrow one toward the back wall, a soft
+            // one of a wide disk toward the left wall
+            lamps.push_back({V(-0.5f, 0.7f, -0.3f), ZERO, ZERO, 0.08f, 0, V(60, 50, 40), unit(V(0.6f, -1, -0.2f)),
+                cosf(35 * PI_F / 180)});
+            lamps.push_back({V(0.5f, 0.3f, 0.2f), ZERO, ZERO, 0.05f, 0, V(300, 300, 400), unit(V(-0.2f, -0.3f, -1)),
+                cosf(12 * PI_F / 180)});
+            lamps.push_back({V(0.3f, -0.4f, -0.2f), ZERO, ZERO, 0.15f, 3, V(30, 20, 40), unit(V(-1, 0.2f, -0.1f)),
+                cosf(22.5f * PI_F / 180)});
+        }
         if (id == 'x') {
             // c's block a mix of Glass of IOR 1.45 (weight 0.2) and Transparent (weight 0.8), each closure refracting
             // by its own IOR
@@ -649,8 +661,8 @@ static void buildLightTree() {
         const std::array<V, 2> box = lampBounds(l);
         const float mean = (l.L.x + l.L.y + l.L.z) / 3;
         emitters.push_back({lampSlot(k), l.c, LightBounds{box[0], box[1],
-            l.shape == 0 || l.shape == 3 ? V(0, 0, 1) : scaled(unit(crossv(l.a, l.b)), -1), PI_F * mean * area(l),
-            l.shape == 0 || l.shape == 3 ? -1.0f : 1.0f}, U4(2, k, 0, l.shape)});
+            l.shape == 0 || l.shape == 3 ? l.axis : scaled(unit(crossv(l.a, l.b)), -1),
+            PI_F * mean * area(l), l.shape == 0 || l.shape == 3 ? l.cone : 1.0f}, U4(2, k, 0, l.shape)});
     }
     nodes.clear(), trails.assign(tris.size() + 1 + lamps.size(), 0), leaf_nodes.assign(trails.size(), NONE);
     std::vector<uint32_t> ids;
@@ -894,7 +906,8 @@ uint32_t HookScene_lampLimit_0(uint32_t k) { return limited && k == 0 ? limit : 
 V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t depth, uint32_t, float) {
     const Lamp& l = lamps[k];
     if (k == 0 && !lightReaches(depth)) return ZERO;
-    return l.shape == 0 || l.shape == 3 || dotv(dir, crossv(l.a, l.b)) > 0 ? l.L : ZERO;
+    if (l.shape == 0 || l.shape == 3) return dotv(scaled(dir, -1), l.axis) >= l.cone ? l.L : ZERO;
+    return dotv(dir, crossv(l.a, l.b)) > 0 ? l.L : ZERO;
 }
 // A lamp's: its emission alone toward dir, as FCPT's fcptLightSurfaceAt
 Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint32_t depth, float length) {
@@ -1446,7 +1459,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCDEGHIKLMNOPSTVWX" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCDEGHIKLMNOPSTUVWX" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1472,7 +1485,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEGHIKLMNOPSTVWX", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEGHIKLMNOPSTUVWX", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1497,9 +1510,9 @@ int main(int argc, char** argv) {
                 limits.push_back({" d1", 1u | 2u << 6 | 31u << 12 | 31u << 18 | 31u << 24});
         // The light's own limit of bounces
         if (limited) for (const char* tag : {" l0", " l1", " l3"}) limits.push_back({tag, 0x1F7DF7DFu});
-        // Scenes a's emitting triangles, j's sky, k's lamps and l's sun lit by 3 bundles of light subpaths per sample,
+        // Scenes a's emitting triangles, j's sky, k's lamps, l's sun and U's spots lit by 3 bundles of light subpaths per sample,
         // the camera paths of the other tiles pairing with none: 3 of 9 tiles at the default size
-        if (std::string("ajkl").find(scene) != std::string::npos && rows == "all") limits.push_back({" b3", 0x1F7DF7DFu});
+        if (std::string("ajklU").find(scene) != std::string::npos && rows == "all") limits.push_back({" b3", 0x1F7DF7DFu});
         // Light subpaths of at most 1 bounce on scenes a, c's glass, k's lamps and l's sun, the camera's strategies
         // weighing the longer ones nothing; not by t = 1 alone, which they leave without the longer paths
         if (BDPT_STRATEGY != 3 && std::string("ackl").find(scene) != std::string::npos && rows == "all") limits.push_back({" L1", 0x1F7DF7DFu});
