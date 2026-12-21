@@ -68,6 +68,7 @@ struct TestScene : IScene {
             left, light);
     }
     Medium outsideMedium(Hit hit) { return Medium(float3(0.125f), float3(0.25f), 0.0f); }
+    uint outsideFills(Hit hit) { return 0xFFFFFFFFu; }
     uint outsideAlone(Hit hit) { return 0xFFFFFFFFu; }
     Medium cameraMedium(float3 direction, float distance, out uint2 filling) {
         filling = uint2(7u, 0xFFFFFFFFu);
