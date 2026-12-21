@@ -876,6 +876,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
     let limits: uint = bdptLimits(scene);
     var counts: uint = 0u;
     var count: uint = 0u;
+    var cop: CoplanarMedium = {};
     for (var step: uint = 0u; step < BDPT_SURFACES; step++) {
         let hit: Hit = scene.traverseInstanceBVH(ray, true, POW32, on_surface, left, false, 0.0f);
         let state: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 1u + 2u * step);
@@ -891,6 +892,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         if (!scattered && hit.instance_index == UINT_MAX) {
             break;
         }
+        if (scene.mediaUsed() && (scattered || hit.distance > COPLANAR_EPS)) cop.n = float3(0.0f);
         let p: float3 = ray.origin + select(hit.distance, collision, scattered) * ray.unit_direction;
         if (pending) {
             // y_count's sample seen from its neighbour; a phase function's: beta *= 1
@@ -1045,6 +1047,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
             picked_weight = 1.0f;
         }
         sampled = sampleBSDF(in_dir, faced.smooth_n, material, eta.x, eta.y, facets, state, float2(0.0f));
+        let coplanar: bool = scene.mediaUsed() && isCoplanar(cop, hit.distance, surface.geometry_n);
         if (sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass is no vertex: the shadow rays' transmittance over the edge through it
             counts = counted(counts, BOUNCE_TRANSPARENT);
@@ -1052,6 +1055,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
                 break;
             }
             beta *= sampled.throughput * total;
+            if (scene.mediaUsed() && surfaceEncloses(surface)) coplanarRecord(cop, coplanar, medium, filling, surface.geometry_n);
             bdptCross(scene, surface, hit, in_dir, in_dir, medium, filling);
             ray.origin = p;
             left = hit;
@@ -1091,6 +1095,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         pending = true;
         prev_p = p;
         bdptCross(scene, surface, hit, in_dir, out_dir, medium, filling);
+        if (scene.mediaUsed()) coplanarResolve(scene, cop, coplanar, surfaceEncloses(surface), p, surface.geometry_n, in_dir,
+            out_dir, hit, medium, filling);
         let up: float = sign(dot(out_dir, faced.geometry_n));
         ray = Ray(offFace(p + faced.geometry_offset * faced.smooth_n * up, up * faced.geometry_n,
             vertex.size + hit.distance), out_dir);
@@ -1394,6 +1400,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
     var pending: bool = false;
     var finished: bool = false;
     var joining: BdptJoining;
+    var cop: CoplanarMedium = {};
     for (var b: uint = 0u; b <= BDPT_SURFACES; b++) {
         if (pending) {
             pending = false;
@@ -1422,6 +1429,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
         var glowed: float3 = float3(0.0f);
         var scatter_g: float = medium.g;
         var collision: float = POW32;
+        if (scene.mediaUsed() && (hit.instance_index == UINT_MAX || hit.distance > COPLANAR_EPS)) cop.n = float3(0.0f);
         if (hit.instance_index != UINT_MAX) collision = bdptFlight(scene, ray, hit.distance, medium, filling,
             3.0f * draw(noiseAddress(seed, b - 1u), NOISE_FLIGHT).value,
             stream(seed, select(b - 1u + STREAM_MEDIUM, STREAM_CAMERA, b == 0u)),
@@ -1430,6 +1438,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
         if (t + 1u <= last) color += beta * glowed;
         beta *= weight;
         if (collision < hit.distance) {
+            if (scene.mediaUsed()) cop.n = float3(0.0f);
             // A medium vertex z_t: dVCM * Mis(d^2), its distance density outside the weights
             if (t + 1u > last || !withinLimits(counts, limits)) {
                 finished = true;
@@ -1556,6 +1565,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
                     false, filling, medium.extinction, counts, t);
                 pending = true;
             }
+            if (scene.mediaUsed()) cop.n = float3(0.0f);
             let material: Material = surface.material;
             let sampled: SampleBSDF = scene.sampleHair(surfaceHair(surface), material.albedo, material.specular_tint,
                 in_dir, surface.random_state);
@@ -1599,6 +1609,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
         var sampled: SampleBSDF = SampleBSDF();
         if (total > 0.0f) sampled = sampleBSDF(in_dir, faced.smooth_n, material, eta.x, eta.y, facets,
             faced.random_state, float2(0.0f));
+        let coplanar: bool = scene.mediaUsed() && isCoplanar(cop, hit.distance, surface.geometry_n);
         if (total > 0.0f && sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass, no vertex, as the path tracer's
             if (bdptPassed(prev_delta, counts, limits)) {
@@ -1607,6 +1618,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
             }
             beta *= sampled.throughput * total;
             counts = counted(counts, BOUNCE_TRANSPARENT);
+            if (scene.mediaUsed() && surfaceEncloses(surface)) coplanarRecord(cop, coplanar, medium, filling, surface.geometry_n);
             bdptCross(scene, surface, hit, in_dir, in_dir, medium, filling);
             hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, gone);
             continue;
@@ -1624,8 +1636,14 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
         let nee: BdptNee = BdptNee(p, faced.smooth_n, faced.geometry_n, faced.geometry_offset,
             bdptSided(surface));
         if (t + 1u <= last) {
-            let context: ShadowContext = shadowContext(scene, faced, turned, medium.extinction, filling, in_dir, depth,
+            var context: ShadowContext = shadowContext(scene, faced, turned, medium.extinction, filling, in_dir, depth,
                 lobe, hit.distance, 0.0f, hit, false);
+            if (coplanar) shadowCoplanar(context, in_dir, cop.before.extinction, cop.filling);
+            else if (scene.mediaUsed() && !surfaceEncloses(surface) && nee.sided) {
+                var far_m: Medium = medium; var far_f: uint2 = filling;
+                if (crossCoplanar(scene, p, surface.geometry_n, in_dir, hit, far_m, far_f))
+                    shadowCoplanar(context, -in_dir, far_m.extinction, far_f);
+            }
             joining = BdptJoining(faced, false, 0.0f, nee, in_dir, context, address, b, lobe,
                 beta * bdptScattered(faced, in_dir, faced.random_state), dvcm, dvc, is_inside,
                 filling, medium.extinction, counts, t);
@@ -1675,6 +1693,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
         counts_left = counts;
         counts = counted(counts, kind);
         bdptCross(scene, surface, hit, in_dir, out_dir, medium, filling);
+        if (scene.mediaUsed()) coplanarResolve(scene, cop, coplanar, surfaceEncloses(surface), p, surface.geometry_n,
+            in_dir, out_dir, hit, medium, filling);
         let inside_after: bool = is_inside != (sampled.refracted && !through);
         ray = Ray(p + faced.geometry_offset * select(faced.smooth_n, - faced.smooth_n, inside_after != through),
             out_dir);
