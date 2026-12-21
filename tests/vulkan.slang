@@ -53,6 +53,7 @@ struct TestScene : IScene {
     float3x3 worldNormals(uint instance_index, uint triangle_index) {
         return float3x3(float3(0.0f, 0.0f, 1.0f), float3(0.0f, 0.0f, 1.0f), float3(0.0f, 0.0f, 1.0f));
     }
+    float4x4 manifoldNormal(Hit hit, float length) { return float4x4(0.0f); }
     bool isManifoldCaster(Hit hit) { return hit.instance_index == 0u; }
     uint manifoldMaterial(Hit hit) { return hit.triangle_index; }
     Hit sampleManifoldCaster(float3 origin, float3 axis, float3 u) { return Hit(u.yz, 0u, 0u, 0u, 0.0f); }
