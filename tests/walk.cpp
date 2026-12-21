@@ -289,6 +289,7 @@ bool fcptVaryingUsed() { return true; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
+bool fcptMediaUsed() { return true; }
 bool fcptRoughGlassUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
