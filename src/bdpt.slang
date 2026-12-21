@@ -505,8 +505,7 @@ func bdptCross<S: IScene>(scene: S, surface: Surface, hit: Hit, in_dir: float3, 
     if (!surfaceEncloses(surface)) {
         return;
     }
-    let sides: MediumSides = mediumSides(surface, surface.geometry_n, medium, filling, in_dir, scene.outsideMedium(hit),
-        scene.outsideAlone(hit));
+    let sides: MediumSides = mediumSides(scene, surface, surface.geometry_n, medium, filling, in_dir, hit);
     let front: bool = dot(out_dir, surface.geometry_n) > 0.0f;
     medium = sides.behind;
     filling = sides.fillings.xy;
@@ -1520,8 +1519,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
             let p: float3 = ray.origin;
             let nee: BdptNee = BdptNee(p, surface.smooth_n, surface.geometry_n, surface.geometry_offset, true);
             if (t + 1u <= last) {
-                let context: ShadowContext = shadowContext(surface, false, medium.extinction, filling, in_dir, depth, lobe,
-                    hit.distance, 0.0f, hit, true, scene.outsideMedium(hit), scene.outsideAlone(hit));
+                let context: ShadowContext = shadowContext(scene, surface, false, medium.extinction, filling, in_dir, depth,
+                    lobe, hit.distance, 0.0f, hit, true);
                 joining = BdptJoining(surface, false, 0.0f, nee, in_dir, context, address, b, lobe, beta, dvcm, dvc,
                     false, filling, medium.extinction, counts, t);
                 pending = true;
@@ -1594,8 +1593,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
         let nee: BdptNee = BdptNee(p, faced.smooth_n, faced.geometry_n, faced.geometry_offset,
             bdptSided(surface));
         if (t + 1u <= last) {
-            let context: ShadowContext = shadowContext(faced, turned, medium.extinction, filling, in_dir, depth, lobe,
-                hit.distance, 0.0f, hit, false, scene.outsideMedium(hit), scene.outsideAlone(hit));
+            let context: ShadowContext = shadowContext(scene, faced, turned, medium.extinction, filling, in_dir, depth,
+                lobe, hit.distance, 0.0f, hit, false);
             joining = BdptJoining(faced, false, 0.0f, nee, in_dir, context, address, b, lobe,
                 beta * bdptScattered(faced, in_dir, faced.random_state), dvcm, dvc, is_inside,
                 filling, medium.extinction, counts, t);

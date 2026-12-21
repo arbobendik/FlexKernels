@@ -130,6 +130,7 @@ V HookScene_manifoldSegment_0(Ray, float, V*, U2*, uint32_t, uint32_t, uint32_t,
 V HookScene_manifoldCallable_0(ManifoldVertex_0, uint32_t, V, V) { return ZERO; }
 Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
 uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
+uint32_t HookScene_outsideFills_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }
 static Material material(Vector<float, 3> albedo, float roughness, float metallic, float transmission) {
     return Material{albedo, ZERO, roughness, metallic, transmission, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
