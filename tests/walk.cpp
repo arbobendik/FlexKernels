@@ -1589,13 +1589,13 @@ int main() {
         mesh_mat = dielectric(1.5f); sun_row = 0; bounces = 8;
         buildBall(V(0, 0, 1), 0.5f, 24, 48);
         const V ball_cam(2.0f, 0, 0.2f), ball_dir = normv(V(0.1f, 0, 0) - ball_cam);
-        manifold_on = false; const double b_pt = runRay(ball_cam, ball_dir, 1 << 19, p_se, p_sd);
+        // The sky past the ball's two faces is the path tracer's alone: SMS on renders it as off does, path for path
+        manifold_on = false; const double b_pt = runRay(ball_cam, ball_dir, 1 << 14, p_se, p_sd);
         manifold_on = true; const double b_sms = runRay(ball_cam, ball_dir, 1 << 14, s_se, s_sd);
-        const double b_z = fabs(b_sms - b_pt) / sqrt(s_se * s_se + p_se * p_se);
-        const bool ok4 = b_z <= 2.0 && s_sd < 0.5 * p_sd;
+        const bool ok4 = b_pt > 0 && b_sms == b_pt && s_sd == p_sd;
         failed += !ok4;
-        printf("manifold glass ball: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
-            b_pt, p_se, p_sd, b_sms, s_se, s_sd, b_z, ok4 ? "" : "  FAILED");
+        printf("manifold glass ball under the sky, two casters: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)%s\n",
+            b_pt, p_sd, b_sms, s_sd, ok4 ? "" : "  FAILED");
         // 5. Dispersive glass prism (flat faces, Abbe 20) under the HDRI sun: the wavelength drawn at the chain's caster
         auto buildPrism = [](std::initializer_list<V> section, float y0, float y1) {
             mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
@@ -1895,6 +1895,19 @@ int main() {
         caster_draws = caster_draws_max = sms_lit = 0;
         check("chain of 2, d1 1e-3 under a slab 1 thick", V(0, 0, 5e-4f), V(0, 0, -1));
         seeds();
+        // Energy: the sky past a clear slab 1 thick onto a white floor 0.5 below it, two casters, the path tracer's
+        // alone: SMS on renders it as off does, path for path
+        {
+            buildBox(V(-1.7f, -2, 0.5f), V(2.3f, 2, 1.5f));
+            scene = {{V(0, 0, -100), 100, false, lambert(1, 0), 1, false, none}};
+            double e_se, e_sd, o_se, o_sd;
+            manifold_on = false; const double e_off = runRay(V(0, 0, 0.25f), V(0, 0, -1), 1 << 14, e_se, e_sd);
+            manifold_on = true; const double e_on = runRay(V(0, 0, 0.25f), V(0, 0, -1), 1 << 14, o_se, o_sd);
+            const bool ok = e_off > 0 && e_on == e_off && o_sd == e_sd;
+            failed += !ok;
+            printf("manifold sky past a clear slab onto a white floor: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)%s\n",
+                e_off, e_sd, e_on, o_sd, ok ? "" : "  FAILED");
+        }
         mesh_mat.dispersion = 0;
         bounces = 2;
         mesh.clear(); manifold_on = false; sun_rad = 0; sun_pos = SUN; sun_intensity = 1e8f;

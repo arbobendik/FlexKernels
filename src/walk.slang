@@ -2009,6 +2009,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             if (!(walked && ((v.is_surface && slots != 0u) || (!v.is_surface && manifoldLive(v, c, BOUNCE_VOLUME)))))
                 return float3(0.0f);
             if (is_distant) {
+                if (c.k > 1u) return float3(0.0f); // Sky past two or more casters: the path tracer's
                 let lobe_0: uint = select(LOBE_REFLECT, LOBE_REFRACT, c.refracting[c.k - 1u]);
                 sky_rad = scene.env_map_sample(L_vec, v.b + c.k, lobe_0 | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)) * L_rad;
                 if (all(sky_rad == float3(0.0f))) return float3(0.0f);
@@ -2723,6 +2724,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let manifold_from_x: bool = at_caster && manifold_state >= 1u && manifold_state <= MANIFOLD_CHAIN;
         let caster_refracting: bool = material.transmission > 0.0f && material.ior != 1.0f;
         let skip_slot: uint = select(6u, select(2u, 1u, caster_refracting), manifold_from_x);
+        // Sky light past one caster is SMS's; past two or more, the path tracer's
+        let sky_skip: uint = select(6u, skip_slot, manifold_state == 1u);
         // Emission met, of the surface or a point light, weighted against light sampling at the vertex the ray left
         var emission: float3 = emitted(scene, material.emissive, ray.unit_direction, front_n);
         if (point_light_lighting) {
@@ -2811,7 +2814,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
                 if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
                 let sky_f: float3 = skySeenPast(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
-                    facets, environmentPdf(scene, r.dir), b < last_b, b, skip_slot);
+                    facets, environmentPdf(scene, r.dir), b < last_b, b, sky_skip);
                 return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
                     density / r.jac);
             }
@@ -2825,7 +2828,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
                 // Forced reconnection to the environment direction, drawn independently of the vertex (unit Jacobian)
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
-                    b < last_b , context, skip_slot
+                    b < last_b , context, sky_skip
                     );
                 return Shift(pathColor(throughput * sky.color, spectral_weight, wavelength), 1.0f);
             }
@@ -2863,7 +2866,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (nee && !hair && environmentMapped(scene)) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
-                    b < last_b, context, skip_slot);
+                    b < last_b, context, sky_skip);
                 if (any(sky.color != float3(0.0f))) offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint,
                     strata, b, counts, chain_throughput, sky.dir, sky.radiance, pathColor(throughput * sky.color,
                     spectral_weight, wavelength), END_SKY, scale, density);
@@ -3170,7 +3173,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (hit.instance_index == UINT_MAX) {
             var escaped: Shift = fail;
-            if ((b <= last_b || straight) && !(scene.manifoldUsed() && manifold_state >= 2u
+            if ((b <= last_b || straight) && !(scene.manifoldUsed() && manifold_state == 2u
                 && environmentMapped(scene))) {
                 escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
