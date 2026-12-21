@@ -348,6 +348,7 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
 uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
+uint32_t HookScene_outsideFills_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_outsideMedium_0(Hit hit) {
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return world;
