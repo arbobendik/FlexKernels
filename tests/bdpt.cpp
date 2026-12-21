@@ -807,7 +807,7 @@ void HookScene_addColor_0(I2 p, Vector<float, 4> c) {
     frame_color[3 * i] += c.x, frame_color[3 * i + 1] += c.y, frame_color[3 * i + 2] += c.z;
 }
 
-// ---- SCENE_BDPT: splat added as given to pixel floor(raster); the sphere bounding the scene, the sun apart
+// ---- SCENE_BDPT: splat added as given to pixel floor(raster); the box bounding the scene, the sun apart
 void HookScene_splat_0(V2 raster, V value) {
     splats++;
     if (!onImage(raster)) { splats_off++; return; }
@@ -830,13 +830,14 @@ float HookScene_bdptShare_0(uint32_t j) {
         if (start_slots[k] == j) return start_cdf[k] - (k > 0 ? start_cdf[k - 1] : 0.0f);
     return 0;
 }
-Vector<float, 4> HookScene_sceneSphere_0() {
+static std::array<V, 2> sceneBox() {
     std::array<V, 2> box = boundsOf(0, uint32_t(tris.size()));
     for (uint32_t k = 0; k < lamps.size(); k++)
         if (k != sun) box = {minv(box[0], lampBounds(lamps[k])[0]), maxv(box[1], lampBounds(lamps[k])[1])};
-    const V c = scaled(box[0] + box[1], 0.5f);
-    return Vector<float, 4>(c.x, c.y, c.z, lengthv(box[1] - c));
+    return box;
 }
+V HookScene_sceneCenter_0() { return scaled(sceneBox()[0] + sceneBox()[1], 0.5f); }
+V HookScene_sceneExtent_0() { return scaled(sceneBox()[1] - sceneBox()[0], 0.5f); }
 // sampleCamera and cameraPdf, defined once pathtracer.cpp has CameraSample and CameraPdf, which Slang emits only where
 // bdpt calls them, each apart (a strategy alone may leave one out): the friends of SampleIf<true> and PdfIf<true>
 // are defined by their instantiation alone
@@ -1129,9 +1130,9 @@ int main(int argc, char** argv) {
         if (std::string("abcmnpsv").find(scene) != std::string::npos && rows == "all")
             limits.push_back({" bl", 4u | 4u << 6 | 12u << 12 | 0u << 18 | 8u << 24}),
                 limits.push_back({" d1", 1u | 2u << 6 | 31u << 12 | 31u << 18 | 31u << 24});
-        // Scenes a's emitting triangles and k's lamps lit by 3 bundles of light subpaths per sample, the camera paths of
-        // the other tiles pairing with none: 3 of 9 tiles at the default size
-        if ((scene == 'a' || scene == 'k') && rows == "all") limits.push_back({" b3", 0x1F7DF7DFu});
+        // Scenes a's emitting triangles, j's sky, k's lamps and l's sun lit by 3 bundles of light subpaths per sample,
+        // the camera paths of the other tiles pairing with none: 3 of 9 tiles at the default size
+        if (std::string("ajkl").find(scene) != std::string::npos && rows == "all") limits.push_back({" b3", 0x1F7DF7DFu});
         const uint32_t asked = light_paths;
         for (const auto& [tag, limit] : limits) {
             row = tag, fkBounceLimits = limit, light_paths = tag == " b3" ? 3u * 64u : asked;

@@ -870,7 +870,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
     X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
-    X(float4, sceneSphere, (), "uniforms_float.scene_sphere", "fcptSceneSphere()") \
+    X(float3, sceneCenter, (), "uniforms_float.scene_center", "fcptSceneCenter()") \
+    X(float3, sceneExtent, (), "uniforms_float.scene_extent", "fcptSceneExtent()") \
     X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
     X(uint, bdptPick, (float u), "bdptPick($0)", "fcptBdptPick($0)") \
     X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)")
