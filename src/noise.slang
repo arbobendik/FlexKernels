@@ -276,7 +276,7 @@ public func noiseSize() -> uint {
 // and white numbers of its own
 [CudaDeviceExport] public func noiseOrigin(p: uint2, k: uint) -> uint {
     let tile: uint = p.x >> 11u | p.y >> 11u << 4u;
-    let at: uint2 = (p + noiseOffset(8192u + (k >> 10u) + (tile << 20u), noiseSize())) & 2047u;
+    let at: uint2 = (p + noiseOffset(8192u + (k >> 10u) + (tile << 20u), 2048u)) & 2047u;
     return at.x | at.y << 11u | (k & 1023u) << 22u;
 }
 
@@ -293,8 +293,9 @@ public func noiseSize() -> uint {
 // time f; without a tensor white, a pair's second member the next number after its first's. Frame f steps through the
 // layers in order within each epoch e = f / NOISE_LAYERS, and each epoch shifts the texel by O(4096 + e) and the layers
 // by L(e) = floor(fract(e / golden ratio) * NOISE_LAYERS). Out of line: its ~30 call sites inlined fault Vulkan shaders
-// Each epoch also shifts each pair's texel by the halves of its own stream(e, v), so that no two variables keep one
-// epoch's correlation: a shift, unlike a rotation of the ranks, keeps each layer's rank order, its blue noise
+// Each epoch also shifts each pair's texel by the halves of its own stream, so that no two variables keep one epoch's
+// correlation: a shift, unlike a rotation of the ranks, keeps each layer's rank order, its blue noise. The stream takes
+// the position's bits past S too, or an image's light paths, which cover the tensor, would repeat every 1024 samples
 [noinline] [CudaDeviceExport] public func draw(address: uint, variable: uint) -> Random {
     let texel: uint = noiseTexel(address, variable);
     let second: bool = (variable & NOISE_SECOND) != 0u;
@@ -326,7 +327,8 @@ func noiseTexel(address: uint, variable: uint) -> uint {
     let f: uint = address >> 22u;
     let e: uint = f / NOISE_LAYERS;
     let size: uint = noiseSize();
-    let moved: uint = stream(e, variable & ~NOISE_SECOND);
+    // e and the position's bits past the tensor's side
+    let moved: uint = stream(address & ~((size - 1u) * 2049u | (NOISE_LAYERS - 1u) << 22u), variable & ~NOISE_SECOND);
     let at: uint2 = (uint2(address & 2047u, address >> 11u & 2047u) + noiseOffset(variable & ~NOISE_SECOND, size)
         + noiseOffset(4096u + e, size) + uint2(moved, moved >> 16u)) & (size - 1u);
     // L(e) in 32-bit fixed point, NOISE_LAYERS = 2^5
