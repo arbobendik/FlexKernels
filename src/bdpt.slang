@@ -463,8 +463,7 @@ func bdptCross<S: IScene>(scene: S, surface: Surface, hit: Hit, in_dir: float3, 
     if (!surfaceEncloses(surface)) {
         return;
     }
-    let sides: MediumSides = mediumSides(surface, surface.geometry_n, medium, filling, in_dir, scene.outsideMedium(hit),
-        scene.outsideAlone(hit));
+    let sides: MediumSides = mediumSides(scene, surface, surface.geometry_n, medium, filling, in_dir, hit);
     let front: bool = dot(out_dir, surface.geometry_n) > 0.0f;
     medium = sides.behind;
     filling = sides.fillings.xy;
@@ -496,8 +495,8 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, out filling: uint
                 probe.unit_direction, float2(-1.0f));
             if (surfaceEncloses(surface)) {
                 if (arrivesBehind(probe.unit_direction, surface.geometry_n)) {
-                    let sides: MediumSides = mediumSides(surface, surface.geometry_n, medium, filling,
-                        probe.unit_direction, scene.outsideMedium(hit), scene.outsideAlone(hit));
+                    let sides: MediumSides = mediumSides(scene, surface, surface.geometry_n, medium, filling,
+                        probe.unit_direction, hit);
                     medium = sides.behind;
                     filling = sides.fillings.xy;
                 } else {
@@ -1504,8 +1503,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
         let nee: BdptNee = BdptNee(p, faced.smooth_n, faced.geometry_n, faced.geometry_offset,
             bdptSided(surface));
         if (t + 1u <= last) {
-            let context: ShadowContext = shadowContext(faced, turned, medium.extinction, filling, in_dir, b, lobe,
-                hit.distance, 0.0f, hit, false, scene.outsideMedium(hit), scene.outsideAlone(hit));
+            let context: ShadowContext = shadowContext(scene, faced, turned, medium.extinction, filling, in_dir, b,
+                lobe, hit.distance, 0.0f, hit, false);
             joining = BdptJoining(faced, false, 0.0f, nee, in_dir, context, address, b, lobe,
                 beta * bdptScattered(faced, in_dir, wavelength, faced.random_state), dvcm, dvc, wavelength, eta,
                 is_inside, facets, filling, medium.extinction, counts, t);
