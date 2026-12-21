@@ -391,6 +391,10 @@ func flightWeight(scatter: float3, extinction: float3, distance: float, scatters
     let passed: float3 = 3.0f * exp(- extinction * distance);
     return select(passed / (survived.x + survived.y + survived.z), scatter * passed / dot(scatter, survived), scatters);
 }
+// Unscattered so far of a flight, or of a shadow ray, whose P(t > d) = 1
+func flightThrough(scatter: float3, extinction: float3, distance: float, passing: bool) -> float3 {
+    return flightWeight(select(scatter, float3(0.0f), passing), extinction, distance, false);
+}
 // z = 1 - 2 * u uniform in [-1, 1], phi = 2 * PI * v
 // => uniform on the sphere, PDF = 1 / (4 * PI)
 func isotropic(random_state: uint) -> float3 {
@@ -1029,16 +1033,28 @@ float2 cellsSpan(float4 c, float3 d) {
 //    => weight * (majorant - at.extinction) / (majorant - mean)
 // passing: mean = 0, ratio tracking; absorbing alone: at.extinction - at.scatter
 // glowed += weight * glow / majorant at each tentative collision
-// materials.y, a volume alone's: added to the medium around it (materials.x's, else medium as it is), under both
-// majorants summed; scattering, the one of the two of it by its mean share, weight * its scatter / its share, its g
+// materials.y, a volume alone's: added to the medium around it (materials.x's, else medium as it is); of two varying,
+// under both majorants summed, scattering the one of the two by its mean share, weight * its scatter / its share, its g
+// A constant medium around, of scatter s, extinction e, is not tracked: T(t) = exp(-e t) * T_alone(t), the ray's flight
+// the shorter of its own, by a channel's scattering as scatterDistance draws, and the volume alone's tracked up to it,
+// two draws apart, whose densities multiply, each weighed by its own:
+//   passing d: PDF = sum_c exp(-s_c d) / 3 * PDF_alone(> d) => weight * 3 * exp(-e d) / sum_c exp(-s_c d)
+//   its collision at t: PDF = sum_c s_c * exp(-s_c t) / 3 * PDF_alone(> t)
+//     => weight * 3 * s * exp(-e t) / sum_c s_c * exp(-s_c t)
+//   the volume alone's at t: it passed t, as passing d
+// flightWeight's terms, each at most 3 as e >= s; shadow rays draw none, exp(-e d). The draws depend on the uniforms
+// alone, not on the throughput, so a replay of the same uniforms meets the same collisions under the same PDF
 // wavelength > 0: a spectral path's, whose media have their coefficients there, as a constant one's do, in all channels
 float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 origin, float3 direction, float distance,
     inout uint state, inout float3 weight, inout float3 glowed, MediumRay ray, bool passing = false,
     bool absorbing = false, float wavelength = 0) {
     const uint material = materials.x;
     const bool alone = materials.y != UINT_MAX;
-    const Medium around = medium;
-    float stored = max(around.extinction.x, max(around.extinction.y, around.extinction.z));
+    const bool apart = material == UINT_MAX;  // The medium around constant
+    float limit = distance, stored = 0;
+    if (apart && !passing && any(medium.scatter > 0))
+        limit = min(distance, scatterDistance(medium.scatter, 3 * random(state)));
+    const float3 lost = medium.extinction - select(float3(0, 0, 0), medium.scatter, absorbing);
     if (material != UINT_MAX) stored = scene.majorant(material);
     float added = 0;  // The volume alone's majorant, added to the bound of each cell; stored negative, a constant one's
     if (alone) added = scene.majorant(materials.y);
@@ -1061,8 +1077,8 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     }
     // Of a medium with majorant cells, each cell's own bound along the ray's walk through them (Amanatides-Woo), the
     // whole's before and past them; a free flight's optical depth carried across cells
-    // In a medium of no key, a varying volume alone's cells, the medium's constant bound added in each; a constant one
-    // keeps its whole majorant, which each of its cells would equal
+    // In a medium of no key, a varying volume alone's cells; a constant one keeps its whole majorant, which each of its
+    // cells would equal
     const uint keyed = select(select(UINT_MAX, materials.y, varies), material, material != UINT_MAX);
     float4 c = float4(0, 0, 0, 0), e = c;  // Of no key either (none alone in a medium of none), no cells asked
     if (keyed != UINT_MAX) {
@@ -1086,29 +1102,44 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
             enter = box.x, leave = box.y;
         }
     }
-    for (float along = 0, depth = -log(1 - random(state));;) {
+    // passing a constant volume alone: weight *= exp(-extinction * its length in the box), by channel, its majorant but
+    // the largest of them (a volume's around, stored negative, is gray); exact at once where the medium around is
+    // constant too, else that one tracked without it
+    if (passing && alone && !varies && !absorbing) {
+        const float from = min(enter, distance), to = min(leave, distance);
+        float3 lone;
+        weight = weight * exp(scene.mediumAt(materials.y, origin + direction * ((from + to) / 2), direction, ray,
+            lone).extinction * (from - to));
+        if (material == UINT_MAX || stored < 0) {
+            weight = weight * exp(distance
+                * select(float3(1, 1, 1) * stored, -medium.extinction, material == UINT_MAX));
+            return distance;
+        }
+        enter = 0, leave = 0;
+    }
+    float along = 0;
+    for (float depth = -log(1 - random(state));;) {
         const bool within = along >= grid.x && grid.y > grid.x && all(cell >= 0) && all(cell < n);
         const bool adds = along >= enter && along < leave;
         const float first = min(next.x, min(next.y, next.z));
         // Each cell's bound, and the whole's past them, with the volume alone's majorant added inside its box
         float bound = abs(stored);
-        if (within) bound = scene.majorantCell(keyed, uint((cell.z * n + cell.y) * n + cell.x))
-            + select(0.0f, abs(stored), material == UINT_MAX);
-        if (adds && !(within && material == UINT_MAX)) bound += added;
+        if (within) bound = scene.majorantCell(keyed, uint((cell.z * n + cell.y) * n + cell.x));
+        if (adds && !(within && apart)) bound += added;
         float end = select(select(1e30f, leave, along < leave), enter, along < enter);  // Where the bound changes
         if (within) end = min(end, first);
         else if (along < grid.x) end = min(end, grid.x);
         if (end < 1e30f && !(bound * (max(end, along) - along) > depth)) {  // Through the cell or box, no collision
             depth -= bound * (max(end, along) - along), along = max(end, along);
-            if (!(along < distance)) return along;
+            if (!(along < limit)) break;
             if (within && end == first)
                 cell += select(int3(0), step, next == first), next += select(float3(0), delta, next == first);
             continue;
         }
         along += depth / bound;
-        if (!(along < distance)) return along;
+        if (!(along < limit)) break;
         float3 glow = float3(0, 0, 0), lone = float3(0, 0, 0);
-        Medium at = around, part = {};
+        Medium at = {}, part = {};
         if (material != UINT_MAX) at = scene.mediumAt(material, origin + direction * along, direction, ray, glow);
         if (alone && adds) part = scene.mediumAt(materials.y, origin + direction * along, direction, ray, lone);
         if (scene.dispersionUsed() && wavelength > 0) {
@@ -1120,17 +1151,18 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
             + part.scatter.z) / 3;
         at.scatter = at.scatter + part.scatter;
         at.extinction = at.extinction + part.extinction;
-        glowed = glowed + weight * (glow + lone) / bound;
+        glow = weight * (glow + lone) / bound;
+        if (apart) glow = glow * flightThrough(medium.scatter, lost, along, passing);
+        glowed = glowed + glow;
         const float mean = select(own + theirs, 0.0f, passing);
         if (random(state) * bound < mean) {
             const bool chosen = random(state) * mean < theirs;  // The volume alone's scattering
             weight = weight * select(at.scatter - part.scatter, part.scatter, chosen) / select(own, theirs, chosen);
             // Its own medium alone, the volume alone summed anew each segment; scattered by the volume alone, its g,
             // which a medium of no key (materials.x unset) keeps to its next face
-            medium = at;
-            medium.scatter = at.scatter - part.scatter;
-            medium.extinction = at.extinction - part.extinction;
+            if (!apart) medium = Medium(at.scatter - part.scatter, at.extinction - part.extinction, at.g);
             medium.g = select(medium.g, part.g, chosen);
+            if (apart) weight = weight * flightThrough(medium.scatter, lost, along, false);
             return along;
         }
         weight = weight * (float3(1, 1, 1) * bound - at.extinction + select(float3(0, 0, 0), at.scatter, absorbing))
@@ -1138,6 +1170,10 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         if (passing && all(weight == float3(0, 0, 0))) return distance;  // Ratio tracking passes nothing past a weight of 0
         depth = -log(1 - random(state));
     }
+    if (!apart) return along;
+    if (limit < distance) weight = weight * flightWeight(medium.scatter, lost, limit, true);
+    else weight = weight * flightThrough(medium.scatter, lost, distance, passing);
+    return limit;
 }
 // T = exp(-extinction * (to - from)), absorbing alone exp(-(extinction - scatter) * (to - from))
 // Varying: ratio tracking
