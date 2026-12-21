@@ -172,7 +172,7 @@ endef
 build/dispersion-cpu build/summing-cpu build/scatternee-cpu build/flight-cpu \
 		build/shadowmedia-cpu build/media-cpu build/pathray-cpu build/closures-cpu: build/%-cpu: tests/%.cpp build/cpp-restir/hooks.o
 	$(PROGRAM)
-build/bdpt-cpu: build/%-cpu: tests/%.cpp build/cpp-bdpt/hooks.o
+build/bdpt-cpu build/bundles-cpu: build/%-cpu: tests/%.cpp build/cpp-bdpt/hooks.o
 	$(PROGRAM)
 build/passes-cpu build/walk-cpu: build/%-cpu: tests/%.cpp build/cpp-passes/hooks.o
 	$(PROGRAM)
@@ -222,7 +222,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 		build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
 		build/flight-cpu build/scatternee-cpu build/walk-cpu \
 		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu \
-		build/bdpt-cpu build/bdpt-s1-cpu build/bdpt-s3-cpu
+		build/bdpt-cpu build/bdpt-s1-cpu build/bdpt-s3-cpu build/bundles-cpu
 	$< < tests/golden-cuda.txt > build/cpu.txt
 	build/parity-untoon-cpu < tests/golden-cuda.txt | cmp - build/cpu.txt
 	build/albedo-cpu
@@ -238,6 +238,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/passes-cpu
 	build/dispersion-cpu
 	build/closures-cpu
+	build/bundles-cpu
 	build/bdpt-cpu scene=acfhjkm4 spp=128 out=
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
