@@ -3,6 +3,8 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <array>
+#include <set>
 
 // The tensor the generation's passes write and the draws read: S x S x NOISE_LAYERS texels, two ranks each as
 // channel 0 | channel 1 << 16
@@ -49,6 +51,18 @@ static std::vector<uint32_t> layers(int c) {
 // Bounds above the 0.078 and 0.172 that 24 sweeps reach on the worse channel, far below white's 1
 static const double SPACE_BOUND = 0.15, TIME_BOUND = 0.3;
 
+// Numbers of a path's first two vertices on sample k, over an S x S image's paths
+static std::set<std::array<float, 4>> paths(uint32_t k) {
+    std::set<std::array<float, 4>> drawn;
+    for (uint32_t y = 0; y < S; y++) for (uint32_t x = 0; x < S; x++) {
+        const uint32_t origin = noiseOrigin(Vector<uint32_t, 2>(x, y), k);
+        std::array<float, 4> path;
+        for (uint32_t i = 0; i < 4; i++) path[i] = draw(noiseAddress(origin, i / 2), i % 2 ? 4 : 3).value;
+        drawn.insert(path);
+    }
+    return drawn;
+}
+
 int main() {
     RWStructuredBuffer<uint32_t> passes = {tensor.data(), tensor.size()};
     for (uint32_t t = 0; t < T; t++) for (uint32_t y = 0; y < S; y++) for (uint32_t x = 0; x < S; x++)
@@ -74,5 +88,10 @@ int main() {
         "(< %.2f)%s\n", S, S, T, SWEEPS,
         distinct ? "yes" : "NO", uniform ? "yes" : "NO", space, SPACE_BOUND, time, TIME_BOUND,
         ok ? "" : "  FAILED");
-    return !ok;
+    // Paths of sample 1024 + k that sample k traced already, as light paths do whichever pixel they start from
+    uint32_t repeated = 0;
+    const std::set<std::array<float, 4>> earlier = paths(33);
+    for (const std::array<float, 4>& path : paths(1024 + 33)) repeated += earlier.count(path);
+    printf("paths of an image repeated 1024 samples later: %u of %u%s\n", repeated, S * S, repeated ? "  FAILED" : "");
+    return !ok || repeated;
 }
