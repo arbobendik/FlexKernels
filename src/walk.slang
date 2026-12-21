@@ -2671,6 +2671,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             wave.s.viewed = viewed; wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
             wave.s.last_b = select(last_b, last_b | (manifold_state << 29u), scene.manifoldUsed());
             wave.s.counts = counts;
+            // Read for reconnections alone: without resampling none kept across the walk to be stored
+            if (!RESAMPLE) { wave.s.prev = Vertex(false, prev.lobe, 0.0f, 0.0f, false); wave.s.camera_b = 0u; }
             wave.suspended = true;
             return fail;
         }
