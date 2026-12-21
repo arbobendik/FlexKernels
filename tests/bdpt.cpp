@@ -764,6 +764,7 @@ bool fcptFlagsEscapes() { return false; }
 bool fcptSceneUnchanged() { return false; }
 bool fcptPreviousScenes() { return false; }
 bool fcptCameraMediaUsed() { return true; }
+bool fcptMediaUsed() { return true; }
 bool fcptRoughGlassUsed() { return true; }
 // SMS's hooks, none of which a bidirectional path takes
 bool fcptManifoldUsed() { return false; }
