@@ -723,7 +723,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(float4, hairRecord, (uint index), "vec4<f32>(0.0)", "fcptHairRecord($0)") \
     X(float4, hairTexel, (uint image, float2 uv), "vec4<f32>(0.0)", "fcptHairTexel($0, $1)") \
     X(Surface, lightSurfaceAt, (Hit hit, float3 point, uint init_random_state, float3 dir, uint depth, float length), \
-        "surfaceAt($0, $1, $2)", "fcptLightSurfaceAt($0, $1, $2, $3, $4, $5)") \
+        "lightSurfaceAt($0, $1, $2)", "fcptLightSurfaceAt($0, $1, $2, $3, $4, $5)") \
     /* A light triangle's emission at uv toward its front, or its back, for its mean */ \
     X(float3, lightEmission, (uint light, float2 uv, bool back), "lightEmission($0, $1, $2)", \
         "fcptLightEmission($0, $1, $2)") \
