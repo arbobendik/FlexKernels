@@ -1,6 +1,6 @@
 // Bidirectional path tracing against the unidirectional walk on a small Cornell box of triangles, on the CPU
 // build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8]
-//     [rows=all|default] [at=X] [out=DIR]
+//     [rows=all|default] [lightpaths=N] [lightbounces=N] [at=X] [out=DIR]
 // Scenes: a the empty box, b a brushed metal block in it, c a smooth glass block, d the light 10 times smaller across at
 // 100 times the emission, e a smooth glass ball of flat triangles, f..i a block of smooth glass, mirror, rough glass
 // and glass of IOR 1.0001; j the ceiling open to a mapped sky alone, bright above; k lamps besides the ceiling's light:
@@ -834,6 +834,9 @@ U2 HookScene_environmentMapSize_0() { return sky_w ? U2(sky_w, sky_h) : U2(1, 1)
 V HookScene_ambient_0() { return environment_color; }
 static uint32_t bounces = 8;
 uint32_t HookScene_maxBounces_0() { return bounces; }
+// The most bounces a light subpath makes (lightbounces=N), by default none fewer than the camera's
+static uint32_t light_bounces = 30;
+uint32_t HookScene_lightBounces_0() { return light_bounces; }
 bool fcptVaryingUsed() { return false; }
 bool fcptHairUsed() { return false; }
 bool fcptDispersionUsed() { return dispersion_on; }
@@ -1284,11 +1287,12 @@ int main(int argc, char** argv) {
         else if (key == "at") at = float(atof(value.c_str()));
         else if (key == "paths") paths = std::max(1, atoi(value.c_str()));
         else if (key == "bounces") bounces = uint32_t(atoi(value.c_str()));
+        else if (key == "lightbounces") light_bounces = uint32_t(atoi(value.c_str()));
         else if (key == "out") out = value;
         else if (key == "rows") rows = value;
         else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
-            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] [at=X] "
-            "[out=DIR]\n", argv[0]); return 1; }
+            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] "
+            "[lightbounces=N] [at=X] [out=DIR]\n", argv[0]); return 1; }
     }
     camera.origin = camera.origin + V(at, at, at);
     if (!out.empty()) mkdir(out.c_str(), 0755);
@@ -1323,9 +1327,13 @@ int main(int argc, char** argv) {
         // Scenes a's emitting triangles, j's sky, k's lamps and l's sun lit by 3 bundles of light subpaths per sample,
         // the camera paths of the other tiles pairing with none: 3 of 9 tiles at the default size
         if (std::string("ajkl").find(scene) != std::string::npos && rows == "all") limits.push_back({" b3", 0x1F7DF7DFu});
-        const uint32_t asked = light_paths;
+        // Light subpaths of at most 1 bounce on scenes a, c's glass, k's lamps and l's sun, the camera's strategies
+        // weighing the longer ones nothing; not by t = 1 alone, which they leave without the longer paths
+        if (BDPT_STRATEGY != 3 && std::string("ackl").find(scene) != std::string::npos && rows == "all") limits.push_back({" L1", 0x1F7DF7DFu});
+        const uint32_t asked = light_paths, most = light_bounces;
         for (const auto& [tag, limit] : limits) {
             row = tag, fkBounceLimits = limit, light_paths = tag == " b3" ? 3u * 64u : asked;
+            light_bounces = tag == " L1" ? 1u : most;
             if (!tag.empty()) printf("scene %c%s: fkBounceLimits 0x%08X\n", scene, tag.c_str(), limit);
             std::string stem = out + "/" + scene + tag + "-";
             std::replace(stem.begin(), stem.end(), ' ', '-');
@@ -1413,7 +1421,7 @@ int main(int argc, char** argv) {
             if (mode == "compare" && scene != 'A')
                 failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);
         }
-        row = "", fkBounceLimits = 0x1F7DF7DFu, light_paths = asked;
+        row = "", fkBounceLimits = 0x1F7DF7DFu, light_paths = asked, light_bounces = most;
     }
     return failed;
 }
