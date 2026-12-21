@@ -464,6 +464,20 @@ func bdptSunDensity<S: IScene>(scene: S, sun: uint, omega: float3) -> float {
         && dot(across, across) <= light.variance * light.variance / dot(to_sun, to_sun));
 }
 
+// The areas, seen along omega, of the scene's box's faces across x, y and z: |omega_k| times the face's own. Their sum
+// is the box's, a uniform point of which has density one over it across omega
+func bdptFaces<S: IScene>(scene: S, omega: float3) -> float3 {
+    let h: float3 = scene.sceneExtent();
+    return 4.0f * abs(omega) * h.yzx * h.zxy;
+}
+
+// Density across omega of a light subpath's origin at infinity, uniform on the scene's box seen along it; 0 for a box
+// seen edge on, which starts none
+func bdptBoxPdf<S: IScene>(scene: S, omega: float3) -> float {
+    let area: float = dot(bdptFaces(scene, omega), float3(1.0f));
+    return select(0.0f, 1.0f / area, area > 0.0f);
+}
+
 // The camera about which light from infinity starts more densely, its lens's centre, and the radius of its even middle
 func bdptEye<S: IScene>(scene: S, sphere: float4) -> float4 {
     return float4(scene.sampleCamera(sphere.xyz, float2(0.0f)).origin, sphere.w / 1024.0f);
@@ -476,21 +490,21 @@ func bdptEyeMost(sphere: float4, eye: float4) -> float {
     return most * most;
 }
 
-// Density over the plane across omega of a light subpath's start whose line passes p: half of them even over the disk of
-// the scene's bounding sphere, 1 / (PI R^2), half about the camera, at a distance d by 1 / (PI ln(1 + most) (d^2 + r^2))
-// as what a pixel sees there shrinks: from the even ones alone one in thousands met what a camera in a wide scene sees
+// Density over the plane across omega of a light subpath's start whose line passes p: half uniform on the scene's box
+// seen along omega, half about the camera at a distance d by 1 / (PI ln(1 + most) (d^2 + r^2))
 func bdptDisk<S: IScene>(scene: S, p: float3, omega: float3) -> float {
     let sphere: float4 = scene.sceneSphere();
     if (!(sphere.w > 0.0f)) {
         return 0.0f;
     }
+    let h: float3 = scene.sceneExtent();
+    let hits_box: bool = all(abs(cross(p - sphere.xyz, omega)) <= h.yzx * abs(omega.zxy) + h.zxy * abs(omega.yzx));
     let eye: float4 = bdptEye(scene, sphere);
     let most: float = bdptEyeMost(sphere, eye);
-    let aside: float3 = cross(p - sphere.xyz, omega) / sphere.w;
     let near: float3 = cross(p - eye.xyz, omega) / eye.w;
     let d2: float = dot(near, near);
-    return 0.5f * INV_PI * (select(0.0f, 1.0f / (sphere.w * sphere.w), dot(aside, aside) <= 1.0f)
-        + select(0.0f, 1.0f / (log(1.0f + most) * (d2 + 1.0f) * eye.w * eye.w), d2 <= most));
+    return 0.5f * (select(0.0f, bdptBoxPdf(scene, omega), hits_box)
+        + INV_PI * select(0.0f, 1.0f / (log(1.0f + most) * (d2 + 1.0f) * eye.w * eye.w), d2 <= most));
 }
 
 // Density of a light subpath from the sky toward omega through p: P_sky * PDF_environment(omega) * PDF_disk
@@ -763,11 +777,23 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
     else scene.splat(seen.raster, value);
 }
 
+// A cell's point of a bundle's 8 x 8 grid of light rays: the cell (column cell % 8, row cell / 8) of the square of the
+// given width at origin, jittered within it, mirrored back into [0, 1]^2 at every edge. Uniform on [0, 1]^2 for an
+// origin uniform on [0, 2)^2, the fold's period, whatever the cell and jitter
+func bundlePoint(origin: float2, cell: uint, jitter: float2, width: float) -> float2 {
+    let x: float2 = origin + width * (float2(float(cell % 8u), float(cell / 8u)) + jitter) / 8.0f;
+    let folded: float2 = x - 2.0f * floor(0.5f * x);
+    return select(folded > 1.0f, 2.0f - folded, folded);
+}
+
+// The width, in random numbers, of a bundle's patch of start points
+static const float BDPT_PATCH = 0.125f;
+
 // A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares, the pick the
 // bundle's (bundle.x the noise origin of its tile's first pixel, bundle.y the ray's cell). An emitter's uniform point
-// and a cosine direction about its emitting side; at infinity a direction toward the sky by its CDF or into the sun's
-// cone, from a uniform point of the disk of the scene's bounding sphere across it. PDF_area and PDF_direction carry the
-// share; false where none starts
+// and a cosine direction about its emitting side; at infinity the bundle's direction toward the sky by its CDF or into
+// the sun's cone, from a uniform point of the scene's box seen along it, a patch BDPT_PATCH wide of one of the faces it
+// shows, the bundle's rays parallel. PDF_area and PDF_direction carry the share; false where none starts
 func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: BdptStart, out dir: float3,
     out pdf_area: float, out pdf_dir: float, out radiance: float3, out emitter: Hit) -> bool {
     // The emitter shaded from this one place for every kind of start: OptiX inlines the shading at each call
@@ -801,15 +827,19 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
     let lights: uint4 = scene.bdptLights();
     let sky: float = asfloat(lights.y);
     let sun: float = asfloat(lights.z);
-    // The bundle's pick, its first pixel's own
-    let pick: float = draw(noiseAddress(bundle.x, BDPT_LIGHT_ADDRESS), NOISE_LIGHT_PICK).value;
-    let random_uv: float2 = drawPair(address, NOISE_LIGHT_U);
+    // The bundle's numbers at its first pixel's light address: its pick that pixel's own, its squares' origins of
+    // variables no light subpath's start draws
+    let shared: uint = noiseAddress(bundle.x, BDPT_LIGHT_ADDRESS);
+    let pick: float = draw(shared, NOISE_LIGHT_PICK).value;
+    var random_uv: float2 = drawPair(address, NOISE_LIGHT_U);
     let random_dir: float2 = drawPair(address, NOISE_DIR_1);
     if (pick < sky + sun) {
         let sphere: float4 = scene.sceneSphere();
+        let center: float3 = sphere.xyz;
+        let extent: float3 = scene.sceneExtent();
         if (pick < sky) {
             start.kind = 1u;
-            start.omega = skyDirection(scene, address);
+            start.omega = skyDirection(scene, shared);
             pdf_dir = sky * environmentPdf(scene, start.omega);
             // A world reading Light Path at its joining (bdptSky)
             radiance = float3(1.0f);
@@ -817,23 +847,35 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
         } else {
             let light: Light = scene.light(lights.x);
             start.kind = 2u;
-            start.omega = sampleSphere(light.position, light.variance, sphere.xyz, random_dir.x, random_dir.y);
-            pdf_dir = sun * sphereDensity(light.position, light.variance, sphere.xyz);  // Drawn within the cone
+            let random_sun: float2 = drawPair(shared, NOISE_DIR_1);
+            start.omega = sampleSphere(light.position, light.variance, center, random_sun.x, random_sun.y);
+            pdf_dir = sun * sphereDensity(light.position, light.variance, center);  // Drawn within the cone
             emitter = Hit(float2(0.0f), lights.x, 0u, 1u, 0.0f);
             start.slot = scene.lightSlot(emitter);
             at = light.position - start.omega * light.variance;
-            span = distance(at, sphere.xyz);
+            span = distance(at, center);
         }
-        // By bdptDisk on the plane across omega outside the sphere: evenly about its centre, r = R sqrt(u), or about
-        // the camera, r^2 = r_eye^2 ((1 + most)^u - 1)
-        let eye: float4 = bdptEye(scene, sphere);
-        let even: bool = random_uv.x < 0.5f;
-        let u: float = 2.0f * random_uv.x - select(1.0f, 0.0f, even);
-        let grown: float = exp(u * log(1.0f + bdptEyeMost(sphere, eye)));
-        let r: float = select(eye.w * sqrt(max(grown - 1.0f, 0.0f)), sphere.w * sqrt(u), even);
-        let about: float3 = select(eye.xyz, sphere.xyz, even);
-        start.p = about + (dot(sphere.xyz - about, start.omega) + sphere.w) * start.omega + tangentToWorld(float3(
-            r * cos(2.0f * PI * random_uv.y), 0.0f, r * sin(2.0f * PI * random_uv.y)), start.omega);
+        // Half uniform on a face of the scene's box seen along omega, half about the camera (bdptEye); both use the
+        // bundle's 8 x 8 parallel grid over a patch BDPT_PATCH wide
+        let sel: float = draw(shared, NOISE_SELECT).value;
+        let patch: float2 = bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y, random_uv, BDPT_PATCH);
+        if (sel < 0.5f) {
+            let faces: float3 = bdptFaces(scene, start.omega);
+            let u: float = 2.0f * sel * dot(faces, float3(1.0f));
+            let uv: float2 = 2.0f * patch - 1.0f;
+            let side: float3 = sign(start.omega);
+            let on_z: float3 = float3(uv, side.z);
+            let on_y: float3 = float3(uv.x, side.y, uv.y);
+            let on_x: float3 = float3(side.x, uv);
+            let q: float3 = select(select(on_z, on_y, u < faces.x + faces.y), on_x, u < faces.x);
+            start.p = center + extent * q + length(extent) * start.omega;
+        } else {
+            let eye: float4 = bdptEye(scene, sphere);
+            let grown: float = exp(patch.x * log(1.0f + bdptEyeMost(sphere, eye)));
+            let r: float = eye.w * sqrt(max(grown - 1.0f, 0.0f));
+            start.p = eye.xyz + (dot(center - eye.xyz, start.omega) + sphere.w) * start.omega + tangentToWorld(float3(
+                r * cos(2.0f * PI * patch.y), 0.0f, r * sin(2.0f * PI * patch.y)), start.omega);
+        }
         start.cos = 1.0f;
         pdf_area = bdptDisk(scene, start.p, start.omega);
         dir = - start.omega;

@@ -1136,16 +1136,18 @@ RELIEF_FIELD(float, groove, surfaceGroove, 0.0f)
         "fcptReservoirTemporal($0, $1)")
 #ifdef FK_BDPT
 // The bidirectional walk's camera and film: light tracing's splat, the camera seen from a point, its ray densities,
-// and the starts' lights: the sun lamp (UINT_MAX none), the shares of light subpaths starting from the sky, past the
-// scene's sphere, and from the sun (asuint), whether the scene has volumes (bit 0) and, past it, the light subpaths per
-// sample asked (0: one per pixel); the light slot the rest start from by u, by power past the sun and soft lamps, and
-// its share of them; the bounces a lamp's light takes at most, straight passes uncounted, UINT_MAX without a limit
+// half the extent of the box bounding the scene, about its sphere's centre, a light subpath from the sky or the sun
+// starts on, and the starts' lights: the sun lamp (UINT_MAX none), the shares of light subpaths starting from the sky
+// and from the sun (asuint), whether the scene has volumes (bit 0) and, past it, the light subpaths per sample asked
+// (0: one per pixel); the light slot the rest start from by u, by power past the sun and soft lamps, and its share of
+// them; the bounces a lamp's light takes at most, straight passes uncounted, UINT_MAX without a limit
 #define SCENE_BDPT(X) \
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
     /* Into the host's second sum, light's parting (partsApart) */ \
     X(void, splatParting, (float2 raster, float3 value), "_ = $1", "fcptSplatParting($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
     X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
+    X(float3, sceneExtent, (), "uniforms_float.scene_extent", "fcptSceneExtent()") \
     X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
     X(uint, bdptPick, (float u), "bdptPick($0)", "fcptBdptPick($0)") \
     X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)") \
