@@ -133,6 +133,25 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
     }
     return hit;
 }
+// A mesh's normal mapped as a host maps it, the same to its paths and to SMS: tilted along x by map_amp sin(map_freq x),
+// by map_tilt and by map_len per unit of the length of the segment arriving past 1, as a bump's step grows; none at
+// map_amp 0
+static float map_amp = 0, map_freq = 0, map_tilt = 0, map_len = 0;
+static V mappedRaw(V p, float length) {
+    return V(-map_amp * sinf(map_freq * p.x) - map_tilt - map_len * (length - 1), 0, 1);
+}
+Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit hit, float length) {
+    if (map_amp == 0 || hit.instance_index != MESH_INST) return Matrix<float, 4, 4>(0.0f);
+    const Tri& tr = mesh[hit.triangle_index];
+    const V e1 = tr.p[1] - tr.p[0], e2 = tr.p[2] - tr.p[0], p = tr.p[0] + scaled(e1, hit.uv.x) + scaled(e2, hit.uv.y);
+    const float inv = 1 / sqrtf(dotv(mappedRaw(p, length), mappedRaw(p, length)));
+    const float face = e1.x * e2.y - e1.y * e2.x < 0 ? -1 : 1;  // On the side the triangle faces
+    const V n = scaled(mappedRaw(p, length), face * inv);
+    const auto d = [&](V raw) { return scaled(raw - scaled(n, dotv(n, raw)), face * inv); };  // Of the unit normal
+    const V dx = d(V(-map_amp * map_freq * cosf(map_freq * p.x), 0, 0)), dl = d(V(-map_len, 0, 0));
+    return Matrix<float, 4, 4>(n.x, n.y, n.z, 0, dx.x * e1.x, dx.y * e1.x, dx.z * e1.x, 0, dx.x * e2.x,
+        dx.y * e2.x, dx.z * e2.x, 0, dl.x, dl.y, dl.z, 0);
+}
 static V handed_direction;
 static int shaded_misfits = 0;
 static bool unit_normals = true;
@@ -141,7 +160,9 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     if (hit.instance_index == MESH_INST) {
         const Tri& tr = mesh[hit.triangle_index];
         const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
-        const V ns = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
+        const Vector<float, 4> mapped = HookScene_manifoldNormal_0(hit, hit.distance).rows[0];
+        const V ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z)
+            : normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
         Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
         if (mesh_halved && tr.p[0].x < 0) surface.material.ior = 1.2f;
         if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
@@ -2216,6 +2237,28 @@ int main() {
         scene[0].tilt = 1.5f, sun_row = 2, sun_col = 8;
         check("floor's smooth normal tilted 86 degrees off its face", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17);
         scene[0].tilt = 0, sun_row = 0, sun_col = 4, mesh_mat.roughness = 0;
+        // 5b''. A flat sheet's normal mapped as a host maps it: waving as sin(8 x), then tilted by the length of the
+        // segment arriving, as a bump's step grows with it: SMS by the normal's derivatives along the hit and that
+        // length, as the path tracer sees it. Without the length's terms SMS read
+        // 0.18635 +- 0.00063 against the path tracer's 0.18202 +- 0.00134 here, z = 2.92
+        buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [](float, float) { return 1.0f; },
+            [](float, float) { return Vector<float, 2>(0.0f, 0.0f); });
+        map_amp = 0.15f, map_freq = 8.0f;
+        check("mapped normal waving along x", V(0, 0, 0.5f), V(0, 0, -1));
+        {
+            const clock_t t0 = clock();
+            map_amp = 0.001f, map_len = 3;
+            double pm[3], pse[3], psd[3], sm[3], sse[3], ssd[3];
+            manifold_on = false; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 22, pm, pse, psd);
+            manifold_on = true; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 17, sm, sse, ssd, 1u << 23);
+            const double z = zOf(sm[0], sse[0], pm[0], pse[0]);
+            const bool ok = pm[0] > 0 && z <= 3;
+            failed += !ok;
+            printf("manifold mapped normal tilted by the length arriving: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f "
+                "(sd %.3f, z=%.2f) [%.1f s]%s\n", pm[0], pse[0], psd[0], sm[0], sse[0], ssd[0], z,
+                double(clock() - t0) / CLOCKS_PER_SEC, ok ? "" : "  FAILED");
+            map_amp = 0, map_len = 0;
+        }
         // 5c. Delta arming: a floor of a smooth specular lobe (IOR 1.5, roughness 0), then of a smooth clear coat, over
         // its diffuse one under the lens and the sun, seen obliquely so its mirror path refracts by the lens toward
         // the sun pixel
@@ -2426,6 +2469,14 @@ int main() {
             mesh_tinted = true;
             check("pane coloured by the ray's length and side", under, down, 1, 1 << 14, false, false, exact({1, 2}, true));
             mesh_tinted = false;
+            // The pane's normals mapped, both tilted 45 degrees and by the length arriving, its light aside: the second
+            // face's by the length from the first, which moves with the first point. Without that SMS read
+            // 0.12440 +- 0.00248 against the path tracer's 0.10216 +- 0.00195 here
+            for (V& p : mesh[mesh_light].p) p.x -= 1;
+            map_amp = 0.001f, map_freq = 8, map_tilt = 1, map_len = 4;
+            check("pane of mapped normals tilted by the length arriving", under, down, 1, 1 << 15);
+            map_amp = map_tilt = map_len = 0;
+            for (V& p : mesh[mesh_light].p) p.x += 1;
             // 20 clear layers between the pane's faces
             for (int k = 0; k < 20; k++) scene.push_back({V(0, 0, 101.1f + 0.04f * k), 100, false, dielectric(1), 1, false, none});
             {
