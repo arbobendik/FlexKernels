@@ -619,6 +619,26 @@ func bundlePoint(origin: float2, cell: uint, jitter: float2, width: float) -> fl
 // The width, in random numbers, of a bundle's square of directions and of an emitter's patch of start points
 static const float BDPT_SPREAD = 0.02f;
 static const float BDPT_PATCH = 0.125f;
+// The width of a bundle's patch on a sphere, tan 5 degrees
+static const float BDPT_ARC = 0.0875f;
+
+// A bundle's turn of the sphere at its address, rows e1, e2, c: its centre c uniform on the sphere (z = 1 - 2 u,
+// phi = 2 PI v) and a uniform twist about it, a uniformly random rotation: any pattern about +z it turns lands uniform
+// on the sphere
+func bdptTurn(address: uint) -> float3x3 {
+    let random_c: float2 = drawPair(address, NOISE_SKY_U);
+    let z: float = 1.0f - 2.0f * random_c.x;
+    let r: float = sqrt(max(1.0f - z * z, 0.0f));
+    let c: float3 = float3(r * cos(2.0f * PI * random_c.y), r * sin(2.0f * PI * random_c.y), z);
+    let twist: float = 2.0f * PI * draw(address, NOISE_SELECT).value;
+    let e1: float3 = tangentToWorld(float3(cos(twist), 0.0f, sin(twist)), c);
+    return float3x3(e1, cross(c, e1), c);
+}
+
+// A cell's unit vector of a bundle's 8 x 8 grid about +z, BDPT_ARC wide, jittered within it
+func bdptCap(cell: uint, jitter: float2) -> float3 {
+    return normalize(float3(BDPT_ARC * ((float2(float(cell % 8u), float(cell / 8u)) + jitter) / 8.0f - 0.5f), 1.0f));
+}
 
 // The random numbers (side^2, angle / 2 PI) of q's point on the unit disk by the concentric map (Shirley and Chiu),
 // uniform as q is: a square of q a square patch of the disk, or of an ellipse through shapePoint
@@ -636,9 +656,10 @@ func bdptConcentric(q: float2) -> float2 {
 // bundle's (bundle.x the noise origin of its tile's first pixel, bundle.y the ray's cell). An emitter's uniform point
 // and a cosine direction about its emitting side, a triangle's, a rectangle's or an ellipse's on the bundle's grids:
 // points over a patch BDPT_PATCH wide, directions over a square BDPT_SPREAD wide, both placed by the bundle, a
-// two-sided triangle's side the bundle's; at infinity the bundle's direction toward the sky by its CDF or into
-// the sun's cone, from a uniform point of the scene's box seen along it, a patch BDPT_PATCH wide of one of the faces it
-// shows, the bundle's rays parallel. PDF_area and PDF_direction carry the share; false where none starts
+// two-sided triangle's side the bundle's; a sphere lamp's points and a soft lamp's directions on a grid BDPT_ARC wide
+// about +z turned at random by the bundle (bdptTurn); at infinity the bundle's direction toward the sky by its CDF or
+// into the sun's cone, from a uniform point of the scene's box seen along it, a patch BDPT_PATCH wide of one of the
+// faces it shows, the bundle's rays parallel. PDF_area and PDF_direction carry the share; false where none starts
 func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: BdptStart, out dir: float3,
     out pdf_area: float, out pdf_dir: float, out radiance: float3, out emitter: Hit) -> bool {
     // The emitter shaded from this one place for every kind of start: OptiX inlines the shading at each call
@@ -720,9 +741,11 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-    if (!lamp || shape == 1u || shape == 2u) {
+    if (!lamp || shape != 0u) {
         random_uv = bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y, random_uv, BDPT_PATCH);
-        if (lamp && shape == 2u) random_uv = bdptConcentric(random_uv);
+        if (lamp && shape >= 2u) random_uv = bdptConcentric(random_uv);
+    }
+    if (!lamp || shape != 3u) {
         random_dir = bundlePoint(2.0f * drawPair(shared, NOISE_LENS_X), bundle.y, random_dir, BDPT_SPREAD);
     }
     // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / PI
@@ -740,10 +763,9 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
         // centre c, so no surface. A beam instead: omega uniform on the sphere (PDF 1 / (4 PI)) from a uniform point of
         // the disk across it at c (PDF_area 1 / (PI r^2), cos 1), as the sun's but near; its first vertex keeps it only
         // where the ray back from there toward -omega meets that vertex's own disk, the light the lamp sends it there
+        // The bundle's omegas its 8 x 8 grid about +z turned by its turn, each uniform, its disks' points its patch
         let light: Light = scene.light(leaf.y);
-        let z: float = 1.0f - 2.0f * random_dir.x;
-        let r: float = sqrt(max(1.0f - z * z, 0.0f));
-        dir = float3(r * cos(2.0f * PI * random_dir.y), r * sin(2.0f * PI * random_dir.y), z);
+        dir = mul(bdptCap(bundle.y, random_dir), bdptTurn(shared));
         let rho: float = light.variance * sqrt(random_uv.x);
         start.p = light.position + tangentToWorld(float3(rho * cos(2.0f * PI * random_uv.y), 0.0f,
             rho * sin(2.0f * PI * random_uv.y)), dir);
@@ -761,10 +783,12 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
     }
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
-        // Uniform on the sphere: z = 1 - 2 u, phi = 2 PI v
-        let z: float = 1.0f - 2.0f * random_uv.x;
-        let r: float = sqrt(max(1.0f - z * z, 0.0f));
-        normal = float3(r * cos(2.0f * PI * random_uv.y), r * sin(2.0f * PI * random_uv.y), z);
+        // Uniform on the sphere: the bundle's 8 x 8 grid of points about +z and each one's direction about it turned
+        // by its turn, each point uniform, each direction cosine about its point's normal
+        let turn: float3x3 = bdptTurn(shared);
+        let q: float3 = bdptCap(bundle.y, random_uv);
+        normal = mul(q, turn);
+        dir = mul(tangentToWorld(local, q), turn);
         // Within the lamp, which blocks nothing, by the rounding its ray's start is lifted by and as much again: a wall
         // touching it lies past the start
         start.p = offFace(light.position + light.variance * normal, -2.0f * normal, 0.0f);
@@ -786,8 +810,8 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
         var triangle_index: uint = UINT_MAX;
         if (!lamp) triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
+        dir = tangentToWorld(local, normal);
     }
-    dir = tangentToWorld(local, normal);
     start.slot = j;
     start.cos = cos_light;
     start.omega = normal;
