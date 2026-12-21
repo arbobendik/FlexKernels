@@ -421,16 +421,6 @@ public float inverseSqrt(float x) {
     default: return 1.0f / sqrt(x);
     }
 }
-// Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
-[ForceInline] public bool absorptiveUsed() {
-    __target_switch {
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(ABSORPTION)";
-#endif
-    case cpp: return true;
-    default: return false;
-    }
-}
 [ForceInline] public float3 select(float3 f, float3 t, bool cond) { return select(cond, t, f); }
 [ForceInline] public float3 select(float3 f, float3 t, bool3 cond) { return select(cond, t, f); }
 [ForceInline] public float2 select(float2 f, float2 t, bool cond) { return select(cond, t, f); }
@@ -493,6 +483,16 @@ public float inverseSqrt(float x) {
     case wgsl: __intrinsic_asm "(ROUGH_GLASS)";
 #endif
     default: return true;
+    }
+}
+// Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
+[ForceInline] public bool absorptiveUsed() {
+    __target_switch {
+#ifdef FK_RESTIR_PASSES
+    case wgsl: __intrinsic_asm "(ABSORPTION)";
+#endif
+    case cpp: return true;
+    default: return false;
     }
 }
 public float unshared(float x) {
