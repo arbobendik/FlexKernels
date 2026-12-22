@@ -1511,7 +1511,7 @@ func facetsToward(in_dir: float3, dir: float3, surface: Surface, wavelength: flo
         return float3(0.0f);
     }
     let material: Material = pathMaterial(surface.material, wavelength);
-    if (!roughGlass(material, eta.x, eta.y)) return float3(0.0f);
+    if (!bouncesOn(material, eta.x, eta.y)) return float3(0.0f);
     return glassToward(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets, surface.random_state,
         density, competing, sky);
 }
@@ -2066,7 +2066,7 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool, rando
     var g1_l: float = maskingG1(st.wo_p, st.n_i, select(1.0f, -1.0f, refracting), alpha, frame);
     var carried: float3 = float3(1.0f);
     // The first bounce off rough glass, as BSDF() holds it
-    if (roughGlass(mat, st.eta.x, st.eta.y)) g1_l = glassLeaving(w, random_state, st.v_p, st.wo_p, st.n_i,
+    if (bouncesOn(mat, st.eta.x, st.eta.y)) g1_l = glassLeaving(w, random_state, st.v_p, st.wo_p, st.n_i,
         alpha, frame, refracting, carried);
     if (refracting) {
         let denom: float = st.eta.x * v_dot_h + st.eta.y * l_dot_h;
