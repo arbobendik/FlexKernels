@@ -140,7 +140,8 @@ func bdptFaced(surface: Surface, in_dir: float3, wavelength: float, out eta: flo
 // the camera subpath's alone, whose normal it is
 func bdptLeans(surface: Surface, in_dir: float3, out_dir: float3) -> bool {
     return leanOf(surface.smooth_n, surface.geometry_n, - in_dir).turn < 1.0f
-        || leanOf(surface.smooth_n, surface.geometry_n, out_dir).turn < 1.0f;
+        || leanOf(surface.smooth_n, surface.geometry_n, out_dir).turn < 1.0f
+        || bumped(surface);
 }
 
 // Light sampled all around the surface
@@ -1581,6 +1582,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         // evaluation reaches: the camera subpath's alone, of no density and with no strategy up to here to share it
         if (wrongSide(is_inside, sampled.refracted, sampled.unit_direction, faced.geometry_n)) {
             turnToSide(sampled, in_dir, faced.smooth_n, faced.geometry_n, material, eta, facets);
+            scatterBack(sampled, faced);
             sampled.pdf = -1.0f;
         }
         if (sampled.pdf < 0.0f) {
