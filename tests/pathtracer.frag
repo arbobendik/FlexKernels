@@ -1,9 +1,11 @@
 #version 300 es
-// glsl-restir's path tracer as a consumer assembles it: its switches, its structs, the hooks they type, its functions,
-// then the entry point; the hooks stubs only, compiled, never run
+// glsl-restir's path tracer as a consumer assembles it: its switches, its own Ray and Light, the walk's structs, the
+// hooks they type, its functions, then the entry point; the hooks stubs only, compiled, never run
 precision highp float;
 precision highp int;
-const bool SHEEN = true, VELVET = true, ANISOTROPY = true, TRANSLUCENT = true, RESTIR_USED = false;
+const bool SHEEN = true, VELVET = true, ANISOTROPY = true, TRANSLUCENT = true;
+struct Ray { vec3 origin; vec3 unit_direction; };
+struct Light { vec3 position; float is_area_light; vec3 color; float intensity; float variance; };
 #include "types.glsl"
 uniform struct {
     uvec2 render_size; uint frame; uint samples; uint max_bounces; uvec2 environment_map_size;
@@ -12,8 +14,6 @@ uniform struct { vec3 ambient; } uniforms_float;
 out vec4 color;
 uint fkBlueNoise(uint x, uint y, uint t) { return 0xFFFFFFFFu; }
 uint fkBlueNoiseSize() { return 512u; }
-Material fkClosureMaterial(uint offset, uint k) { Material m; return m; }
-float fkClosureWeight(uint offset, uint k) { return 0.0; }
 Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len, Hit left) { Hit h; return h; }
 vec3 shadowTransmittance(Ray ray, float l) { return vec3(1.0); }
 Surface surfaceAt(Hit hit, vec3 origin, uint init_random_state) { Surface s; return s; }

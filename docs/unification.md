@@ -275,8 +275,9 @@ WebGL2 has no compute passes, so it takes the walk without ReSTIR. Slang's GLSL 
 through `src/glsl.slang`, an entry point that calls none, and the `Makefile` strips the version and layout lines and
 that entry: `build/glsl/pathtracer.glsl` holds the shared functions alone, for FlexLight's rasterizer,
 `build/glsl-restir/pathtracer.glsl` the walk too, a fragment shader calling `pt_initial_hook` per pixel, its hooks bound
-by their WGSL strings. Its structs come apart into `types.glsl`, as GLSL declares a type before the hooks taking it: a
-consumer lays out its switches, `types.glsl`, its hooks and uniforms, `pathtracer.glsl` and its `main`, as
+by their WGSL strings, its ReSTIR switch false and no closures. Its structs come apart into `types.glsl`, as GLSL
+declares a type before the hooks taking it: a consumer lays out its switches, its own `Ray` and `Light`, as on WGSL,
+which both builds share, `types.glsl`, its hooks and uniforms, `pathtracer.glsl` and its `main`, as
 `tests/pathtracer.frag` does, which `make test-glsl` compiles. Both are valid GLSL ES 3.00, and `pcg` takes FlexLight's
 generator, as for WGSL. A consumer generates them beside the WGSL.
 

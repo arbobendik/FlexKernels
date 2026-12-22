@@ -114,8 +114,9 @@ __extern_cpp public struct LightBounds {
 };
 
 #ifdef FK_RESTIR
-// The consumer's own on WGSL; on CUDA its FKRay, named apart from the renderer's own Ray
+// The consumer's own on WGSL and GLSL; on CUDA its FKRay, named apart from the renderer's own Ray
 __target_intrinsic(wgsl, "Ray")
+__target_intrinsic(glsl, "Ray")
 __target_intrinsic(cuda, "FKRay")
 __extern_cpp public struct Ray {
     __extern_cpp public float3 origin;
@@ -219,8 +220,9 @@ __extern_cpp public struct ShadowContext {
     __extern_cpp public bool fiber;
 }
 
-// The consumer's own on WGSL; on CUDA its FKLight, named apart from the renderer's own types
+// The consumer's own on WGSL and GLSL; on CUDA its FKLight, named apart from the renderer's own types
 __target_intrinsic(wgsl, "Light")
+__target_intrinsic(glsl, "Light")
 __target_intrinsic(cuda, "FKLight")
 __extern_cpp public struct Light {
     __extern_cpp public float3 position;
@@ -769,7 +771,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptStoredDomainInitial($0, $1, $2)") \
     X(void, storeReservoirInitial, (int2 p, Reservoir r, Hit x1), \
         "storeReservoir(reservoir_initial_out, $0, $1, $2)", "fcptStoreReservoirInitial($0, $1, $2)") \
-    X(bool, restirUsed, (), "(RESTIR_USED)", "fcptRestirUsed()") \
+    /* GLSL's path tracer runs without ReSTIR */ \
+    X(bool, restirUsed, (), "(RESTIR_USED)", "fcptRestirUsed()", __target_intrinsic(glsl, "(false)")) \
     X(float3, missed, (int2 p, Domain dom, float scale), "missed($0, $1, $2)", "fcptMissed($0, $1, $2)") \
     X(void, addColor, (int2 p, float4 color), "addColor($0, $1)", "fcptAddColor($0, $1)")
 #define SCENE_LIST_4(X, XC, XB) \
