@@ -12,7 +12,9 @@
 // wall scattering and passing rays straight on, 1 a mix of Lambert, Transparent (0.27) and rough metal, 2 half
 // transmitting at IOR 1; 3 a ball of that and translucent about a lamp, its image known; 8 two sheets of
 // glowing glass so near that a ray leaving one starts on the other, meeting it no distance from there; A a wall alone
-// under a pane of clear glass and a sun of 0.01 degrees, its image known.
+// under a pane of clear glass and a sun of 0.01 degrees, its image known; C two clear panes before a glowing wall,
+// seen past a diffuse wall's edge and lighting that wall by a mirror alone: black with 1 transparent pass, as each path
+// to the light takes 2.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -431,6 +433,15 @@ static void buildScene(char id) {
             lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.01f * PI_F / 180), 0,
                 V(1e8f, 1e8f, 1e8f)});
             sun = 0, p_sun = 1;
+        }
+        if (id == 'C') {
+            tris.clear(), offsets.clear();
+            const auto level = [&](uint32_t instance, float x0, float x1, float z, const Material& m, float up) {
+                addQuad(instance, V(x0, -9, z), V(x1, -9, z), V(x1, 9, z), V(x0, 9, z), m, V(0, 0, up));
+            };
+            level(0, -9, 1, -1, white, 1), level(1, 1.5f, 4, -3, lambert(ZERO, 1), 1);
+            level(2, 1, 9, -2, glass(1), 1), level(3, 1, 9, -2.5f, glass(1), 1);
+            level(4, 0.7f, 4, 2, metal(V(0.9f, 0.9f, 0.9f), 0), -1);
         }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
@@ -1108,7 +1119,7 @@ static int report(const char* what, char scene, const Image& image) {
     char name[64];
     int failed = 0;
     const char* channel[4] = {"", " r", " g", " b"};
-    const bool dark = scene == 'A' && strcmp(what, "pt") == 0;  // By the path tracer A, whose sun it never finds
+    const bool dark = (scene == 'A' && strcmp(what, "pt") == 0) || (scene == 'C' && row == " t1");  // By the path tracer A, whose sun it never finds
     for (int c = 0; c < 4; c++) {
         snprintf(name, sizeof name, "%s %c%s mean%s", what, scene, row.c_str(), channel[c]);
         failed += line(name, image.whole[c].mean(), image.whole[c].se(), NAN,
@@ -1229,7 +1240,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz1238A" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz1238AC" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1253,7 +1264,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("1238A", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("1238AC", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1267,8 +1278,8 @@ int main(int argc, char** argv) {
             limits.push_back({" v0", 0x1F7DF7DFu & ~(0x1Fu << 18)}),
                 limits.push_back({" v1", (0x1F7DF7DFu & ~(0x1Fu << 18)) | 1u << 18}),
                 limits.push_back({" t3", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 3u << 24});
-        // Scenes o's and u's panes under 1 and 2 transparent passes
-        if ((scene == 'o' || scene == 'u') && rows == "all")
+        // Scenes o's, u's and C's panes under 1 and 2 transparent passes
+        if ((scene == 'o' || scene == 'u' || scene == 'C') && rows == "all")
             limits.push_back({" t1", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 1u << 24}),
                 limits.push_back({" t2", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 2u << 24});
         // Blender's default limits by kind: diffuse 4, glossy 4, transmission 12, volume 0, transparent 8

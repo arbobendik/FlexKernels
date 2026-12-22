@@ -60,6 +60,12 @@ func bdptLimits<S: IScene>(scene: S) -> uint {
     return limits - select(0u, 1u << BOUNCE_TRANSPARENT, extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u);
 }
 
+// Whether a camera's path may pass no further: past the limit of transparent passes emission is met alone; past a
+// vertex sampling light, no delta, its next vertex tells, as its shadow rays pass without limit
+[ForceInline] func bdptPassed(prev_delta: bool, counts: uint, limits: uint) -> bool {
+    return prev_delta && !withinLimits(counts & (31u << BOUNCE_TRANSPARENT), limits);
+}
+
 // A light subpath's vertex y_index: its hit and point, the unit direction toward y_index-1, the throughput reaching it,
 // its partial weights (y_1's without the light tree's density of y_0) and the noise address it is shaded by; in a
 // medium its phase function's g, no hit
@@ -860,6 +866,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
             pending = false;
             let y: BdptVertex = lights[count - 1u];
             let o: float3 = ray.unit_direction;
+            // The light's own edge: its passes count where y_1's lobe is a delta, whose light no shadow ray brings, but
+            // one, as emission is met past the last pass within the limit
+            if (y.index == 1u) counts = select(counts - min(counts, 1u << BOUNCE_TRANSPARENT), 0u, sampled.pdf > 0.0f);
             var factor: float3 = float3(1.0f);
             var factor_hero: float = 1.0f;
             if (y.medium) {
@@ -934,7 +943,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         vertex.state = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 2u + 2u * step);
         vertex.split = split;
         vertex.held = held;
-        vertex.counts = counts;
+        vertex.counts = select(counts, 0u, count == 0u);
         if (scattered) {
             // y_count+1 in the medium: dVCM * Mis(d^2), its distance density outside the weights
             if (count > 0u || start.kind == 0u) dvcm *= dot(to_prev, to_prev);
@@ -969,8 +978,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         }
         if (scene.lampsUsed() && hit.is_point_light == 1u) {
             // Lamps occlude nothing, passed through as the path tracer's rays pass them, a transparent pass from y_1 on
-            if (count > 0u) counts = counted(counts, BOUNCE_TRANSPARENT);
-            if (!withinLimits(counts, limits)) {
+            counts = counted(counts, BOUNCE_TRANSPARENT);
+            if (count > 0u && !withinLimits(counts, limits)) {
                 break;
             }
             ray.origin = p;
@@ -1018,8 +1027,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         if (sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass is no vertex: the shadow rays' transmittance over the edge through it
             let passed: float3 = sampled.throughput * total;
-            if (count > 0u) counts = counted(counts, BOUNCE_TRANSPARENT);
-            if (!withinLimits(counts, limits)) {
+            counts = counted(counts, BOUNCE_TRANSPARENT);
+            if (count > 0u && !withinLimits(counts, limits)) {
                 break;
             }
             beta *= passed;
@@ -1435,6 +1444,10 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                         * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share);
                 }
             }
+            if (bdptPassed(prev_delta, counts, limits)) {
+                finished = true;
+                continue;
+            }
             counts = counted(counts, BOUNCE_TRANSPARENT);
             hit = scene.traverseInstanceBVH(ray, false, POW32, true, hit, viewed);
             continue;
@@ -1493,6 +1506,10 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             faced.random_state, float2(0.0f));
         if (total > 0.0f && sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass, no vertex, as the path tracer's
+            if (bdptPassed(prev_delta, counts, limits)) {
+                finished = true;
+                continue;
+            }
             beta *= sampled.throughput * total;
             counts = counted(counts, BOUNCE_TRANSPARENT);
             bdptCross(scene, surface, hit, in_dir, in_dir, wavelength, medium, filling);
