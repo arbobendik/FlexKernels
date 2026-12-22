@@ -47,6 +47,7 @@ build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR_PASSES=1
 build/restir-passes/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1
 
 # Prelude included by name, Matrix renamed SlangMatrix
+# turnToSide: called everywhere, as few bounces come there, but copied it is a quarter of a walk's steps in Cornell
 build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
 		build/cuda-restir/wave.cuh build/cuda-restir/bdpt.cuh: \
 		$(SOURCE) $(SLANGC)
@@ -64,6 +65,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  (sampleHalfVector|lobeSum))\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E '/ (skyColor|skyLit|closures[A-Za-z]+|manifold[A-Za-z]+)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@
+	sed -i -E 's/^static __device__ (void turnToSide_0)\(/static __device__ __noinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightBSDF_0|float3  skyLobes_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  manifold_hook)\(/static __device__ \1(/' $@
