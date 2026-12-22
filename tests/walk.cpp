@@ -332,6 +332,8 @@ bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 static bool media = true;  // Else glass absorbs by its material alone
 bool fcptMediaUsed() { return media; }
+static bool rough_glass = true;  // As a consumer without any may deny
+bool fcptRoughGlassUsed() { return rough_glass; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
@@ -1148,6 +1150,12 @@ int main() {
         failed += fabs(across - 1.7) >= 0.01;
         printf("translucent, 0.3 clear, normal tilted by 72 degrees, met once: %.4f of 1.7%s\n", across,
             fabs(across - 1.7) < 0.01 ? "" : "  FAILED");
+        // Rough metal under a tilted normal and clear glass without roughness, the same where no glass is rough
+        const double turned[2] = {once(1, 0, 1, 0.5f, 1.5f, 0, 1.2566371f), once(0, 1, 0, 0.5f)};
+        rough_glass = false;
+        const bool same = turned[0] == once(1, 0, 1, 0.5f, 1.5f, 0, 1.2566371f) && turned[1] == once(0, 1, 0, 0.5f);
+        failed += !same, rough_glass = true;
+        printf("met once with no rough glass in the scene: %s\n", same ? "the same" : "another light  FAILED");
         bounces = before, summing = false;
     }
     // Each wavelength's weights integrate to white: a dispersive glass in the white sky keeps 1 in red, the channel

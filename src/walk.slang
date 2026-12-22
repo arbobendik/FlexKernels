@@ -789,9 +789,9 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
 // A ray sampled to the wrong side of the face, mirrored back: but of a rough transmitting face what glass sent there, all
 // of a refraction and meetAgain's share of a reflection, which meets the facets again about the face's normal, as glass
 func turnToSide(inout sampled: SampleBSDF, in_dir: float3, smooth_n: float3, geometry_n: float3, material: Material,
-    eta: float2, facets: Facets) {
+    eta: float2, facets: Facets, rough_glass: bool) {
     let far: bool = sampled.refracted;
-    if (material.transmission > 0.0f && material.roughness > 0.0f && (sampled.lobe == LOBE_REFRACT
+    if (rough_glass && material.transmission > 0.0f && material.roughness > 0.0f && (sampled.lobe == LOBE_REFRACT
         || sampled.lobe == LOBE_REFLECT)) {
         var rest: float3;
         let onward: float4 = meetAgain(in_dir, smooth_n, material, eta, facets, far, rest);
@@ -858,6 +858,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     XB(bool, mediaUsed, (), false, "fcptMediaUsed()") \
+    /* Whether any surface is both rough and clear */ \
+    XB(bool, roughGlassUsed, (), true, "fcptRoughGlassUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
     XB(bool, worldReadsPath, (), false, "fcptWorldReadsPath()") \
     /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
@@ -3209,7 +3211,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
                 if (wrong_side) turnToSide(bsdf_sampled, ray.unit_direction, surface.smooth_n, surface.geometry_n, material,
-                    eta, facets);
+                    eta, facets, scene.roughGlassUsed());
                 if (mixed && !hair) {
                     bsdf_sampled.throughput *= closure_total;
                 }
