@@ -901,6 +901,7 @@ bool fcptMediaUsed() { return true; }
 bool fcptRoughGlassUsed() { return true; }
 // SMS's hooks, none of which a bidirectional path takes
 bool fcptManifoldUsed() { return false; }
+bool fcptSubsurfaceUsed() { return false; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
 Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit, float) { return Matrix<float, 4, 4>(0.0f); }
 Surface HookScene_manifoldSurfaceAt_0(Hit, V, uint32_t, V, float) { return Surface{}; }
