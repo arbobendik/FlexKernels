@@ -1277,7 +1277,7 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
         }
     }
     // The sky's sample by its CDF, the path tracer's at a surface
-    if (environmentMapped(scene)) {
+    if (environmentMapped(scene) && (scene.fogSkyUsed() || weighed || !medium)) {
         // The direction the path tracer's sky sample draws; the terms of the strategies toward it first, so that no
         // shadow ray is traced where no lobe reaches the sky, then the light along it through one shadow ray, a
         // surface's lifted off its side toward dir, through the medium on that side
@@ -1303,10 +1303,10 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
             // The world shaded only where its light gets through
             if (!scene.worldReadsPath() && any(radiance != float3(0.0f)))
                 radiance *= scene.env_map_sample(dir, 0u, LOBE_NONE);
-            // The path tracer samples no sky at hair
-            if (scene.shadowsApart() && !hair && any(radiance > float3(0.0f))) {
+            // The path tracer samples no sky at hair, nor in a medium without fogSkyUsed
+            if (scene.shadowsApart() && !hair && (scene.fogSkyUsed() || !medium) && any(radiance > float3(0.0f))) {
                 var walked: float3 = radiance;
-                if (medium) {
+                if (scene.fogSkyUsed() && medium) {
                     walked *= skyPhase(scene, g, in_dir, dir, competing);
                     if (scene.worldReadsPath()) walked *= scene.env_map_sample(dir, b, LOBE_DIFFUSE);
                 } else {
