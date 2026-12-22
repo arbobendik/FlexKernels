@@ -445,6 +445,23 @@ Vector<float, 4> HookScene_majorantCells_0(uint32_t filling, V p) {
 }
 float HookScene_majorantCell_0(uint32_t, uint32_t cell) { return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2)); }
 
+// Past dispersive glass sample i's path at a wavelength less the one at its flat index, as nextPart joins them, once the path
+// of its three colours ended as end tells: added to what that one brought, its glow apart
+struct Parts { V color = ZERO, glow = ZERO; };
+static Parts partsPast(const Domain& dom, Reservoir path, float end, int i) {
+    Parts parts;
+    if (!(end == 2 || (end == 1 && i / 128 % 4 == 0))) return parts;
+    for (const uint32_t bits : {2u, 3u}) {
+        path.path = bits << 23 | (i * 79u % 128) << 25;
+        Selection at = {};
+        at.sums = true;
+        walk_hook(dom, path, false, 1, &at);
+        const float n = (bits == 2 ? 1 : -1) * (end == 2 ? 1 : 4);
+        parts.color = parts.color + scaled(at.color, n), parts.glow = parts.glow + scaled(at.glow, n);
+    }
+    return parts;
+}
+
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
 static bool resampled = false;
@@ -492,21 +509,21 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
         Reservoir path = {};
         path.seed = hash(3 * i + 2);
-        // PATH_STRATIFIED: begun with a wavelength to draw, its stratum's
-        path.path = 1u << 24 | (i * 79u % 128) << 25;
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
         segment_start = camera;
-        walk_hook(dom, path, false, 1, &sel);
+        const float end = walk_hook(dom, path, false, 1, &sel).jac;
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
             || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;
+        const Parts parts = partsPast(dom, path, end, i);
+        const double apart = parts.color[furnace_channel] + parts.glow[furnace_channel];
         const Reservoir kept = finalize(sel, 1);
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
-        const double y = resampled ? kept.f[furnace_channel] * kept.w
-            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0);
+        const double y = apart + (resampled ? kept.f[furnace_channel] * kept.w
+            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0));
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
         if (furnace_ys) furnace_ys->push_back(y);
@@ -1785,10 +1802,10 @@ int main() {
             Domain dom = {cam, cam + scaled(dir, h.distance), h};
             double sum = 0, sum2 = 0;
             for (int i = 0; i < N; i++) {
-                Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101)); path.path = 1u << 24 | (i * 79u % 128) << 25;
+                Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101));
                 Selection sel = {}; sel.random_state = hash(uint32_t(3 * i + 103)); sel.sums = true;
-                walk_hook(dom, path, false, 1, &sel);
-                const double y = sel.color.x;
+                const float end = walk_hook(dom, path, false, 1, &sel).jac;
+                const double y = sel.color.x + partsPast(dom, path, end, i).color.x;
                 sum += y; sum2 += y * y;
             }
             const double mean = sum / N, var = fmax(sum2 / N - mean * mean, 0.0);
@@ -1913,7 +1930,7 @@ int main() {
         buildPrism({V(0, 0, 1.3f), V(-0.4f, 0, 0.7f), V(0.4f, 0, 0.7f)}, -1.0f, 1.0f);
         const V prism_cam(2.0f, 0, 0.2f), prism_dir = normv(V(0.15f, 0, 0) - prism_cam);
         manifold_on = false; const double d_pt = runRay(prism_cam, prism_dir, 1 << 19, p_se, p_sd);
-        manifold_on = true; const double d_sms = runRay(prism_cam, prism_dir, 1 << 14, s_se, s_sd);
+        manifold_on = true; const double d_sms = runRay(prism_cam, prism_dir, 1 << 16, s_se, s_sd);
         const double d_z = fabs(d_sms - d_pt) / sqrt(s_se * s_se + p_se * p_se);
         const bool ok5 = d_pt > 0 && d_z <= 2.0;
         failed += !ok5;
@@ -1930,10 +1947,10 @@ int main() {
             double sum[3] = {0, 0, 0}, sum2[3] = {0, 0, 0};
             for (int i = 0; i < N; i++) {
                 const uint32_t k = uint32_t(i) + off;
-                Reservoir path = {}; path.seed = hash(3 * k + 101); path.path = 1u << 24 | (i * 79u % 128) << 25;
+                Reservoir path = {}; path.seed = hash(3 * k + 101);
                 Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = mode == 0;
                 const long drawn = caster_draws;
-                walk_hook(dom, path, false, 1, &sel);
+                const float end = walk_hook(dom, path, false, 1, &sel).jac;
                 caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
                 sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
                 const Reservoir kept = finalize(sel, 1);
@@ -1942,9 +1959,10 @@ int main() {
                     const Shift shift = walk_hook(dom, kept, true, 1, &again);
                     ++*replayed, *differ += !(fabsf(shift.f[0] - kept.f[0]) <= 1e-3f * kept.f[0]);
                 }
+                const Parts parts = partsPast(dom, path, end, i);
                 for (int c = 0; c < 3; c++) {
-                    const double y = mode == 0 ? sel.color[c]
-                        : (mode == 1 ? double(kept.f[c]) * kept.w : double(sel.color[c])) + sel.glow[c];
+                    const double y = parts.color[c] + (mode == 0 ? sel.color[c]
+                        : (mode == 1 ? double(kept.f[c]) * kept.w : double(sel.color[c])) + sel.glow[c] + parts.glow[c]);
                     sum[c] += y, sum2[c] += y * y;
                 }
             }
@@ -1982,7 +2000,7 @@ int main() {
             return ok;
         };
         // 5a. The prism channel by channel, the wavelength drawn at its caster; and undispersed
-        check("dispersive prism by channel", prism_cam, prism_dir, 3);
+        check("dispersive prism by channel", prism_cam, prism_dir, 3, 1 << 16);
         mesh_mat.dispersion = 0;
         check("prism, dispersion off", prism_cam, prism_dir, 3);
         // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period
