@@ -1582,6 +1582,8 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD surface: Surface, wa
         let ratio: float = select(0.0f, mis[i] / light.density, competing && light.density != 0.0f);
         if (pdfs[i] > 0.0f) f += terms[i] / (1.0f + ratio * ratio);
     }
+    if (roughGlassUsed()) f += facetsToward(in_dir, light.dir, surface, wavelength, eta, refracted, facets,
+        select(1.0f, light.density, light.density > 0.0f), competing && light.density != 0.0f, false);
     return f * light.radiance;
 }
 
@@ -1655,6 +1657,15 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD surface: Sur
             terms[i] /= select(0.0f, mis[i], competing) + pdf;
             f += terms[i];
         }
+    }
+    if (roughGlassUsed()) {
+        // As leaving by the lobe of that side
+        let far: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
+        let more: float3 = facetsToward(in_dir, dir, surface, wavelength, eta, far, facets, pdf, competing, true);
+        let slot: uint = select(2u, 1u, far);
+        terms[slot] = select(float3(0.0f), terms[slot], pdfs[slot] > 0.0f) + more;
+        pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
+        f += more;
     }
     // Where the world reads Light Path, the world as each lobe's ray sees it, before the shadow ray
     if (scene.worldReadsPath() && !all(f == float3(0.0f))) {
@@ -2089,7 +2100,7 @@ func manifoldRadius(st: ManifoldStep) -> float {
 }
 
 // BSDF * |cos| / D(h) at caster vertex p*, matching bsdf.slang for smooth and rough refraction/reflection
-func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> float3 {
+func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool, random_state: uint) -> float3 {
     let n_i_dot_v: float = dot(st.n_i, st.v_p); let v_dot_h: float = dot(st.v_p, st.h);
     let n_i_dot_l: float = dot(st.n_i, st.wo_p); let l_dot_h: float = dot(st.wo_p, st.h);
     if (!(n_i_dot_v > 0.0f) || !(v_dot_h > 0.0f)) return float3(0.0f);
@@ -2102,13 +2113,17 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> fl
     let w: Weights = lobeWeights(-st.v_p, st.v_p, st.n_i, st.h, coat_h, st.h, coat_h, frame,
         sheenProfile(st.v_p, st.n_i, mat), coat_frame, mat, st.eta.x, st.eta.y);
     let g1_v: float = maskingG1(st.v_p, st.n_i, 1.0f, alpha, frame);
-    let g1_l: float = maskingG1(st.wo_p, st.n_i, select(1.0f, -1.0f, refracting), alpha, frame);
+    var g1_l: float = maskingG1(st.wo_p, st.n_i, select(1.0f, -1.0f, refracting), alpha, frame);
+    var carried: float3 = float3(1.0f);
+    // The first bounce off rough glass, as BSDF() holds it
+    if (roughGlass(mat, st.eta.x, st.eta.y)) g1_l = glassLeaving(w, random_state, st.v_p, st.wo_p, st.n_i,
+        alpha, frame, refracting, carried);
     if (refracting) {
         let denom: float = st.eta.x * v_dot_h + st.eta.y * l_dot_h;
         let jac_ho: float = st.eta.y * st.eta.y * abs(l_dot_h) / max(denom * denom, LEAST_NORMAL);
         return w.refract_weight * sqrt(mat.albedo) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
     }
-    return w.F * (g1_v * g1_l / (4.0f * n_i_dot_v));
+    return w.F * carried * (g1_v * g1_l / (4.0f * n_i_dot_v));
 }
 
 public struct ManifoldVertex {
@@ -2320,7 +2335,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, st.p, shading, wi_x, length(seg1));
             if (surf_p.skip || !manifoldSameCaster(surf_p.material, c, i)) return float3(0.0f);
             let mat_p: Material = surf_p.material;
-            let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i]) * surfaceCoverage(surf_p);
+            let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i], shading) * surfaceCoverage(surf_p);
             if (all(w_p == float3(0.0f))) return float3(0.0f);
             let t1: float3 = scene.manifoldSegment(Ray(p_start, seg1 / max(length(seg1), LEAST_NORMAL)), shadowLength(seg1),
                 ext_1, fill_1, hash(shading ^ 0x5bd1e995u), seen_b + i, lobe_p, surface, seg1_len,
@@ -3316,6 +3331,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var dir: float3 = r.dir;
             var refracted: bool = lobe_index == LOBE_REFRACT;
             var wrong_side: bool = false;
+            // The last bounce's pdf of a ray that rough glass's facets bounced on
+            var bounced: float = 0.0f;
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
             var closure_total: float = 1.0f;
@@ -3355,10 +3372,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (!(select(closure_total, bsdf_sampled.pdf, hair) > 0.0f)) {
                     END_PATH(fail);
                 }
-                // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
+                // Rays sampled to the wrong side of a leaning face are mirrored
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
-                if (wrong_side) turnToSide(bsdf_sampled, ray.unit_direction, surface.smooth_n, surface.geometry_n, material,
-                    eta, facets, scene.roughGlassUsed());
+                if (wrong_side) bsdf_sampled.unit_direction -= 2.0f * dot(bsdf_sampled.unit_direction, surface.geometry_n) * surface.geometry_n;
                 if (mixed && !hair) {
                     bsdf_sampled.throughput *= closure_total;
                 }
@@ -3367,6 +3383,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 refracted = bsdf_sampled.refracted;
                 lobe = bsdf_sampled;
                 lobe.pdf = select(bsdf_sampled.pdf, 0.0f, wrong_side);
+                // Bounced on, a ray has no density for reuse, only its last bounce's against the light samples, in a mix
+                // times its closure's share, as closuresToward weighs them
+                if (roughGlassUsed() && lobe.pdf < 0.0f) {
+                    bounced = -lobe.pdf;
+                    if (mixed) bounced *= closureShare(surfaceClosureOffset(surface), surfaceClosureCount(surface),
+                        surface.random_state, closure_total);
+                    lobe.pdf = 0.0f;
+                }
             }
             // Connections evaluate the given direction
             if (connect || arrived) {
@@ -3422,6 +3446,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 || (!arrived && b < last_b
                     && (!connect || (rough && (emit_end || (rc == RC_ENV && mapped))))));
             var mis_pdf: float = lobe.pdf;
+            if (roughGlassUsed() && bounced > 0.0f) mis_pdf = bounced;
             if (mixed && !hair && mis_live) {
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
@@ -3486,7 +3511,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // P_d's parting past this facet, none past a lobe wide enough to reconnect at; where it leaves the glass too wide,
             // P_d ends
             if (scene.dispersionUsed() && any(parting != float3(0.0f)) && !straight) {
-                if (hair || rough || spread_out) parting = float3(LEAST_NORMAL);
+                if (hair || rough || spread_out || bounced > 0.0f) parting = float3(LEAST_NORMAL);
                 else parting = partingPast(parting, ray.unit_direction, dir, refracted, eta, material);
                 // Along a facet's normal, or mirrored by it, exactly 0, which stands for no glass met
                 if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
@@ -3532,6 +3557,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // mixed x: SMS over every non-delta closure lobe (manifoldVertexWeight)
                 else manifold_state = select(0u, 1u, !wrong_side && nee && !hair && !at_caster && b < last_b
                     && ((mixed && !delta) || (!mixed && (spread_out || roughness >= MANIFOLD_ROUGH))));
+                // Nor does one take a ray that rough glass's facets bounced on
+                if (roughGlassUsed() && bounced > 0.0f) manifold_state = 0u;
             }
         } else {
             // Environment next event estimation never passes texels, escapes through them take the full weight; it passes
