@@ -99,6 +99,9 @@ __extern_cpp public struct Weights {
     // The gloss over the diffuse, glossOf', and 1 / the cosine mean of what it passes
     __extern_cpp public float2 gloss;
     __extern_cpp public float even;
+    // What of F meets the facets again where they stop it, glass's part: metal's comes back by rebounce and rebound, that
+    // of a gloss by the diffuse under it
+    __extern_cpp public float3 onward;
 }
 
 // A vertex's facets, drawn once from its random_state for sampleBSDF and every BSDF toward its lights: the VNDF's
@@ -964,7 +967,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
         coat_component * base_component_inv, share, rebound_weight, float3(0.0f), translucent_weight, float2(0.0f),
-        0.0f);
+        0.0f, half.F_dielectric * (material.transmission * (1.0f - material.metallic)) * scale * layer.up);
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -1012,6 +1015,23 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let y2: float = w.y * w.y;
     return float2(sqrt((x2 * frame.alphas.x * frame.alphas.x + y2 * frame.alphas.y * frame.alphas.y)
         / max(x2 + y2, LEAST_NORMAL) * gloss.y), gloss.y);
+}
+
+// A ray of sampleBSDF's that the facets stop, reflected or refracted: the chance that it meets them again, of a reflection
+// onward's share of F, and its throughput then, unmasked, (throughput, chance), else the factor rest of its own
+[noinline] public func meetAgain(in_dir: float3, n: float3, material: Material, eta: float2, facets: Facets,
+    refracted: bool, out rest: float3) -> float4 {
+    let v: float3 = negate(in_dir);
+    let n_i: float3 = n * sign(dot(n, v));
+    let coat_frame: CoatFrame = coatFrame(material, n_i);
+    let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
+        anisotropicFrame(material, n_i), sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material),
+        material, eta.x, eta.y);
+    rest = float3(0.0f);
+    if (refracted) return float4(refractBSDF(1.0f, material, w), 1.0f);
+    let chance: float = min(rgb_to_greyscale(w.onward) / max(rgb_to_greyscale(w.F), LEAST_NORMAL), 1.0f);
+    rest = select(1.0f - w.onward / w.F, float3(1.0f), w.F == float3(0.0f)) / max(1.0f - chance, LEAST_NORMAL);
+    return float4(select(float3(0.0f), w.onward / (w.p_reflect * chance), w.p_reflect * chance > 0.0f), chance);
 }
 
 // The weights and shares of the lobes at a vertex, each by the facets reaching out_dir through it
@@ -1144,7 +1164,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
         sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, loss,
-        drawn.translucent_weight, gloss, even);
+        drawn.translucent_weight, gloss, even, leaving.onward);
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
