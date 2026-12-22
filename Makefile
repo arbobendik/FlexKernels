@@ -189,6 +189,11 @@ build/coverage-cpu: tests/coverage.cpp build/cpp-restir/pathtracer.cpp
 build/parity-cuda: tests/parity.cpp build/cuda/pathtracer.cuh
 	$(NVCC) -std=c++20 -O2 -DFK_UNTOON=1 -x cu -Ibuild/cuda -I$(SLANG_PATH)/include $< -o $@
 
+# The parity cases' kernel over the module and by the options FlexCudaPT builds its Vulkan renderer with
+build/parity.spv: tests/wgsl.mjs build/cuda-restir/pathtracer.slang-module
+	node $< --slang > build/parity.slang
+	$(SLANGC) -O2 -Ibuild/cuda-restir -warnings-as-errors 30081 build/parity.slang -target spirv -o $@
+
 build/parity-vulkan: tests/vulkan.cpp
 	mkdir -p $(@D)
 	$(CXX) -std=c++20 -O2 $< -o $@ -lvulkan
@@ -255,7 +260,12 @@ test-cuda: build/parity-cuda build/parity-cpu
 	node tests/compare.mjs tests/golden-wgsl.txt build/cuda.txt 58
 
 test-vulkan: tests/vulkan.slang build/cuda/pathtracer.slang-module build/cuda-restir/pathtracer.slang-module \
-		build/restir-passes/pathtracer.slang-module  # Compile and validate only
+		build/restir-passes/pathtracer.slang-module build/parity.spv build/parity-vulkan build/parity-cpu
+	spirv-val --target-env vulkan1.3 build/parity.spv
+	node tests/wgsl.mjs build/parity.spv build/parity-vulkan < tests/golden-cuda.txt > build/vulkan.txt
+	build/parity-cpu < tests/golden-cuda.txt > build/cpu-vulkan.txt
+	node tests/compare.mjs build/cpu-vulkan.txt build/vulkan.txt
+	# The walk's entries: compile and validate only
 	$(SLANGC) -Ibuild/cuda -warnings-as-errors 30081 $< -target spirv -o build/vulkan.spv
 	spirv-val --target-env vulkan1.3 build/vulkan.spv
 	$(SLANGC) -Ibuild/cuda-restir -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -warnings-as-errors 30081 $< \
