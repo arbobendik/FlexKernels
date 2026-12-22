@@ -1848,9 +1848,10 @@ func hairSlice<S: IScene>(scene: S, record: float4[3], o: float, y: float4, x: f
         let a: float = asinh(PI / w);
         let r: float = select(clamp(y[p] - 0.5f, 0.0f, nt - 1.0f), floor(y[p]), binned);
         // A branch, not a select: the sums are read only for a row on the table
-        let m: float = y[p] >= 0.0f && y[p] < nt ? (record[2] * (hairSums(scene, record, 0u, r + 1.5f, o + 0.5f)
+        var m: float = 0.0f;
+        if (y[p] >= 0.0f && y[p] < nt) m = (record[2] * (hairSums(scene, record, 0u, r + 1.5f, o + 0.5f)
             - hairSums(scene, record, 0u, r + 0.5f, o + 0.5f)))[p] / (w * cosh((2.0f * y[p] / nt - 1.0f) * a) * a
-            * 2.0f / nt) * np / (2.0f * PI) : 0.0f;
+            * 2.0f / nt) * np / (2.0f * PI);
         let pole: float2 = hairPoles(record, p, w, a, in_angle); // The lobe whole between the poles
         let scale: float = hairSums(scene, record, 0u, nt + 0.5f, o + 0.5f)[p] / max((hairSums(scene, record, 0u,
             pole.y + 0.5f, o + 0.5f) - hairSums(scene, record, 0u, pole.x + 0.5f, o + 0.5f))[p], 1e-30f);
