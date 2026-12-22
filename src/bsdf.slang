@@ -697,7 +697,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let toon: bool = false;
 #endif
     // The coat where the vertex drew a microfacet of it
-    let coated: bool = dot(facets.coat_h, facets.coat_h) > 0.0f;
+    let coated: bool = coatUsed() && material.coat > 0.0f && dot(facets.coat_h, facets.coat_h) > 0.0f;
     // The lobes reaching out_dir
     let diffuse_on: bool = (translucent && through) == refracted;
     let toon_on: bool = !refracted && toon;
@@ -899,7 +899,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // => again = material.coat * (1 - f_c) * coat_tint / (1 - base * R_i) * R_i * mix(1, metalMean, metallic)
     // A white, all translucent base under a gloss g: g * (1 - R_i) + g * R_i + (1 - g) = 1
     var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f), float3(1.0f), float3(0.0f));
-    if (dot(coat_h, coat_h) > 0.0f) {
+    if (coatUsed() && material.coat > 0.0f && dot(coat_h, coat_h) > 0.0f) {
         let behind: bool = eta_i > eta_o;
         let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, eta_i, behind);
         let up: float3 = mix(float3(1.0f), (1.0f - f_c) * select(float3(1.0f), coat_series, !behind), material.coat);
@@ -1601,7 +1601,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         return sheenVelvetSample(v, n_i, n_i_dot_v, material, w, random_state);
     }
     // Coat case
-    if (random_p.value - w.p_sheen_velvet < w.p_coat) {
+    if (coatUsed() && material.coat > 0.0f && random_p.value - w.p_sheen_velvet < w.p_coat) {
         return coatSample(in_dir, v, coat_h, coat_frame, w, random_state);
     }
     // The base lobes over the rest
@@ -1612,7 +1612,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
 #ifdef FK_TOON
     // Toon case
-    if (u < w.p_diffuse + w.p_toon) {
+    if (isToon(material) && u < w.p_diffuse + w.p_toon) {
         return toonSample(n_i, toonProfile(v, n_i, material), w, random_state);
     }
     let toon_share: float = w.p_toon;
