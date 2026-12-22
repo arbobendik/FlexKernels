@@ -2928,10 +2928,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // alone
         var eta: float2 = wavelengthEta(material, n_dot_v, wavelength); // A mix's: its picked closure's for its bounce
         let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
-        // Within the bounces: light and a bounce; past them: emission and transparent passes; past those: emission
+        // Within the bounces: light and a bounce; past them: emission and passes through IOR 1; past those: emission
         let live: bool = b <= last_b && withinLimits(counts, limits);
         let passing: bool = !live && b < LAST_VERTEX
-            && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u);
+            && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u)
+            && (!scatter || (!hair && (mixed || (material.transmission > 0.0f && material.ior == 1.0f))));
         var facets: Facets = Facets(float3(0.0f), float3(0.0f));
         if (!hair && !mixed && scatter && (live || passing)) facets = drawFacets(ray.unit_direction, surface.smooth_n,
             material, surface.random_state);
