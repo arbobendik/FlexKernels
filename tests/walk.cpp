@@ -21,7 +21,8 @@ static bool mesh_encloses = false, manifold_on = false;
 static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
-    Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
+    Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2;
+    bool unshadowed = false; };  // Hidden from shadow rays alone
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static Medium camera_fog = {ZERO, ZERO};
@@ -234,6 +235,7 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
         if (hit.instance_index == MESH_INST) return ZERO;
         const Shape& s = scene[hit.instance_index];
         const Material& m = s.material;
+        if (s.unshadowed) { along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance); continue; }
         // The normal HookScene_surfaceAtPath_0 shades it by
         const V o = ray.origin + scaled(ray.unit_direction, hit.distance) - s.center;
         const V n = scaled(o, (s.inward ? -1 : 1) / s.radius), x = V(1, 0, 0) - scaled(n, n.x);
@@ -258,10 +260,6 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint3
     bool surface, float length, float, Hit left, Hit) {
     const V from = ray.origin - segment_start;
     if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
-    if (mesh_lift > 0 && left.instance_index == MESH_INST && l < 4294967296.0f) {
-        const V past = ray.origin + scaled(ray.unit_direction, l / (1 - 1e-4f)) - sun_pos;
-        aimed++, strayed += dotv(past, past) > 1e-6f;
-    }
     if (one_cell && !(l < 4294967296.0f)) {
         // s = atan2(-y, x) / (2 * PI) + 0.5 in [0.25, 0.5), t = acos(z) / PI < 0.5
         const float s = atan2f(-ray.unit_direction.y, ray.unit_direction.x) / 6.2831853f + 0.5f;
@@ -363,8 +361,23 @@ V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, 
     chained = false;
     return lit;
 }
-V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fill, uint32_t, uint32_t, uint32_t,
-    bool surface, float, float, Hit left, Hit) {
+// The last, to the light or the sky, as a shadow ray's, but blocked by what shadow rays alone pass
+V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fill, uint32_t state, uint32_t depth, uint32_t lobe,
+    bool surface, float length, float width, Hit left, Hit light) {
+    if (mesh_lift > 0 && left.instance_index == MESH_INST && l < 4294967296.0f) {
+        const V past = ray.origin + scaled(ray.unit_direction, l / (1 - 1e-4f)) - sun_pos;
+        aimed++, strayed += dotv(past, past) > 1e-6f;
+    }
+    if (light.instance_index != 0xFFFFFFFFu || !(l < 4294967296.0f)) {
+        Ray on = ray; Hit from = left; bool off = surface;
+        for (float along = 0;; off = true, from = NO_HIT) {
+            const Hit hit = HookScene_traverseInstanceBVH_0(on, false, l - along, off, from, false);
+            if (hit.instance_index == 0xFFFFFFFFu || hit.instance_index == MESH_INST) break;
+            if (scene[hit.instance_index].unshadowed) return ZERO;
+            along += hit.distance, on.origin = on.origin + scaled(on.unit_direction, hit.distance);
+        }
+        return HookScene_shadowTransmittanceIn_0(ray, l, *ext, *fill, state, depth, lobe, surface, length, width, left, light);
+    }
     V tr = ONE;
     for (float along = 0;; surface = true, left = NO_HIT) {
         const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false);
@@ -2123,6 +2136,11 @@ int main() {
                 failed += !ok;
                 printf("manifold 20 clear layers in a pane: SMS %.5f +- %.5f of %.5f%s\n", m[0], se[0], truth, ok ? "" : "  FAILED");
             }
+            scene.resize(1);
+            // A black card shadow rays pass between the pane and the light, which a path's ray meets: no light
+            scene.push_back({V(0, 0, 102.5f), 100, false, lambert(0, 0), 1, false, none});
+            scene[1].unshadowed = true;
+            check("card hidden from shadow rays past a pane", under, down, 1, 1 << 14, true);
             scene.resize(1);
             refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
