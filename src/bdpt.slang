@@ -245,7 +245,12 @@ func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3, own: Hit) -
 // holds the vertex
 func bdptNeePdf<S: IScene>(scene: S, nee: BdptNee, j: uint, light_point: float3) -> float {
     let n: float3 = nee.smooth_n * sign(dot(nee.geometry_n, light_point - nee.p));
-    return lightPdf<S, false>(scene, nee.p, select(n, float3(0.0f), nee.sided), nee.p + nee.offset * n, j, light_point);
+    let start: float3 = nee.p + nee.offset * n;
+    // 0 on the light itself, its limit nearing it, where a path meets the light no distance from its start, not 0 / 0
+    if (all(start == light_point)) {
+        return 0.0f;
+    }
+    return lightPdf<S, false>(scene, nee.p, select(n, float3(0.0f), nee.sided), start, j, light_point);
 }
 
 // A surface vertex's light sampling as the ray arriving along in_dir faces it
