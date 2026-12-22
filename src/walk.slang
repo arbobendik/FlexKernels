@@ -2560,6 +2560,8 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
 #endif
 }
 
+// A path's end in walkPaths: its shift returned, or where the walk regenerates the next path begun at the loop's head
+#define END_PATH(S) { if (!REGEN || replay) return S; path_done = true; continue; }
 func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY: bool = RESAMPLE>(scene: S,
     first: Domain, first_r: Reservoir, replay: bool, scale: float, inout sel: Selection
 #ifdef FK_WAVE
@@ -2688,21 +2690,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
                 width, spread, prev, nee_vertex, sel, wavelength, spectral_weight,
                 lastVertex(scene, counts, RESAMPLE && !sel.sums), limits, counts, manifold_state, ended)) {
-                if (!REGEN || replay) {
-                    return ended;
-                }
-                path_done = true;
-                continue;
+                END_PATH(ended);
             }
             if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
                 let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale,
                     chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, spectral_weight,
                     wavelength, counts, sel);
-                if (!REGEN || replay) {
-                    return escaped;
-                }
-                path_done = true;
-                continue;
+                END_PATH(escaped);
             }
             toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density,
                 spectral_weight, wavelength, ray, throughput, width, sel);
@@ -3019,11 +3013,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     surface.random_state, float2(0.0f));
                 // No closure of any weight, or a hair sample of no density: the path ends
                 if (!(select(closure_total, bsdf_sampled.pdf, hair) > 0.0f)) {
-                    if (!REGEN || replay) {
-                        return fail;
-                    }
-                    path_done = true;
-                    continue;
+                    END_PATH(fail);
                 }
                 // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's;
                 // bdpt.slang's turnToSide follows these steps
@@ -3083,11 +3073,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             straight = !hair && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
             let unbent: bool = !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             if (!live && !straight) {
-                if (!REGEN || replay) {
-                    return fail;
-                }
-                path_done = true;
-                continue;
+                END_PATH(fail);
             }
             // Translucent surfaces are thin, as in the path tracer: through is across the face, from inside toward its
             // normal, behind against it from either side
@@ -3252,11 +3238,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, ended)) {
-                if (!REGEN || replay) {
-                    return ended;
-                }
-                path_done = true;
-                continue;
+                END_PATH(ended);
             }
         }
         if (hit.instance_index == UINT_MAX) {
@@ -3266,11 +3248,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, spectral_weight, wavelength, counts, sel);
             }
-            if (!REGEN || replay) {
-                return escaped;
-            }
-            path_done = true;
-            continue;
+            END_PATH(escaped);
         }
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight,
             select(glowed, float3(0.0f), b >= last_b), spread, density, spectral_weight, wavelength, ray,
