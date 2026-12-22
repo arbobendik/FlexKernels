@@ -469,6 +469,32 @@ int main() {
             b[2], b[0], b[1], b[3], b[4], b[7], b[5], sum, b[6], seen, bad ? " FAILED" : "");
         failed |= bad;
     }
+    // A sheen and a velvet in flat light over a diffuse, a plastic, a coat and both: white returns the 1 received, grey
+    // E + (1 - E) * albedo, E integrated apart from this code; toward a view at that cosine the same
+    // The reflection of a gloss and of a coat below still takes the view's side alone, hence their rows' wider bounds
+    // By velvet, the sheen's roughness, the base's index (1 for no gloss), coat, albedo and the light's cosine
+    const float SHEENS[][8] = {{0, 0.3f, 1, 0, 1, 0.05f, 1}, {0, 0.3f, 1, 0, 1, 0.3f, 1}, {0, 0.3f, 1, 0, 1, 0.9f, 1}, {0, 1, 1, 0, 1, 0.05f, 1},
+        {1, 0.3f, 1, 0, 1, 0.05f, 1}, {1, 0.3f, 1, 0, 1, 0.3f, 1}, {1, 1, 1, 0, 1, 0.05f, 1}, {1, 1, 1, 0, 1, 0.9f, 1},
+        {0, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.05f}, {1, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.08f}, {0, 0.3f, 1, 1, 1, 0.1f, 1, 0.05f},
+        {1, 0.3f, 1.5f, 1, 1, 0.1f, 1, 0.15f},
+        {0, 0.3f, 1, 0, 0.2f, 0.1f, 0.6915f}, {1, 0.3f, 1, 0, 0.2f, 0.1f, 0.7819f}};
+    for (const auto &b : SHEENS) {
+        Material m = {Vector<float, 3>(b[4], b[4], b[4]), ZERO, 0.3f, 0, 0, b[2], ZERO, ONE, 1, ZERO, ONE, b[1], 0, 0, ZERO, b[0]};
+        m.coat = b[3], m.coat_roughness = 0.3f, m.coat_ior = 1.5f, m.coat_tint = ONE;
+        const Vector<float, 3> l(sqrtf(1 - b[5] * b[5]), 0, b[5]), from(-l.x, -l.y, -l.z);
+        double seen = 0, sum = 0;
+        for (unsigned i = 0; i < 1u << 18; i++) seen += sampleBSDF(from, n, m, 1, b[2], hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        for (int i = 0; i < 512; i++) for (int j = 0; j < 1024; j++) {
+            const float mu = (i + 0.5f) / 512, phi = (j + 0.5f) / 1024 * 2 * PI, across = sqrtf(1 - mu * mu);
+            sum += faceBSDF(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, n, m, 1, b[2], hash(1024 * i + j)).x
+                / l.z * mu * 2 * PI / 512 / 1024;
+        }
+        const double within = b[7] > 0 ? b[7] : 0.01;
+        const bool bad = !(fabs(sum - b[6]) < within && fabs(seen - b[6]) < 0.005);
+        printf("%s of roughness %g over index %g, coat %g, albedo %g in flat light at cosine %g: %.4f leaves, of %.4f within %g; toward that view %.4f%s\n",
+            b[0] > 0 ? "velvet" : "sheen", b[1], b[2], b[3], b[4], b[5], sum, b[6], within, seen, bad ? " FAILED" : "");
+        failed |= bad;
+    }
     const Vector<float, 3> oblique(0.866f * cosf(0.3f), 0.866f * sinf(0.3f), -0.5f);
     Material isotropic = stretched(2, ONE), near = isotropic;
     isotropic.anisotropy = 0, near.anisotropy = 1e-6f;
