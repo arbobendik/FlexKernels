@@ -684,8 +684,33 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     return !ok;
 }
 
-int main() {
+// A ball of rough glass, or of brushed metal, as a mix of two shares of the same is that ball: under a small lamp of one
+// light sample and of rays that may hit it, its light as bright and as calm, the errors of equal paths alike
+static void sameMixed(int& failed) {
+    sky = 0, cdf = false, lamp_sampled = true, bounces = 6, camera_fog = {ZERO, ZERO};
+    fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
+    Material brushed = lambert(1, 0);
+    brushed.metallic = 1, brushed.anisotropy = 0.8f, brushed.tangent = V(0, 0, 1), brushed.roughness = 0.8f;
+    Material glass = dielectric(1.5f);
+    glass.roughness = 0.8f;
+    for (const Material& m : {glass, brushed}) for (const float radius : {0.3f, 0.02f}) {
+        lamp_radius = radius, lamp_glow = 1 / (radius * radius);
+        scene = {{ZERO, 1, false, m, 1, false, {ZERO, ZERO}}};
+        printf("rough %s, a lamp of radius %g\n", m.metallic > 0 ? "brushed metal" : "glass", radius);
+        const double whole = furnace("  alone", V(1, 0, 3), ZERO, 0.3f, NAN, failed), se = furnace_se;
+        closure_mats[0] = closure_mats[1] = m, closure_weights[0] = 0.7f, closure_weights[1] = 0.3f, closure_count = 2;
+        const double mixed = furnace("  mixed with itself", V(1, 0, 3), ZERO, 0.3f, NAN, failed);
+        closure_count = 0;
+        const bool ok = whole > 0 && fabs(mixed - whole) < 4 * hypot(se, furnace_se) && furnace_se < 1.5 * se;
+        failed += !ok;
+        printf("  the mix's error %.2f times its own%s\n", furnace_se / se, ok ? "" : "  FAILED");
+    }
+    lamp_radius = lamp_glow = 0, lamp_sampled = false, cdf = true, sky = 1;
+}
+
+int main(int argc, char** argv) {
     int failed = 0;
+    if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
     scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
@@ -2461,5 +2486,6 @@ int main() {
         }
         sky = 1, summing = sun = false, bounces = 0, sun_pos = SUN;
     }
+    sameMixed(failed);
     return failed;
 }
