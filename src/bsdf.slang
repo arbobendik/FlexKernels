@@ -928,8 +928,13 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let received: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
         * (1.0f - half.F_dielectric * half.G1_l) * scale;
     let diffuse_weight: float3 = received * layer.up;
-    let translucent_weight: float3 = received * layer.down + (1.0f - material.transmission) * (1.0f - material.metallic)
-        * half.F_dielectric * half.G1_l * scale * layer.again;
+    // Uncoated, down = up = 1 and again = 0: diffuse_weight behind too
+    let coated: bool = coatUsed() && material.coat > 0.0f;
+    var translucent_weight: float3 = diffuse_weight;
+    if (coated) {
+        translucent_weight = received * layer.down + (1.0f - material.transmission) * (1.0f - material.metallic)
+            * half.F_dielectric * half.G1_l * scale * layer.again;
+    }
     let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * scale
         * layer.through;
     let rebound_weight: float3 = rebound * scale * layer.up;
@@ -937,9 +942,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let reflect_component: float = max(reflect_weight * F_greyscale, 0.0f);
     var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
     var share: float = translucentShare(material);
-    if (share > 0.0f) {
+    if (coated && share > 0.0f) {
         // Its two sides' weights, a stretched metal's rebounces in both, by translucentShare, the share of the one behind
-        // weighted alike
+        // weighted alike; uncoated, both sides weigh the same, their shares as they are
         let front: float = diffuse_component;
         let back: float = max(rgb_to_greyscale(translucent_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
         diffuse_component += (back - front) * share;
