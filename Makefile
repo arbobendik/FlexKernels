@@ -7,6 +7,8 @@ ACTIONLINT_VERSION ?= 1.7.7
 ACTIONLINT ?= .deps/actionlint
 SOURCE = src/bsdf.slang src/walk.slang src/noise.slang src/bdpt.slang
 NVCC ?= nvcc
+# compile-cuda on a machine without an NVIDIA card, told so by its caller, never found out here
+CUDA_TEST = test-cuda
 # Golden source
 FLEXLIGHT ?= ../FlexLight
 WGSL_REFERENCE ?= $(FLEXLIGHT)/src/flexlight/webgpu/shaders/pathtracer-compute.wgsl
@@ -212,7 +214,7 @@ $(ACTIONLINT):
 lint: $(ACTIONLINT)
 	$(ACTIONLINT)
 
-test: test-cpu test-wgsl test-vulkan
+test: test-cpu test-wgsl test-vulkan $(CUDA_TEST)
 
 test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/coverage-cpu build/noise-cpu \
 		build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
@@ -253,9 +255,12 @@ test-wgsl: build/wgsl/pathtracer.wgsl build/wgsl-restir/pathtracer.wgsl build/pa
 	node tests/compare.mjs build/cpu-wgsl.txt build/wgsl.txt 58
 
 compile-cuda: build/parity-cuda  # Needs no GPU
+	@echo "CUDA: compiled, not run"
 
-test-cuda: build/parity-cuda
+test-cuda: build/parity-cuda build/parity-cpu
 	$< < tests/golden-cuda.txt > build/cuda.txt
+	build/parity-cpu < tests/golden-cuda.txt > build/cpu-cuda.txt
+	node tests/compare.mjs build/cpu-cuda.txt build/cuda.txt
 	node tests/compare.mjs tests/golden-cuda.txt build/cuda.txt
 	node tests/compare.mjs tests/golden-wgsl.txt build/cuda.txt 58
 
