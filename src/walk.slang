@@ -3237,13 +3237,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         } else if (!replay && scatter) {
             // Emission seen directly carries no randomness to resample, shading adds it
             if (b > 0u && any(emission != float3(0.0f))) {
-                // here is the chain but where it reconnects here, which no found chain does
-                var candidate: Reservoir = here;
-                if (chain_found) {
-                    candidate.radiance = safeDivide(throughput * emission, chain_throughput);
-                }
+                // here is the chain but where it reconnects here, which no found chain does; its suffix is replayed, no
+                // radiance of it stored
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
-                offerEnd<S, RESAMPLE>(scene, sel, candidate, END_EMIT, b, f, scale, density);
+                offerEnd<S, RESAMPLE>(scene, sel, here, END_EMIT, b, f, scale, density);
             }
             else if (b == 0u) {
                 sel.glow += finite(pathColor(throughput * emission, spectral_weight, wavelength));
@@ -3517,11 +3514,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (!replay) {
             if (point_light_lighting && any(emission != float3(0.0f))) {
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
-                var candidate: Reservoir = chain;
-                if (RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
-                    candidate.radiance = safeDivide(f, chain_throughput);
-                }
-                offerEnd<S, RESAMPLE>(scene, sel, candidate, END_POINT, b, f, scale, density);
+                offerEnd<S, RESAMPLE>(scene, sel, chain, END_POINT, b, f, scale, density);
             }
             var survival_probability: float = 1.0f;
             if (point_light_lighting || scatter) {
