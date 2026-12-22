@@ -93,13 +93,8 @@ Surface sceneSurfaceAt(Hit h, V o, uint32_t s) {
 Surface HookScene_lightSurfaceAt_0(Hit h, V p, uint32_t s, V, uint32_t, float) {
     return sceneSurfaceAt(h, p, s);
 }
-SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return {}; }
-SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return {}; }
-uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 uint32_t HookScene_lightSlot_0(Hit hit) { return BEHIND && hit.instance_index == 0 ? 0xFFFFFFFFu : 0; }
-uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 U4 HookScene_lightNode_0(uint32_t) { return U4(1, BEHIND, 0, 0); }
-U4 HookScene_lightTrail_0(uint32_t) { return U4(0, 0, 0, 0); }
 LightBounds HookScene_lightBounds_0(uint32_t) {
     if (BEHIND) return LightBounds{V(-3, -3, -1), V(5, 5, -1), V(0, 0, 1), 1, -1};
     return LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
@@ -110,7 +105,6 @@ Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) {
     for (int i = 0; i < 3; i++) if (BEHIND) t.rows[i] = CORNERS[i];
     return t;
 }
-V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return ZERO; }
 V HookScene_hitPosition_0(Hit hit) {
     const Sphere& s = SPHERES[hit.instance_index];
     return s.center + scaled(V(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x)),
@@ -139,23 +133,6 @@ F4 HookScene_environmentCdf_0(U2 c) {
     return F4((c.x + 1) / 4.0f, 0.25f, 0, 0);
 }
 Medium HookScene_cameraMedium_0(V, float, Vector<uint32_t, 2>* f) { *f = Vector<uint32_t, 2>(0xFFFFFFFFu); return Medium{ZERO, ZERO}; }
-bool fcptVaryingUsed() { return false; }                  bool fcptHairUsed() { return false; }
-bool fcptLampsUsed() { return false; }                    bool fcptDispersionUsed() { return false; }
-bool fcptCameraMediaUsed() { return true; }
-bool fcptMediaUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
-bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
-bool fcptManifoldUsed() { return false; }
-Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
-Surface HookScene_manifoldSurfaceAt_0(Hit, V, uint32_t, V, float) { return Surface{}; }
-bool HookScene_isManifoldCaster_0(Hit) { return false; }
-uint32_t HookScene_manifoldMaterial_0(Hit) { return 0; }
-Hit HookScene_sampleManifoldCaster_0(V, V, V) { return NO_HIT; }
-V HookScene_manifoldSegment_0(Ray, float, V*, U2*, uint32_t, uint32_t, uint32_t, bool, float, float, Hit, Hit) { return ONE; }
-V HookScene_manifoldCallable_0(ManifoldVertex_0, uint32_t, V, V) { return ZERO; }
-Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
-uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
-Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }
 static Material material(Vector<float, 3> albedo, float roughness, float metallic, float transmission) {
     return Material{albedo, ZERO, roughness, metallic, transmission, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
