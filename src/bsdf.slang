@@ -449,8 +449,9 @@ extern public bool fkRoughGlassUsed();
 #ifdef FK_RESTIR_PASSES
     case cuda: __intrinsic_asm "fcptRoughGlassUsed()";
     case cpp: __intrinsic_asm "fcptRoughGlassUsed()";
-    case wgsl: __intrinsic_asm "(ROUGH_GLASS)";
 #endif
+    case glsl: __intrinsic_asm "(ROUGH_GLASS)";
+    case wgsl: __intrinsic_asm "(ROUGH_GLASS)";
     default: return true;
     }
 }
@@ -662,7 +663,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // as throughput = BSDF_lobe * n_dot_l / PDF_lobe
 // => BSDF * n_dot_l = sum throughput * PDF_lobe
 [CudaDeviceExport] public func BSDF(in_dir: float3, out_dir: float3, n: float3, material: Material, eta_i: float,
-    eta_o: float, refracted: bool, facets: Facets, out throughputs: float3[6], out pdfs: float[6]) {
+    eta_o: float, refracted: bool, facets: Facets, random_state: uint, out throughputs: float3[6], out pdfs: float[6]) {
     let v: float3 = negate(in_dir);
     let n_dot_v: float = dot(n, v);
     let n_i: float3 = facing(n, v);
@@ -1865,6 +1866,13 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 // SampleBSDF takes in incoming direction, surface normal, material and random state and returns an outgoing direction with throughput according to the BSDF for global illumination
 
 [CudaDeviceExport] public func sampleBSDF(in_dir: float3, n: float3, material: Material, eta_i: float, eta_o: float, facets: Facets, random_init: uint, screen_space: float2) -> SampleBSDF {
+    var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
+    return sampleToward(in_dir, n, material, eta_i, eta_o, facets, random_init, none);
+}
+
+// sampleBSDF, and what it sends toward a light sample past the first bounce
+[ForceInline] func sampleToward(in_dir: float3, n: float3, material: Material, eta_i: float, eta_o: float, facets: Facets,
+    random_init: uint, inout toward: Toward) -> SampleBSDF {
     var random_state: uint = random_init;
     // Basic dot products
     let v: float3 = negate(in_dir);
@@ -2039,6 +2047,16 @@ struct Toward {
     }
     ray.throughput = float3(0.0f);
     return ray;
+}
+
+// What rough glass's further bounces send toward a light sample, over its density: sampleBSDF's own by numbers apart
+[noinline] [CudaDeviceExport] public func glassToward(in_dir: float3, l: float3, n: float3, material: Material,
+    eta_i: float, eta_o: float, refracted: bool, facets: Facets, random_init: uint, density: float, competing: bool,
+    sky: bool) -> float3 {
+    var toward: Toward = Toward(l, density, competing, sky, float3(0.0f));
+    if (refracted != (dot(n, l) * dot(n, in_dir) > 0.0f)) return float3(0.0f);
+    sampleToward(in_dir, n, material, eta_i, eta_o, facets, stream(random_init, STREAM_FACETS + 1u), toward);
+    return toward.lit;
 }
 
 [CudaDeviceExport] public func drawFacets(in_dir: float3, n: float3, material: Material, random_state: uint) -> Facets {
@@ -2462,7 +2480,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
         float3 throughputs[6];
         float lp[6];
         BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state),
-            throughputs, lp);
+            random_state, throughputs, lp);
         let weight: float = closureWeight(offset, k);
         for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
@@ -2498,6 +2516,25 @@ public func closureWeight(offset: uint, k: uint) -> float {
     return density;
 }
 
+// glassToward of a surface's rough glass closures by their weights. Of closure k, picked with the share s = w_k / W, a
+// sampled ray has the density s * p, so its light sample is weighed by density / s against p
+// => w_k * p / (1 + (s * p / density)^2) a lamp's, w_k * p / (density + s * p) = W * p / (density / s + p) a sky's
+[noinline] func closuresToward(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint, wavelength: float,
+    refracted: bool, random_state: uint, density: float, competing: bool, sky: bool) -> float3 {
+    var f: float3 = float3(0.0f);
+    var total: float = 0.0f;
+    for (var k: uint = 0u; k < count; k++) total += closureWeight(offset, k);
+    for (var k: uint = 0u; k < count; k++) {
+        let material: Material = closureMaterial(offset, k);
+        let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength);
+        let weight: float = closureWeight(offset, k);
+        if (weight > 0.0f && roughGlass(material, eta.x, eta.y)) f += select(weight, total, sky) * glassToward(in_dir,
+            out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state), random_state,
+            density * total / weight, competing, sky);
+    }
+    return f;
+}
+
 struct ClosurePick {
     Material material;
     Facets facets;
@@ -2508,7 +2545,26 @@ struct ClosurePick {
     float2 eta; // Its own IOR's
 }
 
-// Deterministically pick one closure by weight (one closureWeight load per step) and draw its facets
+// The closure the vertex's own number picks by weight (one closureWeight load per step)
+[ForceInline] func closurePicked(offset: uint, count: uint, random_state: uint, total: float) -> uint {
+    var u: float = draw(random_state, NOISE_LOBE | NOISE_SECOND).value * total;
+    var pick: uint = 0u;
+    while (pick + 1u < count) {
+        let w: float = closureWeight(offset, pick);
+        if (!(u >= w)) {
+            break;
+        }
+        u -= w;
+        pick++;
+    }
+    return pick;
+}
+// Its share of their weights' total
+[noinline] func closureShare(offset: uint, count: uint, random_state: uint, total: float) -> float {
+    return closureWeight(offset, closurePicked(offset, count, random_state, total)) / total;
+}
+
+// Deterministically pick one closure by weight and draw its facets
 [noinline] func closuresPick(in_dir: float3, smooth_n: float3, offset: uint, count: uint, wavelength: float,
     random_state: uint) -> ClosurePick {
     var total: float = 0.0f;
@@ -2520,16 +2576,7 @@ struct ClosurePick {
     if (!(total > 0.0f)) {
         return picked;
     }
-    var u: float = draw(random_state, NOISE_LOBE | NOISE_SECOND).value * total;
-    var pick: uint = 0u;
-    while (pick + 1u < count) {
-        let w: float = closureWeight(offset, pick);
-        if (!(u >= w)) {
-            break;
-        }
-        u -= w;
-        pick++;
-    }
+    let pick: uint = closurePicked(offset, count, random_state, total);
 #ifdef FK_BDPT
     picked.index = pick;
 #endif
