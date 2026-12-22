@@ -859,8 +859,8 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
             let facets: Facets = drawFacets(in_dir, faced.smooth_n, material, state);
             let coat_frame: CoatFrame = coatFrame(material, n_i);
             passing += weight * lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
-                anisotropicFrame(material, n_i), sheenProfile(v, n_i, material), coat_frame,
-                coatSeries(coat_frame, material), material, 1.0f, 1.0f).p_refract;
+                anisotropicFrame(material, n_i), sheenProfile(v, n_i, material), coat_frame, material,
+                1.0f, 1.0f).p_refract;
         }
     }
     // Exactly 1 where none passes, under fast math too
