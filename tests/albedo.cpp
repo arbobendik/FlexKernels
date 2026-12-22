@@ -412,6 +412,32 @@ int main() {
             sum, bad ? " FAILED" : "");
         failed |= bad;
     }
+    // White plastic, gloss over a diffuse, in flat light: all that leaves it for light from one direction, the 1 received
+    // within the fit, and as much toward a view at the same cosine, by its roughness, index, that cosine and its
+    // anisotropy, along x
+    const float PLASTIC[][4] = {{0.1f, 1.5f, 0.2f}, {0.3f, 1.5f, 0.05f}, {0.3f, 1.5f, 0.2f}, {0.6f, 1.5f, 0.1f}, {0.3f, 1.05f, 0.05f},
+        {0.3f, 2, 0.1f}, {0.3f, 1.5f, 0.9f}, {0.4f, 1.5f, 0.1f, 1}, {0.4f, 1.5f, 0.1f, -1},
+        {0.6f, 1.5f, 0.3f, -1}, {0.6f, 1.5f, 0.3f, 1}, {0.8f, 1.5f, 0.2f, -1}, {1, 1.5f, 0.1f, -1}, {0.6f, 1.2f, 0.3f, -1}};
+    for (const auto &b : PLASTIC) {
+        const Material plastic = {ONE, ZERO, b[0], 0, 0, b[1], ZERO, ONE, 1, ZERO, ZERO, 0.5f, b[3], 0, X};
+        const Vector<float, 3> l(sqrtf(1 - b[2] * b[2]), 0, b[2]), from(-l.x, -l.y, -l.z);
+        double seen = 0, gloss = 0, sum = 0;
+        // The gloss's return, alike from both sides, by sampling, as no grid of views holds a narrow highlight
+        for (unsigned i = 0; i < 1u << 18; i++) {
+            const SampleBSDF s = sampleBSDF(from, n, plastic, 1, b[1], hash(i), Vector<float, 2>(0, 0));
+            seen += s.throughput.x / (1 << 18), gloss += (s.lobe == 2u) * s.throughput.x / (1 << 18);
+        }
+        for (int i = 0; i < 512; i++) for (int j = 0; j < 1024; j++) {
+            const float mu = (i + 0.5f) / 512, phi = (j + 0.5f) / 1024 * 2 * PI, across = sqrtf(1 - mu * mu);
+            const SampleBSDF d = towardLobe(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, plastic, 1, b[1], 0u, hash(1024 * i + j));
+            sum += d.throughput.x * d.pdf / l.z * mu * 2 * PI / 512 / 1024;
+        }
+        const double within = b[3] != 0 ? 0.04 : 0.03;  // Stretched, its mean by two azimuths
+        const bool bad = !(fabs(gloss + sum - 1) < within && fabs(seen - 1) < (b[3] != 0 ? 4e-3 : 1e-3));
+        printf("white plastic in flat light, roughness %g, index %g, cosine %g, anisotropy %g: %.4f leaves, of 1 within %g; toward that view %.4f of 1%s\n",
+            b[0], b[1], b[2], b[3], gloss + sum, within, seen, bad ? " FAILED" : "");
+        failed |= bad;
+    }
     const Vector<float, 3> oblique(0.866f * cosf(0.3f), 0.866f * sinf(0.3f), -0.5f);
     Material isotropic = stretched(2, ONE), near = isotropic;
     isotropic.anisotropy = 0, near.anisotropy = 1e-6f;
