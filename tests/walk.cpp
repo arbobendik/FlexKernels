@@ -351,9 +351,10 @@ Medium HookScene_outsideMedium_0(Hit hit) {
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return world;
 }
+static bool exact = false;  // The fog's extinction constant, as its majorant's sign tells
 float HookScene_majorant_0(uint32_t filling) {
     majorants_of_none += filling == 0xFFFFFFFFu;
-    return camera_fog.extinction.x;
+    return exact ? -camera_fog.extinction.x : camera_fog.extinction.x;
 }
 static int tracked = 0, tracked_misfits = 0;
 // The camera's fog alike at every point; the camera's own segment the one its rays leave by no lobe
@@ -1468,6 +1469,25 @@ int main() {
         failed += spilled, celled = false;
         printf("tracking a volume alone in its box: passed %.4f of %.4f%s\n", passed / N, expf(-sigma),
             spilled ? "  FAILED" : "");
+        // A constant one passes by its exponential, no draw: colored, extinction (0.5, 0.25, 0.1), in a medium of
+        // (0.1, 0.2, 0.3), from below its box, entered 1 on, left 3 on, 4 long; and gray in a constant one tracked
+        const V colors(0.5f, 0.25f, 0.1f), outer(0.1f, 0.2f, 0.3f);
+        celled = exact = true;
+        double misfit = 0;
+        for (unsigned i = 0; i < 4096; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO;
+            camera_fog = {ZERO, colors};
+            const V alone = passing_hook(Medium{ZERO, outer}, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), V(1, 1, -1),
+                V(0, 0, 1), 0, 4, &state, MediumRay{false, 0, 0, 4, 0}, false, &glow);
+            camera_fog = {ZERO, scaled(ONE, sigma)};
+            const V both = passing_hook(Medium{ZERO, ZERO}, Vector<uint32_t, 2>(0, 0), V(1, 1, -1), V(0, 0, 1), 0, 4,
+                &state, MediumRay{false, 0, 0, 4, 0}, false, &glow);
+            misfit = fmax(misfit, fmax(fabs(alone.x - expf(-1.4f)), fabs(alone.y - expf(-1.3f))));
+            misfit = fmax(misfit, fmax(fabs(alone.z - expf(-1.4f)), fabs(both.x - expf(-6 * sigma))));
+        }
+        failed += misfit > 1e-6, celled = exact = false;
+        printf("passing a constant volume alone: worst misfit %.1e%s\n", misfit, misfit > 1e-6 ? "  FAILED" : "");
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO;
     }
     {
