@@ -753,6 +753,7 @@ bool fcptWorldReadsPath() { return false; }
 bool fcptFlagsEscapes() { return false; }
 bool fcptSceneUnchanged() { return false; }
 bool fcptPreviousScenes() { return false; }
+bool fcptReservoirsKept() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
 // SMS's hooks, none of which a bidirectional path takes
