@@ -1920,7 +1920,7 @@ func manifoldRadius(st: ManifoldStep) -> float {
 }
 
 // BSDF * |cos| / D(h) at caster vertex p*, matching bsdf.slang for smooth and rough refraction/reflection
-func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> float3 {
+func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool, random_state: uint) -> float3 {
     let n_i_dot_v: float = dot(st.n_i, st.v_p); let v_dot_h: float = dot(st.v_p, st.h);
     let n_i_dot_l: float = dot(st.n_i, st.wo_p); let l_dot_h: float = dot(st.wo_p, st.h);
     if (!(n_i_dot_v > 0.0f) || !(v_dot_h > 0.0f)) return float3(0.0f);
@@ -1937,8 +1937,9 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> fl
     // The first bounce off rough glass, as BSDF() holds it
     var leaves: float3 = float3(g1_l);
     if (roughGlass(mat, st.eta.x, st.eta.y)) {
-        let share: float = leavingShare(g1_v, g1_l, refracting);
-        leaves = share * select(glassMasked(w, g1_l, share), float3(1.0f), refracting);
+        let height: float = pow(pcg(stream(random_state, STREAM_FACETS + 2u)).value, g1_v);
+        leaves = leavingChance(select(height, 1.0f - height, refracting), st.wo_p, select(st.n_i, -st.n_i, refracting),
+            alpha, frame) * select(glassMasked(w, g1_v, g1_l), float3(1.0f), refracting);
     }
     if (refracting) {
         let denom: float = st.eta.x * v_dot_h + st.eta.y * l_dot_h;
@@ -2146,7 +2147,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             if (surf_p.skip || !manifoldSameCaster(surf_p.material, c, i)) return float3(0.0f);
             let wavelength: float = select(0.0f, c.wavelength, i >= c.drawn);
             let mat_p: Material = pathMaterial(surf_p.material, wavelength);
-            let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i]) * surfaceCoverage(surf_p);
+            let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i], shading) * surfaceCoverage(surf_p);
             if (all(w_p == float3(0.0f))) return float3(0.0f);
             let wi_x: float3 = -st.v_p;
             let seg1: float3 = st.p - p_start;
@@ -2821,7 +2822,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let passing: bool = !live && b < LAST_VERTEX
             && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u)
             && (!scatter || (!hair && (mixed || (material.transmission > 0.0f && material.ior == 1.0f))));
-        var facets: Facets = Facets(float3(0.0f), float3(0.0f));
+        var facets: Facets = Facets(float3(0.0f), float3(0.0f), 1.0f);
         if (!hair && !mixed && scatter && (live || passing)) facets = drawFacets(ray.unit_direction, surface.smooth_n,
             material, surface.random_state);
         var nee: bool = scatter && live;

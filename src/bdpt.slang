@@ -156,9 +156,10 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
     let n_i: float3 = n * sign(dot(n, - in_dir));
     let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(in_dir, out_dir, n, eta.x, eta.y), refracted);
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted), material.coat > 0.0f);
+    // From half its facets' height rough glass lets light out either way
     var throughputs: float3[6];
     var pdfs: float[6];
-    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), throughputs, pdfs);
+    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h, 0.5f), throughputs, pdfs);
     var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += pdfs[i];

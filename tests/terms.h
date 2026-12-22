@@ -61,10 +61,11 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     if ((lobe == 1 || lobe == 2) && roughGlass(m, eta_i, eta_o)) {
         // The chance to leave, in the density
         const float G1_l = maskingG1(out_dir, n_i, lobe == 1 ? -1.0f : 1.0f, alpha, frame);
-        const float leaves = leavingShare(maskingG1(v, n_i, 1.0f, alpha, frame), G1_l, lobe == 1);
+        const float leaves = leavingChance(lobe == 1 ? 1 - facets.height : facets.height, out_dir,
+            lobe == 1 ? negate_0(n_i) : n_i, alpha, frame);
         pdf *= leaves;
         throughput = G1_l > 0 ? throughput / TermsV(G1_l) : TermsV{};
-        if (lobe == 2) throughput = throughput * glassMasked(w, G1_l, leaves);
+        if (lobe == 2) throughput = throughput * glassMasked(w, maskingG1(v, n_i, 1.0f, alpha, frame), G1_l);
     }
     if (!(pdf > 0)) return SampleBSDF{};
     return SampleBSDF{out_dir, throughput, random_init, lobe == 1, lobe, pdf};

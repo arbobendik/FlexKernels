@@ -106,6 +106,8 @@ __extern_cpp public struct Weights {
 __extern_cpp public struct Facets {
     __extern_cpp public float3 h;
     __extern_cpp public float3 coat_h;
+    // Where h stands in rough glass, from 0 at the bottom to 1 on top, 1 elsewhere
+    __extern_cpp public float height;
 }
 
 // One half vector ggx_n's dielectric terms: v_dot_h, the refraction through it, F_dielectric and the reflection's
@@ -717,13 +719,14 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     if (select(w.p_reflect, w.p_refract, refracted) > 0.0f) {
         let pdf_h: float = vndfPDF(v, ggx_n, n_i, abs(n_dot_v), alpha, frame, w.v_dot_h);
         let G1_l: float = maskingG1(out_dir, n_i, select(1.0f, -1.0f, refracted), alpha, frame);
-        // Off rough glass G1_l is the chance to leave, in the density, as sampleBSDF draws it
+        // Off rough glass the chance to leave from the facet's height is in the density, as sampleBSDF draws it
         let glass: bool = roughGlass(material, eta_i, eta_o);
         var leaves: float = 1.0f;
         var masked: float3 = float3(G1_l);
         if (glass) {
-            leaves = leavingShare(maskingG1(v, n_i, 1.0f, alpha, frame), G1_l, refracted);
-            masked = select(glassMasked(w, G1_l, leaves), float3(1.0f), refracted);
+            leaves = leavingChance(select(facets.height, 1.0f - facets.height, refracted), out_dir,
+                select(n_i, negate(n_i), refracted), alpha, frame);
+            masked = select(glassMasked(w, maskingG1(v, n_i, 1.0f, alpha, frame), G1_l), float3(1.0f), refracted);
         }
         if (refracted) {
             // Refraction
@@ -1562,6 +1565,13 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // SampleBSDF takes in incoming direction, surface normal, material and random state and returns an outgoing direction with throughput according to the BSDF for global illumination
 
 [CudaDeviceExport] public func sampleBSDF(in_dir: float3, n: float3, material: Material, eta_i: float, eta_o: float, facets: Facets, random_init: uint, screen_space: float2) -> SampleBSDF {
+    var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
+    return sampleToward(in_dir, n, material, eta_i, eta_o, facets, random_init, none);
+}
+
+// sampleBSDF, and what it sends toward a light sample past the first bounce
+func sampleToward(in_dir: float3, n: float3, material: Material, eta_i: float, eta_o: float, facets: Facets,
+    random_init: uint, inout toward: Toward) -> SampleBSDF {
     var random_state: uint = random_init;
     // Basic dot products
     let v: float3 = negate(in_dir);
@@ -1619,18 +1629,16 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     if (roughGlass(material, eta_i, eta_o)) {
         let G1_l: float = maskingG1(sampled.unit_direction, n_i, select(1.0f, -1.0f, refracts), alpha, frame);
-        let G1_v: float = maskingG1(v, n_i, 1.0f, alpha, frame);
-        let leaves: float = leavingShare(G1_v, G1_l, refracts);
+        let height: float = select(facets.height, 1.0f - facets.height, refracts);
+        let leaves: float = leavingChance(height, sampled.unit_direction, select(n_i, negate(n_i), refracts), alpha, frame);
         let random_g: Random = pcg(stream(random_state, STREAM_FACETS));
-        let random_l: Random = pcg(random_g.state);
-        var height: float = pow(random_g.value, G1_v);
         sampled.pdf *= leaves;
-        if (climbs(height, G1_l, sampled.unit_direction, n_i, alpha, frame, refracts, random_l.value)) {
-            sampled.throughput *= select(glassMasked(w, G1_l, leaves), float3(1.0f), refracts) / G1_l;
+        if (random_g.value < leaves) {
+            sampled.throughput *= select(glassMasked(w, maskingG1(v, n_i, 1.0f, alpha, frame), G1_l), float3(1.0f),
+                refracts) / G1_l;
         } else {
             sampled.throughput = select(w.onward / w.p_reflect, refractBSDF(1.0f, material, w), refracts);
-            sampled = bounceOn(sampled, height, n_i, alpha, frame, material, eta_i, eta_o, random_l.state, float3(0.0f),
-                0.0f, false, false).sampled;
+            sampled = bounceOn(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
         }
     }
     return sampled;
@@ -1643,111 +1651,96 @@ static const uint STREAM_FACETS = 640u;
         && eta_i != eta_o;
 }
 
-// Heights of the facets, C from 0 at the bottom to 1 at the top, uniform (Heitz et al. 2016): a ray w from height C
-// leaves with the chance C^Lambda(w), Lambda = 1 / G1 - 1 above the face, else meets a facet at C * u^(-1 / Lambda), u
-// the number that said so; one going down at C * u^G1(-w), as the first ray at u^G1_v. Beyond the face C is 1 - C
-// leavingShare: the chance that a bounce leaves toward l over the heights of the facets that v sees, a = Lambda(v),
-// b = Lambda(l): reflected (1 + a) / (1 + a + b), refracted gamma(2 + a) * gamma(1 + b) / gamma(2 + a + b), within
-// 0.001 by Stirling's series
-[ForceInline] func stirling(x: float) -> float {
-    return (1.0f - 1.0f / (30.0f * x * x)) / (12.0f * x);
-}
-// ln(1 + x) of small x too
-[ForceInline] func ln1p(x: float) -> float {
-    return select(log(1.0f + x), x * (1.0f - x * (0.5f - x / 3.0f)), x < 0.01f);
-}
-[CudaDeviceExport] public func leavingShare(G1_v: float, G1_l: float, refracted: bool) -> float {
-    if (!(G1_v > 0.0f && G1_l > 0.0f)) return 0.0f;
-    let a: float = 1.0f / G1_v - 1.0f;
-    let b: float = 1.0f / G1_l - 1.0f;
-    if (!refracted) return (1.0f + a) / (1.0f + a + b);
-    // The logarithms of near equal gammas taken together, as float32 has too few digits for their difference
-    let sum: float = 2.0f + a + b;
-    return exp(0.5f * log(sum) - (1.5f + a) * ln1p(b / (2.0f + a)) - (0.5f + b) * ln1p((1.0f + a) / (1.0f + b))
-        + stirling(2.0f + a) + stirling(1.0f + b) - stirling(sum) - 0.0810615f);
+// Smith's facets stand at heights C, uniform from 0 at the bottom to 1 on top (Heitz et al. 2016), and turn toward w the
+// area sigma(w) = (n.w + |(alpha_x * w.x, alpha_y * w.y, n.w)|) / 2. With Lambda = sigma(-w) / |n.w| a ray going up along
+// w from C leaves with the chance C^Lambda, else meets a facet at C * u^(-1 / Lambda), u the number that said so; one
+// going down meets one at C * u^(1 / Lambda), the first ray, from 1, at u^G1_v. Beyond the face C is 1 - C
+func facetArea(w: float3, n: float3, alpha: float, frame: AnisotropicFrame) -> float {
+    let mu: float = dot(n, w);
+    let across: float2 = anisotropicLocal(w, frame.tangent, n).xy * frame.alphas;
+    let spread: float = select(alpha * alpha * max(1.0f - mu * mu, 0.0f), dot(across, across), frame.alphas.x > 0.0f);
+    let root: float = sqrt(mu * mu + spread);
+    // sigma for mu < 0 without the difference of near equal numbers
+    return 0.5f * select(mu + root, spread / max(root - mu, LEAST_NORMAL), mu < 0.0f);
 }
 
-// What a reflection that leaves rough glass carries of F: glass's part whole, metal's masked by G1_l, as its rebounces
-// give back the rest
-[CudaDeviceExport] public func glassMasked(w: Weights, G1_l: float, leaves: float) -> float3 {
+// The chance that a ray along w leaves from height, above n's side of the face
+[CudaDeviceExport] public func leavingChance(height: float, w: float3, n: float3, alpha: float, frame: AnisotropicFrame)
+    -> float {
+    let mu: float = dot(n, w);
+    return select(0.0f, pow(height, facetArea(negate(w), n, alpha, frame) / max(mu, LEAST_NORMAL)), mu > 0.0f);
+}
+
+// What a reflection leaving rough glass carries of F: glass's part whole, metal's masked by G1_l on average over the
+// heights, as its rebounces give back the rest: G1_l / E[C^Lambda] = 1 - (1 - G1_v) * (1 - G1_l)
+[CudaDeviceExport] public func glassMasked(w: Weights, G1_v: float, G1_l: float) -> float3 {
     let glass: float3 = select(w.onward / w.F, float3(1.0f), w.F == float3(0.0f));
-    return glass + (1.0f - glass) * (G1_l / max(leaves, LEAST_NORMAL));
+    return 1.0f - (1.0f - glass) * ((1.0f - G1_v) * (1.0f - G1_l));
 }
 
-// Whether a ray to dir leaves from height, crossing the face or not; else height becomes that of the facet it meets
-func climbs(inout height: float, G1_l: float, dir: float3, n: float3, alpha: float, frame: AnisotropicFrame,
-    crosses: bool, u: float) -> bool {
-    height = select(height, 1.0f - height, crosses);
-    if (G1_l > 0.0f) {
-        let lambda: float = 1.0f / G1_l - 1.0f;
-        if (u < pow(height, lambda)) return true;
-        height = min(height * pow(u, -1.0f / lambda), 1.0f);
-    } else {
-        height *= pow(u, maskingG1(dir, n, select(-1.0f, 1.0f, crosses), alpha, frame));
-    }
-    return false;
+// Density of a way l off the facet h that v sees, reflected or refracted: v_dot_h * D(h) / sigma(v), times 1 / (4 *
+// v_dot_h) or eta_b^2 * |l_dot_h| / (eta_a * v_dot_h + eta_b * l_dot_h)^2
+func facetPDF(v: float3, h: float3, l: float3, n: float3, alpha: float, frame: AnisotropicFrame, eta_a: float,
+    eta_b: float) -> float {
+    let v_dot_h: float = dot(v, h);
+    let l_dot_h: float = dot(l, h);
+    let denom: float = eta_a * v_dot_h + eta_b * l_dot_h;
+    return select(trowbridgeReitz(alpha, dot(n, h)), anisotropicD(anisotropicLocal(h, frame.tangent, n), frame.alphas),
+        frame.alphas.x > 0.0f) / max(facetArea(v, n, alpha, frame), LEAST_NORMAL)
+        * select(0.25f, v_dot_h * eta_b * eta_b * -l_dot_h / max(denom * denom, LEAST_NORMAL), l_dot_h < 0.0f);
 }
 
-struct Bounced {
-    SampleBSDF sampled;
+// A light sample toward l of PDF density, a sky's or a lamp's, and what rough glass's further bounces send there, each
+// weighed as lobeSum weighs a lobe or, sky, skyLobes
+struct Toward {
+    float3 l;
+    float density;
+    bool competing;
+    bool sky;
     float3 lit;
 }
 
-// The light a ray sends toward l by its next facet, at height, and in w its density, both with the chance to leave; v
-// back along the ray, above n's side it runs on or below, among the facets
-// PDF_h = v_dot_h * D / sigma, sigma the facets' area seen from v: n_dot_v / G1_v above, |n_dot_v| * (1 / G1_v - 1)
-// below, there G1_v that of v mirrored up
-func facetToward(v: float3, l: float3, height: float, n: float3, alpha: float, frame: AnisotropicFrame,
-    material: Material, eta_a: float, eta_b: float, f0: float, eta_level: float) -> float4 {
-    let beyond: bool = dot(n, l) < 0.0f;
-    var h: float3 = select(normalize(v + l), refractedHalf(v, l, n, eta_a, eta_b), beyond);
-    h *= sign(dot(h, n));
-    let half: HalfTerms = halfTerms(negate(v), v, n, h, frame, material, eta_a, eta_b, f0, eta_level);
-    let l_dot_h: float = dot(l, h);
-    if (!(half.v_dot_h > 0.0f) || beyond != (l_dot_h < 0.0f)) {
-        return float4(0.0f);
-    }
-    let below: bool = dot(n, v) < 0.0f;
-    let up: float3 = select(v, v - 2.0f * dot(n, v) * n, below);
-    let pdf_h: float = vndfPDF(up, h, n, dot(n, up), alpha, frame, half.v_dot_h)
-        / select(1.0f, max(1.0f - maskingG1(up, n, 1.0f, alpha, frame), LEAST_NORMAL), below);
-    let denom: float = eta_a * half.v_dot_h + eta_b * l_dot_h;
-    let G1_l: float = maskingG1(l, n, select(1.0f, -1.0f, beyond), alpha, frame);
-    let leaves: float = pow(select(height, 1.0f - height, beyond), 1.0f / max(G1_l, LEAST_NORMAL) - 1.0f);
-    let pdf: float = pdf_h * select(0.0f, leaves, G1_l > 0.0f)
-        * select(0.25f / half.v_dot_h, eta_b * eta_b * abs(l_dot_h) / max(denom * denom, LEAST_NORMAL), beyond);
-    let F: float3 = select(half.F_dielectric, 1.0f - half.F_dielectric, beyond);
-    return pdf * float4(F * select(float3(1.0f), sqrt(material.albedo), beyond), rgb_to_greyscale(F));
-}
-
-// A bounce off rough glass that another facet stops, bounced on until it leaves, from the facet it meets at height. Its
-// pdf is minus the last bounce's density, for its weight against a light sample alone: BSDF() holds the first bounce
-// lit: what those bounces send toward a light sample l of PDF density > 0, weighed as lobeSum weighs it, a sky's as
-// skyLobes
-[noinline] func bounceOn(first: SampleBSDF, start: float, n_i: float3, alpha: float, frame: AnisotropicFrame,
-    material: Material, eta_i: float, eta_o: float, random_init: uint, l: float3, density: float, competing: bool,
-    sky: bool) -> Bounced {
+// A ray off a facet of rough glass that another one stops from height by the number stopped, bounced on until it leaves.
+// Its pdf is minus the last bounce's density, for its weight against a light sample alone: BSDF() holds the first bounce
+[noinline] func bounceOn(first: SampleBSDF, start: float, stopped: Random, n_i: float3, alpha: float,
+    frame: AnisotropicFrame, material: Material, eta_i: float, eta_o: float, inout toward: Toward) -> SampleBSDF {
     let r: float = min(sqrt(material.specular_level) * abs(eta_i - eta_o) / (eta_i + eta_o), 1.0f - BIAS);
     let eta_level: float = (1.0f + r) / (1.0f - r);
     var ray: SampleBSDF = first;
-    var lit: float3 = float3(0.0f);
-    var state: uint = random_init;
     var height: float = start;
+    var random_g: Random = stopped;
     for (var bounce: uint = 0u; bounce < 128u; bounce++) {
         let n: float3 = select(n_i, negate(n_i), ray.refracted);
         let eta_a: float = select(eta_i, eta_o, ray.refracted);
         let eta_b: float = select(eta_o, eta_i, ray.refracted);
         let v: float3 = negate(ray.unit_direction);
-        if (density > 0.0f) {
-            let toward: float4 = facetToward(v, l, height, n, alpha, frame, material, eta_a, eta_b, r * r, eta_level);
-            let ratio: float = select(0.0f, toward.w / density, competing);
-            lit += ray.throughput * toward.xyz / select(1.0f + ratio * ratio, density * (1.0f + ratio), sky);
+        // Up from height it leaves or, as down, meets the next facet
+        let chance: float = leavingChance(height, ray.unit_direction, n, alpha, frame);
+        if (bounce > 0u && random_g.value < chance) {
+            ray.pdf = min(ray.pdf * chance, -LEAST_NORMAL);
+            ray.lobe = select(LOBE_REFLECT, LOBE_REFRACT, ray.refracted);
+            return ray;
         }
-        let random_1: Random = pcg(state);
+        height = min(height * pow(random_g.value, dot(n, ray.unit_direction)
+            / -max(facetArea(v, n, alpha, frame), LEAST_NORMAL)), 1.0f);
+        if (toward.density > 0.0f) {
+            let beyond: bool = dot(n, toward.l) < 0.0f;
+            var h: float3 = select(normalize(v + toward.l), refractedHalf(v, toward.l, n, eta_a, eta_b), beyond);
+            h *= sign(dot(h, n));
+            let half: HalfTerms = halfTerms(ray.unit_direction, v, n, h, frame, material, eta_a, eta_b, r * r, eta_level);
+            if (half.v_dot_h > 0.0f && beyond == (dot(toward.l, h) < 0.0f)) {
+                let F: float3 = select(half.F_dielectric, 1.0f - half.F_dielectric, beyond);
+                let pdf: float = facetPDF(v, h, toward.l, n, alpha, frame, eta_a, eta_b)
+                    * leavingChance(select(height, 1.0f - height, beyond), toward.l, select(n, negate(n), beyond), alpha, frame);
+                let ratio: float = select(0.0f, pdf * rgb_to_greyscale(F) / toward.density, toward.competing);
+                toward.lit += ray.throughput * F * select(float3(1.0f), sqrt(material.albedo), beyond)
+                    * (pdf / select(1.0f + ratio * ratio, toward.density * (1.0f + ratio), toward.sky));
+            }
+        }
+        let random_1: Random = pcg(random_g.state);
         let random_2: Random = pcg(random_1.state);
         let random_f: Random = pcg(random_2.state);
-        let random_g: Random = pcg(random_f.state);
-        state = random_g.state;
+        random_g = pcg(random_f.state);
         let h: float3 = halfVector(v, n, alpha, frame, float2(random_1.value, random_2.value));
         let half: HalfTerms = halfTerms(ray.unit_direction, v, n, h, frame, material, eta_a, eta_b, r * r, eta_level);
         let F: float = rgb_to_greyscale(half.F_dielectric);
@@ -1755,57 +1748,36 @@ func facetToward(v: float3, l: float3, height: float, n: float3, alpha: float, f
         ray.throughput *= select(half.F_dielectric / F, sqrt(material.albedo) * (1.0f - half.F_dielectric) / (1.0f - F),
             passes);
         ray.unit_direction = select(normalize(reflect(ray.unit_direction, h)), half.refracted, passes);
+        ray.pdf = -select(F, 1.0f - F, passes) * facetPDF(v, h, ray.unit_direction, n, alpha, frame, eta_a, eta_b);
         ray.refracted = ray.refracted != passes;
-        let at: float = height;
-        let G1_l: float = maskingG1(ray.unit_direction, n, select(1.0f, -1.0f, passes), alpha, frame);
-        if (climbs(height, G1_l, ray.unit_direction, n, alpha, frame, passes, random_g.value)) {
-            ray.pdf = min(-facetToward(v, ray.unit_direction, at, n, alpha, frame, material, eta_a, eta_b, r * r,
-                eta_level).w, -LEAST_NORMAL);
-            ray.lobe = select(LOBE_REFLECT, LOBE_REFRACT, ray.refracted);
-            return Bounced(ray, lit);
-        }
+        height = select(height, 1.0f - height, passes);
     }
-    return Bounced(SampleBSDF(ray.unit_direction, float3(0.0f), ray.random_state, ray.refracted, LOBE_REFLECT,
-        -LEAST_NORMAL), lit);
+    ray.throughput = float3(0.0f);
+    return ray;
 }
 
-// What rough glass's further bounces send toward a light sample, over its density, refracted where l lies behind the
-// face: the first bounce drawn as sampleBSDF's, by its lobes' weights
-[noinline] [CudaDeviceExport] public func glassToward(in_dir: float3, l: float3, smooth_n: float3, material: Material,
+// What rough glass's further bounces send toward a light sample, over its density: sampleBSDF's own by numbers apart
+[noinline] [CudaDeviceExport] public func glassToward(in_dir: float3, l: float3, n: float3, material: Material,
     eta_i: float, eta_o: float, refracted: bool, facets: Facets, random_init: uint, density: float, competing: bool,
     sky: bool) -> float3 {
-    let v: float3 = negate(in_dir);
-    let n_i: float3 = smooth_n * sign(dot(smooth_n, v));
-    let alpha: float = material.roughness * material.roughness;
-    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
-    let coat_frame: CoatFrame = coatFrame(material, n_i);
-    let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h, frame,
-        sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material), material, eta_i, eta_o);
-    let through: float3 = w.refract_weight * sqrt(material.albedo) * sign(length(w.refracted));
-    let reflects: float = rgb_to_greyscale(w.onward);
-    let both: float = reflects + rgb_to_greyscale(through);
-    let random_f: Random = pcg(stream(random_init, STREAM_FACETS + 1u));
-    let random_g: Random = pcg(random_f.state);
-    let passes: bool = random_f.value * both >= reflects;
-    let dir: float3 = select(normalize(reflect(in_dir, facets.h)), w.refracted, passes);
-    let random_l: Random = pcg(random_g.state);
-    var height: float = pow(random_g.value, maskingG1(v, n_i, 1.0f, alpha, frame));
-    let G1_l: float = maskingG1(dir, n_i, select(1.0f, -1.0f, passes), alpha, frame);
-    if (!(both > 0.0f) || refracted != (dot(n_i, l) < 0.0f)
-        || climbs(height, G1_l, dir, n_i, alpha, frame, passes, random_l.value)) {
-        return float3(0.0f);
-    }
-    let part: float3 = select(w.onward / reflects, through / (both - reflects), passes) * both;
-    return bounceOn(SampleBSDF(dir, part, 0u, passes, LOBE_REFRACT, 0.0f), height, n_i, alpha, frame, material, eta_i,
-        eta_o, random_l.state, l, density, competing, sky).lit;
+    var toward: Toward = Toward(l, density, competing, sky, float3(0.0f));
+    if (refracted != (dot(n, l) * dot(n, in_dir) > 0.0f)) return float3(0.0f);
+    sampleToward(in_dir, n, material, eta_i, eta_o, facets, stream(random_init, STREAM_FACETS + 1u), toward);
+    return toward.lit;
 }
 
 [CudaDeviceExport] public func drawFacets(in_dir: float3, n: float3, material: Material, random_state: uint) -> Facets {
     let v: float3 = negate(in_dir);
     let n_i: float3 = n * sign(dot(n, v));
     var state: uint = random_state;
-    return Facets(sampleHalfVector(v, n_i, material.roughness * material.roughness, anisotropicFrame(material, n_i),
-        state, NOISE_HALF_1), coatHalf(v, coatFrame(material, n_i), random_state));
+    let alpha: float = material.roughness * material.roughness;
+    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
+    var height: float = 1.0f;
+    if (roughGlass(material, 0.0f, 1.0f)) {
+        height = pow(pcg(stream(random_state, STREAM_FACETS + 2u)).value, maskingG1(v, n_i, 1.0f, alpha, frame));
+    }
+    return Facets(sampleHalfVector(v, n_i, alpha, frame, state, NOISE_HALF_1),
+        coatHalf(v, coatFrame(material, n_i), random_state), height);
 }
 
 // sampleBSDF's coat microfacet, drawn from random_state as sampleBSDF draws it: the VNDF's of alpha_c about n_c, 0
