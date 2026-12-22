@@ -2115,7 +2115,8 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> fl
         let jac_ho: float = st.eta.y * st.eta.y * abs(l_dot_h) / max(denom * denom, LEAST_NORMAL);
         return w.refract_weight * sqrt(mat.albedo) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
     }
-    return w.F * (g1_v * g1_l / (4.0f * n_i_dot_v));
+    return w.F * (g1_v * g1_l / (4.0f * n_i_dot_v))
+        * layersToward(st.wo_p, st.n_i, mat, w.bare, w.crossed, w.coat_gloss, w.viewed);
 }
 
 public struct ManifoldVertex {
