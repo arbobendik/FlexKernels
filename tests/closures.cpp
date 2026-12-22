@@ -123,6 +123,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V, Vector<uint32_t, 2>, ui
     return ONE;
 }
 uint32_t HookScene_maxBounces_0() { return MAX_BOUNCES; } bool fcptWorldReadsPath() { return LOBE_WORLD; }
+bool fcptFilmClear() { return false; }                    void HookScene_viewedSky_0(V) {}
 bool fcptFlagsEscapes() { return true; }                  V HookScene_ambient_0() { return ONE; }
 // The Ray Depths the world is asked at, as bits: by sky samples, by escapes; a renderer's, 2 past the vertex left, as
 // Blender's escapes read it: a camera miss 1, an escape from the first hit 2
