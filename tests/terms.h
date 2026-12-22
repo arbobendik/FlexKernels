@@ -6,11 +6,14 @@
 using TermsV = float3;
 using TermsV2 = float2;
 using TermsM = BSDFMaterial;
+// float3(x) is (x, 0, 0) to nvcc
+TERMS float3 splat(float x) { return make_float3(x, x, x); }
 #else
 #define TERMS static
 using TermsV = Vector<float, 3>;
 using TermsV2 = Vector<float, 2>;
 using TermsM = Material;
+TERMS TermsV splat(float x) { return TermsV(x); }
 #endif
 // sampleBSDF with its facets drawn from random_init, as the walk draws a vertex's
 TERMS SampleBSDF sampleBSDF(TermsV in_dir, TermsV n, TermsM m, float eta_i, float eta_o, unsigned random_init,
@@ -21,7 +24,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     unsigned lobe, unsigned random_init) {
     const TermsV v = negate_0(in_dir);
     const float n_dot_v = dot_0(n, v), alpha = m.roughness * m.roughness;
-    const TermsV n_i = n * TermsV(sign_0(n_dot_v));
+    const TermsV n_i = n * splat(float((n_dot_v > 0) - (n_dot_v < 0)));
     const float n_i_dot_l = dot_0(n_i, out_dir), n_i_dot_v = fabsf(n_dot_v);
     const AnisotropicFrame frame = anisotropicFrame(m, n_i);
     const SheenProfile sheen_profile = sheenProfile(v, n_i, m);
@@ -71,7 +74,7 @@ TERMS TermsV faceBSDF(TermsV in_dir, TermsV out_dir, TermsV n, TermsV g_n, Terms
         drawFacets(in_dir, n, m, random_state), &throughputs, &pdfs);
     TermsV f = {};
     for (unsigned i = 0; i < 6; i++) {
-        if (pdfs[i] > 0) f = f + throughputs[i] * TermsV(pdfs[i]);
+        if (pdfs[i] > 0) f = f + throughputs[i] * splat(pdfs[i]);
     }
     return f;
 }
