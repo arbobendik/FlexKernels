@@ -4,6 +4,31 @@
 #include "pathtracer.cpp"
 #include "terms.h"
 
+// Light one direction l sends a white face: all that leaves it, f(v, l) * n.v / its density over views v drawn a fourth each evenly,
+// about the normal by its cosine and off the gloss's and the coat's visible normals; by its own density, not the kernels' shares
+static double oneLight(const Material& m, float ior, const Vector<float, 3>& l, int count, double& se) {
+    const Vector<float, 3> n(0, 0, 1), from(-l.x, -l.y, -l.z);
+    const float alphas[] = {fmaxf(m.roughness * m.roughness, 1e-3f), fmaxf(m.coat_roughness * m.coat_roughness, 1e-3f)};
+    double sum = 0, sum2 = 0;
+    for (int i = 0; i < count; i++) {
+        unsigned state = hash(3 * i + 2);
+        const Random a = pcg(state), b = pcg(a.state);
+        Vector<float, 3> v = i % 4 == 0 ? Vector<float, 3>(sqrtf(1 - a.value * a.value) * cosf(6.2831853f * b.value), sqrtf(1 - a.value * a.value) * sinf(6.2831853f * b.value), a.value)
+            : i % 4 == 1 ? tangentToWorld(sampleCosWeightedHemisphere(a.value, b.value), n)
+            : reflect_0(from, sampleHalfVector(l, n, alphas[i % 4 - 2], AnisotropicFrame{}, &state, 0u));
+        double x = 0;
+        if (v.z > 0) {
+            const Vector<float, 3> h = reflectedHalf(from, v);
+            double density = v.z / M_PI + 0.5 / M_PI;
+            for (const float alpha : alphas) density += vndfPDF(l, h, n, l.z, alpha, AnisotropicFrame{}, dot_0(l, h)) / (4 * dot_0(l, h));
+            x = faceBSDF(Vector<float, 3>(-v.x, -v.y, -v.z), l, n, n, m, 1, ior, hash(3 * i + 4)).x / l.z * v.z * 4 / density;
+        }
+        sum += x / count, sum2 += x * x / count;
+    }
+    se = sqrt(fmax(sum2 - sum * sum, 0) / count);
+    return sum;
+}
+
 int main() {
     const float COSINES[] = {1, 0.5f, 0.2f};
     const Vector<float, 3> ZERO(0, 0, 0), ONE(1, 1, 1);
@@ -411,6 +436,36 @@ int main() {
         printf("white metal in flat light, roughness %g, anisotropy %g, cosine %g, azimuth %.2f: %.4f leaves, at most 1%s\n", b[0], b[1], b[2], b[3],
             sum, bad ? " FAILED" : "");
         failed |= bad;
+    }
+    // A gloss over a white diffuse conserves energy: of one light all of the 1 received leaves, and toward a view as much of an
+    // even sky; each to the bound measured for the fit of what a layer returns, 0.02 at an index of 1.05, whose reflection is a
+    // spike at grazing, 0.04, and across a brushed gloss 0.03
+    const struct { const char* name; float rough, ior, coat, coat_rough, coat_ior, sheen, velvet, aniso; double within; float albedo; double due; } LAYERS[] = {
+        {"gloss", 0.1f, 1.5f}, {"gloss", 0.3f, 1.5f}, {"gloss", 0.6f, 1.5f}, {"gloss", 0.3f, 2}, {"gloss", 0.3f, 1.05f, 0, 0, 1.5f, 0, 0, 0, 0.04},
+        {"brushed gloss, along", 0.6f, 1.5f, 0, 0, 1.5f, 0, 0, 1}, {"brushed gloss, across", 0.6f, 1.5f, 0, 0, 1.5f, 0, 0, -1, 0.03}};
+    const unsigned SLOTS[] = {0, 1, 2, 2, 3, 5};
+    for (const auto& c : LAYERS) for (const float mu : {0.05f, 0.2f, 0.9f}) {
+        if (c.due > 0 && mu != 0.05f) continue;
+        const float grey = c.albedo > 0 ? c.albedo : 1; const double due = c.due > 0 ? c.due : 1, within = c.within > 0 ? c.within : 0.02;
+        Material m = {Vector<float, 3>(grey, grey, grey), ZERO, c.rough, 0, 0, c.ior, ZERO, ONE, 1, ZERO, c.sheen > 0 ? ONE : ZERO, c.sheen, c.aniso, 0, X, c.velvet};
+        m.coat = c.coat, m.coat_roughness = c.coat_rough, m.coat_ior = c.coat_ior, m.coat_tint = ONE;
+        const Vector<float, 3> l(sqrtf(1 - mu * mu), 0, mu), from(-l.x, 0, -mu);
+        double se, seen = 0, worst = 0;
+        const double leaves = oneLight(m, c.ior, l, 1 << 18, se);
+        for (unsigned i = 0; i < 1u << 16; i++) {
+            const Facets facets = drawFacets(from, n, m, hash(i));
+            const SampleBSDF s = sampleBSDF(from, n, m, 1, c.ior, facets, hash(i), Vector<float, 2>(0, 0));
+            seen += s.throughput.x / (1 << 16);
+            FixedArray<Vector<float, 3>, 6> f; FixedArray<float, 6> p;
+            if (!(s.unit_direction.z > 0.01f)) continue;
+            // Evaluated toward the direction drawn: the same density and light, the facet's cosine squared aside at a sharp gloss
+            BSDF(from, s.unit_direction, n, m, 1, c.ior, false, facets, &f, &p);
+            const unsigned k = SLOTS[s.lobe]; worst = fmax(worst, fmax(fabs(p[k] / s.pdf - 1), fabs(f[k].x - s.throughput.x)));
+        }
+        const bool bad = !(fabs(leaves - due) < within + 3 * se && fabs(seen - due) < 0.006 && worst < 0.02);
+        failed |= bad;
+        printf("%s, roughness %g, index %g, one light at cosine %g: %.4f +- %.4f leaves of %.4f within %g, toward that view %.4f, drawn against evaluated %.2g%s\n",
+            c.name, c.rough, c.ior, mu, leaves, se, due, within, seen, worst, bad ? "  FAILED" : "");
     }
     const Vector<float, 3> oblique(0.866f * cosf(0.3f), 0.866f * sinf(0.3f), -0.5f);
     Material isotropic = stretched(2, ONE), near = isotropic;
