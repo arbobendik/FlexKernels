@@ -29,7 +29,8 @@ public static const uint PATH_LOBE_PREV = 15u;
 public static const uint PATH_LOBE = 18u;
 public static const uint PATH_NEE = 21u;
 public static const uint PATH_INSIDE = 22u;
-public static const uint PATH_SPECTRAL = 23u;
+// Of a path's parts past dispersive glass (DISPERSION_EVERY): one of a wavelength, its indices flat
+public static const uint PATH_FLAT = 23u;
 public static const uint PATH_STRATIFIED = 24u;
 public static const uint PATH_STRATUM = 25u;
 // Last vertex transparent passes push the bounces to: K = b + 1 within PATH_K's 5 bits
@@ -72,9 +73,15 @@ static const uint MANIFOLD_CHAIN = 4u;
 // No lobe: camera rays
 public static const uint LOBE_NONE = 3u;
 
-// A path begun without PATH_STRATIFIED keeps its three colors through dispersive glass of its d line's index, P_d, and ends
-// where it leaves it with the F line more than this angle apart, past which the d line's path is no other wavelength's.
-// The sun's diameter is 0.0093: past it the two seldom meet one light
+// Dispersion apart: a path keeps its three colors, F_rgb, through glass of its d line's index, and the light's parting is
+// added on the same random numbers s, P_l the path at wavelength l's indices and P_d the one at the d line's:
+// F(s) = F_rgb(P_d) + n (w(l) / p(l)) (F(P_l, l) - F(P_d, l)), n = DISPERSION_EVERY at every nth sample of a pixel, else 0.
+// E_l[w / p F(P_d, l)] = F_rgb(P_d): unbiased for any n(s) not of l. The difference is small where the colors leave the
+// glass side by side, as through a wall; where they part by more than DISPERSION_APART, the angle between the d and the F
+// line, P_d ends there and n = 1, so that nothing but P_l lights what lies past.
+// Every 4th: from 1 to 8 at walls of 3.5 mm each less noise by the rays traced, but 8 leaves five times 4's colored specks
+public static const uint DISPERSION_EVERY = 4u;
+// The sun's diameter is 0.0093: past it P_d and P_l seldom meet one light, and their difference is noise
 static const float DISPERSION_APART = 0.0078125f;
 
 public static const uint SHIFT_DEPTHS = 8u;
@@ -2054,7 +2061,8 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
     var steps: ManifoldStep[MANIFOLD_CHAIN] = {};
     var slots: uint = 0u;
     var c: ManifoldChain = {};
-    c.wavelength = v.wavelength; c.spectral_weight = spectral_weight; c.drawn = select(MANIFOLD_CHAIN, 0u, v.wavelength > 0.0f);
+    // A flat path's chains part their light, as its three-coloured one's do
+    c.wavelength = frac(v.wavelength); c.spectral_weight = spectral_weight; c.drawn = select(MANIFOLD_CHAIN, 0u, v.wavelength > 0.0f);
     var counted: uint = 0u; var weight: float = 0.0f; var tail: float = 0.0f;
     for (var t: uint = 0u; ; t = select(t + 1u, t, t == 0xFFFFFFFFu)) {
         let x_seed: float3 = select(x_proj, x_back, sided && random(rng) < 0.5f);
@@ -2684,7 +2692,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 break;
             }
             // Asked apart: in one condition with those above, a compiler keeps the last path's dom along the whole walk
-            if (!nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
+            if (!nextPath(scene, sel, scale, float3(0.0f), fail.jac, r, dom)) {
                 break;
             }
             fail.jac = 0.0f;
@@ -2810,7 +2818,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let footprint: bool = scatter && prev.pdf > 0.0f && prev.pdf * geometry_density * threshold <= 1.0f
             && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
-        // First dispersive hit: λ from the seed and the path's stratum, which every replay draws again, P_d none
+        // First dispersive hit: P_d keeps its colours; its parts draw λ from the seed and the sample's stratum
         // f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ)
         // u = (stratum + jitter) / 128, jitter uniform: u is uniform, its strata spread over the pixel's samples
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && dispersive(surface.material)) {
@@ -2824,6 +2832,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 throughput = float3(upsample(throughput, wavelength));
                 scatter_in = float3(upsample(scatter_in, wavelength));
                 extinction_in = float3(upsample(extinction_in, wavelength));
+                wavelength += float(extractBits(r.path, PATH_FLAT, 1u));
             }
         }
         var material: Material = pathMaterial(surface.material, wavelength);
@@ -2884,7 +2893,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var here: Reservoir = chain;
         if (RESAMPLE && !replay && !sel.sums && !chain_found && footprint) {
             here.path = insertBits(insertBits(insertBits(insertBits(chain.path, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
-            here.path = insertBits(here.path, select(0u, 1u, wavelength > 0.0f), PATH_SPECTRAL, 1u);
             here.jac = prev.pdf * geometry_density;
             withReservoirHit(here, hit);
         }
@@ -2917,10 +2925,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (arrived) {
             // The stored path takes over at the reconnection vertex
             if (!footprint) {
-                return fail;
-            }
-            // Its stored radiance, f / chain_throughput, holds only for the same spectral state at x_k
-            if ((wavelength > 0.0f) != (extractBits(r.path, PATH_SPECTRAL, 1u) == 1u)) {
                 return fail;
             }
             throughput *= geometry_density;
@@ -3198,7 +3202,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             prev = Vertex(lobe_index, select(0.0f, lobe.pdf, rough), abs(dot(surface.geometry_n, dir)), is_inside);
             // P_d's parting past this facet, none past a lobe wide enough to reconnect at; where it leaves the glass too wide,
             // P_d ends
-            if (scene.dispersionUsed() && any(parting != float3(0.0f)) && !straight && wavelength == 0.0f) {
+            if (scene.dispersionUsed() && any(parting != float3(0.0f)) && !straight && !(wavelength > 0.0f && wavelength < 1.0f)) {
                 if (hair || rough || spread_out) parting = float3(LEAST_NORMAL);
                 else parting = partingPast(parting, ray.unit_direction, dir, refracted, eta, material);
                 if (refracted && is_inside && dot(parting, parting) > DISPERSION_APART * DISPERSION_APART) {
@@ -3636,7 +3640,7 @@ func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, 
     out path: Domain, inout seen: float3) -> bool {
     r = emptyReservoir();
     r.seed = noiseOrigin(uint2(p), k);
-    r.path = insertBits(insertBits(0u, 1u, PATH_STRATIFIED, 1u), wavelengthStratum(pixel, k), PATH_STRATUM, 7u);
+    r.path = insertBits(0u, wavelengthStratum(pixel, k), PATH_STRATUM, 7u);
     path = dom;
     if (seedDomain(scene, p, r.seed, path)) {
         return true;
@@ -3645,23 +3649,67 @@ func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, 
     return false;
 }
 
-func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: float3, out r: Reservoir,
+// Sample k's next part (DISPERSION_EVERY) once a path of it ended as end tells: P_d, then n (P_l - P_d at l), summed as
+// n (P_l - (P_d at l - P_d / n)) in sel's sums alone. r.w holds n; false once the sample is whole
+func nextPart(inout sel: Selection, inout r: Reservoir, end: float, pixel: uint, k: uint) -> bool {
+    var by: float = -1.0f;
+    var more: bool = true;
+    if (extractBits(r.path, PATH_STRATIFIED, 1u) == 0u) {
+        if (!(end > 0.0f) || (end < 2.0f && (hash(pixel) + k) % DISPERSION_EVERY != 0u)) {
+            return false;
+        }
+        r.w = select(float(DISPERSION_EVERY), 1.0f, end == 2.0f);
+        r.path = insertBits(r.path, 3u, PATH_FLAT, 2u);
+        by = -1.0f / r.w;
+    } else if (extractBits(r.path, PATH_FLAT, 1u) == 1u) {
+        r.path = insertBits(r.path, 0u, PATH_FLAT, 1u);
+    } else {
+        by = r.w;
+        more = false;
+    }
+    sel.color *= by;
+    sel.glow *= by;
+    return more;
+}
+// nextPart where P_d may be resampled: its parts, no candidates as they may be negative, summed apart, then into its glow
+func nextPartApart(inout sel: Selection, inout kept: Selection, inout r: Reservoir, end: float, pixel: uint, k: uint,
+    samples: uint) -> bool {
+    let first: bool = extractBits(r.path, PATH_STRATIFIED, 1u) == 0u;
+    if (first) kept = sel;
+    let more: bool = nextPart(sel, r, end, pixel, k);
+    if (first && more && !kept.sums) {
+        sel = emptySelection();
+        sel.sums = true;
+    } else if (!first && !more && !kept.sums) {
+        kept.glow += sel.color * float(samples) + sel.glow;
+        sel = kept;
+    }
+    return more;
+}
+
+func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: float3, end: float, inout r: Reservoir,
     out path: Domain) -> bool {
-    r = emptyReservoir();
     path = {};
+    let size: uint2 = scene.renderSize();
     var color: float3 = seen;
     var w: float = 1.0f;
+    // The same item again for the ended path's next part
+    var again: bool = scene.dispersionUsed() && nextPart(sel, r, end, sel.random_state % (size.x * size.y),
+        scene.frame() + sel.random_state / (size.x * size.y));
+    let part: uint = r.path;
+    let n: float = r.w;
     for (;;) {
-        color += sel.glow / float(scene.samples());
-        scene.storePathColor(sel.random_state, float4(color + sel.color, w));
-        sel.color = float3(0.0f);
-        sel.glow = float3(0.0f);
-        color = float3(0.0f);
-        sel.random_state = scene.takeItem();
+        if (!again) {
+            color += sel.glow / float(scene.samples());
+            scene.storePathColor(sel.random_state, float4(color + sel.color, w));
+            sel.color = float3(0.0f);
+            sel.glow = float3(0.0f);
+            color = float3(0.0f);
+            sel.random_state = scene.takeItem();
+        }
         if (sel.random_state == UINT_MAX) {
             return false;
         }
-        let size: uint2 = scene.renderSize();
         let pixel: uint = sel.random_state % (size.x * size.y);
         let p: int2 = int2(int(pixel % size.x), int(pixel / size.x));
         var dom: Domain = {};
@@ -3669,8 +3717,13 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
         // The item's sample k of the pixel, as restir_initial's of frame + sample at one path per pixel
         let k: uint = scene.frame() + sel.random_state / (size.x * size.y);
         if (w > 0.0f && beginPath(scene, p, pixel, k, dom, scale, r, path, color)) {
+            if (again) {
+                r.path = part;
+                r.w = n;
+            }
             return true;
         }
+        again = false;
     }
     return false;
 }
@@ -3697,7 +3750,14 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
         if (!beginPath(scene, p, pixel, scene.frame() * scene.samples() + i, dom, scale, r, path, seen)) {
             continue;
         }
-        passWalk<S, STORE>(scene, path, r, false, scale, initial);
+        var kept: Selection;
+        for (;;) {
+            let end: float = passWalk<S, STORE>(scene, path, r, false, scale, initial).jac;
+            if (!scene.dispersionUsed() || !nextPartApart(initial, kept, r, end, pixel, scene.frame() * scene.samples() + i,
+                scene.samples())) {
+                break;
+            }
+        }
         if (STORE && initial.r.seed == r.seed) {
             hit = path.hit;
         }
@@ -3731,7 +3791,7 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
     if (begun && initial.r.seed == r.seed) {
         hit = path.hit;
     }
-    if (begun || nextPath(scene, initial, scale, seen, r, path)) {
+    if (begun || nextPath(scene, initial, scale, seen, 0.0f, r, path)) {
         __target_switch {
         case cuda: case cpp: scene.walkRegenCallable(path, r, scale, initial); break;
         default: walk<S, false, true>(scene, path, r, false, scale, initial);
@@ -4054,19 +4114,32 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     }
     wave.stop = select(stop, max(stop, wave.s.b + 1u), resume);
     wave.resume = resume;
-    if (sel.sums) walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave);
-    else walkPaths<S, false, true, false>(scene, dom, r, false, scale, sel, wave);
-    if (wave.suspended) {
-        // Of resampled paths no one reads the sum
-        wave.s.color = select(float3(0.0f), sel.color, sel.sums);
-        wave.s.glow = sel.glow; wave.s.seed = r.seed; wave.s.rpath = r.path;
-        if (!sel.sums) {
-            wave.x.sel_r = waveSample(sel.r); wave.x.sel_f = sel.r.f; wave.x.sel_radiance = sel.r.radiance;
-            wave.x.sel_w_sum = sel.w_sum; wave.x.sel_random_state = sel.random_state;
-            scene.waveSaveRestir(path, wave.x);
+    let sums: bool = sel.sums;
+    var kept: Selection;
+    for (;;) {
+        var ended: Shift;
+        if (sums) ended = walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave);
+        else ended = walkPaths<S, false, true, false>(scene, dom, r, false, scale, sel, wave);
+        if (wave.suspended) {
+            // Of resampled paths no one reads the sum
+            wave.s.color = select(float3(0.0f), sel.color, sel.sums);
+            wave.s.glow = sel.glow; wave.s.seed = r.seed; wave.s.rpath = r.path;
+            if (!sel.sums) {
+                wave.x.sel_r = waveSample(sel.r); wave.x.sel_f = sel.r.f; wave.x.sel_radiance = sel.r.radiance;
+                wave.x.sel_w_sum = sel.w_sum; wave.x.sel_random_state = sel.random_state;
+                scene.waveSaveRestir(path, wave.x);
+            }
+            scene.waveSave(path, wave.s, scene.waveKey(wave.s.hit));
+            return;
         }
-        scene.waveSave(path, wave.s, scene.waveKey(wave.s.hit));
-        return;
+        if (!scene.dispersionUsed() || !nextPartApart(sel, kept, r, ended.jac, path, scene.frame() * scene.samples(),
+            scene.samples())) {
+            break;
+        }
+        // Its next part to its end in this launch
+        wave = noWave();
+        scene.currentDomain(p, dom);
+        seedDomain(scene, p, r.seed, dom);
     }
     let seen: float3 = sel.glow / float(scene.samples());
     scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
