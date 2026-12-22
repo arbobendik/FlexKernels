@@ -145,6 +145,8 @@ bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
 bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
+bool fcptShadowlessUsed() { return false; }
+uint32_t HookScene_shadowless_0(Hit, Hit) { return 0; }
 bool fcptManifoldUsed() { return false; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
 Surface HookScene_manifoldSurfaceAt_0(Hit, V, uint32_t, V, float) { return Surface{}; }
