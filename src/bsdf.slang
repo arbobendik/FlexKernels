@@ -1065,10 +1065,20 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return float3(1.0f - coatReturn(l, max(dot(n_i, l), 0.0f), material, coat_frame).x);
 }
 
+// What a coat and a gloss leave the diffuse of the light at cosine mu, coat what the coat returns of it: below of layerAgain
+[ForceInline] func layersLeave(mu: float, coat: float2, r: float, alpha: float, material: Material, coat_frame: CoatFrame) -> float3 {
+    let gloss: float2 = glossReturn(r, alpha, mu);
+    let over: float = 1.0f - material.coat * glossReturn(coatR(coat_frame), coat_frame.alpha, gloss.y).x;
+    return (1.0f - coat.x) * (1.0f - gloss.x) * layerAgain(float3(gloss.x), float3(over));
+}
+
 // A white diffuse under a gloss takes what it leaves of the light coming in, a(l) = 1 - E(l), as of that going out, a(v), which
 // lobeWeights draws: BSDF = a(v) * a(l) / (PI * A), A = 2 * integral_0^1 mu * a(mu) dmu
 // => toward v integral BSDF * n_dot_l dl = a(v), and of one light from l a(l) leaves: with what the gloss returns, 1 each
 // layersLight = a(l) / A, A the mean of the very a(l) above, not of what it fits
+// Under a coat: Gauss' four points in t, mu = t^(3/2), for A: 2 mu dmu = 3 t^2 dt
+static const float LAYER_NODES[4] = {0.018295f, 0.189579f, 0.548407f, 0.897682f};
+static const float LAYER_WEIGHTS[4] = {0.002515f, 0.106534f, 0.439110f, 0.451841f};
 [noinline] func layersLight(r: float, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
     let gloss: float = max(r, 0.0f);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
@@ -1082,6 +1092,19 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         let x2: float = w.x * w.x;
         toward = stretchedAlpha(frame.alphas, x2 / max(x2 + w.y * w.y, LEAST_NORMAL), mu);
         even = float2(stretchedAlpha(frame.alphas, 0.8535534f, 0.5f), stretchedAlpha(frame.alphas, 0.1464466f, 0.5f));
+    }
+    if (coatUsed()) {
+        let coat_frame: CoatFrame = coatFrame(material, n_i);
+        if (coat_frame.ior > 0.0f && !(r < 0.0f)) {
+            var mean: float3 = float3(0.0f);
+            for (var i: uint = 0u; i < 4u; i++) {
+                let even_coat: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, LAYER_NODES[i]) * float2(material.coat, 1.0f);
+                mean += LAYER_WEIGHTS[i] * layersLeave(LAYER_NODES[i], even_coat, gloss, select(even.x, even.y, (i & 1u) != 0u),
+                    material, coat_frame);
+            }
+            return layersLeave(mu, coatReturn(l, mu, material, coat_frame), gloss, toward, material, coat_frame)
+                / max(mean, float3(BIAS));
+        }
     }
     if (!(gloss > 0.0f)) return float3(1.0f);
     return float3((1.0f - glossReturn(gloss, toward, mu).x)
@@ -2238,8 +2261,10 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
 #endif
         let coat_frame: CoatFrame = coatFrame(material, n);
         if (coat_frame.ior > 0.0f) {
-            let F_c: float = fresnel(abs(dot(coat_frame.normal, toward)), 1.0f, coat_frame.ior);
-            through *= mix(float3(1.0f), (1.0f - F_c) * material.coat_tint, material.coat);
+            // As coatLayer's through, over the coat's facets
+            let coat: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, abs(dot(coat_frame.normal, toward)));
+            through *= mix(float3(1.0f), (1.0f - coat.x) * material.coat_tint, material.coat);
+            if (sheenUsed()) through *= layerAgain(float3(material.coat * coat.x), sheenPass(coat.y, n, material));
         }
     }
     return through * coverage + (1.0f - coverage);
