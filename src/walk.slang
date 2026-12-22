@@ -395,8 +395,7 @@ func flightThrough(scatter: float3, extinction: float3, distance: float, passing
 }
 // z = 1 - 2 * u uniform in [-1, 1], phi = 2 * PI * v
 // => uniform on the sphere, PDF = 1 / (4 * PI)
-func isotropic(random_state: uint) -> float3 {
-    let uv: float2 = drawPair(random_state, NOISE_PHASE_1);
+func onSphere(uv: float2) -> float3 {
     let z: float = 1.0f - 2.0f * uv.x;
     let r: float = sqrt(max(1.0f - z * z, 0.0f));
     let angle: float = 2.0f * PI * uv.y;
@@ -417,7 +416,7 @@ func phaseHG(g: float, mu: float) -> float {
 func samplePhase(g: float, dir: float3, random_state: uint, out pdf: float) -> float3 {
     if (abs(g) < 1e-3f) {
         pdf = 0.25f * INV_PI;
-        return isotropic(random_state);
+        return onSphere(drawPair(random_state, NOISE_PHASE_1));
     }
     let uv: float2 = drawPair(random_state, NOISE_PHASE_1);
     // CDF(mu) = 2 * PI * integral_-1^mu p(t) dt
@@ -1473,9 +1472,10 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
 
 // A direction by the environment's CDF: its row by the marginal, its column by the row's, uniform in the cell
 [ForceInline] func skyDirection<S: IScene>(scene: S, init_random_state: uint) -> float3 {
+    return skyDirection(scene, drawPair(init_random_state, NOISE_SKY_ROW), drawPair(init_random_state, NOISE_SKY_U));
+}
+[ForceInline] func skyDirection<S: IScene>(scene: S, random_cell: float2, random_uv: float2) -> float3 {
     let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
-    let random_cell: float2 = drawPair(init_random_state, NOISE_SKY_ROW);
-    let random_uv: float2 = drawPair(init_random_state, NOISE_SKY_U);
     let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random_cell.x);
     let column: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random_cell.y);
     let angles: float2 = (float2(float(column), float(row)) + random_uv) / float2(size) * float2(2.0f * PI, PI);
@@ -2210,8 +2210,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     if (light.variance == 0.0f) {
                         L_vec = light.position; L_rad = light.color * light.intensity / prob; ok = true;
                     } else {
-                        let z: float = 1.0f - 2.0f * random(rng); let r: float = sqrt(max(1.0f - z * z, 0.0f));
-                        let a: float = 2.0f * PI * random(rng); let sn: float3 = float3(r * cos(a), r * sin(a), z);
+                        let sn: float3 = onSphere(float2(random(rng), random(rng)));
                         L_vec = light.position + light.variance * sn; L_n = -sn; one_sided = true; ok = true;
                         L_rad = float3(4.0f * PI * light.variance * light.variance / prob);
                         L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
@@ -2220,11 +2219,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     var tri_idx: uint = UINT_MAX;
                     if (!lamp) tri_idx = scene.triangleOffset(leaf.y) + leaf.z;
                     let t: float3x3 = lightShape(scene, leaf, tri_idx, shape, v.x);
-                    let u1: float = random(rng); let u2: float = random(rng); let side: float = sqrt(u1);
-                    var uv: float2 = float2(side * (1.0f - u2), side * u2);
-                    if (shape == 1u) uv = float2(2.0f * u1 - 1.0f, 2.0f * u2 - 1.0f);
-                    else if (shape >= 2u) uv = side * float2(cos(2.0f * PI * u2), sin(2.0f * PI * u2));
-                    L_vec = select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
+                    var uv: float2; L_vec = shapePoint(t, shape, float2(random(rng), random(rng)), uv);
                     let nm: float3 = cross(t[1] - t[0], t[2] - t[0]); let nlen: float = length(nm);
                     if (nlen > 0.0f) {
                         L_rad = float3(0.5f * nlen * areaOver(shape) / prob); L_n = nm / nlen;
@@ -2233,13 +2228,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                 }
             }
         } else if (pass == 1u && environmentMapped(scene)) {
-            let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
-            let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random(rng));
-            let col: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random(rng));
-            let angles: float2 = (float2(float(col), float(row)) + float2(random(rng), random(rng))) / float2(size)
-                * float2(2.0f * PI, PI);
-            let dir: float3 = skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y),
-                sin(angles.y) * sin(angles.x)));
+            let dir: float3 = skyDirection(scene, float2(random(rng), random(rng)), float2(random(rng), random(rng)));
             let pdf: float = environmentPdf(scene, dir);
             if (pdf > 0.0f) { L_vec = dir; is_distant = true; L_rad = float3(1.0f / pdf); ok = true; }
         }
