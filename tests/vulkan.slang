@@ -114,6 +114,7 @@ struct TestScene : IScene {
     bool storedDomainTemporal(int2 p, uint seed, out Domain dom) { dom = previousDomain(p.yx, seed); return p.y > 0; }
     bool sceneUnchanged() { return true; }
     bool previousScenes() { return false; }
+    Domain centerDomain(int2 p, bool previous) { return previousDomain(p + int(previous), 0u); }
     void storeTemporalNeighbor(int2 p, int2 q) { queue[uint(p.x)] = uint(q.y); }
     int2 loadTemporalNeighbor(int2 p) { return int2(p.y, int(queue[uint(p.x)])); }
     bool temporalQueued() { return true; }
@@ -163,7 +164,7 @@ float walkOver(Domain dom, Reservoir r) {
     float passes = 0.0f;
 #ifdef FK_RESTIR_PASSES
     const int2 p = int2(int(r.seed % 64u), int(r.seed / 64u % 48u));
-    const int2 q = temporalNeighbor(scene, p, dom, r.seed) + partner(scene, p, r.path % 3u);
+    const int2 q = temporalNeighbor(scene, p) + partner(scene, p, r.path % 3u);
     const uint[3] bins = temporalBins(scene, p);
     const uint[3] spatial = spatialBins(scene, q);
     passes = float(q.x * q.y) + float(bins[0] + bins[1] + spatial[2] + shiftBin(r));
