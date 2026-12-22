@@ -115,6 +115,7 @@ struct TestScene : IScene {
     bool storedDomainTemporal(int2 p, uint seed, out Domain dom) { dom = previousDomain(p.yx, seed); return p.y > 0; }
     bool sceneUnchanged() { return true; }
     bool previousScenes() { return false; }
+    bool reservoirsKept() { return true; }
     Domain centerDomain(int2 p, bool previous) { return previousDomain(p + int(previous), 0u); }
     void storeTemporalNeighbor(int2 p, int2 q) { queue[uint(p.x)] = uint(q.y); }
     int2 loadTemporalNeighbor(int2 p) { return int2(p.y, int(queue[uint(p.x)])); }
