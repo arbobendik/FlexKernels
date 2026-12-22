@@ -370,17 +370,14 @@ func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Mediu
     return sides;
 }
 
+// A surface without a volume has the ray's own medium on both sides
 func shadowContext<S: IScene>(scene: S, surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, own: Hit, fiber: bool) -> ShadowContext {
-    var context: ShadowContext = ShadowContext(extinction, extinction, uint4(filling, filling), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
-    if (surfaceEncloses(surface)) {
-        let sides: MediumSides = mediumSides(scene, surface, select(surface.geometry_n, - surface.geometry_n, turned),
-            Medium(float3(0.0f), extinction, 0.0f), filling, dir, own);
-        context = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
-        if (turned) {
-            context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.zwxy, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
-        }
-    }
-    return context;
+    let sides: MediumSides = mediumSides(scene, surface, select(surface.geometry_n, - surface.geometry_n, turned),
+        Medium(float3(0.0f), extinction, 0.0f), filling, dir, own);
+    return ShadowContext(select(sides.behind.extinction, sides.front.extinction, turned),
+        select(sides.front.extinction, sides.behind.extinction, turned),
+        uint4(select(sides.fillings.xy, sides.fillings.zw, turned), select(sides.fillings.zw, sides.fillings.xy, turned)),
+        surface.geometry_n, depth, lobe, true, length, width, own, fiber);
 }
 
 // T(d) = exp(-extinction * d), free flight by channel c of probability 1 / 3, PDF_c(t) = scatter_c * exp(-scatter_c * t)
