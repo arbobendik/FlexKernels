@@ -57,7 +57,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	$(SLANGC) $(SLANGFLAGS) $< -target cuda -o $@
 	sed -i 's|^#include ".*/slang-cuda-prelude.h"|#pragma once\n#define Matrix SlangMatrix\n#include "slang-cuda-prelude.h"\n#if defined(NATIVE) \|\| defined(BDPT_MODULE)\n#define FK_ONCE __forceinline__\n#else\n#define FK_ONCE __noinline__\n#endif|' $@
 	sed -i -E 's/^__device__ (float3  (reflected|refracted|coat)Half)\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (Weights lobeWeights)\(/__device__ FK_ONCE \1(/' $@
+	sed -i -E 's/^__device__ (Weights (l|facetL)obeWeights)\(/__device__ FK_ONCE \1(/' $@
 	sed -i -E 's/^__device__ (Facets drawFacets)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (ToonProfile toonProfile|SheenProfile sheenProfile)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (CoatFrame coatFrame|float3  coatSeries)\(/__device__ __forceinline__ \1(/' $@

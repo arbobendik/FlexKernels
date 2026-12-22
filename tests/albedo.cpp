@@ -9,10 +9,9 @@ int main() {
     const Vector<float, 3> ZERO(0, 0, 0), ONE(1, 1, 1);
     const Material MATERIALS[] = {{ONE, ZERO, 0.5f, 1, 0, 1.5f, ZERO, ONE, 1}, {ONE, ZERO, 0.2f, 0, 0, 1.5f, ZERO, ONE, 1},
         {ONE, ZERO, 1, 0, 0, 1.5f, ZERO, ONE, 1}, {Vector<float, 3>(0.5f, 0.5f, 0.5f), ZERO, 0.2f, 1, 1, 1.5f, ZERO, ONE, 1}};
-    // White metal at r 0.5: GGX's single scattering (0.9158, 0.8551, 0.8315) by its rebounces, 1 / Ebar = 1.1369,
-    // limited to 1 / E_up at normal view; grey metal at r 0.2: the mean of F_s(v.h) * G1(l) over GGX's visible
-    // normals by its rebounces, rising toward grazing
-    const float ALBEDOS[][3] = {{0.9945f, 0.9722f, 0.9453f}, {1, 1, 1}, {1, 1, 1},
+    // White returns 1, a metal's bounce by what it loses, too; grey metal at r 0.2: the mean of F_s(v.h) * G1(l) over
+    // GGX's visible normals with its rebounces, rising toward grazing
+    const float ALBEDOS[][3] = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1},
         {0.4992f, 0.5139f, 0.6379f}};
     int failed = 0;
     for (int m = 0; m < 4; m++) for (int k = 0; k < 3; k++) {
@@ -381,9 +380,30 @@ int main() {
         printf(", worst mismatch %.2g%s\n", worst, bad ? " FAILED" : "");
         failed |= bad;
     }
-    // White metal balls in a white world of 1 by roughness and anisotropy: at most the 1 they receive, at least a bit
-    // less than a single bounce's return, integrated apart from this code, with the kernel's rebounces
-    const float LEAST[3][4] = {{0.982f, 0.979f, 0.974f, 0.961f}, {0.983f, 0.948f, 0.956f, 0.967f}, {0.927f, 0.968f, 0.955f, 0.935f}};
+    // What a bounce off a round white metal loses, against the integral of 1 - G1_l over Smith's visible normals,
+    // computed apart from this code, by roughness and cosine, and its cosine mean against that of metalLoss itself
+    const float LOSSES[8][5] = {{0.0562f, 0.0058f, 0.0006f, 0.0000f, 0.0000f}, {0.1175f, 0.0723f, 0.0115f, 0.0032f, 0.0015f},
+        {0.1005f, 0.1246f, 0.0547f, 0.0188f, 0.0094f}, {0.0999f, 0.1331f, 0.1168f, 0.0598f, 0.0323f},
+        {0.1161f, 0.1457f, 0.1702f, 0.1294f, 0.0842f}, {0.1480f, 0.1757f, 0.2207f, 0.2166f, 0.1755f},
+        {0.2559f, 0.2872f, 0.3552f, 0.4144f, 0.4448f}, {0.4042f, 0.4421f, 0.5279f, 0.6164f, 0.6931f}};
+    for (int k = 0; k < 8; k++) {
+        const float r[] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.8f, 1}, mu[] = {0.03f, 0.1f, 0.3f, 0.6f, 1};
+        double off = 0, steep = 0, mean = 0;
+        for (int i = 0; i < 5; i++) {
+            double& worst = i < 2 ? off : steep;
+            worst = fmax(worst, fabs(metalLoss(r[k] * r[k], mu[i]) - LOSSES[k][i]));
+        }
+        for (int i = 0; i < 4096; i++) mean += metalLoss(r[k] * r[k], sqrtf((i + 0.5f) / 4096)) / 4096;
+        const double fitted = metalLossMean(r[k] * r[k]);
+        const bool bad = !(off < 0.012 && steep < 0.004 && fabs(fitted - mean) < 0.007 * mean + 1e-4);
+        printf("white metal's loss at roughness %g: off by %.4f flat, %.4f steep, mean %.5f of %.5f%s\n", r[k], off,
+            steep, fitted, mean, bad ? " FAILED" : "");
+        failed |= bad;
+    }
+    // White metal balls in a white world of 1 by roughness and anisotropy: the 1 they receive within the round loss' fit,
+    // stretched at least a bit less, as theirs is fitted from below
+    const float LEAST[3][4] = {{0.99f, 0.979f, 0.974f, 0.961f}, {0.99f, 0.948f, 0.956f, 0.967f},
+        {0.99f, 0.968f, 0.955f, 0.935f}};
     for (int k = 0; k < 12; k++) {
         const float r[] = {0.3f, 0.6f, 1}, a[] = {0, 0.5f, 0.8f, 1};
         const Material ball = {ONE, ZERO, r[k / 4], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, a[k % 4], 0, X};
@@ -393,14 +413,16 @@ int main() {
             sum += sampleBSDF(Vector<float, 3>(s * cosf(phi), s * sinf(phi), -mu), n, ball, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x;
         }
         const double seen = sum / (1 << 20);
-        const bool bad = !(seen > LEAST[k / 4][k % 4] && seen < 1.001);
+        const bool bad = !(seen > LEAST[k / 4][k % 4] && seen < 1.005);
         printf("white metal ball, roughness %g, anisotropy %g: %.4f of 1, at least %.3f%s\n", r[k / 4], a[k % 4], seen, LEAST[k / 4][k % 4],
             bad ? " FAILED" : "");
         failed |= bad;
     }
-    // White metal in flat light: all that leaves it for each light from one direction, at most the 1 received, by its
-    // roughness and anisotropy, the light's cosine and its azimuth from the rougher axis
-    const float FLAT[][4] = {{0.6f, 1, 0.05f, 0.4f}, {0.6f, 0.5f, 0.05f, 0}, {1, 0.8f, 0.05f, 0}, {1, 0.8f, 0.05f, PI / 2}, {1, 0.5f, 0.2f, 0}};
+    // White metal in flat light: all that leaves it for each light from one direction, the 1 received within the fit,
+    // stretched at most that, toward a view at the same cosine alike, by its roughness and anisotropy, the light's cosine
+    // and its azimuth from the rougher axis
+    const float FLAT[][4] = {{0.6f, 1, 0.05f, 0.4f}, {0.6f, 0.5f, 0.05f, 0}, {1, 0.8f, 0.05f, 0}, {1, 0.8f, 0.05f, PI / 2}, {1, 0.5f, 0.2f, 0},
+        {0.3f, 0, 0.1f}, {0.4f, 0, 0.3f}, {0.5f, 0, 0.05f}, {0.8f, 0, 0.05f}, {0.8f, 0, 1}, {1, 0, 0.05f}, {1, 0, 0.7f}, {1, 0, 1}};
     for (const auto &b : FLAT) {
         const Material metal = {ONE, ZERO, b[0], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, b[1], 0, X};
         const float s = sqrtf(1 - b[2] * b[2]);
@@ -410,9 +432,23 @@ int main() {
             const float mu = (i + 0.5f) / 1024, phi = (j + 0.5f) / 2048 * 2 * PI, across = sqrtf(1 - mu * mu);
             sum += faceBSDF(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, n, metal, 1, 1.5f, 0u).x / l.z * mu * 2 * PI / 1024 / 2048;
         }
-        const bool bad = !(sum < 1.001 && sum > 0.8);
-        printf("white metal in flat light, roughness %g, anisotropy %g, cosine %g, azimuth %.2f: %.4f leaves, at most 1%s\n", b[0], b[1], b[2], b[3],
-            sum, bad ? " FAILED" : "");
+        double seen = 0;
+        for (unsigned i = 0; i < 1u << 18; i++) seen += sampleBSDF(Vector<float, 3>(-l.x, -l.y, -l.z), n, metal, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        const bool bad = !(sum < (b[1] > 0 ? 1.001 : 1.01) && sum > (b[1] > 0 ? 0.8 : 0.985) && fabs(seen - sum) < 0.006);
+        printf("white metal in flat light, roughness %g, anisotropy %g, cosine %g, azimuth %.2f: %.4f leaves of 1; toward that view %.4f%s\n", b[0], b[1], b[2], b[3],
+            sum, seen, bad ? " FAILED" : "");
+        failed |= bad;
+    }
+    // White metal set to transmit returns what it does opaque, seen head on and flat
+    for (const float transmission : {0.5f, 1.0f}) for (const float mu : {1.0f, 0.1f}) {
+        const Material metal = {ONE, ZERO, 1, 1, transmission, 1.5f, ONE, ONE, 1};
+        const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, -mu);
+        double seen = 0;
+        for (unsigned i = 0; i < 1u << 18; i++)
+            seen += sampleBSDF(in_dir, n, metal, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        const bool bad = !(fabs(seen - 1) < 0.01);
+        printf("white metal of roughness 1 set to transmit %g at cosine %g: %.4f of 1%s\n", transmission, mu, seen,
+            bad ? " FAILED" : "");
         failed |= bad;
     }
     // White plastic, gloss over a diffuse, in flat light: all that leaves it for light from one direction, the 1 received
@@ -475,12 +511,11 @@ int main() {
     }
     // A sheen and a velvet in flat light over a diffuse, a plastic, a coat and both: white returns the 1 received, grey
     // E + (1 - E) * albedo, E integrated apart from this code; toward a view at that cosine the same
-    // The reflection of a gloss and of a coat below still takes the view's side alone, hence their rows' wider bounds
     // By velvet, the sheen's roughness, the base's index (1 for no gloss), coat, albedo and the light's cosine
     const float SHEENS[][8] = {{0, 0.3f, 1, 0, 1, 0.05f, 1}, {0, 0.3f, 1, 0, 1, 0.3f, 1}, {0, 0.3f, 1, 0, 1, 0.9f, 1}, {0, 1, 1, 0, 1, 0.05f, 1},
         {1, 0.3f, 1, 0, 1, 0.05f, 1}, {1, 0.3f, 1, 0, 1, 0.3f, 1}, {1, 1, 1, 0, 1, 0.05f, 1}, {1, 1, 1, 0, 1, 0.9f, 1},
-        {0, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.05f}, {1, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.08f}, {0, 0.3f, 1, 1, 1, 0.1f, 1, 0.05f},
-        {1, 0.3f, 1.5f, 1, 1, 0.1f, 1, 0.15f},
+        {0, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.03f}, {1, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.03f}, {0, 0.3f, 1, 1, 1, 0.1f, 1, 0.03f},
+        {1, 0.3f, 1.5f, 1, 1, 0.1f, 1, 0.03f},
         {0, 0.3f, 1, 0, 0.2f, 0.1f, 0.6915f}, {1, 0.3f, 1, 0, 0.2f, 0.1f, 0.7819f}};
     for (const auto &b : SHEENS) {
         Material m = {Vector<float, 3>(b[4], b[4], b[4]), ZERO, 0.3f, 0, 0, b[2], ZERO, ONE, 1, ZERO, ONE, b[1], 0, 0, ZERO, b[0]};
@@ -497,6 +532,42 @@ int main() {
         const bool bad = !(fabs(sum - b[6]) < within && fabs(seen - b[6]) < 0.005);
         printf("%s of roughness %g over index %g, coat %g, albedo %g in flat light at cosine %g: %.4f leaves, of %.4f within %g; toward that view %.4f%s\n",
             b[0] > 0 ? "velvet" : "sheen", b[1], b[2], b[3], b[4], b[5], sum, b[6], within, seen, bad ? " FAILED" : "");
+        failed |= bad;
+    }
+    // White metal under a coat, a sheen, a velvet and a coat under a velvet, whose reflections they weigh both ways: by its
+    // roughness, the coat, the sheen, the velvet and the light's cosine
+    const float LAYERED[][5] = {{0.3f, 1, 0, 0, 0.1f}, {0.6f, 1, 0, 0, 0.05f}, {1, 1, 0, 0, 0.05f}, {1, 1, 0, 0, 0.9f}, {0.6f, 0, 1, 0, 0.05f},
+        {0.6f, 0, 1, 1, 0.05f}, {1, 1, 1, 1, 0.05f}, {1, 1, 1, 1, 0.9f}};
+    for (const auto &b : LAYERED) {
+        Material m = {ONE, ZERO, b[0], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, Vector<float, 3>(b[2], b[2], b[2]), 0.3f, 0, 0, ZERO, b[3]};
+        m.coat = b[1], m.coat_roughness = 0.3f, m.coat_ior = 1.5f, m.coat_tint = ONE;
+        const Vector<float, 3> l(sqrtf(1 - b[4] * b[4]), 0, b[4]), from(-l.x, -l.y, -l.z);
+        double seen = 0, sum = 0;
+        for (unsigned i = 0; i < 1u << 18; i++) seen += sampleBSDF(from, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        for (int i = 0; i < 512; i++) for (int j = 0; j < 1024; j++) {
+            const float mu = (i + 0.5f) / 512, phi = (j + 0.5f) / 1024 * 2 * PI, across = sqrtf(1 - mu * mu);
+            sum += faceBSDF(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, n, m, 1, 1.5f, hash(1024 * i + j)).x
+                / l.z * mu * 2 * PI / 512 / 1024;
+        }
+        const bool bad = !(sum > 0.92 && sum < 1.04 && fabs(seen - 1) < 0.015);
+        printf("white metal of roughness %g under a coat of %g, sheen %g, velvet %g in flat light at cosine %g: %.4f leaves, 0.92 to 1.04; "
+            "toward that view %.4f of 1%s\n", b[0], b[1], b[2], b[3], b[4], sum, seen, bad ? " FAILED" : "");
+        failed |= bad;
+    }
+    // White glass under a sheen and a velvet: toward a view what they return and, of the rest, what the bare glass does
+    for (const float velvet : {0.0f, 1.0f}) for (const float mu : {0.2f, 0.8f}) {
+        Material m = {ONE, ZERO, 0.3f, 0, 1, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.3f, 0, 0, ZERO, velvet};
+        const Vector<float, 3> in_dir(-sqrtf(1 - mu * mu), 0, -mu);
+        double bare = 0, seen = 0;
+        for (int sheen = 0; sheen < 2; sheen++) {
+            m.sheen = sheen ? ONE : ZERO;
+            for (unsigned i = 0; i < 1u << 18; i++)
+                (sheen ? seen : bare) += sampleBSDF(in_dir, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        }
+        const double e = fmin(sheenProfile(-in_dir, n, m).albedo, 1), want = e + (1 - e) * bare;
+        const bool bad = !(fabs(seen - want) < 0.005);
+        printf("white glass under a %s at cosine %g: %.4f of %.4f%s\n", velvet > 0 ? "velvet" : "sheen", mu, seen, want,
+            bad ? " FAILED" : "");
         failed |= bad;
     }
     const Vector<float, 3> oblique(0.866f * cosf(0.3f), 0.866f * sinf(0.3f), -0.5f);
