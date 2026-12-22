@@ -129,6 +129,10 @@ build/cpp-untoon/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	$(SLANGC) $(SLANGFLAGS) -DFK_HAIR=1 $< -target cpp -o $@
 
 build/%-cpu: CXX += -include tests/hooks.h
+# The hooks' defaults, weak
+build/%/hooks.o: tests/defaults.mjs tests/hooks.h build/%/pathtracer.cpp
+	node $< $(@D)/pathtracer.cpp > $(@D)/hooks.cpp
+	$(CXX) -std=c++20 -include tests/hooks.h -ffunction-sections -I$(@D) -c $(@D)/hooks.cpp -o $@ && objcopy --weaken $@
 build/parity-untoon-cpu: tests/parity.cpp build/cpp-untoon/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -DFK_UNTOON=1 -Ibuild/cpp-untoon $< -o $@
 
@@ -137,9 +141,6 @@ build/parity-cpu: tests/parity.cpp build/cpp/pathtracer.cpp
 
 build/albedo-cpu: tests/albedo.cpp build/cpp/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -Ibuild/cpp $< -o $@
-
-build/dispersion-cpu: tests/dispersion.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
 
 build/cpp-restir/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-restir
@@ -153,8 +154,15 @@ build/cpp-bdpt/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-bdpt
 	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 $< -target cpp -o $@
 
-build/bdpt-cpu: tests/bdpt.cpp build/cpp-bdpt/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-bdpt $< -o $@
+# A test's program: its source, the kernels it includes and their hooks' defaults
+PROGRAM = $(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -I$(dir $(filter %.o,$^)) $^ -o $@
+build/dispersion-cpu build/summing-cpu build/scatternee-cpu build/flight-cpu \
+		build/shadowmedia-cpu build/media-cpu build/pathray-cpu build/closures-cpu: build/%-cpu: tests/%.cpp build/cpp-restir/hooks.o
+	$(PROGRAM)
+build/bdpt-cpu: build/%-cpu: tests/%.cpp build/cpp-bdpt/hooks.o
+	$(PROGRAM)
+build/passes-cpu build/walk-cpu: build/%-cpu: tests/%.cpp build/cpp-passes/hooks.o
+	$(PROGRAM)
 
 # BDPT's single strategies, unweighted (FK_BDPT_STRATEGY 1 s = 0 alone, 3 t = 1 alone), each complete
 # for a scene of no delta lobes and so against the path tracer
@@ -164,39 +172,11 @@ build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: \
 	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 \
 		-DFK_BDPT_STRATEGY=$* $< -target cpp -o $@
 
-build/bdpt-s1-cpu build/bdpt-s3-cpu: build/bdpt-s%-cpu: tests/bdpt.cpp build/cpp-bdpt-s%/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -DBDPT_STRATEGY=$* \
-		-Ibuild/cpp-bdpt-s$* $< -o $@
-
-build/passes-cpu: tests/passes.cpp build/cpp-passes/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@
-
-build/summing-cpu: tests/summing.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
+build/bdpt-s1-cpu build/bdpt-s3-cpu: build/bdpt-s%-cpu: tests/bdpt.cpp build/cpp-bdpt-s%/hooks.o
+	$(PROGRAM) -DBDPT_STRATEGY=$*
 
 build/noise-cpu: tests/noise.cpp build/cuda-restir/noise.cpp
 	$(CXX) -std=c++20 -O2 -Ibuild/cuda-restir -I$(SLANG_PATH)/include $< -o $@
-
-build/walk-cpu: tests/walk.cpp build/cpp-passes/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@
-
-build/scatternee-cpu: tests/scatternee.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/flight-cpu: tests/flight.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/shadowmedia-cpu: tests/shadowmedia.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/media-cpu: tests/media.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/pathray-cpu: tests/pathray.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/closures-cpu: tests/closures.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
 
 build/coverage-cpu: tests/coverage.cpp build/cpp-restir/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir \
