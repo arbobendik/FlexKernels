@@ -951,11 +951,11 @@ public struct HookScene : IScene {
 #endif
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_HOOK, SCENE_CUDA, SCENE_BOOL)
-    SCENE_BOOL(bool, regenerates, (), true, "fcptRegenerates()", override)
-    __target_intrinsic(wgsl, "takeItem()")
+    SCENE_BOOL(bool, regenerates, (), false, "fcptRegenerates()", override)
+    __target_intrinsic(wgsl, "0xFFFFFFFFu")
     __target_intrinsic(cuda, "fcptTakeItem()")
     override public uint takeItem();
-    __target_intrinsic(wgsl, "storePathColor($0, $1)")
+    __target_intrinsic(wgsl, "_ = $1")
     __target_intrinsic(cuda, "fcptStorePathColor($0, $1)")
     override public void storePathColor(uint item, float4 color);
     __target_intrinsic(cuda, "fcptWalkRegen($0, $1, $2, $3)")
@@ -3604,9 +3604,7 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
         color = float3(0.0f);
         sel.random_state = scene.takeItem();
         if (sel.random_state == UINT_MAX) {
-            // On wgsl to the return below: naga demands one after the loop, and slangc drops one nothing reaches
-            if (fullTarget()) return false;
-            break;
+            return false;
         }
         let size: uint2 = scene.renderSize();
         let pixel: uint = sel.random_state % (size.x * size.y);
