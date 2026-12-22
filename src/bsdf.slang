@@ -56,6 +56,10 @@ __extern_cpp public struct Material {
     __extern_cpp public float3 coat_tint = float3(1.0f);
     // Coat normal, the shading normal where 0
     __extern_cpp public float3 coat_normal = float3(0.0f);
+#ifdef FK_TOON
+    // 1 where its rough transmission loses no light (isLossless)
+    __extern_cpp public float lossless = 0.0f;
+#endif
 };
 
 __extern_cpp public struct RandomSphere {
@@ -104,12 +108,13 @@ __extern_cpp public struct Facets {
 }
 
 // One half vector ggx_n's dielectric terms: v_dot_h, the refraction through it, F_dielectric and the reflection's
-// masking G1_l toward reflect(in_dir, ggx_n)
+// masking G1_l toward reflect(in_dir, ggx_n); of a lossless face what its reflection and its refraction lose (lost)
 struct HalfTerms {
     float v_dot_h;
     float3 refracted;
     float3 F_dielectric;
     float G1_l;
+    float2 lost;
 }
 
 // The coat at one microfacet coat_h: its own weight, and up and through on the base lobes under it
@@ -655,7 +660,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let n_dot_v: float = dot(n, v);
     let n_i: float3 = n * sign(n_dot_v);
     let n_i_dot_l: float = dot(n_i, out_dir);
-    let translucent: bool = translucencyUsed() && rgb_to_greyscale(material.translucent) > 0.0f;
+    let translucent: bool = (translucencyUsed() && rgb_to_greyscale(material.translucent) > 0.0f)
+        || isLossless(material);
     let through: bool = dot(n, out_dir) * n_dot_v < 0.0f;
     // Directions a lobe can't sample carry no throughput
     throughputs = {};
@@ -830,6 +836,19 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return frame;
 }
 
+// Whether what single scattering loses at the face of a transmitting material, the light its microfacets mask or send
+// to the wrong side, leaves diffusely on the side it was sent to: an approximation of the microsurface's own further
+// scatterings, exact in its energy
+// => lost = (F * (1 - G1_l), (1 - F) * (1 - G1_l)), of the reflection and of the refraction, each toward its own l, 0
+// of a smooth face
+[ForceInline] public func isLossless(material: Material) -> bool {
+#ifdef FK_TOON
+    return material.lossless > 0.0f && material.transmission > 0.0f;
+#else
+    return false;
+#endif
+}
+
 // One half vector ggx_n's dielectric terms
 [ForceInline] func halfTerms(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, frame: AnisotropicFrame,
     material: Material, eta_i: float, eta_o: float, f0: float, eta_level: float) -> HalfTerms {
@@ -851,10 +870,17 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n): the diffuse's alone
     var G1_l: float = 0.0f;
-    if ((1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f) {
+    if ((1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f || isLossless(material)) {
         G1_l = maskingG1(reflect(in_dir, ggx_n), n_i, 1.0f, material.roughness * material.roughness, frame);
     }
-    return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l);
+    var lost: float2 = float2(0.0f);
+    if (isLossless(material) && eta_i != eta_o) {
+        let F: float = rgb_to_greyscale(F_dielectric);
+        lost.x = F * (1.0f - G1_l);
+        if (!total) lost.y = (1.0f - F) * (1.0f - maskingG1(refracted, n_i, -1.0f, material.roughness
+            * material.roughness, frame));
+    }
+    return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l, lost);
 }
 
 // The coat at one microfacet coat_h
@@ -906,15 +932,29 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
     // => diffuse_weight = 1 - F_dielectric * G1_l, the rest of what it receives
-    let diffuse_weight: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
+    var diffuse_weight: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
         * (1.0f - half.F_dielectric * half.G1_l) * scale * layer.up;
+    // Lossless: what its reflection and its refraction lose, the transmitting share's added in front and behind; each
+    // lobe then drawn by what it returns => their weights are 1, however often light meets the face
+    var front: float = 0.0f;
+    var back: float = 0.0f;
+    var behind: float = 0.0f;
+    if (isLossless(material)) {
+        let ahead: float3 = (1.0f - material.metallic) * half.lost.x * scale * layer.up;
+        let past: float3 = material.transmission * (1.0f - material.metallic) * half.lost.y * scale * layer.through;
+        diffuse_weight += material.transmission * ahead + past;
+        front = rgb_to_greyscale(ahead);
+        back = rgb_to_greyscale(past);
+        behind = min(back / max(rgb_to_greyscale(diffuse_weight), LEAST_NORMAL), 1.0f - BIAS);
+    }
     let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * scale
         * layer.through;
     let rebound_weight: float3 = rebound * scale * layer.up;
     // Add fresnel term for improved sampling performance
-    let reflect_component: float = max(reflect_weight * F_greyscale, 0.0f);
+    let reflect_component: float = max(reflect_weight * F_greyscale - front, 0.0f);
     let diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
-    let refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
+    let refract_component: float = max((rgb_to_greyscale(refract_weight) - back) * sign(length(half.refracted)),
+        0.0f);
     // p_sheen_velvet = min(sheen_component, 1), 1 without base lobes
     // p_lobe = lobe_component / base_component * (1 - p_sheen_velvet)
 #ifdef FK_TOON
@@ -931,7 +971,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, 0.0f, rebound_weight, float3(0.0f));
+        coat_component * base_component_inv, behind, rebound_weight, float3(0.0f));
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -1062,7 +1102,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
-        sheen, toon, coated.coat, coated.p_coat, translucentShare(material), drawn.rebound, loss);
+        sheen, toon, coated.coat, coated.p_coat, select(translucentShare(material), drawn.translucent_share,
+        isLossless(material)), drawn.rebound, loss);
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
@@ -1148,10 +1189,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     //
     // Translucent: BSDF = diffuse_weight * translucent / PI behind, PDF = share * |cosine_hemisphere.y| / PI
     // => throughput = diffuse_weight * translucent / share behind, diffuse_weight * albedo / (1 - share) in front
+    // Lossless: share of diffuse_weight behind => throughput = diffuse_weight * albedo on both sides
     let share: float = w.translucent_share;
     let through: bool = dot(n_i, l) < 0.0f;
     let side: float = select(1.0f, select(1.0f - share, share, through), share > 0.0f);
-    var f: float3 = w.diffuse_weight * (select(material.albedo, material.translucent, through && share > 0.0f) / side);
+    var f: float3 = w.diffuse_weight * select(select(material.albedo, material.translucent, through && share > 0.0f)
+        / side, material.albedo, isLossless(material));
     // A stretched metal's rebounces in front: + rebound * loss(l) / mean
     if (!through && w.loss.x > 0.0f) {
         let mu: float = dot(n_i, l);
@@ -1181,7 +1224,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Translucent: PDF = share * |cosine_hemisphere.y| / PI behind, (1 - share) * cosine_hemisphere.y / PI in front
     let share: float = w.translucent_share;
     return select(0.0f, select(w.p_diffuse * n_i_dot_l * INV_PI, w.p_diffuse * abs(n_i_dot_l) * INV_PI
-        * select(1.0f - share, share, n_i_dot_l < 0.0f), share > 0.0f), n_i_dot_v > 0.0f);
+        * select(1.0f - share, share, n_i_dot_l < 0.0f), share > 0.0f || isLossless(material)), n_i_dot_v > 0.0f);
 }
 
 // Velvet in place of the Charlie sheen

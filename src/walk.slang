@@ -675,9 +675,9 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
     return select(POW32, t, select(max(uv.x * uv.x, uv.y * uv.y), dot(uv, uv), a_row.w > 0.0f) <= 1.0f);
 }
 
-// Whether the material is a thin surface transmitting diffusely
+// Whether the material transmits diffusely, a thin surface or a lossless rough face
 func isTranslucent(material: Material) -> bool {
-    return rgb_to_greyscale(material.translucent) > 0.0f;
+    return rgb_to_greyscale(material.translucent) > 0.0f || isLossless(material);
 }
 
 [ForceInline] public bool coverageUsed() { return fullTarget(); }
@@ -3089,7 +3089,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 continue;
             }
             // Translucent surfaces are thin, as in the path tracer
-            let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
+            let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE
+                && (dot(dir, surface.geometry_n) < 0.0f) != is_inside;
             // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
             let inverse_footprint: bool = lobe.pdf > 0.0f
                 && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
