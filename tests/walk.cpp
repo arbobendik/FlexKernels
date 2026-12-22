@@ -2174,6 +2174,13 @@ int main() {
             resampled = seen = false, summing = true;
         }
         bounces = 30, fkBounceLimits = limits & ~(31u << 18);
+        // A colour of 0.2 over half a face: the diffuse half takes it, the half its medium enters none, which carries it
+        // by its albedo, 0.61336; due what a walk apart from FlexKernels returned
+        Material dark = face;
+        dark.transmission = 0.5f, dark.albedo = scaled(ONE, 0.2f);
+        scene = {{center, 1, false, dark, 1, true, {scaled(ONE, 6.1336f), scaled(ONE, 10)}}};
+        scene[0].volume.g = 2;
+        furnace("subsurface of a colour of 0.2 by half", afar, center, 0.01f, 0.1597, failed);
         for (const float share : {1.0f, 0.5f}) {
             Material part = face;
             part.transmission = share, sky = 0;
