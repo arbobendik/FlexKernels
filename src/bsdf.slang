@@ -453,8 +453,14 @@ public float inverseSqrt(float x) {
     }
 }
 // Whether some surface is rough and clear: a walk's consumer without any leaves out what its facets bounce on
+#ifdef FK_NOISE_LINKED
+extern public bool fkRoughGlassUsed();
+#endif
 [ForceInline] public bool roughGlassUsed() {
     __target_switch {
+#ifdef FK_NOISE_LINKED
+    case spirv: return fkRoughGlassUsed();
+#endif
 #ifdef FK_RESTIR_PASSES
     case cuda: __intrinsic_asm "fcptRoughGlassUsed()";
     case cpp: __intrinsic_asm "fcptRoughGlassUsed()";
