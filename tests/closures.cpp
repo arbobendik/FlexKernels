@@ -470,6 +470,27 @@ int main() {
     ok = albedo("gold, silver, blue", 3) && ok;
     MIX[0] = material(ONE, 0.6f, 0, 0), MIX[1] = material(ONE, 0.2f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.3f;
     ok = albedo("rough dielectric and metal", 2) && ok;
+    // Rough glass mixed with itself takes as much of a light sample no sampled ray competes with as rough glass alone
+    MIX[0] = MIX[1] = Material{ONE, ZERO, 0.8f, 0, 1, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO}, WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.4f;
+    double off = 0, onward = 0, whole = 0;
+    for (unsigned s = 0; s < 4096; s++) {
+        const Vector<float, 3> in_dir = scaled(dir(1.4f * (s % 64) / 64, 0.1f * s), s & 1 ? 1 : -1);
+        Surface face = {n, n, 1e-4f, MIX[0], in_dir.z > 0, hash(s), 1.0f, false, {ZERO, ZERO}, 0xFFFFFFFFu};
+        face.closure_offset = 0, face.closure_count = 2;
+        TreeSample lamp = {dir(3.1f * (s / 64) / 64, 2.3f * s), ONE};
+        const F2 eta = in_dir.z > 0 ? F2(1.5f, 1) : F2(1, 1.5f);
+        Facets facets = drawFacets(in_dir, n, MIX[0], face.random_state);
+        const float mix = lightSeen_0(in_dir, &lamp, &face, 0, eta, true, &facets, 6).x;
+        face.closure_count = 1;
+        const float one = lightSeen_0(in_dir, &lamp, &face, 0, eta, true, &facets, 6).x;
+        off = fmax(off, fabs(mix - one) / fmax(one, 1)), whole += one;
+        float density;
+        onward += one - closuresBSDF(in_dir, lamp.dir, n, 0, 2, 0, (in_dir.z > 0) == (lamp.dir.z > 0), face.random_state, &density).x;
+    }
+    const bool alike = off < 1e-5 && onward > 0.1 * whole;
+    printf("rough glass mixed with itself under a lamp without size: off rough glass by %.1e, %.3f of it further bounces%s\n", off,
+        onward / whole, alike ? "" : "  FAILED");
+    ok = alike && ok;
     // Diffuse + Translucent lit from the front and from behind, including grazing directions across the shading normal
     MIX[0] = Material{ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ZERO, ZERO, 0.5f, 0, 0, ZERO};
     MIX[1] = Material{ZERO, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ONE, ZERO, 0.5f, 0, 0, ZERO};
