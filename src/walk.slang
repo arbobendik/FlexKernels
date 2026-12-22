@@ -1958,12 +1958,10 @@ func manifoldPoint<S: IScene>(scene: S, hit: Hit) -> float3 {
 [noinline] func manifoldChainEval<S: IScene>(scene: S, x: float3, L_vec: float3, is_distant: bool, ref: float3, c: ManifoldChain,
     inout steps: ManifoldStep[MANIFOLD_CHAIN], out err2: float, out facing: bool) -> bool {
     err2 = 0.0f; facing = true;
-    var p: float3[MANIFOLD_CHAIN] = {};
-    for (var i: uint = 0u; i < c.k; i++) p[i] = manifoldPoint(scene, c.hits[i]);
     for (var i: uint = 0u; i < c.k; i++) {
         let last: bool = i + 1u == c.k;
-        var prev: float3 = x; if (i > 0u) prev = p[i - 1u];
-        var next: float3 = L_vec; if (!last) next = p[i + 1u];
+        var prev: float3 = x; if (i > 0u) prev = steps[i - 1u].p;
+        var next: float3 = L_vec; if (!last) next = manifoldPoint(scene, c.hits[i + 1u]);
         let st: ManifoldStep = manifoldEval(scene, prev, c.hits[i], next, is_distant && last, c.refracting[i], c.ior[i],
             c.outward[i], ref, c.m[i]);
         if (!((c.k == 1u && st.ok) || (c.k > 1u && st.area > 0.0f))) return false;
@@ -2017,15 +2015,17 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
     det_area = 0.0f; steps = {};
     var err2: float; var facing: bool;
     if (!manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing)) return false;
-    var unused: uint = 0u; var beta: float = 1.0f;
+    var unused: uint = 0u; var beta: float = 1.0f; var moved: bool = true; var duv: float2[MANIFOLD_CHAIN] = {};
+    // Of c's step, kept while beta alone changes: p_i, its displacement and in w the scale capping |step_i| to d_i
+    var from: float3[MANIFOLD_CHAIN] = {}; var step: float4[MANIFOLD_CHAIN] = {};
     for (var iter: uint = 0u; iter <= MANIFOLD_MAX_ITER; iter++) {
-        var duv: float2[MANIFOLD_CHAIN] = {};
-        var solvable: bool;
-        det_area = manifoldChainStep(c.k, steps, duv, solvable);
-        var tol2: float = 0.0f;
-        for (var i: uint = 0u; i < c.k; i++) {
+        var solvable: bool = true; var tol2: float = 0.0f;
+        if (moved) det_area = manifoldChainStep(c.k, steps, duv, solvable);
+        for (var i: uint = 0u; i < c.k && moved; i++) {
             let tol: float = MANIFOLD_EPS + MANIFOLD_ULPS * manifoldRadius(steps[i]) / steps[i].d1;
-            tol2 += tol * tol;
+            tol2 += tol * tol; from[i] = steps[i].p;
+            let along: float3 = duv[i].x * steps[i].dp_du + duv[i].y * steps[i].dp_dv; let step_len: float = length(along);
+            step[i] = float4(along, select(1.0f, steps[i].d1 / step_len, step_len > steps[i].d1));
         }
         if (err2 < tol2 && facing) {
             // Converged: one more full step, |p - p*| << MANIFOLD_SAME d1
@@ -2048,14 +2048,11 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
         var cand: ManifoldChain = c; var projected: bool = true;
         var origin: float3 = x_proj; var surface: bool = x_is_surface; var own: Hit = noHit();
         for (var i: uint = 0u; i < c.k && projected; i++) {
-            // |step_i| <= d_i
-            let step_len: float = length(duv[i].x * steps[i].dp_du + duv[i].y * steps[i].dp_dv);
-            let scale: float = beta * select(1.0f, steps[i].d1 / step_len, step_len > steps[i].d1);
+            let scale: float = beta * step[i].w;
             let next_uv: float2 = c.hits[i].uv + duv[i] * scale;
             if (next_uv.x >= 0.0f && next_uv.y >= 0.0f && next_uv.x + next_uv.y <= 1.0f) cand.hits[i].uv = next_uv;
             else {
-                let to_t: float3 = steps[i].p + (duv[i].x * steps[i].dp_du + duv[i].y * steps[i].dp_dv) * scale
-                    - origin;
+                let to_t: float3 = from[i] + step[i].xyz * scale - origin;
                 let tl2: float = dot(to_t, to_t);
                 projected = tl2 > 1e-12f;
                 if (projected) {
@@ -2067,16 +2064,11 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
             }
             origin = manifoldPoint(scene, cand.hits[i]); surface = true; own = cand.hits[i];
         }
-        if (projected) {
-            var next_err2: float; var next_facing: bool;
-            if (manifoldChainEval(scene, x, L_vec, is_distant, ref, cand, steps, next_err2, next_facing)
-                && next_err2 < err2) {
-                c = cand; err2 = next_err2; facing = next_facing; beta = min(1.0f, 2.0f * beta);
-                continue;
-            }
-            manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing);
-        }
-        beta *= 0.5f; if (beta < 1e-3f) return false;
+        var next_err2: float; var next_facing: bool;
+        moved = projected && manifoldChainEval(scene, x, L_vec, is_distant, ref, cand, steps, next_err2, next_facing)
+            && next_err2 < err2;
+        if (moved) { c = cand; err2 = next_err2; facing = next_facing; beta = min(1.0f, 2.0f * beta); }
+        else { beta *= 0.5f; if (beta < 1e-3f) return false; }
     }
     return false;
 }
