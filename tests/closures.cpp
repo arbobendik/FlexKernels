@@ -39,7 +39,22 @@ static SampleBSDF sampleClosures(V in_dir, V n, uint32_t offset, uint32_t count,
     return sample;
 }
 static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
+// Instead of the spheres, a mix's plane z = 0 and an emitting triangle in z = -1 behind it
+static bool BEHIND = false;
+static const V CORNERS[3] = {V(-3, -3, -1), V(5, -3, -1), V(-3, 5, -1)};
+static Hit behind(Ray ray, float max_len, Hit left) {
+    Hit hit = {F2(0, 0), 0xFFFFFFFFu, 0, 0, max_len};
+    for (uint32_t i = 0; i < 2; i++) {
+        const float t = (-float(i) - ray.origin.z) / ray.unit_direction.z;
+        const V p = ray.origin + scaled(ray.unit_direction, t);
+        if (left.instance_index == i || !(t > 1e-5f && t < hit.distance)) continue;
+        if (i == 1 && !(p.x >= -3 && p.y >= -3 && p.x + p.y <= 2)) continue;
+        hit.instance_index = i, hit.distance = t;
+    }
+    return hit;
+}
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
+    if (BEHIND) return behind(ray, max_len, left);
     Hit hit = {F2(0, 0), 0xFFFFFFFFu, 0, 0, max_len};
     float near = 0.0f;
     if (surface) near = 1e-4f;
@@ -66,7 +81,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 }
 Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, uint32_t, V, F2) {
     const Sphere& s = SPHERES[hit.instance_index];
-    const V n = scaled(o - s.center, 1.0f / s.radius);
+    const V n = BEHIND ? V(0, 0, 1) : scaled(o - s.center, 1.0f / s.radius);
     Surface sf = {n, n, 1e-4f, s.mat, false, st, 1.0f, false, {ZERO, ZERO}, 0xFFFFFFFFu};
     sf.closure_offset = s.offset, sf.closure_count = s.count;
     return sf;
@@ -80,12 +95,20 @@ Surface HookScene_lightSurfaceAt_0(Hit h, V p, uint32_t s, V, uint32_t, float) {
 SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return {}; }
 SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return {}; }
 uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
-uint32_t HookScene_lightSlot_0(Hit) { return 0; }         uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
-U4 HookScene_lightNode_0(uint32_t) { return U4(1, 0, 0, 0); }
+uint32_t HookScene_lightSlot_0(Hit hit) { return BEHIND && hit.instance_index == 0 ? 0xFFFFFFFFu : 0; }
+uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
+U4 HookScene_lightNode_0(uint32_t) { return U4(1, BEHIND, 0, 0); }
 U4 HookScene_lightTrail_0(uint32_t) { return U4(0, 0, 0, 0); }
-LightBounds HookScene_lightBounds_0(uint32_t) { return LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1}; }
-bool HookScene_slotLeaf_0(uint32_t, uint32_t, U4) { return false; }  Light HookScene_light_0(uint32_t) { return {}; }
-Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
+LightBounds HookScene_lightBounds_0(uint32_t) {
+    if (BEHIND) return LightBounds{V(-3, -3, -1), V(5, 5, -1), V(0, 0, 1), 1, -1};
+    return LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
+}
+bool HookScene_slotLeaf_0(uint32_t, uint32_t, U4) { return BEHIND; }  Light HookScene_light_0(uint32_t) { return {}; }
+Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) {
+    Matrix<float, 3, 3> t(0.0f);
+    for (int i = 0; i < 3; i++) if (BEHIND) t.rows[i] = CORNERS[i];
+    return t;
+}
 V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return ZERO; }
 V HookScene_hitPosition_0(Hit hit) {
     const Sphere& s = SPHERES[hit.instance_index];
@@ -104,7 +127,7 @@ bool fcptFlagsEscapes() { return true; }                  V HookScene_ambient_0(
 // Blender's escapes read it: a camera miss 1, an escape from the first hit 2
 static uint32_t DEPTHS[2];
 V HookScene_env_map_sample_0(V, uint32_t depth, uint32_t lobe) {  // Reading Light Path: by lobe, falling by depth
-    if (!LOBE_WORLD) return ONE;
+    if (!LOBE_WORLD) return BEHIND ? ZERO : ONE;
     DEPTHS[lobe >> 3 & 1u] |= 1u << ((depth + 2u) & 31u);
     return scaled(ONE, ((lobe & ~8u) != 0u ? 0.5f : 1.0f) / float(depth + 2u));
 }
@@ -399,6 +422,35 @@ static bool restirTests() {
     return replayed("mixed translucent+diffuse", V(0, 0, 3), 0.3f, RC_ENV) && ok;
 }
 
+// Lit from behind through the translucent closure of a mix whose averaged material, unlike it, is opaque: the light
+// sampled and the light met weigh by one density, E = 0.5 / pi * integral of cos cos' / d^2 over the triangle
+static bool litBehind() {
+    MIX[0] = diffuse(ONE), MIX[1] = diffuse(ZERO, ONE), WEIGHTS[0] = WEIGHTS[1] = 0.5f;
+    Material glow = diffuse(ZERO);
+    glow.emissive = ONE;
+    SPHERES[0] = {ZERO, 1, diffuse(ONE), 0, 2}, SPHERES[1] = {ZERO, 1, glow, 0, 0};
+    BEHIND = true, USE_CDF = false, MAX_BOUNCES = 3;
+    double exact = 0, sum = 0, square = 0;
+    for (int i = 0; i < 1000; i++) for (int j = 0; j < 1000; j++) {
+        const double x = -3 + 8 * (i + 0.5) / 1000, y = -3 + 8 * (j + 0.5) / 1000, d2 = x * x + y * y + 1;
+        if (x + y < 2) exact += 0.5 / M_PI * 64e-6 / (d2 * d2);
+    }
+    const int N = 100000;
+    for (int i = 0; i < N; i++) {
+        Domain dom = {}; dom.x0 = V(0, 0, 2), dom.x1 = ZERO, dom.hit.distance = 2;
+        Reservoir path = {}; path.seed = hash(i * 7919u + 13u);
+        Selection sel = {}; sel.sums = true;
+        walk_hook(dom, path, false, 1, &sel);
+        const double c = sel.color.x + sel.glow.x; sum += c, square += c * c;
+    }
+    BEHIND = false;
+    const double mean = sum / N, error = sqrt((square / N - mean * mean) / N);
+    const bool ok = fabs(mean - exact) < 4 * error && error < 0.01 * exact;
+    printf("mix of an opaque average lit from behind: %.4f +- %.4f, exact %.4f%s\n", mean, error, exact,
+        ok ? "" : "  FAILED");
+    return ok;
+}
+
 int main() {
     fkClosureMaterial = mixed, fkClosureWeight = weight;
     const Vector<float, 3> n(0, 0, 1);
@@ -456,5 +508,6 @@ int main() {
     const bool mix_ok = finite && mix_err < 1e-5;
     printf("diffuse and translucent: finite %d, off weighted sum by %.1e%s\n", finite, mix_err,
         mix_ok ? "" : "  FAILED");
-    return !(ok & mix_ok & glassTransparent() & skyTests() & restirTests());  // Every row run, whichever fails
+    // Every row run, whichever fails
+    return !(ok & mix_ok & glassTransparent() & skyTests() & restirTests() & litBehind());
 }
