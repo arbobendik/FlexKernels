@@ -711,11 +711,18 @@ func uncovered(inout surface: Surface, u: float) {
     surface.material = material;
 }
 
-// Opaque surfaces face the ray with both normals
+// Opaque surfaces face the ray with both normals. A smooth normal painted into an opaque face, n.g < 0, and away from the
+// ray becomes its opposite, by which the BSDF shades there, so that lights are sampled by it too; the lift offset * n
+// leaves the face on the side the ray comes from: offset * n.g > 0
 func facingRay(inout surface: Surface, dir: float3) {
     let facing: float = facingSign(surface.material.transmission, surface.geometry_n, dir);
     surface.smooth_n *= facing;
     surface.geometry_n *= facing;
+    if (!(surface.material.transmission > 0.0f) && dot(surface.smooth_n, surface.geometry_n) < 0.0f) {
+        let away: bool = dot(surface.smooth_n, dir) > 0.0f;
+        surface.smooth_n = select(surface.smooth_n, - surface.smooth_n, away);
+        surface.geometry_offset = select(- abs(surface.geometry_offset), abs(surface.geometry_offset), away);
+    }
 }
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
