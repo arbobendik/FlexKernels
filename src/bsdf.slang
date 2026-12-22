@@ -1596,7 +1596,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 
 [CudaDeviceExport] public func vertexEta(material: Material, n_dot_v: float) -> float2 {
-    let is_entering: bool = n_dot_v < 0.0f;
+    // Seen from behind only where light passes: an opaque closure, in a mix that transmits or under a smooth normal tilted
+    // away, is met from the air on either side
+    let is_entering: bool = n_dot_v < 0.0f && material.transmission > 0.0f;
     // Incident side is air, outgoing side is material (entering)
     let eta_i: float = select(1.0f, material.ior, is_entering);
     // Incident side is material, outgoing side is air (exiting)
