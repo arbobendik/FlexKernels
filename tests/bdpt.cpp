@@ -18,6 +18,7 @@
 // smooth, of roughness 0.003 and 0.01.
 // G a room about a lamp within a globe, J of one object with it, H a ball within a shell under a sky, all hidden from
 // shadow rays, their images known. B and C a matte and a glossy floor of bumps beside the mesh's own normal.
+// L r under a green lamp.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -230,7 +231,7 @@ static float lift = 1e-4f;  // Of a ray's start off its surface
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    volumes = id == 'p' || id == 'q' || id == '7', dispersion_on = id == 'r', bumpy = id == 'B' || id == 'C';
+    volumes = id == 'p' || id == 'q' || id == '7', dispersion_on = id == 'r' || id == 'L', bumpy = id == 'B' || id == 'C';
     backfacing_black = id == 't', shadowless = id == 'G' || id == 'H' || id == 'J';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
@@ -309,10 +310,11 @@ static void buildScene(char id) {
             addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, brushed);
         }
         if (id == 'c') addBox(2, V(0.3f, -0.65f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
-        if (id == 'r') {
+        if (id == 'r' || id == 'L') {
             Material m = glass(1.5f);
             m.dispersion = 0.5f;
             addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+            if (id == 'L') for (Tri& l : tris) if (l.instance == 1) l.m.emissive = V(0, 15, 0);
         }
         if (id == 'f') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
         if (id == 'g') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.0f));
@@ -1380,7 +1382,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678AKGHJ9BC" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678AKGHJ9BCL" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1404,7 +1406,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = mode == "compare" && BDPT_STRATEGY == 0 ? filmed(spp, 31) + filmed(spp, 1) + heard(spp) : 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12345678AKGHJ9BC", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12345678AKGHJ9BCL", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1516,6 +1518,16 @@ int main(int argc, char** argv) {
                     failed += line(image == &pt ? "pt 3 of its closed form" : "bdpt 3 of its closed form", mean, error,
                         truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
                 }
+            }
+            if (scene == 'L' && mode == "compare") {
+                // A path past dispersive glass keeps its three colors: a green lamp's light none of the others
+                for (const Image* image : {&pt, &bd}) {
+                    const Stat *w = image->whole;
+                    failed += line(image == &pt ? "pt L red and blue" : "bdpt L red and blue", w[1].mean() + w[3].mean(),
+                        w[1].se() + w[3].se(), 0, w[1].mean() == 0 && w[1].se() == 0 && w[3].mean() == 0 && w[3].se() == 0
+                        && w[2].mean() > 0);
+                }
+                continue;
             }
             if (scene == 'K' && mode == "compare") {
                 // Rare bright paths leave its pixels' errors too small, and one wrong factor makes the image's too large to

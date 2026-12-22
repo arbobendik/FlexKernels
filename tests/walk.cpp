@@ -2254,6 +2254,12 @@ int main() {
         check("dispersive prism by channel", prism_cam, prism_dir, 3);
         mesh_mat.dispersion = 0;
         check("prism, dispersion off", prism_cam, prism_dir, 3);
+        // Green glass that hardly parts light, the lens of 1b: its three colors as they are without, whoever finds the sun
+        mesh_mat = dielectric(1.5f), mesh_mat.albedo = V(0.1f, 0.9f, 0.1f), mesh_mat.dispersion = 0.02f;
+        buildSheet(10, 10, -1.5f, 1.5f, -1.5f, 1.5f, [](float x, float y) { return 1.0f - 0.12f * (x * x + y * y); },
+            [](float x, float y) { return Vector<float, 2>(-0.24f * x, -0.24f * y); });
+        check("green lens of little dispersion", V(0, 0, 0.5f), V(0, 0, -1), 3, 1 << 17);
+        mesh_mat = dielectric(1.5f);
         // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period
         // seen by the floor below, each found by a few percent of seeds; SMS's variance finite, its SD alike at 2^12
         // and 2^15 paths
