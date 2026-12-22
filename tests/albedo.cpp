@@ -684,6 +684,45 @@ int main() {
             "returned %.4f, off its bounces by %.4f%s\n", g.coat, g.ior, g.tint, g.roughness, g.albedo, g.translucent,
             g.metallic, dark, worst, ok ? "" : "  FAILED");
     }
+    // Rough glass, whose facets bounce on what they mask: white returns 1, plain glass as much of it on the side it came
+    // from as a walk with heights on the same microsurface; and the light sample's evaluation, BSDF() with glassToward(),
+    // sends as much to either side as the sampler, in every color, for coated, tinted and part metallic, stretched too
+    struct Glass { float roughness; bool inside; float cosine; double back; };
+    for (const Glass g : {Glass{0.3f, false, 0.0871557f, 0.3691}, {0.3f, true, 0.8660254f, 0.1086},
+             {0.6f, false, 0.4226183f, 0.0687}, {0.6f, true, 0.4226183f, 0.8616}, {1, false, 0.0871557f, 0.0720},
+             {1, true, 0.8660254f, 0.4357}}) for (int k = 0; k < 4; k++) {
+        Material m = {ONE, ZERO, g.roughness, 0, 1, 1.5f, ZERO, ONE, 1};
+        m.coat_ior = 1.5f, m.coat_tint = ONE;
+        if (k == 1) m.coat = 0.7f, m.coat_roughness = 0.2f, m.sheen = Vector<float, 3>(0.5f, 0.3f, 0.1f);
+        if (k == 2) m.specular_tint = Vector<float, 3>(1, 0.5f, 0.1f), m.albedo = Vector<float, 3>(0.9f, 0.5f, 0.2f);
+        if (k == 3) m.metallic = 0.5f, m.transmission = 0.6f;
+        if (k == 3) m.anisotropy = 0.6f, m.tangent = Vector<float, 3>(1, 0, 0);
+        const float eta_i = g.inside ? 1.5f : 1, eta_o = g.inside ? 1 : 1.5f;
+        const Vector<float, 3> n(0, 0, 1), in_dir(-sqrtf(1 - g.cosine * g.cosine), 0, g.inside ? g.cosine : -g.cosine);
+        double drawn[6] = {}, sent[6] = {}, square[6] = {}, worst = 0;
+        const unsigned count = 1u << 17;
+        for (unsigned i = 0; i < count; i++) {
+            const SampleBSDF q = sampleBSDF(in_dir, n, m, eta_i, eta_o, hash(i), Vector<float, 2>(0, 0));
+            const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
+            const float z = 2 * u.value - 1, s = sqrtf(fmaxf(0, 1 - z * z));
+            const Vector<float, 3> l(s * cosf(6.2831853f * v.value), s * sinf(6.2831853f * v.value), z);
+            const bool far = (l.z > 0) == g.inside, went = (q.unit_direction.z > 0) == g.inside;
+            const Vector<float, 3> f = faceBSDF(in_dir, l, n, n, m, eta_i, eta_o, hash(i)) + glassToward(in_dir, l, n, m,
+                eta_i, eta_o, far, drawFacets(in_dir, n, m, hash(i)), hash(i), 1, false, false);
+            for (int c = 0; c < 3; c++) {
+                const double sends = f[c] * 12.566371;
+                drawn[3 * went + c] += q.throughput[c] / count;
+                sent[3 * far + c] += sends / count, square[3 * far + c] += sends * sends / count;
+            }
+        }
+        for (int c = 0; c < 6; c++) worst = fmax(worst, fabs(sent[c] - drawn[c])
+            / sqrt(fmax(square[c] - sent[c] * sent[c], 1e-9) / count));
+        const bool ok = worst < 5 && (k > 0 || (fabs(drawn[0] + drawn[3] - 1) < 1e-4 && fabs(drawn[0] - g.back) < 0.03));
+        failed |= !ok;
+        printf("rough glass %g %s at cosine %.2f, kind %d: back %.4f of %.4f, on %.4f, light samples off by %.1f errors%s\n",
+            g.roughness, g.inside ? "from inside" : "from air", g.cosine, k, drawn[0], g.back, drawn[3], worst,
+            ok ? "" : "  FAILED");
+    }
     {
         // Coat normal tilted 20 degrees, the view at cosine 0.5 to it: E_c as about the shading normal; coated glass
         // seen from inside returns all
