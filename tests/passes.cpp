@@ -5,6 +5,7 @@
 #include "pathtracer.cpp"
 
 static const int W = 16, H = 8, BINS = 40;
+static uint32_t bits(float f) { return *(const uint32_t*)&f; }
 static Reservoir temporal[W * H];
 // Dispatch size, counts and cursors per bin, then the jobs
 static uint32_t queue[3 + 2 * BINS + 3 * W * H];
@@ -18,7 +19,8 @@ uint32_t HookScene_restirNeighbours_0() { return 3; }
 Vector<int32_t, 4> HookScene_pairing_0(Vector<int32_t, 2> texel, uint32_t t) {
     return Vector<int32_t, 4>(texel.x % 2 == 0 ? 1 : -1, 0, 0, 0);
 }
-Reservoir HookScene_loadReservoirTemporal_0(Vector<int32_t, 2> p) { return temporal[p.y * W + p.x]; }
+static int temporal_loads = 0;
+Reservoir HookScene_loadReservoirTemporal_0(Vector<int32_t, 2> p) { return temporal_loads++, temporal[p.y * W + p.x]; }
 // Domain of the sample of seed at p: x0 its seed, x1 on the pixel's center at depth 1 under a still pinhole, off it
 // in x by edge pixels
 static float edge = 0;
@@ -47,7 +49,7 @@ Reservoir HookScene_loadReservoirInitial_0(Vector<int32_t, 2> p) { return initia
 Reservoir HookScene_loadReservoirPrevious_0(Vector<int32_t, 2> q) { return previous[q.y * W + q.x]; }
 Vector<uint32_t, 4> HookScene_reservoirPrevious_0(Vector<int32_t, 2> q, uint32_t) {
     const Reservoir& r = previous[q.y * W + q.x];
-    return Vector<uint32_t, 4>(r.seed, r.path, *(const uint32_t*)&r.w, *(const uint32_t*)&r.c);
+    return Vector<uint32_t, 4>(r.seed, r.path, bits(r.w), bits(r.c));
 }
 // Previous samples' seeds trace no domain in the current frame
 static bool previous_unseen = false;
@@ -167,12 +169,20 @@ static int shift_writes[3][W * H];
 void HookScene_storeShiftData_0(Vector<int32_t, 2> p, uint32_t t, Vector<uint32_t, 4>) {
     if (inside(p)) shift_writes[t][p.y * W + p.x]++;
 }
-Vector<uint32_t, 4> HookScene_shiftData_0(Vector<int32_t, 2>, uint32_t) { return Vector<uint32_t, 4>(0); }
-Vector<uint32_t, 4> HookScene_reservoirTemporal_0(Vector<int32_t, 2> q, uint32_t) {
-    const Reservoir& r = temporal[q.y * W + q.x];
-    return Vector<uint32_t, 4>(r.seed, r.path, *(const uint32_t*)&r.w, *(const uint32_t*)&r.c);
+static float shifted_f = 0;  // Of every shift, whose Jacobian is 2
+Vector<uint32_t, 4> HookScene_shiftData_0(Vector<int32_t, 2>, uint32_t) {
+    return Vector<uint32_t, 4>(bits(shifted_f), bits(shifted_f), bits(shifted_f), bits(2.0f));
 }
-void HookScene_storeReservoirPrevious_0(Vector<int32_t, 2>, Reservoir, Hit) {}
+Vector<uint32_t, 4> HookScene_reservoirTemporal_0(Vector<int32_t, 2> q, uint32_t layer) {
+    const Reservoir& r = temporal[q.y * W + q.x];
+    if (layer == 1) return Vector<uint32_t, 4>(bits(r.f.x), bits(r.f.y), bits(r.f.z), bits(r.jac));
+    return Vector<uint32_t, 4>(r.seed, r.path, bits(r.w), bits(r.c));
+}
+static bool kept = true;
+bool fcptReservoirsKept() { return kept; }
+static Reservoir ended[W * H];
+static int ended_stores = 0;
+void HookScene_storeReservoirPrevious_0(Vector<int32_t, 2> p, Reservoir r, Hit) { ended_stores++, ended[p.y * W + p.x] = r; }
 void HookScene_storePreviousLayer_0(Vector<int32_t, 2>, uint32_t, Vector<uint32_t, 4>) {}
 
 int main() {
@@ -496,5 +506,36 @@ int main() {
     failed += unclamped != offered;
     printf("spatial colour: %d of %d pixels above 65519 to addColor%s\n", unclamped, offered,
         unclamped != offered ? "  FAILED" : "");
+    // The sample selected stored whole, with its shifted target and the confidences' sum; a frame whose reservoirs nobody
+    // reads stores and loads none, its colour the same bit for bit
+    for (int i = 0; i < W * H; i++) {
+        ::temporal[i] = {}, ::temporal[i].seed = i + 1, ::temporal[i].path = 1000 + i, ::temporal[i].bounces = 2000 + i;
+        ::temporal[i].w = i % 5 > 0, ::temporal[i].c = 1, ::temporal[i].jac = 3, ::temporal[i].f = Vector<float, 3>(1, 1, 1);
+        ::temporal[i].dir = ::temporal[i].radiance = Vector<float, 3>(i, i, i);
+    }
+    shifted_f = 1;
+    std::vector<Vector<float, 4>> colors[2];
+    int stores[2], loads[2], own = 0, others = 0, mixed = 0;
+    for (int keeps = 1; keeps >= 0; keeps--) {
+        ::kept = keeps, ended_stores = temporal_loads = 0;
+        for (auto& color : added) color = Vector<float, 4>(0);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) restir_spatial_hook(Vector<uint32_t, 3>(x, y, 0));
+        colors[keeps].assign(added, added + W * H), stores[keeps] = ended_stores, loads[keeps] = temporal_loads;
+    }
+    ::kept = true, shifted_f = 0;
+    for (int i = 0; i < W * H; i++) {
+        const Reservoir& r = ended[i];
+        const int from = int(r.seed) - 1;
+        if (from < 0) continue;
+        const bool here = from == i;
+        own += here, others += !here;
+        mixed += r.path != uint32_t(1000 + from) || r.bounces != uint32_t(2000 + from) || r.dir.x != from
+            || r.radiance.x != from || r.f.x != (here ? 1 : 0.5f) || r.jac != (here ? 3 : 6) || !(r.w > 0) || !(r.c >= 1);
+    }
+    const bool whole = own > 0 && others > 0 && mixed == 0 && stores[1] == W * H && stores[0] == 0 && loads[0] == 0
+        && loads[1] <= W * H && !memcmp(colors[0].data(), colors[1].data(), sizeof(added));
+    failed += !whole;
+    printf("spatial reservoirs: %d own and %d neighbours' samples selected, %d not whole; %d stored by %d loads, %d by %d "
+        "where nobody reads them%s\n", own, others, mixed, stores[1], loads[1], stores[0], loads[0], whole ? "" : "  FAILED");
     return failed;
 }
