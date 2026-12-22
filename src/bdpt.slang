@@ -1252,7 +1252,7 @@ struct BdptJoining {
 // A ray sampled to the wrong side of the face, step by step as walkPaths takes it, which this must follow: sampled
 // again about the face's normal where rough and transmitting, else mirrored
 func turnToSide(inout sampled: SampleBSDF, geometry_n: float3, material: Material, eta: float2) {
-    if (material.transmission > 0.0f && material.roughness > 0.0f) {
+    if (sampledAgain(material, sampled.refracted)) {
         // A refraction meets the face again from its other side
         let far: bool = sampled.refracted;
         let again: SampleBSDF = sampleBSDF(sampled.unit_direction, geometry_n, material, select(eta.x, eta.y, far),

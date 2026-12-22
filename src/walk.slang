@@ -675,9 +675,9 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
     return select(POW32, t, select(max(uv.x * uv.x, uv.y * uv.y), dot(uv, uv), a_row.w > 0.0f) <= 1.0f);
 }
 
-// Whether the material is a thin surface transmitting diffusely
+// Whether the material transmits diffusely, a thin surface or a lossless rough face
 func isTranslucent(material: Material) -> bool {
-    return rgb_to_greyscale(material.translucent) > 0.0f;
+    return rgb_to_greyscale(material.translucent) > 0.0f || isLossless(material);
 }
 
 [ForceInline] public bool coverageUsed() { return fullTarget(); }
@@ -705,6 +705,12 @@ func facingRay(inout surface: Surface, dir: float3) {
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
+}
+// Whether a ray sampled to the wrong side of the face is sampled again, not mirrored: where rough and transmitting, but
+// no metal's reflection off a lossless face, whose weights hold what it loses already
+func sampledAgain(material: Material, refracted: bool) -> bool {
+    return material.transmission > 0.0f && material.roughness > 0.0f
+        && (refracted || material.metallic == 0.0f || !isLossless(material));
 }
 
 // The zero Surface
@@ -1922,7 +1928,7 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> fl
     if (refracting) {
         let denom: float = st.eta.x * v_dot_h + st.eta.y * l_dot_h;
         let jac_ho: float = st.eta.y * st.eta.y * abs(l_dot_h) / max(denom * denom, LEAST_NORMAL);
-        return w.refract_weight * sqrt(mat.albedo) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
+        return w.refract_weight * crossingTint(mat) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
     }
     return w.F * (g1_v * g1_l / (4.0f * n_i_dot_v));
 }
@@ -3030,7 +3036,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's;
                 // bdpt.slang's turnToSide follows these steps
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
-                if (wrong_side && material.transmission > 0.0f && material.roughness > 0.0f) {
+                if (wrong_side && sampledAgain(material, bsdf_sampled.refracted)) {
                     // A refraction meets the face again from its other side
                     let far: bool = bsdf_sampled.refracted;
                     let geometry_bsdf_sampled: SampleBSDF = sampleBSDF(bsdf_sampled.unit_direction, surface.geometry_n,
@@ -3092,7 +3098,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 continue;
             }
             // Translucent surfaces are thin, as in the path tracer
-            let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
+            let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE
+                && (dot(dir, surface.geometry_n) < 0.0f) != is_inside;
             // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
             let inverse_footprint: bool = lobe.pdf > 0.0f
                 && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
