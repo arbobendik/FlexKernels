@@ -413,6 +413,16 @@ const results = buffer(lines.length * OUTPUTS * 4, GPUBufferUsage.STORAGE | GPUB
 const readback = buffer(results.size, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
 device.queue.writeBuffer(cases, 0, inputs);
 let source = readFileSync(process.argv[2], "utf8");
+if (!FLEXLIGHT) {
+  // The processor's and CUDA's pcg, its state the hash, for the web's own: every draw the same on both sides
+  const own = source;
+  source = source.replace(/fn pcg\([^]*?\n\}/, `fn pcg(state: u32) -> Random
+{
+    let word = hash(state);
+    return Random(word, f32(word >> 8u) * 0x1p-24f);
+}`);
+  if (source === own) throw new Error("no pcg to replace");
+}
 if (FLEXLIGHT) {
   source = source.replace("return vec3<f32>(lobes.refract_weight * G1_l * (1.0f - lobes.F_greyscale) / lobes.p_refract);",
     "return lobes.refract_weight * G1_l * material.albedo / lobes.p_refract;")

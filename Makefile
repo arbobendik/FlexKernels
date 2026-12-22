@@ -253,7 +253,7 @@ test-wgsl: build/wgsl/pathtracer.wgsl build/wgsl-restir/pathtracer.wgsl build/pa
 	node tests/parse-wgsl.mjs build/wgsl/pathtracer.wgsl build/wgsl-restir/pathtracer.wgsl
 	node tests/wgsl.mjs $< < tests/golden-wgsl.txt > build/wgsl.txt
 	build/parity-cpu < tests/golden-wgsl.txt > build/cpu-wgsl.txt
-	node tests/compare.mjs build/cpu-wgsl.txt build/wgsl.txt 58
+	node tests/compare.mjs build/cpu-wgsl.txt build/wgsl.txt 58 drawn
 
 compile-cuda: build/parity-cuda  # Needs no GPU
 
