@@ -828,12 +828,32 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
     return select(1.0f, total / (total - passing), passing > 0.0f && passing < total);
 }
 
+// Whether a subpath of three colours or flat indices (hero 0 or from 1 on) ends at its bounce from in_dir, as the walk's:
+// where the colours leave the glass more than DISPERSION_APART apart, parts then 2. parting is the F line's direction less
+// the subpath's, 0 before any glass that parts light and LEAST_NORMAL past a wide lobe
+func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir: float3, sampled: SampleBSDF,
+    is_inside: bool, eta: float2, material: Material) -> bool {
+    if ((hero > 0.0f && hero < 1.0f) || (!any(parting != float3(0.0f)) && !dispersive(material))) {
+        return false;
+    }
+    let wide: bool = sampled.lobe == LOBE_DIFFUSE || sampled.lobe == LOBE_SHEEN_VELVET || sampled.lobe == LOBE_TOON
+        || sampled.lobe == LOBE_METAL || (sampled.pdf > 0.0f && select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT)
+        >= RESTIR_ROUGHNESS);
+    if (wide) parting = float3(LEAST_NORMAL);
+    else parting = partingPast(parting, in_dir, sampled.unit_direction, sampled.refracted, eta, material);
+    if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
+    if (!(sampled.refracted && is_inside && dot(parting, parting) > DISPERSION_APART * DISPERSION_APART)) {
+        return false;
+    }
+    parts = 2u;
+    return true;
+}
+
 // The light subpath of a camera sample: its vertices y_1 .. into lights, then each traced to the camera; their count
 // Up to last - 1 vertices past y_0: paths of k = s + t - 1 <= last edges, t >= 1. Its throughput in three colours, its
-// indices those of the wavelength hero, 0 the d line's
+// indices those of the wavelength hero, 0 the d line's; parts from 1 on where it met glass that parts light
 func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, share: float, hero: float,
-    spectral_weight: float3,
-    inout lights: BdptVertex[BDPT_VERTICES], out start: BdptStart) -> uint {
+    spectral_weight: float3, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES], out start: BdptStart) -> uint {
     let address: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS);
     var dir: float3;
     var pdf_area: float;
@@ -868,6 +888,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
     var picked_weight: float = 1.0f;
     var total: float = 1.0f;
     var delta_eta: float2 = float2(1.0f);
+    var parting: float3 = float3(0.0f);
     let most: uint = min(min(last - 2u, BDPT_VERTICES - 1u), start.limit) + 1u;
     // The bounces by kind of the vertices past y_1 and the passes from y_1 on, labelled by the lobes sampled
     let limits: uint = bdptLimits(scene);
@@ -1015,6 +1036,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         }
         // The light's side samples the next direction, which also tells a straight pass from a vertex
         let in_dir: float3 = ray.unit_direction;
+        if (scene.dispersionUsed() && dispersive(surface.material)) parts = max(parts, 1u);
         let is_inside: bool = surface.material.transmission > 0.0f && arrivesBehind(in_dir, surface.geometry_n);
         // The way through coloured glass, as the path tracer's
         if (is_inside) beta *= beerLambert(hit.distance, surface.material.absorption);
@@ -1080,7 +1102,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         if (count == 1u) start.crossing = bdptCrossing(surface);
         lights[count - 1u] = vertex;
         let out_dir: float3 = sampled.unit_direction;
-        if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
+        if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)
+            || (scene.dispersionUsed() && bdptPartsWide(parting, parts, hero, in_dir, sampled, is_inside, eta, material))) {
             break;
         }
         delta_eta = select(float2(1.0f), eta, sampled.lobe == LOBE_REFRACT);
@@ -1333,10 +1356,10 @@ struct BdptJoining {
 
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media in three colours, its indices those of the wavelength hero, 0 the d line's; every
-// strategy's contribution to color (the glow of emission seen directly apart), splats to the film
+// strategy's contribution and the emission seen directly to color, splats to the film
 func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
     inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float,
-    inout color: float3, inout glow: float3) {
+    inout parts: uint, inout color: float3) {
     // The camera: dVCM = Mis(1 / PDF_camera), dVC = 0, its segment from the near plane in the camera's medium
     var ray: Ray = Ray(dom.x0, normalize(dom.x1 - dom.x0));
     let camera: CameraPdf = scene.cameraPdf(dom.x0, ray.unit_direction);
@@ -1355,6 +1378,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     // The vertex the ray left, for the light tree's density of the emission met, delta lobes none
     var prev: BdptNee = BdptNee(camera.origin, float3(0.0f), float3(0.0f), 0.0f, true);
     var prev_delta: bool = true;
+    var parting: float3 = float3(0.0f);
     // The t of the last lamp gone past
     var lamps_t: uint = 0u;
     // Whether the vertex left is hair, which no light subpath joins
@@ -1469,7 +1493,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             lamps_t = t;
             if (!left && any(emission > float3(0.0f))) {
                 if (t == 1u) {
-                    glow += beta * emission;
+                    color += beta * emission;
                 } else if (t <= last && lit) {
                     color += beta * emission
                         * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share);
@@ -1493,6 +1517,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             finished = true;
             continue;
         }
+        if (scene.dispersionUsed() && !surface.skip && dispersive(surface.material)) parts = max(parts, 1u);
         let is_inside: bool = surface.material.transmission > 0.0f && arrivesBehind(in_dir, surface.geometry_n);
         // The way through coloured glass, as the path tracer's
         if (is_inside) beta *= beerLambert(hit.distance, surface.material.absorption);
@@ -1500,7 +1525,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let emission: float3 = emitted(scene, surface.material.emissive, in_dir, surface.smooth_n);
         if (any(emission > float3(0.0f)) && (FK_BDPT_LENGTH == 0 || t == uint(FK_BDPT_LENGTH))) {
             if (t == 1u) {
-                glow += beta * emission;
+                color += beta * emission;
             } else if (t <= last && lit) {
                 color += beta * emission
                     * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share);
@@ -1621,6 +1646,10 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             sampled.pdf = 0.0f;
             dvc = 0.0f;
         }
+        if (scene.dispersionUsed() && bdptPartsWide(parting, parts, hero, in_dir, sampled, is_inside, eta, material)) {
+            finished = true;
+            continue;
+        }
         let out_dir: float3 = sampled.unit_direction;
         let cos_out: float = abs(dot(surface.geometry_n, out_dir));
         // Its label, the kind of bounce of the lobe sampled, as the path tracer counts it
@@ -1716,39 +1745,46 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     let last: uint = min(scene.maxBounces() + 2u, BDPT_VERTICES + 1u);
     var seen: float3 = float3(0.0f);
     var color: float3 = float3(0.0f);
-    var glow: float3 = float3(0.0f);
     for (var i: uint = 0u; i < scene.samples(); i++) {
         let k: uint = scene.frame() * scene.samples() + i;
         let seed: uint = noiseOrigin(uint2(p), k);
-        // The sample's wavelength, the path tracer's draw at its first dispersive hit: its stratum and the seed's jitter
-        var hero: float = 0.0f;
-        var spectral_weight: float3 = float3(1.0f);
-        if (scene.dispersionUsed()) {
-            let drawn: float2 = sampleWavelength((float(wavelengthStratum(pixel, k))
-                + pcg(stream(seed, STREAM_WAVELENGTH)).value) / 128.0f);
-            hero = drawn.x;
-            spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
-        }
-        let paired: bool = light_paths >= pixels || bdptRank(pixel, pixels, pcg(k ^ 0x9E3779B9u).state) < light_paths;
-        // The light subpath, from this one place, whose code and stack every call would add again: also of a camera
-        // sample that meets nothing
-        var lights: BdptVertex[BDPT_VERTICES];
-        var start: BdptStart;
-        var count: uint = 0u;
-        if (FK_BDPT_STRATEGY != 1 && paired) count = bdptLightPath(scene, seed, last, scale, share, hero,
-            spectral_weight, lights, start);
         var path: Domain = dom;
-        if (seedDomain(scene, p, seed, path)) {
-            var met: float3 = float3(0.0f);
-            var direct: float3 = float3(0.0f);
-            bdptSample(scene, path, seed, last, share, count, lights, start, hero, met, direct);
-            color += pathColor(met, spectral_weight, hero);
-            glow += pathColor(direct, spectral_weight, hero);
-        } else {
+        let begun: bool = seedDomain(scene, p, seed, path);
+        if (!begun) {
             seen += scene.missed(p, path, scale);
         }
+        let paired: bool = light_paths >= pixels || bdptRank(pixel, pixels, pcg(k ^ 0x9E3779B9u).state) < light_paths;
+        // The sample in its three colours, every index the d line's, then its parts at the path tracer's wavelength λ
+        // (DISPERSION_EVERY): + n at λ's indices, - n at the d line's (λ + 1). n = 1 where a subpath of three colours
+        // ended (parts 2), their paths lying apart, else at every nth sample that met glass that parts light (1)
+        var parts: uint = 0u;
+        for (var part: uint = 0u; part == 0u || (part < 3u && (parts == 2u
+            || (parts == 1u && (hash(pixel) + k) % DISPERSION_EVERY == 0u))); part++) {
+            var by: float = 1.0f;
+            var hero: float = 0.0f;
+            var spectral_weight: float3 = float3(1.0f);
+            if (part > 0u) {
+                let drawn: float2 = sampleWavelength((float(wavelengthStratum(pixel, k))
+                    + pcg(stream(seed, STREAM_WAVELENGTH)).value) / 128.0f);
+                by = select(float(DISPERSION_EVERY), 1.0f, parts == 2u) * select(-1.0f, 1.0f, part == 1u);
+                hero = drawn.x + float(part - 1u);
+                spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
+            }
+            // The light subpath, from this one place, whose code and stack every call would add again: also of a camera
+            // sample that meets nothing
+            var lights: BdptVertex[BDPT_VERTICES];
+            var start: BdptStart;
+            var count: uint = 0u;
+            if (FK_BDPT_STRATEGY != 1 && paired) count = bdptLightPath(scene, seed, last, by * scale, share, hero,
+                spectral_weight, parts, lights, start);
+            if (begun) {
+                var met: float3 = float3(0.0f);
+                bdptSample(scene, path, seed, last, share, count, lights, start, hero, parts, met);
+                color += by * finite(pathColor(met, spectral_weight, hero));
+            }
+        }
     }
-    scene.addColor(p, float4(seen + (color + glow) * scale, 1.0f));
+    scene.addColor(p, float4(seen + color * scale, 1.0f));
 }
 [CudaDeviceExport] public func bdpt_hook(global_invocation_id: uint3) { HookScene scene; bdpt(scene, global_invocation_id); }
 #endif
