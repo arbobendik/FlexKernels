@@ -1503,12 +1503,12 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
     for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) terms[i] *= pdfs[i];
 }
 
-// What rough glass's facets bounce on toward a light sample of PDF density, over it, weighed as glassToward does; a mix's
-// not at all, whose sampled rays bring it whole
+// What rough glass's facets bounce on toward a light sample of PDF density, over it, weighed as glassToward does
 func facetsToward(in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2, refracted: bool,
     facets: Facets, density: float, competing: bool, sky: bool) -> float3 {
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
-        return float3(0.0f);
+        return closuresToward(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
+            wavelength, refracted, surface.random_state, density, competing, sky);
     }
     let material: Material = pathMaterial(surface.material, wavelength);
     if (!bouncesOn(material, eta.x, eta.y)) return float3(0.0f);
@@ -3312,11 +3312,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 refracted = bsdf_sampled.refracted;
                 lobe = bsdf_sampled;
                 lobe.pdf = select(bsdf_sampled.pdf, 0.0f, wrong_side);
-                // Bounced on, a ray has no density for reuse, only its last bounce's against the light samples; in a
-                // mix, whose light samples hold no such bounces, it counts as one turned back
+                // Bounced on, a ray has no density for reuse, only its last bounce's against the light samples, in a mix
+                // times its closure's share, as closuresToward weighs them
                 if (roughGlassUsed() && lobe.pdf < 0.0f) {
                     bounced = -lobe.pdf;
-                    wrong_side = mixed;
+                    if (mixed) bounced *= closureShare(surfaceClosureOffset(surface), surfaceClosureCount(surface),
+                        surface.random_state, closure_total);
                     lobe.pdf = 0.0f;
                 }
             }
