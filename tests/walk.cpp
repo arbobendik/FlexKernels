@@ -256,6 +256,7 @@ static V below(0, 0, 0);
 // A world reading the ray's kind: half as bright to rays leaving by any lobe but the diffuse one
 static bool lobe_world = false;
 bool fcptWorldReadsPath() { return lobe_world; }
+bool fcptPassesSeen() { return false; }
 bool fcptFlagsEscapes() { return true; }
 static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
