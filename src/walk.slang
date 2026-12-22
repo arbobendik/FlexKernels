@@ -2147,7 +2147,9 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             ext_1 = select(sides.behind.extinction, sides.front.extinction, front_p);
             ext_1 = select(ext_1, float3(upsample(ext_1, wavelength)), wavelength > 0.0f);
             fill_1 = select(front_p, sides.fillings.zw, sides.fillings.xy);
-            p_start = st.p + surf_p.geometry_offset * select(-st.n_s, st.n_s, dot(st.n_s, st.wo_p) > 0.0f);
+            // On the side of the face that wo_p leaves by, also where the shaded normal points through it
+            let along: bool = (dot(st.n_g, st.wo_p) > 0.0f) == (dot(st.n_g, st.n_s) > 0.0f);
+            p_start = st.p + abs(surf_p.geometry_offset) * select(-st.n_s, st.n_s, along);
             left = hit_star; lobe_p = select(LOBE_REFLECT, LOBE_REFRACT, c.refracting[i]); surface = true;
         }
         let seg2_len: float = select(shadowLength(L_vec - p_start), POW32, is_distant);

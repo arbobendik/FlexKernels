@@ -1837,6 +1837,27 @@ int main() {
             printf("shadow rays off a lifting caster: %d of %d past the light's point%s\n", strayed, aimed,
                 aimed == 0 || strayed > 0 ? "  FAILED" : "");
         }
+        // And off a flat sheet whose smooth normal lies 10 degrees off its plane, in grazing light, on the face's side
+        // it leaves by: its light that of no lift, also with the faces turned, which that normal then points through,
+        // and the lift negative. Lifted to the smooth normal's side, every start lay on the other: half the light lost
+        {
+            buildSheet(24, 24, -6, 6, -6, 6, [](float, float) { return 1.0f; },
+                [](float, float) { return Vector<float, 2>(-5.67f, 0); });
+            const float steep = atanf(1 / 5.67f), up = asinf(sinf(steep + 0.3375f) / 1.5f) - steep;
+            sun = slot_leaf = true, cdf = false, sun_rad = 0, sun_pos = V(-5 * cosf(up), 0, 1 + 5 * sinf(up));
+            double m[3][3], se[3], sd[3];
+            for (int k = 0; k < 3; k++) {
+                mesh_lift = k == 0 ? 0 : k == 1 ? 1e-4f : -1e-4f;
+                if (k == 2) for (Tri& tr : mesh) std::swap(tr.p[1], tr.p[2]), std::swap(tr.n[1], tr.n[2]);
+                runRay3(V(2.85f, 0, 0.5f), V(0, 0, -1), 1 << 12, m[k], se, sd);
+            }
+            mesh_lift = 0, sun = slot_leaf = false, cdf = true, sun_rad = 50, sun_pos = SUN;
+            const bool ok = m[0][0] > 0 && fabs(m[1][0] - m[0][0]) <= 1e-3 * m[0][0]
+                && fabs(m[2][0] - m[0][0]) <= 1e-3 * m[0][0];
+            failed += !ok;
+            printf("smooth normal far off the caster's face: %.5f, lifted %.5f, turned %.5f%s\n", m[0][0], m[1][0],
+                m[2][0], ok ? "" : "  FAILED");
+        }
         // 5b'. A smooth normal tilted so far off a rough flat sheet's face that most rays go past the face and are drawn
         // again: the path tracer's, no SMS solution one of them. Taken from both, SMS read 0.07515 +- 0.00019 against the
         // path tracer's 0.17830 +- 0.00112 here, z = 90.6
