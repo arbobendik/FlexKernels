@@ -50,6 +50,7 @@ fn parity_importance(node: LightBounds, p: vec3<f32>, normal: vec3<f32>) -> f32 
 `;
 // FK's lobes by their BSDF and PDF functions, toward a given out_dir as the walk's replay takes them
 const LOBES = /* wgsl */ `
+const ROUGH_GLASS: bool = true;
 fn parity_throughput(l: vec3<f32>, n_i: vec3<f32>, alpha: f32, material: Material, lobes: Weights, lobe: u32)
     -> vec3<f32> {
     let frame = anisotropicFrame(material, n_i);
