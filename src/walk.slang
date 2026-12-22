@@ -856,10 +856,10 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(uint, samples, (), "uniforms_uint.samples", "fcptSamples()") \
     X(uint, restirDecorrelation, (), "uniforms_uint.restir_decorrelation", "fcptRestirDecorrelation()") \
     X(void, storeReservoirInitial, (int2 p, Reservoir r, Hit x1), \
-        "storeReservoir(reservoir_initial_out, $0, $1, $2)", "fcptStoreReservoirInitial($0, $1, $2)") \
-    X(void, storeReservoirTemporal, (int2 p, Reservoir r, Hit x1), "storeReservoir(reservoir_temp_out, $0, $1, $2)", \
+        "storeReservoirInitial($0, $1, $2)", "fcptStoreReservoirInitial($0, $1, $2)") \
+    X(void, storeReservoirTemporal, (int2 p, Reservoir r, Hit x1), "storeReservoirTemporal($0, $1, $2)", \
         "fcptStoreReservoirTemporal($0, $1, $2)") \
-    X(void, storeReservoirPrevious, (int2 p, Reservoir r, Hit x1), "storeReservoir(reservoir_prev_out, $0, $1, $2)", \
+    X(void, storeReservoirPrevious, (int2 p, Reservoir r, Hit x1), "storeReservoirPrevious($0, $1, $2)", \
         "fcptStoreReservoirPrevious($0, $1, $2)") \
     X(void, storePreviousLayer, (int2 p, uint layer, uint4 value), "textureStore(reservoir_prev_out, $0, $1, $2)", \
         "fcptStorePreviousLayer($0, $1, $2)") \
@@ -3598,7 +3598,9 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
         color = float3(0.0f);
         sel.random_state = scene.takeItem();
         if (sel.random_state == UINT_MAX) {
-            return false;
+            // On wgsl to the return below: naga demands one after the loop, and slangc drops one nothing reaches
+            if (fullTarget()) return false;
+            break;
         }
         let size: uint2 = scene.renderSize();
         let pixel: uint = sel.random_state % (size.x * size.y);
