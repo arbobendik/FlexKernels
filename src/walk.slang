@@ -255,6 +255,10 @@ __extern_cpp public struct Surface {
     __extern_cpp public uint closure_count = 0u;
     // Of a volume alone, no surface around it: its faces change the ray's second slot alone, the medium kept
     __extern_cpp public bool alone = false;
+    // Where a bump or normal map turned smooth_n, the mesh's own smooth normal, else 0
+#ifdef FK_HAIR
+    __extern_cpp public float3 bump_n = float3(0.0f);
+#endif
 }
 
 // Media on either side of the vertex and the segment reaching it, for its shadow rays
@@ -804,8 +808,32 @@ func uncovered(inout surface: Surface, u: float) {
     if (coverageUsed() && !(u < surfaceCoverage(surface))) passedStraight(surface);
 }
 
-// Opaque surfaces face the ray with both normals, the lift on its side of the face also where the smooth one is opposed
-func facingRay(inout surface: Surface, dir: float3) {
+// An opaque face's bumps, seen as the relief they stand for (facingRay)
+func bumped(surface: Surface) -> bool {
+    return any(surfaceBumpNormal(surface) != float3(0.0f)) && !(surface.material.transmission > 0.0f)
+        && !isTranslucent(surface.material) && all(surfaceHair(surface) == float3(0.0f));
+}
+
+// A bump's matte ray that went into the face met the next bump, which scatters it evenly: mirrored by the face it would
+// find a low lamp far more often than that bump is lit by it
+func scatterBack(inout sampled: SampleBSDF, surface: Surface) {
+    if (!bumped(surface) || sampled.lobe != LOBE_DIFFUSE) return;
+    let u: Random = pcg(sampled.random_state);
+    sampled.unit_direction = tangentToWorld(sampleCosWeightedHemisphere(u.value, pcg(u.state).value), surface.geometry_n);
+}
+
+// Opaque surfaces face the ray with both normals, the lift on its side of the face also where the smooth one is opposed;
+// for a renderer's denoising guides too. Of a bump's normal n the view v sees x = n.v / (n.b b.v) of the area it takes of
+// the mesh's own b, 0 to 2 for slopes up to the view's: n itself, drawn by x to 1, else its mirror image about b, which
+// so gets the 1 - x beyond its own 1
+[CudaDeviceExport] public func facingRay(inout surface: Surface, dir: float3) {
+    if (fullTarget() && bumped(surface)) {
+        let n: float3 = surface.smooth_n * facingSign(0.0f, surface.geometry_n, dir);
+        let b: float3 = surfaceBumpNormal(surface) * select(-1.0f, 1.0f, dot(surfaceBumpNormal(surface), n) >= 0.0f);
+        if (!(draw(surface.random_state, NOISE_HAIR_LOBE).value * dot(n, b) * max(- dot(b, dir), 0.0f) < - dot(n, dir))) {
+            surface.smooth_n = 2.0f * dot(surface.smooth_n, b) * b - surface.smooth_n;
+        }
+    }
     let along: float = dot(surface.smooth_n, surface.geometry_n);
     surface.smooth_n = facedNormal(surface.smooth_n, surface.geometry_n, surface.material.transmission, surface.material.ior,
         dir);
@@ -862,6 +890,11 @@ SURFACE_FIELD(bool, encloses, surfaceEncloses, false)  // encloses of a surface;
 SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; on wgsl one without it
 SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
 SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
+#ifdef FK_HAIR
+SURFACE_FIELD(float3, bump_n, surfaceBumpNormal, float3(0.0f))
+#else
+[ForceInline] func surfaceBumpNormal(surface: Surface) -> float3 { return float3(0.0f); }
+#endif
 SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
 SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
@@ -3625,6 +3658,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
                 if (wrong_side) turnToSide(bsdf_sampled, ray.unit_direction, surface.smooth_n, surface.geometry_n, material,
                     eta, facets);
+                if (fullTarget() && wrong_side) scatterBack(bsdf_sampled, surface);
                 if (mixed && !hair) {
                     bsdf_sampled.throughput *= closure_total;
                 }
