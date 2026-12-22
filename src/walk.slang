@@ -1538,7 +1538,13 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
     var pdfs: float[6];
     BSDF(in_dir, light.dir, smooth_n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
     if (skip_slot < 6u) pdfs[skip_slot] = 0.0f;
-    return lobeSum(throughputs, pdfs, light.density, competing && light.density != 0.0f) * light.radiance;
+    let weigh: bool = competing && light.density != 0.0f;
+    var f: float3 = lobeSum(throughputs, pdfs, light.density, weigh);
+    if (roughGlass(material, eta_i, eta_o)) {
+        f += glassToward(in_dir, light.dir, smooth_n, material, eta_i, eta_o, refracted, facets, random_state,
+            select(1.0f, light.density, light.density > 0.0f), weigh, false);
+    }
+    return f * light.radiance;
 }
 
 func environmentMapped<S: IScene>(scene: S) -> bool {
@@ -1689,6 +1695,15 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
             terms[i] = terms[i] * pdfs[i] / (select(0.0f, pdfs[i], competing) + pdf);
             f += terms[i];
         }
+    }
+    if (roughGlass(material, eta.x, eta.y)) {
+        // What its facets bounce on, as leaving by the lobe of that side
+        let more: float3 = glassToward(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets,
+            surface.random_state, pdf, competing, true);
+        let slot: uint = select(2u, 1u, refracted);
+        terms[slot] = select(float3(0.0f), terms[slot], pdfs[slot] > 0.0f) + more;
+        pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
+        f += more;
     }
     return f;
 }

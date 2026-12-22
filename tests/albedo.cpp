@@ -348,6 +348,9 @@ int main() {
             const float t = (i + 0.5f) / 1024 * PI, phi = (j + 0.5f) / 1024 * 2 * PI;
             const Vector<float, 3> l(sinf(t) * cosf(phi), sinf(t) * sinf(phi), cosf(t));
             albedo += faceBSDF(in_dir, l, n, n, M, 1, 1.5f, 0u).x * sinf(t) * (PI / 1024) * (2 * PI / 1024);
+            const unsigned seed = hash(i * 1024 + j);  // Glass bounces on what its facets mask
+            if (m >= 2) albedo += glassToward(in_dir, l, n, M, 1, 1.5f, l.z < 0, drawFacets(in_dir, n, M, seed), seed, 1, false,
+                false).x * sinf(t) * (PI / 1024) * (2 * PI / 1024);
             for (int r = 0; m < 2 && r < 2; r++) {
                 const Vector<float, 3> f = faceBSDF(in_dir, l, n, n, stretched(m, COLORS[r]), 1, 1.5f, 0u);
                 const double w = sinf(t) * (PI / 1024) * (2 * PI / 1024);
@@ -373,7 +376,7 @@ int main() {
                 }
             }
         }
-        const double error = 3 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18));
+        const double error = m < 2 ? 3 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18)) : 0.005;
         // At most 1 at every view, metal's rebounces included within their fit
         bool bad = albedo > (m < 2 ? 1.053 : 1) + error || fabs(sum - albedo) > error || worst > 1e-4;
         // Each color's sampled, its integrated, by each channel's own error: blue's varies 1.6 times white's
@@ -593,8 +596,10 @@ int main() {
     for (int m = 1; m < 3; m++) {
         const Material M = stretched(m, ONE);
         double share[64] = {}, worst_bin = 0;
-        for (unsigned i = 0; i < 1u << 22; i++)
-            share[bin(sampleBSDF(oblique, n, M, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).unit_direction)] += 1.0 / (1 << 22);
+        for (unsigned i = 0; i < 1u << 22; i++) {
+            const SampleBSDF s = sampleBSDF(oblique, n, M, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
+            if (s.pdf > 0) share[bin(s.unit_direction)] += 1.0 / (1 << 22);  // Not glass's further bounces, of no density
+        }
         for (int b = 0; b < 64; b++) {
             double expect = 0;
             for (unsigned j = 0; j < 4096; j++) {
