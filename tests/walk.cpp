@@ -33,6 +33,9 @@ static int segments = 0, misfits = 0;
 // The mesh's geometry offset, and SMS's shadow rays that leave it, those not ending at the lamp's point apart
 static float mesh_lift = 0;
 static int aimed = 0, strayed = 0;
+// Within SMS, its rays off a surface that met the mesh's face they start on again, past any start at 0
+static bool chained = false;
+static long own_faces = 0;
 static Material lambert(float albedo, float emits) {
     return Material{scaled(ONE, albedo), scaled(ONE, emits), 1, 0, 0, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
@@ -116,6 +119,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
             const V q = crossv(s, e1); const float v = inv * dotv(ray.unit_direction, q);
             if (v < -1e-6f || u + v > 1.0f + 1e-6f) continue;
             const float t = inv * dotv(e2, q);
+            own_faces += chained && surface && t > 0 && t < 1e-6f;
             if (t > near && t < hit.distance) hit = {Vector<float, 2>(fmaxf(0, u), fmaxf(0, v)), MESH_INST, i, 0, t};
         }
     }
@@ -351,7 +355,10 @@ Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
 static Medium world = {ZERO, ZERO};
 // SMS at a vertex: FK's own, as the host's direct callable runs it on CUDA
 V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, V spectral_weight) {
-    return manifold_hook(v, seed, throughput, spectral_weight);
+    chained = true;
+    const V lit = manifold_hook(v, seed, throughput, spectral_weight);
+    chained = false;
+    return lit;
 }
 V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fill, uint32_t, uint32_t, uint32_t,
     bool surface, float, float, Hit left, Hit) {
@@ -2042,7 +2049,10 @@ int main() {
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none},
                 {V(0, 0, 1), 4, false, dielectric(1.0f), 1, true, haze}};
             camera_fog = haze;
+            own_faces = 0;
             check("glass ball in fog", ball_cam, ball_dir);
+            failed += own_faces > 0;
+            printf("  %ld of its chains' rays met the face they leave again%s\n", own_faces, own_faces > 0 ? "  FAILED" : "");
             camera_fog = none;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
