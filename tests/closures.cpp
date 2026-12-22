@@ -460,7 +460,7 @@ int main() {
             FixedArray<Vector<float, 3>, 6> t;
             FixedArray<float, 6> p;
             // Each closure by the microfacets sampleBSDF draws for it
-            BSDF(in_dir, out, n, MIX[k], 1, 1.5f, false, drawFacets(in_dir, n, MIX[k], s), &t, &p);
+            BSDF(in_dir, out, n, MIX[k], 1, 1.5f, false, drawFacets(in_dir, n, MIX[k], s), s, &t, &p);
             for (unsigned i = 0; i < 6; i++) sum = sum + t[i] * Vector<float, 3>(WEIGHTS[k] * p[i]);
         }
         worst = fmax(worst, fabs(f.x - sum.x) + fabs(f.y - sum.y) + fabs(f.z - sum.z));

@@ -50,6 +50,7 @@ fn parity_importance(node: LightBounds, p: vec3<f32>, normal: vec3<f32>) -> f32 
 `;
 // FK's lobes by their BSDF and PDF functions, toward a given out_dir as the walk's replay takes them
 const LOBES = /* wgsl */ `
+const ROUGH_GLASS: bool = true;
 fn parity_throughput(l: vec3<f32>, v: vec3<f32>, n_i: vec3<f32>, alpha: f32, material: Material, lobes: Weights,
     lobe: u32) -> vec3<f32> {
     let frame = anisotropicFrame(material, n_i);
@@ -95,7 +96,7 @@ fn parity_face(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, g_n: vec3<f3
     var throughputs: array<vec3<f32>, 6>;
     var pdfs: array<f32, 6>;
     BSDF(in_dir, out_dir, n, material, eta_i, eta_o, dot(g_n, - in_dir) * dot(g_n, out_dir) <= 0.0,
-        drawFacets(in_dir, n, material, random_state), &throughputs, &pdfs);
+        drawFacets(in_dir, n, material, random_state), random_state, &throughputs, &pdfs);
     var f = vec3<f32>(0.0);
     for (var i = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0) {
@@ -109,7 +110,7 @@ fn parity_nee(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, material: Mat
     refracted: bool, pdf: f32, power: bool, random_state: u32) -> vec3<f32> {
     var throughputs: array<vec3<f32>, 6>;
     var pdfs: array<f32, 6>;
-    BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, drawFacets(in_dir, n, material, random_state),
+    BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, drawFacets(in_dir, n, material, random_state), random_state,
         &throughputs, &pdfs);
     var f = vec3<f32>(0.0);
     for (var i = 0u; i < 6u; i++) {
