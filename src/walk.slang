@@ -76,9 +76,6 @@ public static const uint SHIFT_DEPTHS = 8u;
 public static const uint SHIFT_BINS = 40u;
 
 public static const float POW32 = 4294967296.0;
-// n.v under which a smooth normal n leaning away from the view v is turned. Bumps of slope 0.3 seen at 7 degrees miss their
-// relief's light by a mean factor of e^0.14 at 0.05 and up to half of the face's g.v alike, unturned by e^0.24
-static const float LEAN_WIDTH = 0.05f;
 #endif
 
 // Single-vertex roughness threshold (Sec. 4.2)
@@ -509,6 +506,54 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
     return select(-1.0f, 1.0f, transmission > 0.0f || dot(face, direction) < 0.0f);
 }
 
+// n.v under which a smooth normal n leaning away from the view v is turned. Bumps of slope 0.3 seen at 7 degrees miss their
+// relief's light by a mean factor of e^0.14 at 0.05 and up to half of the face's g.v alike, unturned by e^0.24
+static const float LEAN_WIDTH = 0.05f;
+
+// A smooth normal's turn t to the view, 1 where it stays, and its gradients by the normal and by the view
+struct Lean {
+    float turn;
+    float3 by_n, by_v;
+}
+
+// A bump's normal n = a g + b, a = n.g > 0, b along the face g, that leans from a flat view v, which sees no such facet:
+// taken as a g + t b (leaned), t = 2 c / w - 1 from 1 at c = w to -1 at c <= 0, c = n.v on the face's side of v, there
+// n's mirror image about g, in between the face itself. w <= a g.v / 2 keeps it above v's horizon and a flat face's as it
+// is. The same for n and g both turned round
+func leanOf(n: float3, g: float3, v: float3) -> Lean {
+    let side: float = select(-1.0f, 1.0f, dot(g, v) >= 0.0f);
+    let a: float = dot(n, g);
+    let g_v: float = side * dot(g, v);
+    let c: float = side * dot(n, v);
+    let w: float = min(LEAN_WIDTH, 0.5f * a * g_v);
+    if (!(w > 0.0f && c < w)) return Lean(1.0f, float3(0.0f), float3(0.0f));
+    if (c <= 0.0f) return Lean(-1.0f, float3(0.0f), float3(0.0f));
+    // dt = 2 / w (dc - c / w dw), dw = 0 at the full width
+    let narrowed: float = select(0.0f, 0.5f * c / w, w < LEAN_WIDTH);
+    return Lean(2.0f * c / w - 1.0f, 2.0f / w * (side * v - narrowed * g_v * g),
+        2.0f / w * side * (n - narrowed * a * g));
+}
+
+// a g + t b of x = a g + b, linear in x
+func leaned(x: float3, g: float3, turn: float) -> float3 {
+    return turn * x + (1.0f - turn) * dot(x, g) * g;
+}
+
+// The smooth normal a surface met along dir is shaded by, for a renderer's denoising guides too: an opaque face's toward
+// the ray's side as the face; one leaning from the ray turned, but where light passes straight at IOR 1: shadow rays pass
+// there about the surface's own. An opaque face's one into the face and from the ray becomes its opposite, by which the
+// BSDF shades, so that lamps are sampled by it too
+[CudaDeviceExport] public func facedNormal(smooth_n: float3, geometry_n: float3, transmission: float, ior: float, dir: float3)
+    -> float3 {
+    let facing: float = facingSign(transmission, geometry_n, dir);
+    var n: float3 = smooth_n * facing;
+    // Nowhere where n.v is LEAN_WIDTH or more on the face's side of v, as in nearly every hit: leanOf's turn is 1
+    if (dot(n, dir) * select(1.0f, -1.0f, dot(geometry_n * facing, dir) <= 0.0f) >= LEAN_WIDTH) return n;
+    let turn: float = leanOf(n, geometry_n * facing, - dir).turn;
+    if (turn < 1.0f && !(transmission > 0.0f && ior == 1.0f)) n = normalize(leaned(n, geometry_n * facing, turn));
+    return n * select(1.0f, -1.0f, !(transmission > 0.0f) && dot(n, dir) > 0.0f);
+}
+
 // Russian roulette: q = min(max(throughput) / density, 1)
 [CudaDeviceExport] public func survivalProbability(throughput: float3, density: float) -> float {
     let importancy_factor: float3 = throughput / density;
@@ -699,48 +744,13 @@ func uncovered(inout surface: Surface, u: float) {
     surface.material = material;
 }
 
-// A smooth normal's turn t to the view, 1 where it stays, and its gradients by the normal and by the view
-struct Lean {
-    float turn;
-    float3 by_n, by_v;
-}
-
-// A bump's normal n = a g + b, a = n.g > 0, b along the face g, that leans from a flat view v, which sees no such facet:
-// taken as a g + t b (leaned), t = 2 c / w - 1 from 1 at c = w to -1 at c <= 0, c = n.v on the face's side of v, there
-// n's mirror image about g, in between the face itself. w <= a g.v / 2 keeps it above v's horizon and a flat face's as it
-// is. The same for n and g both turned round
-func leanOf(n: float3, g: float3, v: float3) -> Lean {
-    let side: float = select(-1.0f, 1.0f, dot(g, v) >= 0.0f);
-    let a: float = dot(n, g);
-    let g_v: float = side * dot(g, v);
-    let c: float = side * dot(n, v);
-    let w: float = min(LEAN_WIDTH, 0.5f * a * g_v);
-    if (!(w > 0.0f && c < w)) return Lean(1.0f, float3(0.0f), float3(0.0f));
-    if (c <= 0.0f) return Lean(-1.0f, float3(0.0f), float3(0.0f));
-    // dt = 2 / w (dc - c / w dw), dw = 0 at the full width
-    let narrowed: float = select(0.0f, 0.5f * c / w, w < LEAN_WIDTH);
-    return Lean(2.0f * c / w - 1.0f, 2.0f / w * (side * v - narrowed * g_v * g),
-        2.0f / w * side * (n - narrowed * a * g));
-}
-
-// a g + t b of x = a g + b, linear in x
-func leaned(x: float3, g: float3, turn: float) -> float3 {
-    return turn * x + (1.0f - turn) * dot(x, g) * g;
-}
-
-// Opaque surfaces face the ray with both normals; a smooth normal leaning from it is turned, but where light passes
-// straight at IOR 1: shadow rays pass there about the surface's own. An opaque face's one into the face and from the ray
-// becomes its opposite, by which the BSDF shades, so that lamps are sampled by it too; the lift keeps its side
+// Opaque surfaces face the ray with both normals, the lift on its side of the face also where the smooth one is opposed
 func facingRay(inout surface: Surface, dir: float3) {
-    let facing: float = facingSign(surface.material.transmission, surface.geometry_n, dir);
-    surface.smooth_n *= facing;
-    surface.geometry_n *= facing;
-    let turn: float = leanOf(surface.smooth_n, surface.geometry_n, - dir).turn;
-    if (turn < 1.0f && !(surface.material.transmission > 0.0f && surface.material.ior == 1.0f))
-        surface.smooth_n = normalize(leaned(surface.smooth_n, surface.geometry_n, turn));
-    let into: float = select(1.0f, -1.0f, !(surface.material.transmission > 0.0f) && dot(surface.smooth_n, dir) > 0.0f);
-    surface.smooth_n *= into;
-    surface.geometry_offset *= into;
+    let along: float = dot(surface.smooth_n, surface.geometry_n);
+    surface.smooth_n = facedNormal(surface.smooth_n, surface.geometry_n, surface.material.transmission, surface.material.ior,
+        dir);
+    surface.geometry_n *= facingSign(surface.material.transmission, surface.geometry_n, dir);
+    surface.geometry_offset *= select(1.0f, -1.0f, along * dot(surface.smooth_n, surface.geometry_n) < 0.0f);
 }
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
