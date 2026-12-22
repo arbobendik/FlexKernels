@@ -2203,6 +2203,13 @@ int main() {
             bounces = 1, mesh_halved = true;
             check("one mesh of two glasses", under, down, 1, 1 << 16);
             mesh_halved = false;
+            // A clear pane through a sphere lamp of radius 0.4 above its middle: the lamp's light from within, sent out
+            // through the pane, beside what its lower cap sends straight down
+            buildSheet(4, 2, -1, 7, -4, 4, [](float, float) { return 0.1f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            mesh_light = 0xFFFFFFFFu, mesh_mat = dielectric(1.5f), scene = {{V(3, 0, -101), 100, false, lambert(0.8f, 0), 1, false, none}};
+            sun_rad = 0, cdf = false, lamp_radius = 0.4f, lamp_glow = 1, lamp_sampled = true, bounces = 4;
+            check("pane through a sphere lamp", V(3, 0, -0.5f), V(0, 0, -1), 1, 1 << 16);
+            lamp_radius = lamp_glow = 0, lamp_sampled = false;
             refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
