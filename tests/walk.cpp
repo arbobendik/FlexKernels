@@ -51,7 +51,9 @@ static float last_ior = 1;
 // Rays leaving the face last shaded, not along it, and those starting on its side away from their direction
 static bool sides_checked = false;
 static int sides = 0, side_misfits = 0;
-Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool viewed, float = 0) {
+// A lamp of this radius and radiance no light sample picks, which rays pass, shadow rays without meeting it
+static float lamp_radius = 0, lamp_glow = 0;
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed, float = 0) {
     if (sides_checked && last_shaded.instance_index != 0xFFFFFFFFu) {
         const Shape& s = scene[last_shaded.instance_index];
         const V o = ray.origin - s.center;
@@ -59,7 +61,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
         if (fabsf(above) > 1e-5f * s.radius && fabsf(above) < 1e-3f * s.radius && fabsf(cos_o) > 1e-3f)
             sides++, side_misfits += (above > 0) != (cos_o > 0);
     }
-    if (left.instance_index != 0xFFFFFFFFu && !manifold_on)
+    if (left.instance_index != 0xFFFFFFFFu && !left.is_point_light && !manifold_on)
         skips++, skip_misfits += left.instance_index != last_shaded.instance_index
             || left.distance != last_shaded.distance
             || ray.origin.x != last_point.x || ray.origin.y != last_point.y || ray.origin.z != last_point.z
@@ -86,6 +88,10 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
                 hit.uv = Vector<float, 2>(acosf(fmaxf(-1, fminf(1, on.z / scene[i].radius))), atan2f(on.y, on.x));
             break;
         }
+    }
+    if (lamps && lamp_radius > 0) {
+        const float t = raySphere_0(V(3, 0, 0), lamp_radius, &ray, hit.distance);
+        if (t < hit.distance) hit = {Vector<float, 2>(0, 0), 1000000u, 0, 1, t};
     }
     if (!mesh.empty()) {
         float tmin = near, tmax = hit.distance;
@@ -180,7 +186,7 @@ Light HookScene_light_0(uint32_t) { return Light{sun_pos, 0, ONE, sun_intensity,
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
-V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return ZERO; }
+V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return scaled(ONE, lamp_glow); }
 V HookScene_hitPosition_0(Hit hit) {
     const Shape& s = scene[hit.instance_index];
     const V on(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x));
@@ -603,6 +609,15 @@ int main() {
     failed += cdf_reads > 0;
     printf("sky unsampled: %d reads of its distribution%s\n", cdf_reads, cdf_reads > 0 ? "  FAILED" : "");
     cdf = true;
+    // The sampled sky past a lamp, which its light samples pass as its escapes do: none of it twice, by a black one 1, by
+    // a bright one the sum of each alone
+    lamp_radius = 1.9f;
+    furnace("white sphere by a black lamp", camera, center, 0.3f, 1, failed);
+    lamp_glow = 2, sky = 0;
+    const double lamp_alone = furnace("white sphere, a lamp alone", camera, center, 0.3f, NAN, failed);
+    sky = 1;
+    furnace("white sphere, sky and lamp", camera, center, 0.3f, 1 + lamp_alone, failed);
+    lamp_radius = lamp_glow = 0;
     // A mirror at the last bounce samples no light, its BSDF ray brings an inward emitting shell's 1
     const Material mirror = {ONE, ZERO, 0, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
     bounces = 0, sky = 0, cdf_reads = light_reads = 0;
