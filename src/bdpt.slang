@@ -1244,24 +1244,6 @@ struct BdptJoining {
     uint t;
 };
 
-// A ray sampled to the wrong side of the face, step by step as walkPaths takes it, which this must follow: sampled
-// again about the face's normal where rough and transmitting, else mirrored
-func turnToSide(inout sampled: SampleBSDF, geometry_n: float3, material: Material, eta: float2) {
-    if (material.transmission > 0.0f && material.roughness > 0.0f) {
-        // A refraction meets the face again from its other side
-        let far: bool = sampled.refracted;
-        let again: SampleBSDF = sampleBSDF(sampled.unit_direction, geometry_n, material, select(eta.x, eta.y, far),
-            select(eta.y, eta.x, far), drawFacets(sampled.unit_direction, geometry_n, material, sampled.random_state),
-            sampled.random_state, float2(0.0f));
-        sampled.unit_direction = again.unit_direction;
-        sampled.refracted = again.refracted != far;
-        sampled.throughput = again.throughput;
-        sampled.lobe = again.lobe;
-    } else {
-        sampled.unit_direction -= 2.0f * dot(sampled.unit_direction, geometry_n) * geometry_n;
-    }
-}
-
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media, RGB up to its first dispersive vertex and at the sample's wavelength hero past it as
 // the path tracer's, every strategy's contribution to color (the glow of emission seen directly apart), splats to the

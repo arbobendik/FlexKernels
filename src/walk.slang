@@ -697,6 +697,24 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
 }
 
+// A ray sampled to the wrong side of the face: sampled again about the face's normal where rough and transmitting, else
+// mirrored
+[ForceInline] func turnToSide(inout sampled: SampleBSDF, geometry_n: float3, material: Material, eta: float2) {
+    if (material.transmission > 0.0f && material.roughness > 0.0f) {
+        // A refraction meets the face again from its other side
+        let far: bool = sampled.refracted;
+        let again: SampleBSDF = sampleBSDF(sampled.unit_direction, geometry_n, material, select(eta.x, eta.y, far),
+            select(eta.y, eta.x, far), drawFacets(sampled.unit_direction, geometry_n, material, sampled.random_state),
+            sampled.random_state, float2(0.0f));
+        sampled.unit_direction = again.unit_direction;
+        sampled.refracted = again.refracted != far;
+        sampled.throughput = again.throughput;
+        sampled.lobe = again.lobe;
+    } else {
+        sampled.unit_direction -= 2.0f * dot(sampled.unit_direction, geometry_n) * geometry_n;
+    }
+}
+
 // The zero Surface
 [ForceInline] func emptySurface() -> Surface {
     __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
@@ -2985,23 +3003,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (!(select(closure_total, bsdf_sampled.pdf, hair) > 0.0f)) {
                     END_PATH(fail);
                 }
-                // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's;
-                // bdpt.slang's turnToSide follows these steps
+                // Rays sampled to the wrong side of the face are sampled again or mirrored
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
-                if (wrong_side && material.transmission > 0.0f && material.roughness > 0.0f) {
-                    // A refraction meets the face again from its other side
-                    let far: bool = bsdf_sampled.refracted;
-                    let geometry_bsdf_sampled: SampleBSDF = sampleBSDF(bsdf_sampled.unit_direction, surface.geometry_n,
-                        material, select(eta.x, eta.y, far), select(eta.y, eta.x, far), drawFacets(
-                        bsdf_sampled.unit_direction, surface.geometry_n, material, bsdf_sampled.random_state),
-                        bsdf_sampled.random_state, float2(0.0f));
-                    bsdf_sampled.unit_direction = geometry_bsdf_sampled.unit_direction;
-                    bsdf_sampled.refracted = geometry_bsdf_sampled.refracted != far;
-                    bsdf_sampled.throughput = geometry_bsdf_sampled.throughput;
-                    bsdf_sampled.lobe = geometry_bsdf_sampled.lobe;
-                } else if (wrong_side) {
-                    bsdf_sampled.unit_direction -= 2.0f * dot(bsdf_sampled.unit_direction, surface.geometry_n) * surface.geometry_n;
-                }
+                if (wrong_side) turnToSide(bsdf_sampled, surface.geometry_n, material, eta);
                 if (mixed && !hair) {
                     bsdf_sampled.throughput *= closure_total;
                 }
