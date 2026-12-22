@@ -440,7 +440,7 @@ int main() {
         failed |= bad;
     }
     // White metal set to transmit returns what it does opaque, seen head on and flat
-    for (const float transmission : {0.5f}) for (const float mu : {1.0f, 0.1f}) {
+    for (const float transmission : {0.5f, 1.0f}) for (const float mu : {1.0f, 0.1f}) {
         const Material metal = {ONE, ZERO, 1, 1, transmission, 1.5f, ONE, ONE, 1};
         const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, -mu);
         double seen = 0;
