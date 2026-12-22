@@ -672,6 +672,7 @@ static std::vector<uint32_t> trace_log;
 static bool trace_on = false;
 static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which the walks never should
 static long crooked_surfaces = 0;  // Asked along no unit direction, as one of two points rounding to one is
+static long transmitted = 0, met = 0;  // Surfaces a transmitted ray met, of all met by paths
 static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
     const Hit hit = intersect(ray, max_len, surface, left);
@@ -716,8 +717,9 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t
     }
     return attenuated(through, extinction, l - before);
 }
-Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t, V dir, V2) {
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t lobe, V dir, V2) {
     crooked_surfaces += dotv(dir, dir) != 0 && !(fabsf(lengthv(dir) - 1) < 1e-3f);
+    met++, transmitted += lobe == 1;
     if (hit.is_point_light) {
         lamp_surfaces++;
         Surface none = {};
@@ -1132,7 +1134,13 @@ static int report(const char* what, char scene, const Image& image) {
     if (lamp_surfaces) printf("%s %c: surfaceAtPath asked of a lamp's hit %ld times\n", what, scene, lamp_surfaces);
     failed += line((std::string(what) + " surfaces shaded along no unit direction").c_str(), double(crooked_surfaces),
         0, 0, crooked_surfaces == 0);
-    lamp_surfaces = crooked_surfaces = 0;
+    if (scene == 'o' || scene == 'u') {
+        // Their one glass a pane of IOR 1, passed straight: past it a ray stays of its kind, a camera's or a diffuse
+        failed += transmitted > 0 || met == 0;
+        printf("%s %c%s: %ld of %ld surfaces met by a transmitted ray%s\n", what, scene, row.c_str(), transmitted, met,
+            transmitted > 0 || met == 0 ? "  FAILED" : "");
+    }
+    lamp_surfaces = crooked_surfaces = transmitted = met = 0;
     return failed;
 }
 // Differences b - a in combined standard errors: the image's by channel past 4, blocks' and pixels' past 3
