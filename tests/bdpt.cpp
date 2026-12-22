@@ -157,7 +157,7 @@ static std::vector<Lamp> lamps;
 static uint32_t sun = NONE;  // The lamp at infinity, else NONE
 static float area(const Lamp& l) {
     const float ab = lengthv(crossv(l.a, l.b));
-    return l.shape == 0 ? 4 * PI_F * l.r * l.r : l.shape == 1 ? 4 * ab : l.shape == 3 ? PI_F * l.r * l.r : PI_F * ab;
+    return l.shape == 0 ? 4 * PI_F * (l.r > 0 ? l.r * l.r : 1) : l.shape == 1 ? 4 * ab : l.shape == 3 ? PI_F * l.r * l.r : PI_F * ab;
 }
 // ---- Sky: an equirect map of sky_w x sky_h cells in FK's sky frame, (s, t) = (atan2(-f.z, -f.x) / 2 PI + 0.5,
 // acos(f.y) / PI) of f = skyFrame(dir); its CDF as FCPT's environment.h lays it out (map-lights-media.md B.2)
@@ -290,7 +290,7 @@ static void buildScene(char id) {
         addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
         addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
         const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
-        if (!open && id != 's' && id != 'y' && id != '8')
+        if (!open && id != 's' && id != 'y' && id != '8' && id != '4')
             addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits), V(0, -1, 0));
         if (id == 's') {
             // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
@@ -314,6 +314,15 @@ static void buildScene(char id) {
             Material m = glass(1.5f);
             m.roughness = 0.8f;
             addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+            lamps.push_back({V(0.5f, 0.6f, 0.3f), ZERO, ZERO, 0, 0, V(9, 9, 9)});  // And a lamp without size
+        }
+        // Brushed metal and rough glass under a ball lamp of radius 0.02, which few of the rays off their facets meet
+        if (id == '4') {
+            Material brushed = metal(V(0.9f, 0.9f, 0.9f), 0.7f), m = glass(1.5f);
+            brushed.anisotropy = 0.8f, brushed.tangent = V(0.8f, 0.6f, 0), m.roughness = 0.8f;
+            addBox(2, V(-0.4f, -0.5f, -0.2f), V(0.3f, 0.5f, 0.3f), 0.35f, brushed);
+            addBox(3, V(0.4f, -0.6f, 0.2f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+            lamps.push_back({V(0, 0.95f, 1.6f), ZERO, ZERO, 0.02f, 0, V(9600, 9600, 9600)});  // Above the view
         }
         if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
         if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
@@ -559,9 +568,12 @@ static void buildLightTree() {
     else buildNode(ids, 0, 0);
     start_cdf.clear(), start_slots.clear();
     double total = 0, sum = 0;
-    for (const Emitter& e : emitters) if (e.slot != (sun == NONE ? NONE : lampSlot(sun))) total += e.b.phi;
+    const auto starts = [&](const Emitter& e) {  // No light path starts at the sun or a lamp without size, as FCPT has it
+        return e.slot != (sun == NONE ? NONE : lampSlot(sun)) && !(e.leaf.x == 2 && e.leaf.w == 0 && !(lamps[e.leaf.y].r > 0));
+    };
+    for (const Emitter& e : emitters) if (starts(e)) total += e.b.phi;
     for (const Emitter& e : emitters)
-        if (e.slot != (sun == NONE ? NONE : lampSlot(sun)))
+        if (starts(e))
             sum += e.b.phi, start_cdf.push_back(float(sum / total)), start_slots.push_back(e.slot);
     if (!start_cdf.empty()) start_cdf.back() = 1;
 }
@@ -801,7 +813,10 @@ U4 HookScene_lightTrail_0(uint32_t j) {
     return j < trails.size() ? U4(uint32_t(trails[j]), uint32_t(trails[j] >> 32), leaf_nodes[j], 0) : U4(0, 0, NONE, 0);
 }
 bool HookScene_slotLeaf_0(uint32_t n, uint32_t j, U4) { return nodes[n].leaf.x != 0 && nodes[n].slot == j; }
-Light HookScene_light_0(uint32_t k) { return Light{lamps[k].c, 0, ZERO, 0, lamps[k].r}; }
+Light HookScene_light_0(uint32_t k) {
+    const Lamp& l = lamps[k];  // One without size of intensity L
+    return Light{l.c, 0, l.r > 0 ? ZERO : l.L, 1, l.r};
+}
 uint32_t HookScene_triangleOffset_0(uint32_t instance) { return offsets[instance]; }
 V HookScene_env_map_sample_0(V dir, uint32_t, uint32_t) { return sky(dir); }
 Vector<float, 4> HookScene_environmentCdf_0(U2 cell) {
@@ -1229,7 +1244,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ACK" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ACK" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1253,7 +1268,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12389ACK", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ACK", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1360,6 +1375,9 @@ int main(int argc, char** argv) {
                     fabs(bd.whole[0].mean() - pt.whole[0].mean()) < 4 * error);
                 continue;
             }
+            // Its lamp's light by its light samples, not by rays that happen to meet it: no dots, which a mean hides
+            if (scene == '4' && mode == "compare")
+                failed += line("bdpt 4 largest sample", bd.most, 0, pt.most, bd.most < 4 * pt.most);
             // A's image is known, and the path tracer never finds it
             if (mode == "compare" && scene != 'A')
                 failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);

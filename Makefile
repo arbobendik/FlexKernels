@@ -218,7 +218,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/passes-cpu
 	build/dispersion-cpu
 	build/closures-cpu
-	build/bdpt-cpu scene=acfhjkm spp=128 out=
+	build/bdpt-cpu scene=acfhjkm4 spp=128 out=
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
 	# surfaces scattering and passing rays straight on
