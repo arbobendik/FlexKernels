@@ -22,6 +22,7 @@ static bool mesh_mirrored = false;  // The mesh's faces against its corners' ord
 static bool mesh_halved = false;  // The mesh of IOR 1.2 where its first corner lies at x < 0, a material of its own
 static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
+static int kind_glowing = -1;  // The sphere that glows by the ray meeting it: 1 a camera's, 0.5 a diffuse, else 0
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2;
     bool unshadowed = false; float opens = 0; };  // Hidden from shadow rays alone; clear to rays longer than opens
@@ -133,7 +134,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
 static V handed_direction;
 static int shaded_misfits = 0;
 static bool unit_normals = true;
-Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t, V dir,
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t lobe, V dir,
     Vector<float, 2>) {
     if (hit.instance_index == MESH_INST) {
         const Tri& tr = mesh[hit.triangle_index];
@@ -159,6 +160,8 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
     Surface surface = {smooth, n, 1e-4f, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
+    if (int(hit.instance_index) == kind_glowing)
+        surface.material.emissive = scaled(ONE, lobe == 3 ? 1 : lobe == 0 ? 0.5f : 0);
     if (hit.instance_index == 0) surface.closure_offset = 0, surface.closure_count = closure_count;
     return surface;
 }
@@ -1473,6 +1476,23 @@ int main() {
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on", &mixed);
     regen_restir = false;
+    {
+        // A ray passed straight stays of its kind: through a clear shell a camera's meets the wall as one, and a white
+        // sphere's in the shell as diffuse
+        const std::vector<Shape> veiled = {{center, 2, false, lambert(0, 0), 0, false, none},
+            {center, 4, true, lambert(0, 0), 1, false, none}, {center, 1, false, lambert(1, 0), 1, false, none}};
+        kind_glowing = 1;
+        scene = {veiled[0], veiled[1]};
+        furnace("wall past a clear shell", camera, center, 0.3f, 1, failed);
+        scene = veiled;
+        furnace("  lighting a white sphere", camera, center, 0.3f, 0.5f, failed);
+        failed += regenerated(center, none, " past a clear shell", &veiled);
+        failed += waved(center, none, " past a clear shell", &veiled);
+        regen_restir = true;
+        failed += waved(center, none, " with ReSTIR on past a clear shell", &veiled);
+        regen_restir = false;
+        kind_glowing = -1;
+    }
     {
         // FlexKernels' ratio tracking through a fog of extinction 0.5 glowing 1 over d = 2, its majorant the
         // extinction, 2^18 seeds: it passes T = exp(-0.5 d) and gathers the glow g (1 - T) / sigma (the walk's furnaces
