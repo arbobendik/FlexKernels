@@ -112,15 +112,6 @@ Vector<float, 3> HookScene_missed_0(Vector<int32_t, 2>, Domain, float scale) {
 }
 static int add_calls = 0;
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) { add_calls++, added[p.y * W + p.x] = color; }
-bool fcptRegenerates() { return false; }
-uint32_t HookScene_takeItem_0() { return 0xFFFFFFFFu; }
-void HookScene_storePathColor_0(uint32_t, Vector<float, 4>) {}
-void HookScene_waveSave_0(uint32_t, WaveState_0, uint32_t) {}
-void HookScene_waveLoad_0(uint32_t, WaveState_0*) {}
-void HookScene_waveSaveRestir_0(uint32_t, WaveRestir_0) {}
-void HookScene_waveLoadRestir_0(uint32_t, WaveRestir_0*) {}
-uint32_t HookScene_waveKey_0(Hit) { return 0; }
-Shift HookScene_walkRegenCallable_0(Domain, Reservoir, float, Selection*) { return Shift{}; }
 void HookScene_storeReservoirInitial_0(Vector<int32_t, 2> p, Reservoir r, Hit hit) {
     stored[p.y * W + p.x] = r, stored_hit[p.y * W + p.x] = hit;
 }
@@ -134,7 +125,6 @@ Vector<float, 2> HookScene_pixelOf_0(Vector<float, 3> x, bool previous) {
 bool HookScene_currentDomain_0(Vector<int32_t, 2> p, Domain* dom) { return *dom = domainOf(p, 0), inside(p); }
 bool fcptSceneUnchanged() { return unchanged; }
 bool fcptPreviousScenes() { return scenes; }
-bool fcptDispersionUsed() { return false; }
 // Slots written this frame, their shifts, and reads of slots not written
 static bool written[2][W * H];
 static Vector<uint32_t, 4> slots[2][W * H];
@@ -148,8 +138,6 @@ void HookScene_storeTemporalShift_0(Vector<int32_t, 2> p, uint32_t t, Vector<uin
 // The temporal round's shifts from its queue, else made by restir_temporal
 static bool queued_round = true;
 bool fcptTemporalQueued() { return queued_round; }
-Vector<uint32_t, 4> HookScene_duplication_0(Vector<int32_t, 2>) { return Vector<uint32_t, 4>(0); }
-uint32_t HookScene_restirDecorrelation_0() { return 0; }
 static Reservoir reused[W * H];
 void HookScene_storeReservoirTemporal_0(Vector<int32_t, 2> p, Reservoir r, Hit) { reused[p.y * W + p.x] = r; }
 // The neighbours the count pass stored this frame
@@ -184,7 +172,6 @@ bool fcptReservoirsKept() { return kept; }
 static Reservoir ended[W * H];
 static int ended_stores = 0;
 void HookScene_storeReservoirPrevious_0(Vector<int32_t, 2> p, Reservoir r, Hit) { ended_stores++, ended[p.y * W + p.x] = r; }
-void HookScene_storePreviousLayer_0(Vector<int32_t, 2>, uint32_t, Vector<uint32_t, 4>) {}
 
 int main() {
     int failed = 0;
