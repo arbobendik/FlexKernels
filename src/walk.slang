@@ -604,17 +604,19 @@ func leaned(x: float3, g: float3, turn: float) -> float3 {
 
 // The smooth normal a surface met along dir is shaded by, for a renderer's denoising guides too: an opaque face's toward
 // the ray's side as the face; one leaning from the ray turned, but where light passes straight at IOR 1: shadow rays pass
-// there about the surface's own. An opaque face's one into the face and from the ray becomes its opposite, by which the
-// BSDF shades, so that lamps are sampled by it too
+// there about the surface's own. One into the face and from the ray becomes its opposite, by which the BSDF shades, so
+// that lamps are sampled by it too and glass has its inside, by which its IORs go, where the face has it, also on facets
+// a displacement folded over
 [CudaDeviceExport] public func facedNormal(smooth_n: float3, geometry_n: float3, transmission: float, ior: float, dir: float3)
     -> float3 {
     let facing: float = facingSign(transmission, geometry_n, dir);
     var n: float3 = smooth_n * facing;
     // Nowhere where n.v is LEAN_WIDTH or more on the face's side of v, as in nearly every hit: leanOf's turn is 1
-    if (dot(n, dir) * select(1.0f, -1.0f, dot(geometry_n * facing, dir) <= 0.0f) >= LEAN_WIDTH) return n;
+    let side: float = select(1.0f, -1.0f, dot(geometry_n * facing, dir) <= 0.0f);
+    if (dot(n, dir) * side >= LEAN_WIDTH || (transmission > 0.0f && ior == 1.0f)) return n;
     let turn: float = leanOf(n, geometry_n * facing, - dir).turn;
-    if (turn < 1.0f && !(transmission > 0.0f && ior == 1.0f)) n = normalize(leaned(n, geometry_n * facing, turn));
-    return n * select(1.0f, -1.0f, !(transmission > 0.0f) && dot(n, dir) > 0.0f);
+    if (turn < 1.0f) n = normalize(leaned(n, geometry_n * facing, turn));
+    return n * select(1.0f, -1.0f, dot(n, dir) * side < 0.0f);
 }
 
 // Russian roulette: q = min(max(throughput) / density, 1)
@@ -1981,7 +1983,9 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     }
     let n_dot_v: float = dot(n, r.v_p); let side: float = select(-1.0f, 1.0f, n_dot_v >= 0.0f);
     r.n_i = n * side;
-    r.eta = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
+    // An opaque face is met from the air on either side
+    let behind: bool = refracting && dot(r.n_g, r.v_p) < 0.0f;
+    r.eta = float2(select(1.0f, ior, behind), select(ior, 1.0f, behind));
     let dni_du: float3 = dn_du * side; let dni_dv: float3 = dn_dv * side; let dni_dt: float3 = dn_dt * side;
     let dni_dl: float3 = dn_dl * side;
     var dwo_du: float3 = float3(0.0f); var dwo_dv: float3 = float3(0.0f);
@@ -2319,7 +2323,7 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
         let m: float3 = c.m[i].x * s + c.m[i].y * cross(n_i, s) + c.m[i].z * n_i;
         let cos_i: float = dot(v_p, m);
         if (!(cos_i > 0.0f)) return false;
-        let ratio: float = select(1.0f / c.ior[i], c.ior[i], n_dot_v < 0.0f);
+        let ratio: float = select(1.0f / c.ior[i], c.ior[i], dot(n_g, v_p) < 0.0f);
         let sin2_t: float = ratio * ratio * (1.0f - cos_i * cos_i);
         let wo: float3 = select(2.0f * cos_i * m - v_p, (ratio * cos_i - sqrt(max(1.0f - sin2_t, 0.0f))) * m
             - ratio * v_p, c.refracting[i]);

@@ -17,7 +17,8 @@
 // under a sun of 0.001 degrees, its image known; K two hollow balls of glass as good as
 // smooth, of roughness 0.003 and 0.01.
 // G a room about a lamp within a globe, J of one object with it, H a ball within a shell under a sky, all hidden from
-// shadow rays, their images known. B and C a matte and a glossy floor of bumps beside the mesh's own normal.
+// shadow rays, their images known. B and C a matte and a glossy floor of bumps beside the mesh's own normal. D
+// f's block of corner normals through its faces, its image f's.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -315,6 +316,10 @@ static void buildScene(char id) {
             addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
         }
         if (id == 'f') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
+        if (id == 'D') {
+            addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
+            for (Tri& t : tris) if (t.instance == 2) t.na = t.nb = t.nc = scaled(t.n, -1);
+        }
         if (id == 'g') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.0f));
         if (id == 'h') {
             Material m = glass(1.5f);
@@ -1380,7 +1385,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678AKGHJ9BC" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678AKGHJ9BCD" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1404,7 +1409,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = mode == "compare" && BDPT_STRATEGY == 0 ? filmed(spp, 31) + filmed(spp, 1) + heard(spp) : 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12345678AKGHJ9BC", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12345678AKGHJ9BCD", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1516,6 +1521,18 @@ int main(int argc, char** argv) {
                     failed += line(image == &pt ? "pt 3 of its closed form" : "bdpt 3 of its closed form", mean, error,
                         truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
                 }
+            }
+            if (scene == 'D' && mode == "compare") {
+                // Its faces alone tell inside from outside: f's picture, sample for sample
+                buildScene('f');
+                for (const uint32_t both : {0, 1}) {
+                    const Image flat = render(both, spp); const Image& image = both ? bd : pt;
+                    double apart = 0;
+                    for (size_t i = 0; i < image.pixel.size(); i++)
+                        apart = fmax(apart, fabs(image.pixel[i].mean() - flat.pixel[i].mean()));
+                    failed += line(both ? "bdpt D of f, pixels apart" : "pt D of f, pixels apart", apart, 0, 0, apart < 1e-6);
+                }
+                continue;
             }
             if (scene == 'K' && mode == "compare") {
                 // Rare bright paths leave its pixels' errors too small, and one wrong factor makes the image's too large to

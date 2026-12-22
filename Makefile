@@ -244,6 +244,8 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/bdpt-cpu scene=lnopqrstuvwxyz1234568AKGHJ9BC spp=128 out=
 	# Media 4000 off the origin, where light scatters within a rounding of its start: every pixel finite
 	build/bdpt-cpu scene=pq7 mode=bdpt rows=default at=4000 spp=256 out=
+	# A block of glass whose normals point through its faces, against one whose normals don't
+	build/bdpt-cpu scene=D spp=16 out=
 	build/bdpt-s1-cpu scene=a spp=256 out=
 	build/bdpt-s3-cpu scene=a12 spp=256 out=
 	node tests/compare.mjs tests/golden-cuda.txt build/cpu.txt

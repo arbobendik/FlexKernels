@@ -2439,6 +2439,16 @@ int main() {
         mesh_mat.roughness = 0.1f, mesh_mat.albedo = V(1.0f, 0.78f, 0.34f);
         check("light facing away past a rough gold mirror", V(1.2f, 0, 0), V(-1, 0, 0), 3);
         mesh_mat.roughness = 0, mesh_mat.albedo = ONE;
+        // An opaque glossy slab, met from the air on either side of its face: as it is, its face turned into it, then its
+        // normals as well
+        mesh_mat = Material{ZERO, ZERO, 0.1f, 0, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        check("opaque slab", V(1.2f, 0, 0), V(-1, 0, 0));
+        mesh_mirrored = true;
+        check("opaque slab, its face turned round", V(1.2f, 0, 0), V(-1, 0, 0));
+        for (Tri& tr : mesh) for (V& n : tr.n) n = scaled(n, -1);
+        check("opaque slab, its face and normals turned round", V(1.2f, 0, 0), V(-1, 0, 0));
+        for (Tri& tr : mesh) for (V& n : tr.n) n = scaled(n, -1);
+        mesh_mirrored = false, mesh_mat = Material{ONE, ZERO, 0, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
         // 5e. An unmapped world: a constant sky 0.5 of no distribution past a glass ball (coarser than 4's, for time),
         // which SMS cannot sample and the path tracer keeps
         mesh_mat = dielectric(1.5f);
@@ -2575,6 +2585,11 @@ int main() {
             check("pane of mapped normals tilted by the length arriving", under, down, 1, 1 << 15);
             map_amp = map_tilt = map_len = 0;
             for (V& p : mesh[mesh_light].p) p.x += 1;
+            // The pane's upper face of corner normals through it, as a displacement leaves where it folds a mesh over: the
+            // face alone tells the pane's inside
+            for (int k = 2; k < 4; k++) mesh[k].n[0] = mesh[k].n[1] = mesh[k].n[2] = down;
+            check("pane of normals through its upper face", under, down, 1, 1 << 14, false, false, exact({1, 2}));
+            for (int k = 2; k < 4; k++) mesh[k].n[0] = mesh[k].n[1] = mesh[k].n[2] = up;
             // 20 clear layers between the pane's faces
             for (int k = 0; k < 20; k++) scene.push_back({V(0, 0, 101.1f + 0.04f * k), 100, false, dielectric(1), 1, false, none});
             {
