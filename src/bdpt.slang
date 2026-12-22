@@ -566,6 +566,24 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
 // carry the share; false where none starts
 func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir: float3, out pdf_area: float,
     out pdf_dir: float, out radiance: float3, out emitter: Hit) -> bool {
+    // The emitter shaded from this one place for every kind of start: OptiX inlines the shading at each call
+    var at: float3;
+    var span: float;
+    let valid: bool = bdptEmitStart(scene, address, start, dir, pdf_area, pdf_dir, radiance, emitter, at, span);
+    if (valid && span > 0.0f) {
+        let surface: Surface = scene.lightSurfaceAt(emitter, at, address, - dir, 0u, span);
+        radiance = select(emitted(scene, surface.material.emissive, - dir, surface.smooth_n), float3(0.0f),
+            surface.skip);
+    }
+    return valid && any(radiance > float3(0.0f));
+}
+
+// bdptEmit but for its emitter's shading: the light's point at and the length span its shading takes, 0 for the sky's,
+// whose radiance is given; false where none starts
+func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir: float3, out pdf_area: float,
+    out pdf_dir: float, out radiance: float3, out emitter: Hit, out at: float3, out span: float) -> bool {
+    at = float3(0.0f);
+    span = 0.0f;
     start = BdptStart(float3(0.0f), UINT_MAX, 0.0f, 0u, float3(0.0f), float4(0.0f));
     dir = float3(0.0f);
     pdf_area = 0.0f;
@@ -592,11 +610,8 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
             pdf_dir = sun * bdptSunDensity(scene, lights.x, start.omega);
             emitter = Hit(float2(0.0f), lights.x, 0u, 1u, 0.0f);
             start.slot = scene.lightSlot(emitter);
-            start.p = light.position - start.omega * light.variance;
-            let surface: Surface = scene.lightSurfaceAt(emitter, start.p, address, start.omega, 0u,
-                distance(start.p, sphere.xyz));
-            radiance = select(emitted(scene, surface.material.emissive, start.omega, surface.smooth_n), float3(0.0f),
-                surface.skip);
+            at = light.position - start.omega * light.variance;
+            span = distance(at, sphere.xyz);
         }
         // Uniform on the disk across omega outside the sphere: r = R sqrt(u), PDF_area = 1 / (PI R^2)
         let r: float = sphere.w * sqrt(random_uv.x);
@@ -605,7 +620,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
         start.cos = 1.0f;
         pdf_area = 1.0f / (PI * sphere.w * sphere.w);
         dir = - start.omega;
-        return pdf_area > 0.0f && pdf_dir > 0.0f && any(radiance > float3(0.0f));
+        return pdf_area > 0.0f && pdf_dir > 0.0f;
     }
     let j: uint = scene.bdptPick((pick - sky - sun) / (1.0f - sky - sun));
     var leaf: uint4;
@@ -645,10 +660,9 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
         pdf_area = probability / (PI * light.variance * light.variance);
         pdf_dir = 0.25f * INV_PI;
         emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
-        let lamp_surface: Surface = scene.lightSurfaceAt(emitter, start.p, address, - dir, 0u, 1.0f);
-        radiance = select(emitted(scene, lamp_surface.material.emissive, - dir, lamp_surface.smooth_n), float3(0.0f),
-            lamp_surface.skip);
-        return light.variance > 0.0f && pdf_area > 0.0f && any(radiance > float3(0.0f));
+        at = start.p;
+        span = 1.0f;
+        return light.variance > 0.0f && pdf_area > 0.0f;
     }
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
@@ -679,9 +693,9 @@ func bdptEmit<S: IScene>(scene: S, address: uint, out start: BdptStart, out dir:
     dir = tangentToWorld(local, normal);
     start.slot = j;
     start.cos = cos_light;
-    let surface: Surface = scene.lightSurfaceAt(emitter, start.p, address, - dir, 0u, 1.0f);
-    radiance = select(emitted(scene, surface.material.emissive, - dir, surface.smooth_n), float3(0.0f), surface.skip);
-    return pdf_area > 0.0f && pdf_dir > 0.0f && any(radiance > float3(0.0f));
+    at = start.p;
+    span = 1.0f;
+    return pdf_area > 0.0f && pdf_dir > 0.0f;
 }
 
 // The factor of light vertex y's sample toward o at the wavelength, seen from its neighbour there: the camera's side of
