@@ -273,6 +273,8 @@ public static const uint VERTEX_LIT = 1u;
 public static const uint VERTEX_AROUND = 2u;
 public static const uint VERTEX_LAST = 4u;
 public static const uint VERTEX_SKY = 8u;
+// The ray still the camera's, passed straight through all it met
+public static const uint VERTEX_VIEWED = 16u;
 __extern_cpp public struct NEEVertex {
     __extern_cpp public uint flags;
     __extern_cpp public float pdf;
@@ -2501,7 +2503,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
 public struct WaveState {
     float2 raster;  // First, its 8-byte alignment leaving no tail padding: room for a second media slot in 256 bytes
     WAVE_LOCALS(WAVE_FIELD)
-    bool viewed; uint camera_b; uint b; float3 color; float3 glow; uint seed; uint rpath;
+    uint camera_b; uint b; float3 color; float3 glow; uint seed; uint rpath;
     uint manifold_state; uint counts;
 };
 // What ReSTIR keeps of a path beside its state: its reconnection, its selection and the hits its reservoir is stored at
@@ -2538,7 +2540,7 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     wavelength = 0.0f;
     spectral_weight = float3(1.0f);
     // Light sampling at the vertex the ray left, none at the camera
-    nee_vertex = NEEVertex(0u, 0.0f, float3(0.0f), float3(0.0f), 0.0f);
+    nee_vertex = NEEVertex(VERTEX_VIEWED, 0.0f, float3(0.0f), float3(0.0f), 0.0f);
     threshold = 0.0f;
     prev = {};
     // Template for generated paths reconnecting at the first vertex meeting both footprint criteria
@@ -2616,7 +2618,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
         throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, chain,
         strata, chain_throughput);
-    var viewed: bool = true;
     var camera_b: uint = UINT_MAX;
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
@@ -2639,7 +2640,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var path_done: bool = false;
 #ifdef FK_WAVE
     if (wave.resume) {
-        viewed = wave.s.viewed;
         camera_b = wave.s.camera_b;
         raster = wave.s.raster;
     }
@@ -2656,7 +2656,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
                 throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev,
                 chain, strata, chain_throughput);
-            viewed = true;
             camera_pending = fullTarget();
             raster = dom.raster;
             b = 0u;
@@ -2679,7 +2678,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
             var ended: Shift = {};
-            let unscattered: uint = b;
             // A camera in no medium has none to cross, nor, in a scene of none, its escape before the walk's own
             let in_medium: bool = scene.cameraMediaUsed()
                 && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
@@ -2693,7 +2691,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 path_done = true;
                 continue;
             }
-            viewed = viewed && b == unscattered;
             if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
                 let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata,
                     chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, spectral_weight,
@@ -2714,7 +2711,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #define WAVE_SAVE(T, n) wave.s.n = n;
 #define WAVE_KEPT(T, n) if (RESAMPLE) wave.x.n = n;
             WAVE_LOCALS(WAVE_SAVE) WAVE_RESTIR(WAVE_KEPT)
-            wave.s.viewed = viewed; wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
+            wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
             wave.s.manifold_state = manifold_state; wave.s.counts = counts;
             // Read for reconnections alone: without resampling none kept across the walk to be stored
             if (!RESAMPLE) { wave.s.prev = Vertex(prev.lobe, 0.0f, 0.0f, false); wave.s.camera_b = 0u; }
@@ -3076,7 +3073,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let delta: bool = !hair && !spread_out && (roughness == 0.0f
                 || (lobe_index == LOBE_REFRACT && eta.x == eta.y));
             straight = !hair && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
-            viewed = viewed && !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
+            let unbent: bool = !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             if (!live && !straight) {
                 if (!REGEN || replay) {
                     return fail;
@@ -3108,8 +3105,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 nee_vertex = NEEVertex(VERTEX_LIT | select(0u, VERTEX_AROUND, sided) | select(0u, VERTEX_LAST, b >= last_b)
                     | select(VERTEX_SKY, 0u, hair), mis_pdf, ray.origin,
                     surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, through));
-            } else if (hair || wrong_side || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
-                nee_vertex.flags = 0u;
+            } else if (wrong_side || !unbent) {
+                nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent);
             }
             if (arrived) {
                 if (!inverse_footprint) {
@@ -3227,7 +3224,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (!(straight || hair || point_light_lighting)) hit = noHit();
         hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
-            !hair, hit, viewed
+            !hair, hit, nee_vertex.has(VERTEX_VIEWED)
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
@@ -3241,7 +3238,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (scene.mediaUsed()) {
             var ended: Shift = {};
-            let unscattered: uint = b;
             if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, ended)) {
@@ -3251,7 +3247,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 path_done = true;
                 continue;
             }
-            viewed = viewed && b == unscattered;
         }
         if (hit.instance_index == UINT_MAX) {
             var escaped: Shift = fail;
