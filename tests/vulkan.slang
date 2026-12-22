@@ -43,7 +43,6 @@ struct TestScene : IScene {
     bool lampsUsed() { return true; }
     bool cameraMediaUsed() { return true; }
     bool mediaUsed() { return true; }
-    bool roughGlassUsed() { return true; }
     bool dispersionUsed() { return true; }
     bool fogSkyUsed() { return true; }
     bool shadowFirst() { return true; }
