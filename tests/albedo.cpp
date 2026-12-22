@@ -756,5 +756,72 @@ int main() {
         printf("coated half-transmissive: %d of %d samples off their connection (lobes 0, 1, 2, 5: %d, %d, %d, %d)%s\n",
             off, replayed, lobes[0], lobes[1], lobes[2], lobes[5], off > 0 ? "  FAILED" : "");
     }
+    {
+        // A rough diffuse of no gloss: its BSDF that of Portsmouth, Kutz and Hill 2024 (eq. 15 to 20) in doubles and
+        // alike from both sides, its integral and its samples' mean the albedo they give, white's 1 toward every view;
+        // under a gloss, and a coat and a sheen over it, white returns at most 0.003 more than a smooth diffuse and
+        // 0.02 less, and under the gloss it is as many times the smooth one's BSDF from both sides; none through a black
+        // coat
+        const Vector<float, 3> COLOR(1, 0.5f, 0.1f), up(0, 0, 1);
+        for (const float r : {0.0f, 0.1f, 0.5f, 1.0f}) for (const float mu : {1.0f, 0.5f, 0.1f, 0.01f}) {
+            Material rough = {COLOR, ZERO, 1, 0, 0, 1, ZERO, ONE, 1};
+            const Material glossy = {ONE, ZERO, 0.3f, 0, 0, 1.5f, ZERO, ONE, 1};
+            Material over[4] = {glossy, glossy, glossy, glossy};
+            for (int k = 0; k < 4; k++) {
+                over[k].diffuse_roughness = k & 1 ? r : 0;  // Of each two the smooth first, then the coated
+                if (k < 2) continue;
+                over[k].coat = 1, over[k].coat_roughness = 0.3f, over[k].coat_ior = 1.5f, over[k].coat_tint = ONE;
+                over[k].sheen = Vector<float, 3>(0.5f, 0.5f, 0.5f), over[k].sheen_roughness = 0.5f;
+            }
+            Material black = over[3];
+            black.coat_tint = ZERO;
+            rough.diffuse_roughness = r;
+            const Vector<float, 3> v(sqrtf(1 - mu * mu), 0, mu);
+            const float dark = faceBSDF(-v, up, up, up, black, 1, 1.5f, 0).x;
+            const double a = 1 / (1 + r * (0.5 - 2 / (3 * M_PI))), mean = a * (1 + r * (2.0 / 3 - 28 / (15 * M_PI)));
+            const float INV_PI = 1 / M_PI;
+            const auto single = [&](double c) {
+                const double t = acos(c), s = sin(t);
+                return a * (1 + r / M_PI * (s * (t - s * c) + 2.0 / 3 * (s / c * (1 - s * s * s) - s)));
+            };
+            double off = 0, swapped = 0, sum[3] = {}, drawn[3] = {}, under[4] = {}, worst = 0;
+            const int N = 1 << 16;
+            for (int i = 0; i < N; i++) {
+                const float q = (i + 0.5f) / N, phi = 2 * M_PI * fmod(i * 0.6180339887498949, 1), z = sqrtf(1 - q);
+                const Vector<float, 3> l(sqrtf(q) * cosf(phi), sqrtf(q) * sinf(phi), z);
+                const Vector<float, 3> f = faceBSDF(-v, l, up, up, rough, 1, 1, 0) / Vector<float, 3>(z * INV_PI);
+                const Vector<float, 3> b = faceBSDF(-l, v, up, up, rough, 1, 1, 0) / Vector<float, 3>(mu * INV_PI);
+                const Vector<float, 3> d = sampleBSDF(-v, up, rough, 1, 1, hash(i), Vector<float, 2>(0, 0)).throughput;
+                const double t = dot_0(v, l) - (double)mu * z, one = a * (1 + r * (t > 0 ? t / fmaxf(mu, z) : t));
+                for (int c = 0; c < 3; c++) {
+                    const double p = (&COLOR.x)[c], again = r > 0 ? p * mean / (1 - p * (1 - mean))
+                        * (1 - single(mu)) * (1 - single(z)) / (1 - mean) : 0, due = p * (one + again);
+                    off = fmax(off, fabs((&f.x)[c] / due - 1));
+                    swapped = fmax(swapped, fabs((&f.x)[c] / (&b.x)[c] - 1));
+                    sum[c] += (&f.x)[c] / N, drawn[c] += (&d.x)[c] / N;
+                }
+                double ways[2][2];
+                for (int k = 0; k < 4; k++) {
+                    under[k] += sampleBSDF(-v, up, over[k], 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / N;
+                    if (i % 16 || k > 1) continue;
+                    const SampleBSDF to = towardLobe(-v, l, up, over[k], 1, 1.5f, 0, 0);
+                    const SampleBSDF from = towardLobe(-l, v, up, over[k], 1, 1.5f, 0, 0);
+                    ways[k][0] = to.throughput.x * to.pdf, ways[k][1] = from.throughput.x * from.pdf;
+                    if (k) swapped = fmax(swapped, fabs(ways[1][0] / ways[0][0] / (ways[1][1] / ways[0][1]) - 1));
+                }
+            }
+            for (int c = 0; c < 3; c++) {
+                const double p = (&COLOR.x)[c], again = p * mean / (1 - p * (1 - mean)) * (1 - single(mu));
+                const double due = p * (single(mu) + again);
+                worst = fmax(worst, fmax(fabs(sum[c] - due), fabs(drawn[c] - due)));
+            }
+            const bool ok = dark >= 0 && off < 1e-3 && swapped < 1e-3 && worst < 5e-3
+                && fabs(under[1] - under[0] + 0.0085) < 0.0115 && fabs(under[3] - under[2] + 0.0085) < 0.0115;
+            failed |= !ok;
+            printf("diffuse roughness %g at cosine %g: returns %.4f, %.4f, %.4f, off its form by %.2g, swapped %.2g, "
+                "its albedo %.2g; under a gloss %.4f, smooth %.4f, coated %.4f, smooth %.4f%s\n", r, mu, sum[0], sum[1],
+                sum[2], off, swapped, worst, under[1], under[0], under[3], under[2], ok ? "" : "  FAILED");
+        }
+    }
     return failed;
 }
