@@ -19,6 +19,18 @@ struct Sphere { V center; float radius; Material mat; uint32_t offset, count; };
 static Sphere SPHERES[4]; static uint32_t SPHERE_COUNT = 0, MAX_BOUNCES = 2;
 static bool USE_CDF = true, LOBE_WORLD = false; static int SKY_SHADOWS = 0;
 static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+// The closures' lobes summed, and their one density
+static V closuresBSDF(V in_dir, V out_dir, V n, uint32_t offset, uint32_t count, float wavelength, bool refracted,
+    uint32_t state, float* density) {
+    FixedArray<V, 6> terms;
+    FixedArray<float, 6> pdfs;
+    Surface surface{};
+    surface.smooth_n = n, surface.closure_offset = offset, surface.closure_count = count, surface.random_state = state;
+    mixLobes_0(in_dir, out_dir, &surface, wavelength, refracted, &terms, &pdfs, density);
+    V f = ZERO;
+    for (int i = 0; i < 6; i++) f = f + terms[i];
+    return f;
+}
 // One closure picked by its share of the weights, its sampleBSDF's direction and throughput, the one-sample estimate
 // of the weighted closures, exact for the way it samples: closure k picked with w_k / W, then its lobe and direction
 // as sampleBSDF picks them. The pdf closuresBSDF's density for MIS where a mix's direction isn't a delta lobe's; a
