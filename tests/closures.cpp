@@ -5,6 +5,7 @@
 // histogrammed: their density is MIS's approximation, the throughput not dividing by it
 #include <stdio.h>
 #include <math.h>
+#include <initializer_list>
 #include "pathtracer.cpp"
 
 using V = Vector<float, 3>; using F2 = Vector<float, 2>; using U2 = Vector<uint32_t, 2>;
@@ -508,6 +509,30 @@ int main() {
     const bool mix_ok = finite && mix_err < 1e-5;
     printf("diffuse and translucent: finite %d, off weighted sum by %.1e%s\n", finite, mix_err,
         mix_ok ? "" : "  FAILED");
+    // A Principled of base b, roughness 0.5 and Specular IOR Level s half mixed with Transparent, from its front and
+    // from behind: it returns the same within four standard errors, sampled and by closuresBSDF
+    bool sides_ok = true;
+    for (const float b : {0.0f, 0.8f}) for (const float level : {0.0f, 1.0f}) for (const float mu : {0.9f, 0.3f}) {
+        MIX[0] = Material{V(b, b, b), ZERO, 0.5f, 0, 0, 1.5f, ZERO, ONE, level, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        MIX[1] = Material{ONE, ZERO, 0, 0, 1, 1, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        const float across = sqrtf(1 - mu * mu);
+        double sum[2] = {}, sum2 = 0, f_sum[2] = {}, f2 = 0;
+        const int N = 1 << 16;
+        for (int side = 0; side < 2; side++) for (int s = 0; s < N; s++) {
+            const float z = side ? -1.0f : 1.0f;
+            const V in_dir(across, 0, -mu * z), out = dir(1.5f * (s % 256) / 256, 0.7f * s);
+            const SampleBSDF r = sampleClosures(in_dir, n, 0, 2, 0, hash(s));
+            float density;
+            const double a = r.lobe == 1u ? 0 : r.throughput.x,
+                f = closuresBSDF(in_dir, V(out.x, out.y, out.z * z), n, 0, 2, 0, false, hash(s), &density).x;
+            sum[side] += a / N, sum2 += a * a / N, f_sum[side] += f / N, f2 += f * f / N;
+        }
+        const bool same = fabs(sum[0] - sum[1]) <= 4 * sqrt(sum2 / N) && fabs(f_sum[0] - f_sum[1]) <= 4 * sqrt(f2 / N)
+            && (sum[0] + sum[1] > 0) == (b + level > 0);
+        sides_ok = sides_ok && same;
+        printf("half Transparent, half Principled of base %g, specular %g, at cosine %g: %.4f in front, %.4f behind%s\n",
+            b, level, mu, sum[0], sum[1], same ? "" : "  FAILED");
+    }
     // Every row run, whichever fails
-    return !(ok & mix_ok & glassTransparent() & skyTests() & restirTests() & litBehind());
+    return !(ok & mix_ok & sides_ok & glassTransparent() & skyTests() & restirTests() & litBehind());
 }
