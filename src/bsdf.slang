@@ -718,6 +718,15 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             pdfs[2] = reflectPDF(pdf_h, w);
             throughputs[2] = reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w);
         }
+        if (roughGlass(material, eta_i, eta_o)) {
+            // The chance to leave from the facet's height is in the density, as sampleBSDF draws it
+            var carried: float3;
+            let leaves: float = glassLeaving(w, random_state, v, out_dir, n_i, alpha, frame, refracted, carried);
+            pdfs[1] *= leaves;
+            pdfs[2] *= leaves;
+            throughputs[1] = refractBSDF(1.0f, material, w);
+            throughputs[2] = reflectBSDF(1.0f, w) * carried;
+        }
     }
     // Sheen
     if (!refracted && w.p_sheen_velvet > 0.0f) {
@@ -1890,6 +1899,24 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 #endif
     // The VNDF's density of ggx_n, the refraction's and the reflection's
     let pdf_h: float = vndfPDF(v, ggx_n, n_i, n_i_dot_v, alpha, frame, w.v_dot_h);
+    // Rough glass, whose light another facet may stop
+    if (roughGlass(material, eta_i, eta_o)) {
+        let refracts: bool = u - toon_share < w.p_diffuse + w.p_refract;
+        var sampled: SampleBSDF;
+        if (refracts) sampled = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+        else sampled = reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
+        var carried: float3;
+        let leaves: float = glassLeaving(w, random_init, v, sampled.unit_direction, n_i, alpha, frame, refracts, carried);
+        let random_g: Random = pcg(stream(random_state, STREAM_FACETS));
+        let stopped: bool = random_g.value >= leaves;
+        sampled.pdf *= leaves;
+        // Stopped, metal's part ends
+        sampled.throughput = select(select(w.F * carried, w.onward, stopped) / w.p_reflect, refractBSDF(1.0f, material, w),
+            refracts);
+        if (stopped) sampled = bounceOn(sampled, facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), refracts),
+            random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
+        return sampled;
+    }
     // Refractive case
     if (u - toon_share < w.p_diffuse + w.p_refract) {
         return refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
