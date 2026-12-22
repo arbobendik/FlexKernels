@@ -2615,8 +2615,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         let manifolds: bool = b < last_b && withinLimits(taken(counts, BOUNCE_VOLUME), limits);
         if (scene.manifoldUsed()) manifold_state = select(0u, 1u, manifolds);
         if (!replay) {
-            offerLit<RESAMPLE>(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, b, counts,
-                chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
+            offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false,
+                b, counts, chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
             if (scene.manifoldUsed()) {
                 if (manifolds) {
                     var mv: ManifoldVertex = {};
@@ -2630,9 +2630,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                         spectral_weight);
                     if (any(mf != float3(0.0f))) {
                         if (RESAMPLE && !sel.sums) sel.glow += mf / density;
-                        else offerLit<RESAMPLE>(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain,
-                            false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale,
-                            density);
+                        else offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
+                            chain, chain, false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE,
+                            scale, density);
                     }
                 }
             }
@@ -2659,8 +2659,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 }
 
 // A candidate ending at b offered, or without resampling its weight summed alone, rejected as offer rejects it
-[ForceInline] func offerEnd<let RESAMPLE: bool>(inout sel: Selection, candidate: Reservoir, end_type: uint, b: uint,
-    f: float3, weight: float3) {
+[ForceInline] func offerEnd<S: IScene, let RESAMPLE: bool>(scene: S, inout sel: Selection, candidate: Reservoir,
+    end_type: uint, b: uint, f: float3, scale: float, density: float) {
+    let weight: float3 = f * scale / density;
     if (RESAMPLE) {
         offer(sel, withEnd(candidate, end_type, b, f), weight);
     } else {
@@ -2668,8 +2669,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         if (w > 0.0f && w < 3.0e38f) sel.color += weight;
     }
 }
-[ForceInline] func offerLit<let RESAMPLE: bool>(inout sel: Selection, chain_found: bool, chain: Reservoir,
-    here: Reservoir, footprint: bool, b: uint, counts: uint, chain_throughput: float3, dir: float3,
+[ForceInline] func offerLit<S: IScene, let RESAMPLE: bool>(scene: S, inout sel: Selection, chain_found: bool,
+    chain: Reservoir, here: Reservoir, footprint: bool, b: uint, counts: uint, chain_throughput: float3, dir: float3,
     radiance: float3, f: float3, end_type: uint, scale: float, density: float) {
     var candidate: Reservoir = chain;
     if (RESAMPLE && chain_found) {
@@ -2685,7 +2686,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         // Forced reconnection to the environment direction
         candidate.path = insertBits(insertBits(chain.path, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
     }
-    offerEnd<RESAMPLE>(sel, candidate, end_type, b, f, f * scale / density);
+    offerEnd<S, RESAMPLE>(scene, sel, candidate, end_type, b, f, scale, density);
 }
 
 [ForceInline] func toHit<S: IScene>(scene: S, hit: Hit, replay: bool, viewed: bool, scale: float, filling: uint2, scatter_in: float3,
@@ -2757,7 +2758,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
         candidate.jac = prev.pdf;
         candidate.dir = ray.unit_direction;
     }
-    offerEnd<RESAMPLE>(sel, candidate, END_ENV, b, f * weight, f * weight * scale / density);
+    offerEnd<S, RESAMPLE>(scene, sel, candidate, END_ENV, b, f * weight, scale, density);
     return fail;
 }
 
@@ -3290,20 +3291,21 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     candidate.radiance = safeDivide(throughput * emission, chain_throughput);
                 }
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
-                offerEnd<RESAMPLE>(sel, candidate, END_EMIT, b, f, f * scale / density);
+                offerEnd<S, RESAMPLE>(scene, sel, candidate, END_EMIT, b, f, scale, density);
             }
             else if (b == 0u) {
                 sel.glow += pathColor(throughput * emission, spectral_weight, wavelength);
             }
             if (nee && any(lit != float3(0.0f))) {
-                offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint, b, counts, chain_throughput, light.dir,
-                    light.radiance, pathColor(throughput * lit, spectral_weight, wavelength), END_NEE, scale, density);
+                offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput,
+                    light.dir, light.radiance, pathColor(throughput * lit, spectral_weight, wavelength), END_NEE,
+                    scale, density);
             }
             if (nee && !hair && environmentMapped(scene)) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
                     b < last_b, context, sky_skip);
-                if (any(sky.color != float3(0.0f))) offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint,
-                    b, counts, chain_throughput, sky.dir, sky.radiance, pathColor(throughput * sky.color,
+                if (any(sky.color != float3(0.0f))) offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here,
+                    footprint, b, counts, chain_throughput, sky.dir, sky.radiance, pathColor(throughput * sky.color,
                     spectral_weight, wavelength), END_SKY, scale, density);
             }
             if (scene.manifoldUsed() && nee && !hair && !at_caster && b < last_b) {
@@ -3317,7 +3319,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     spectral_weight);
                 if (any(mf != float3(0.0f))) {
                     if (RESAMPLE && !sel.sums) sel.glow += mf / density;
-                    else offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint, b, counts,
+                    else offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts,
                         chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale, density);
                 }
             }
@@ -3585,7 +3587,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
                     candidate.radiance = safeDivide(f, chain_throughput);
                 }
-                offerEnd<RESAMPLE>(sel, candidate, END_POINT, b, f, f * scale / density);
+                offerEnd<S, RESAMPLE>(scene, sel, candidate, END_POINT, b, f, scale, density);
                 if (views(scene, replay, nee_vertex, r.path)) scene.viewedLight(f * scale / density);
             }
             var survival_probability: float = 1.0f;
