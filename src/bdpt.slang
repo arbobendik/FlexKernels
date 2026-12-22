@@ -184,7 +184,7 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted), material.coat > 0.0f);
     var throughputs: float3[6];
     var pdfs: float[6];
-    let metal: float4 = metalReturn(material, anisotropicFrame(material, n_i), dot(n_i, - in_dir));
+    let metal: float4 = metalReturn(material, anisotropicFrame(material, n_i), n_i, - in_dir);
     BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h, metal.xyz, metal.w), throughputs, pdfs);
     var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
