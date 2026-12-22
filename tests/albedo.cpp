@@ -19,6 +19,7 @@ const double METAL_REST = 0.0172, METAL_OVER = 0.0002;
 // What the fits of a layer's return and of its mean leave: everywhere, and wider only at a light of cosine 0.05
 const double FIT_REST = 0.01;
 const double GLOSS_REST = 0.0012;  // A white plastic toward a view lies below 1 by the fit of its gloss's mean, most at roughness 0.2
+const double VELVET_REST = 0.0014;  // White under a velvet of roughness 1 lies above 1 by the four points that take its mean
 const double SHARP_REST = 0.012;  // Two returns of roughness 0.1, each a spike along the face, fall on one light
 const double FAINT_REST = 0.036;  // An index of 1.05 returns 0.0006 head on and nearly all along the face
 const double ACROSS_REST = 0.019;  // Across a brushed gloss a round one's fit stands for the stretched
@@ -308,6 +309,9 @@ int main() {
         const Material SHEEN[] = {{ZERO, ZERO, 1, 0, 0, 1, ZERO, ONE, 1, ZERO, ONE, r},
             {ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 1, ZERO, ONE, r}};
         // By quadrature: the sheen lobe alone, E / max(E_table, 1), and over white, at most 1 where E_table >= E
+        // worst: a light sample's density over its draw's, and its throughput less its draw's, whose mean is 1: along the face
+        // the sheen passes next to nothing, by a slope of up to 109 a cosine, taken of l itself or of the half
+        // vector's reflection, 2e-7 apart
         double albedo = 0, white = 0, alone = 0, over = 0, worst = 0, alone2 = 0, over2 = 0;
         for (int i = 0; i < 512; i++) for (int j = 0; j < 1024; j++) {
             const float t = (i + 0.5f) / 512 * PI / 2, phi = (j + 0.5f) / 1024 * 2 * PI;
@@ -322,7 +326,7 @@ int main() {
             alone += s.throughput.x / (1 << 18), over += w.throughput.x / (1 << 18);
             alone2 += s.throughput.x * s.throughput.x / (1 << 18), over2 += w.throughput.x * w.throughput.x / (1 << 18);
             if (w.pdf > 0)
-                worst = fmax(worst, fmax(fabs(c.pdf / w.pdf - 1), fabs(c.throughput.x / w.throughput.x - 1)));
+                worst = fmax(worst, fmax(fabs(c.pdf / w.pdf - 1), fabs(c.throughput.x - w.throughput.x)));
         }
         // 4 standard errors of the sampled means
         const double se = 4 * sqrt(fmax(alone2 - alone * alone, 0) / (1 << 18)) + 0.002,
@@ -357,14 +361,14 @@ int main() {
             alone += s.throughput.x / (1 << 18), over += w.throughput.x / (1 << 18);
             alone2 += s.throughput.x * s.throughput.x / (1 << 18), over2 += w.throughput.x * w.throughput.x / (1 << 18);
             if (w.pdf > 0)
-                worst = fmax(worst, fmax(fabs(c.pdf / w.pdf - 1), fabs(c.throughput.x / w.throughput.x - 1)));
+                worst = fmax(worst, fmax(fabs(c.pdf / w.pdf - 1), fabs(c.throughput.x - w.throughput.x)));
         }
         // 4 standard errors of the sampled means
         const double se = 4 * sqrt(fmax(alone2 - alone * alone, 0) / (1 << 18)) + 0.002,
             over_se = 4 * sqrt(fmax(over2 - over * over, 0) / (1 << 18)) + 0.002;
         printf("velvet %g at cosine %g: alone %.4f of %.4f, over white %.4f of %.4f, worst mismatch %.2g, asymmetry "
             "%.2g\n", r, mu, alone, albedo, over, white, worst, asymmetry);
-        failed |= fabs(alone - albedo) > se || fabs(over - white) > over_se || white > 1.0001 || worst > 1e-5
+        failed |= fabs(alone - albedo) > se || fabs(over - white) > over_se || white > 1 + VELVET_REST || worst > 1e-5
             || asymmetry > 1e-3;
     }
     // Velvet's mean albedo over rings of view cosine and over the hemisphere, 2 * integral E(mu) * mu dmu, by midpoint
