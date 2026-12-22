@@ -11,7 +11,8 @@
 // to 0 and 1 and with 3 transparent passes (fkBounceLimits); r f's glass dispersive; 1 and 2 c's block and the back
 // wall scattering and passing rays straight on, 1 a mix of Lambert, Transparent (0.27) and rough metal, 2 half
 // transmitting at IOR 1; 3 a ball of that and translucent about a lamp, its image known; 4 and 5 a glossy and a mirror
-// floor of normals leaning from the camera, 4's right wall's into it, 6 c's block of ones 40 degrees off it.
+// floor of normals leaning from the camera, 4's right wall's into it, 6 c's block of ones 40 degrees off it; 7
+// wide water under a sheet of glass, the camera in it, lit by a sky and a sun of 6 degrees in radius.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -216,7 +217,7 @@ static float mixWeight(uint32_t offset, uint32_t k) { return closure_weights[off
 // past i open the ceiling to a sky (j, l), add lamps (k), mix closures (m), smooth normals (n) or alpha passes (o)
 static void buildScene(char id) {
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
+    volumes = id == 'p' || id == 'q' || id == '7', dispersion_on = id == 'r';
     backfacing_black = id == 't';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
@@ -414,6 +415,23 @@ static void buildScene(char id) {
             addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
             for (Tri& t : tris) if (t.instance == 2) t.na = t.nb = t.nc = scaled(t.n, 0.76604444f)
                 + scaled(fabsf(t.n.y) > 0.5f ? V(0, 0, -1) : V(0, 1, 0), 0.64278761f);
+        }
+        if (id == '7') {
+            // Forty units wide about a view of two, so that few of the light paths spread over it pass what is seen
+            tris.clear(), setSky(16, 8, V(0.25f, 0.3f, 0.45f));
+            const V toward = unit(V(0.2f, 1, -0.5f));
+            const float far = 1e9f;
+            lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(6 * PI_F / 180), 0, V(80, 70, 55)});
+            sun = 0, p_sun = 0.5f, p_sky = 0.5f;
+            addQuad(0, V(-20, -1, -20), V(20, -1, -20), V(20, -1, 20), V(-20, -1, 20), lambert(V(0.6f, 0.5f, 0.3f)),
+                V(0, 1, 0));
+            addQuad(1, V(-20, 1, -20), V(20, 1, -20), V(20, 1, 20), V(-20, 1, 20), glass(1.333f), V(0, 1, 0));
+            Medium water = Medium{V(0.15f, 0.2f, 0.25f), V(0.35f, 0.3f, 0.28f)};
+            water.g = 0.7f;
+            const uint32_t first = uint32_t(tris.size());
+            addBox(2, V(0, -0.02f, 0), V(19, 0.97f, 19), 0, glass(1.0f));
+            for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = water;
+            camera_medium = water;
         }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
@@ -1208,7 +1226,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123456" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz1234567" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1232,7 +1250,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123456", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("1234567", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
