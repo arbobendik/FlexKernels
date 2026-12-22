@@ -60,7 +60,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
         pdf = reflectPDF(vndfPDF(v, h, n_i, n_i_dot_v, alpha, frame, w.v_dot_h), w);
         throughput = reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w);
     }
-    if ((lobe == 1 || lobe == 2) && roughGlass(m, eta_i, eta_o)) {
+    if ((lobe == 1 || lobe == 2) && bouncesOn(m, eta_i, eta_o)) {
         // The chance to leave, in the density
         TermsV carried;
         pdf *= glassLeaving(w, random_init, v, out_dir, n_i, alpha, frame, lobe == 1, &carried);

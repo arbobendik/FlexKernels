@@ -87,16 +87,15 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 coat;
     __extern_cpp public float p_coat;
     __extern_cpp public float translucent_share;
-    // A metal's rebounces: their albedo, and what metalToward takes of them toward l: a round metal's width and share, and
-    // a stretched one's polynomial
+    // A round metal's rebounces: their albedo, and what metalToward takes of them toward l: its width and share
     __extern_cpp public float3 rebound;
     __extern_cpp public float2 round;
-    __extern_cpp public float3 loss;
     // diffuse_weight of the light leaving behind, which crosses a coat once
     __extern_cpp public float3 translucent_weight;
-    // What of F meets the facets again where they stop it, glass's part: metal's comes back by rebounce and rebound, that
-    // of a gloss by the diffuse under it
+    // What of F meets the facets again where they stop it, glass's part and a stretched metal's, brushed: a round metal's
+    // comes back by rebound, that of a gloss by the diffuse under it
     __extern_cpp public float3 onward;
+    __extern_cpp public float3 brushed;
     // sqrt(F0) of the gloss over the diffuse, 0 without, -1 seen from inside
     __extern_cpp public float gloss;
 }
@@ -435,7 +434,8 @@ FEATURE(anisotropyUsed, ON_GLSL("(ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
 FEATURE(translucencyUsed, ON_GLSL("(TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
 FEATURE(coatUsed, ON_GLSL("(COAT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
-// Whether some surface is rough and clear: a walk's consumer without any leaves out what its facets bounce on
+// Whether some surface is rough and clear or a metal of anisotropy: a walk's consumer without any leaves out what their
+// facets bounce on, so that a wrong no loses that light
 #ifdef FK_NOISE_LINKED
 extern public bool fkRoughGlassUsed();
 #endif
@@ -721,7 +721,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             pdfs[2] = reflectPDF(pdf_h, w);
             throughputs[2] = reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w);
         }
-        if (roughGlass(material, eta_i, eta_o)) {
+        if (bouncesOn(material, eta_i, eta_o)) {
             // The chance to leave from the facet's height is in the density, as sampleBSDF draws it
             var carried: float3;
             let leaves: float = glassLeaving(w, random_state, v, out_dir, n_i, alpha, frame, refracted, carried);
@@ -729,6 +729,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             pdfs[2] *= leaves;
             throughputs[1] = refractBSDF(1.0f, material, w);
             throughputs[2] = reflectBSDF(1.0f, w) * carried;
+            if (!refracted && w.p_reflect > 0.0f && metalLayered(material, w.gloss < 0.0f))
+                throughputs[2] += w.brushed * ((metalUnder(v, out_dir, n_i, material) - 1.0f) / w.p_reflect);
         }
     }
     // Sheen
@@ -963,15 +965,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
-    // Schlick's rise toward grazing with Hoffman's F82 edge tint, as Blender's Principled metal: mu_82 = 1 / 7, the
-    // cosine of about 82 degrees where mu * (1 - mu)^6 peaks, so the tint sets F there exactly
-    // F_s(mu) = albedo + (1 - albedo) * (1 - mu)^5, mu = |v.h|
-    // g(mu) = mu * (1 - mu)^6 / (mu_82 * (1 - mu_82)^6), 1 at mu_82
-    // F_metal(mu) = F_s(mu) - (1 - specular_tint) * F_s(mu_82) * g(mu)
-    // => F_metal(mu_82) = specular_tint * edge, edge = F_s(mu_82) = albedo + (1 - albedo) * 6^5 / 7^5
-    // Clamped: the dip takes a dark metal of a low tint below 0 past mu_82, a tint above 1 above 1
-    // => F_metal = clamp(albedo + (1 - albedo) * (1 - mu)^5 - (1 - specular_tint) * edge * 7^7 / 6^6 * mu * (1 - mu)^6,
-    //    0, 1)
     // Only a metal evaluates it: mix() weighs it by metallic, 0 elsewhere
     var F_metal: float3 = float3(0.0f);
     if (material.metallic > 0.0f) {
@@ -992,6 +985,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         F_gloss = mix(F_gloss * half.over * layer.gloss * again, F_clear, material.transmission);
     }
     var F: float3 = mix(F_gloss, F_metal * layer.metal * lit, material.metallic) * scale;
+    let brushed: float3 = select(0.0f, material.metallic, brushedMetal(material)) * F_metal * layer.metal * scale;
     let F_greyscale: float = rgb_to_greyscale(F);
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
@@ -1003,11 +997,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * clear
         * scale * layer.through;
     // What this half vector's facet loses comes back whole: drawn by F * G1_l and it, white's every draw weighs
-    // G1_l + (1 - G1_l) = 1; a brushed metal's by the loss of all its facets
-    let brushed: bool = anisotropyUsed() && material.anisotropy != 0.0f && material.roughness * material.roughness > 0.0f;
-    let rebound_weight: float3 = rebound * select(max(1.0f - half.G1_l, 0.0f), 1.0f, brushed) * scale * layer.metal;
+    // G1_l + (1 - G1_l) = 1. Glass draws by F, as what its facets stop bounces on
+    let rebound_weight: float3 = rebound * max(1.0f - half.G1_l, 0.0f) * scale * layer.metal;
     let round: bool = material.metallic > 0.0f && !(material.transmission * (1.0f - material.metallic) > 0.0f)
-        && !brushed;
+        && !brushedMetal(material);
     // Add fresnel term for improved sampling performance
     let reflect_component: float = max(reflect_weight * F_greyscale * select(1.0f, half.G1_l, round), 0.0f);
     var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
@@ -1037,8 +1030,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, share, rebound_weight, float2(0.0f), float3(0.0f), translucent_weight,
-        F_clear * (material.transmission * (1.0f - material.metallic)) * scale, 0.0f);
+        coat_component * base_component_inv, share, rebound_weight, float2(0.0f), translucent_weight,
+        F_clear * (material.transmission * (1.0f - material.metallic)) * scale + brushed, brushed, 0.0f);
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -1224,7 +1217,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 // rough one. t = (n / (mu^2 + c * a^2 + n))^e, n = (y * a^2)^2, a^2 the lobe's alpha along w squared, toward the normal the
 // mean s of both alphas' squares; D = a^2 / s - 1 as a brush throws light higher along it than across, where p is A too.
 // M > 0: A * (1 - A) <= 1/4, |d| + |g| < 4. Fitted to white metals of every roughness, even and stretched, by 0.8 and less
-// within: an even sky's mean over views -0.013 to 0.003 off 1, stretched -0.016 to 0.018; one light -0.055 to 0.043, under a
+// within: an even sky's mean over views -0.007 to 0.007 off 1, stretched -0.016 to 0.018; one light -0.055 to 0.043, under a
 // velvet to 0.052, most above 1 at roughness 0.25 along the face. Stretched by 1: -0.023 to 0.023, and -0.096 to 0.055
 static const float4 METAL_COAT = float4(8.362f, 11.882f, 0.4556f, -0.3692f);  // y, c, d, g
 static const float4 METAL_SHEEN = float4(19.01f, 82.555f, 0.7371f, -0.1886f);
@@ -1317,53 +1310,32 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     }
 #endif
     // Metal: what one bounce loses to other facets toward v, loss(v), meets them again and leaves as a term of its own,
-    // drawn with the diffuse and alike from both sides (Kulla and Conty 2017):
+    // drawn with the diffuse (Kulla and Conty 2017), by the mean over facets h of what each loses, 1 - G1_l:
     // BSDF = color * loss(v) * loss(l) / (PI * mean), mean = 2 * integral_0^1 mu * loss(mu) dmu
-    // => white returns (1 - loss(v)) + loss(v) = 1 from either side
+    // => white returns (1 - loss(v)) + loss(v) = 1 toward v, alike from both sides as far as loss(l)'s fit is it
     // color = F * (0.03 + 0.97 * F * q / (1 - F * (1 - q))): F = metalMean at the bounce lost and at each after it, which
-    // leaves with the chance q = 1.26 - 1.09 * mean, a fit of light walked between Smith's microfacets, q > 1 for the
-    // first met flatter than F's mean. 0.03 leaves at once: of what G1_v * G1_l calls lost, Smith's G2 = 1 / (1 + L_v
-    // + L_l) lets out 0.015 to 0.052 for roughness 0.25 to 1; one number, between those that coloured balls allow
-    // loss = metalLoss of a round metal. Of a stretched one, a = min(alpha_x, alpha_y):
-    // z = 1 - 1 / sqrt((1 + alpha_x^2) * (1 + alpha_y^2)), p = z / (0.04 + z)
-    // loss(mu) = z * (0.8276 - 0.2227 a + mu * (1.6401 p + z * (0.3554 a - 1.0135)) - mu^2 * 0.47 p): a fit of 1 - E
-    // from below, whatever the azimuth, up to 0.22 below it: too dark still
-    // fade: from the one to the other over the first fifth of difference between the axes, a transition, not physics
+    // leaves with the chance q = 1.26 - 1.09 * m, m = 0.496 r^3 / (1 - 1.6 r + 1.4 r^2) what an even sky loses, a fit of
+    // light walked between Smith's microfacets, q > 1 for the first met flatter than F's mean. 0.03 leaves at once: of what
+    // G1_v * G1_l calls lost, Smith's G2 = 1 / (1 + L_v + L_l) lets out 0.015 to 0.052 for roughness 0.25 to 1; one number,
+    // between those that coloured balls allow
+    // loss = metalLoss of a round metal; a stretched one's light goes from facet to facet instead (bounceOn)
     var rebound: float3 = float3(0.0f);
     var round: float2 = float2(0.0f);
-    var loss: float3 = float3(0.0f);
-    if (material.metallic > 0.0f) {
+    if (material.metallic > 0.0f && !brushedMetal(material)) {
+        // One least roughness for the lobe and its mean, or what 1 - G1_l rounds to near a mirror is multiplied by 1e8
+        let least: float = max(material.roughness, 0.01f);
+        round = float2(least, 1.0f / metalLossMean(least));
         let F: float3 = metalMean(material);
-        if (frame.alphas.x > 0.0f) {
-            round = float2(- material.roughness * material.roughness, 1.0f);  // Below 0 a brushed one's
-            let a: float = min(frame.alphas.x, frame.alphas.y);
-            let z: float = 1.0f - 1.0f / sqrt((1.0f + frame.alphas.x * frame.alphas.x)
-                * (1.0f + frame.alphas.y * frame.alphas.y));
-            let p: float = z / (0.04f + z);
-            let fade: float = min(5.0f - 5.0f * a / max(frame.alphas.x, frame.alphas.y), 1.0f);
-            loss = fade * z * float3(0.8276f - 0.2227f * a, 1.6401f * p + z * (0.3554f * a - 1.0135f), - 0.47f * p);
-            round.y = 1.0f - fade;
-            let mean: float = max(round.y * brushedLossMean(material.roughness) + loss.x + loss.y * (2.0f / 3.0f) + loss.z * 0.5f, LEAST_NORMAL);
-            round.y /= mean;
-            loss /= mean;
-            let q: float = 1.26f - 1.09f * mean;
-            rebound = material.metallic * mean * metalToward(round, loss, dot(n_i, v)) * F
-                * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
-        } else {
-            // One least roughness for the lobe and its mean, or what 1 - G1_l rounds to near a mirror is multiplied by 1e8
-            let least: float = max(material.roughness, 0.01f);
-            round = float2(least, 1.0f / metalLossMean(least));
-            let rough: float = material.roughness;
-            let q: float = 1.26f - 0.541f * rough * rough * rough / (1.0f + rough * (1.4f * rough - 1.6f));
-            rebound = material.metallic * F * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
-        }
+        let rough: float = material.roughness;
+        let q: float = 1.26f - 0.541f * rough * rough * rough / (1.0f + rough * (1.4f * rough - 1.6f));
+        rebound = material.metallic * F * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let layered: bool = coat_frame.ior > 0.0f || sheen_profile.on;
     let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level, coat_frame, layered);
     let drawn_layer: CoatLayer = coatLayer(in_dir, v, n_i, coat_h, coat_frame, material, eta_i, eta_o);
-    // What layers pass of a metal toward l
-    let under: bool = metalLayered(material, eta_i > eta_o);
+    // What layers pass of a round metal toward l; a stretched one's is known only where its facets let the light go
+    let under: bool = metalLayered(material, eta_i > eta_o) && !brushedMetal(material);
     var lit: float3 = float3(1.0f);
     if (under) lit = metalUnder(v, reflect(in_dir, h), n_i, material);
     let drawn: Weights = facetWeights(drawn_half, drawn_layer, layered, material, scale, sheen_component, toon_component,
@@ -1382,8 +1354,8 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
-        sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, round, loss,
-        drawn.translucent_weight, leaving.onward, select(r, -1.0f, eta_i > eta_o));
+        sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, round,
+        drawn.translucent_weight, leaving.onward, leaving.brushed, select(r, -1.0f, eta_i > eta_o));
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
@@ -1478,11 +1450,11 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind)
         * (select(material.albedo, material.translucent, behind) / side);
     if (!behind && material.metallic < 1.0f) f *= layersLight(w.gloss, l, n_i, max(dot(n_i, l), 0.0f), material);
-    // A metal's rebounces in front: + rebound * loss(l) / mean
-    if (!through && material.metallic > 0.0f) {
+    // A round metal's rebounces in front: + rebound * loss(l) / mean
+    if (!through && w.round.y > 0.0f) {
         var lit: float3 = float3(1.0f);
         if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, material);
-        f += w.rebound * lit * (metalToward(w.round, w.loss, dot(n_i, l)) / side);
+        f += w.rebound * lit * (w.round.y * metalLoss(w.round.x, dot(n_i, l)) / side);
     }
     return f / w.p_diffuse;
 }
@@ -1710,25 +1682,6 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     return r * r * r * r * (167.8618f + r * (-194.8177f + 71.6514f * r))
         / (1.0f + r * (10.8334f + r * (-30.3819f + 46.0889f * r)));
 }
-// The same of alpha a, by which a metal brushed by little goes from the one to its own loss: to facets below the face or behind
-// others: the mean of 1 - G1_l over the visible normals, a fit from below, so that with its mean white returns 0.983 to
-// 1.0002 of what it receives
-[ForceInline] func brushedLoss(a: float, mu_n: float) -> float {
-    let mu: float = clamp(mu_n, 0.0f, 1.0f);
-    let lost: float = a * a * (0.06759f + 0.00554f * mu + a * (0.40434f * mu + 0.28094f * a - 0.02045f));
-    let of: float = mu * mu * (0.28983f - 0.07627f * mu)
-        + a * (-0.68562f * mu + a * (1.0f + 1.09728f * mu + a * (0.79754f * a - 0.9452f - 0.41292f * mu)));
-    return lost / max(of, LEAST_NORMAL);
-}
-// 2 * integral_0^1 mu * brushedLoss(r^2, mu) dmu of roughness r, a fit from above, which goes as r^4 * ln(1 / r) toward 0
-[ForceInline] func brushedLossMean(r: float) -> float {
-    return r * r * r * (0.00478f + 5.03504f * r)
-        / (1.0f + r * (8.68042f + r * (-22.79719f + r * (29.08713f - 7.88275f * r))));
-}
-// lobeWeights' loss(mu) / mean of its metal
-[ForceInline] func metalToward(round: float2, loss: float3, mu: float) -> float {
-    return round.y * select(metalLoss(round.x, mu), brushedLoss(- round.x, mu), round.x < 0.0f) + loss.x + mu * (loss.y + mu * loss.z);
-}
 
 // What the coat's inner face of IOR n returns of the base's diffuse light
 // R_e = 2 * integral_0^1 F(x, 1, n) * x dx
@@ -1927,8 +1880,8 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 #endif
     // The VNDF's density of ggx_n, the refraction's and the reflection's
     let pdf_h: float = vndfPDF(v, ggx_n, n_i, n_i_dot_v, alpha, frame, w.v_dot_h);
-    // Rough glass, whose light another facet may stop
-    if (roughGlass(material, eta_i, eta_o)) {
+    // Rough glass and stretched metals, whose light another facet may stop
+    if (bouncesOn(material, eta_i, eta_o)) {
         let refracts: bool = u - toon_share < w.p_diffuse + w.p_refract;
         var sampled: SampleBSDF;
         if (refracts) sampled = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
@@ -1938,12 +1891,30 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         let random_g: Random = pcg(stream(random_state, STREAM_FACETS));
         let stopped: bool = random_g.value >= leaves;
         sampled.pdf *= leaves;
-        // Stopped, metal's part ends
-        sampled.throughput = select(select(w.F * carried, w.onward, stopped) / w.p_reflect, refractBSDF(1.0f, material, w),
+        // Stopped, it goes on as a stretched metal's or as glass's by their shares of onward, a round metal's part ends
+        let share: float = rgb_to_greyscale(w.brushed) / max(rgb_to_greyscale(w.onward), LEAST_NORMAL);
+        let metal: bool = !refracts && pcg(stream(random_state, STREAM_FACETS + 3u)).value < share;
+        let onward: float3 = select((w.onward - w.brushed) / (1.0f - share), w.brushed / share, metal);
+        sampled.throughput = select(select(w.F * carried, onward, stopped) / w.p_reflect, refractBSDF(1.0f, material, w),
             refracts);
-        if (stopped) sampled = bounceOn(sampled, facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), refracts),
-            random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
-        return sampled;
+        if (!stopped) {
+            if (!refracts && metalLayered(material, w.gloss < 0.0f))
+                sampled.throughput += w.brushed
+                    * ((metalUnder(v, sampled.unit_direction, n_i, material) - 1.0f) / w.p_reflect);
+            return sampled;
+        }
+        let height: float = facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), refracts);
+        if (metal) {
+            // What layers pass of it where it leaves, and of what it sends the light sample
+            let before: float3 = toward.lit;
+            sampled = bounceOn<true>(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
+            if (metalLayered(material, w.gloss < 0.0f)) {
+                sampled.throughput *= metalUnder(v, sampled.unit_direction, n_i, material);
+                if (toward.density > 0.0f) toward.lit = before + (toward.lit - before) * metalUnder(v, toward.l, n_i, material);
+            }
+            return sampled;
+        }
+        return bounceOn<false>(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
     }
     // Refractive case
     if (u - toon_share < w.p_diffuse + w.p_refract) {
@@ -1953,11 +1924,15 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     return reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
 }
 
-// Rough glass: a bounce that another facet stops bounces on there, not lost: Smith's microsurface
+// Rough glass and stretched metals: a bounce that another facet stops bounces on there, not lost: Smith's microsurface
 static const uint STREAM_FACETS = 640u;
-[CudaDeviceExport] public func roughGlass(material: Material, eta_i: float, eta_o: float) -> bool {
-    return roughGlassUsed() && material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f
-        && eta_i != eta_o;
+[CudaDeviceExport] public func bouncesOn(material: Material, eta_i: float, eta_o: float) -> bool {
+    return roughGlassUsed() && ((material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f
+        && eta_i != eta_o) || brushedMetal(material));
+}
+// Whether anisotropicFrame stretches a metal's facets
+[ForceInline] func brushedMetal(material: Material) -> bool {
+    return anisotropyUsed() && material.metallic > 0.0f && material.anisotropy != 0.0f && material.roughness > 0.0f;
 }
 
 // Smith's facets stand at heights C, uniform from 0 at the bottom to 1 on top (Heitz et al. 2016), and turn toward w the
@@ -1986,8 +1961,9 @@ public func facetHeight(random_state: uint, G1_v: float, refracted: bool) -> flo
     return select(height, 1.0f - height, refracted);
 }
 
-// The chance that light leaves rough glass toward l from its facet, and what it then carries of its lobe: glass's part
-// whole, metal's masked by G1_l on average over the heights, as its rebounces give back the rest:
+// The chance that light leaves rough glass toward l from its facet, and what it then carries of its lobe: glass's part and
+// a stretched metal's whole, a round metal's masked by G1_l on average over the heights, as its rebounces give back the
+// rest:
 // G1_l / E[C^Lambda] = 1 - (1 - G1_v) * (1 - G1_l)
 [CudaDeviceExport] public func glassLeaving(w: Weights, random_state: uint, v: float3, l: float3, n_i: float3,
     alpha: float, frame: AnisotropicFrame, refracted: bool, out carried: float3) -> float {
@@ -2032,7 +2008,7 @@ struct Toward {
 // A ray off a facet of rough glass, or METAL, that another one stops from height by the number stopped, bounced on until it
 // leaves.
 // Its pdf is minus the last bounce's density, for its weight against a light sample alone: BSDF() holds the first bounce
-[noinline] func bounceOn(first: SampleBSDF, start: float, stopped: Random, n_i: float3, alpha: float,
+[noinline] func bounceOn<let METAL: bool>(first: SampleBSDF, start: float, stopped: Random, n_i: float3, alpha: float,
     frame: AnisotropicFrame, material: Material, eta_i: float, eta_o: float, inout toward: Toward) -> SampleBSDF {
     let r: float = min(sqrt(material.specular_level) * abs(eta_i - eta_o) / (eta_i + eta_o), 1.0f - BIAS);
     let eta_level: float = (1.0f + r) / (1.0f - r);
@@ -2058,11 +2034,11 @@ struct Toward {
             var h: float3 = select(reflectedHalf(ray.unit_direction, toward.l), refractedHalf(v, toward.l, n, eta_a, eta_b), beyond);
             h *= sign(dot(h, n));
             let half: HalfTerms = halfTerms(ray.unit_direction, v, n, h, frame, material, eta_a, eta_b, r * r, eta_level, coatNone(), false);
-            if (half.v_dot_h > 0.0f && beyond == (dot(toward.l, h) < 0.0f)) {
-                let F: float3 = select(half.F_dielectric, 1.0f - half.F_dielectric, beyond);
+            if (half.v_dot_h > 0.0f && beyond == (dot(toward.l, h) < 0.0f) && !(METAL && beyond)) {
+                let F: float3 = facetFresnel<METAL>(material, half, beyond);
                 let pdf: float = facetPDF(v, h, toward.l, n, alpha, frame, eta_a, eta_b)
                     * leavingChance(select(height, 1.0f - height, beyond), toward.l, select(n, negate(n), beyond), alpha, frame);
-                let ratio: float = select(0.0f, pdf * rgb_to_greyscale(F) / toward.density, toward.competing);
+                let ratio: float = select(0.0f, pdf * facetShare<METAL>(F) / toward.density, toward.competing);
                 toward.lit += ray.throughput * F * select(float3(1.0f), sqrt(material.albedo), beyond)
                     * (pdf / select(1.0f + ratio * ratio, toward.density * (1.0f + ratio), toward.sky));
             }
@@ -2073,10 +2049,11 @@ struct Toward {
         random_g = pcg(random_f.state);
         let h: float3 = halfVector(v, n, alpha, frame, float2(random_1.value, random_2.value));
         let half: HalfTerms = halfTerms(ray.unit_direction, v, n, h, frame, material, eta_a, eta_b, r * r, eta_level, coatNone(), false);
-        let F: float = rgb_to_greyscale(half.F_dielectric);
+        // Glass mirrors by the chance F, a metal always
+        let F: float = facetShare<METAL>(half.F_dielectric);
         let passes: bool = random_f.value >= F;
-        ray.throughput *= select(half.F_dielectric / F, sqrt(material.albedo) * (1.0f - half.F_dielectric) / (1.0f - F),
-            passes);
+        ray.throughput *= select(float3(1.0f), sqrt(material.albedo), passes) * facetFresnel<METAL>(material, half, passes)
+            / select(F, 1.0f - F, passes);
         ray.unit_direction = select(normalize(reflect(ray.unit_direction, h)), half.refracted, passes);
         ray.pdf = -select(F, 1.0f - F, passes) * facetPDF(v, h, ray.unit_direction, n, alpha, frame, eta_a, eta_b);
         ray.refracted = ray.refracted != passes;
@@ -2565,7 +2542,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
         let material: Material = closureMaterial(offset, k);
         let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength);
         let weight: float = closureWeight(offset, k);
-        if (weight > 0.0f && roughGlass(material, eta.x, eta.y)) f += select(weight, total, sky) * glassToward(in_dir,
+        if (weight > 0.0f && bouncesOn(material, eta.x, eta.y)) f += select(weight, total, sky) * glassToward(in_dir,
             out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state), random_state,
             density * total / weight, competing, sky);
     }
