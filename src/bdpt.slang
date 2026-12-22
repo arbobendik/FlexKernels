@@ -1067,7 +1067,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         }
         var surface: Surface = scene.surfaceAtPath(hit, prev_p, state, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
             ray.unit_direction, float2(-1.0f));
-        if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
+        if (fullTarget() && surfaceCoverage(surface) < 1.0f) {
             uncovered(surface, draw(state, NOISE_COVERAGE).value);
         }
         if (surface.skip) {
@@ -1584,7 +1584,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         }
         var surface: Surface = scene.surfaceAtPath(hit, from, address, 0.0f, b, lobe, in_dir,
             select(float2(-1.0f), dom.raster, b == 0u));
-        if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
+        if (fullTarget() && surfaceCoverage(surface) < 1.0f) {
             uncovered(surface, draw(address, NOISE_COVERAGE).value);
         }
         let cos_in: float = abs(dot(surface.geometry_n, in_dir));

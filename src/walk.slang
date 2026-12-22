@@ -218,7 +218,6 @@ __extern_cpp public struct MediumSides {
     __extern_cpp public Medium front;
     // Behind: the varying medium's key and the volume alone's, then in front the same
     __extern_cpp public uint4 fillings;
-    __extern_cpp public float3 face;
 }
 
 // On CUDA the consumer's FKSurface, whose fields a native build folds to constants where its scene lacks their
@@ -278,7 +277,6 @@ __extern_cpp public struct TreeSample {
     __extern_cpp public float3 dir;
     __extern_cpp public float3 radiance;
     __extern_cpp public float density;
-    __extern_cpp public uint random_state;
 #ifdef FK_BDPT
     // The light point sampled and its emitter, noHit() for point lights of no radius
     __extern_cpp public float3 emitter_point;
@@ -310,7 +308,6 @@ __extern_cpp public struct SkySample {
     __extern_cpp public float3 dir;
     __extern_cpp public float3 radiance;
     __extern_cpp public float3 color;
-    __extern_cpp public uint random_state;
 }
 #endif
 
@@ -368,7 +365,6 @@ EMPTY(public, Reservoir, emptyReservoir, "Reservoir{}")
     default: return true;
     }
 }
-[ForceInline] public bool coneUsed() { return fullTarget(); }
 
 // A ray's lobe as a renderer reads it: LOBE_METAL a reflection
 [ForceInline] func lobeRead(lobe: uint) -> uint { return select(lobe, LOBE_REFLECT, lobe == LOBE_METAL); }
@@ -380,7 +376,7 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
 // A volume alone's face: the second slot alone, leaving into the volume alone around it
 func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3,
     hit: Hit) -> MediumSides {
-    var sides: MediumSides = MediumSides(medium, medium, uint4(filling, filling), n);
+    var sides: MediumSides = MediumSides(medium, medium, uint4(filling, filling));
     // Its face is a vertex as any other's, spending one of the path's bounces (LAST_VERTEX)
     if (surfaceEncloses(surface) && surface.alone) {
         // One slot: a volume alone entered inside another replaces it, the outer's medium dropped inside the inner
@@ -720,11 +716,9 @@ func isTranslucent(material: Material) -> bool {
     return rgb_to_greyscale(material.translucent) > 0.0f;
 }
 
-[ForceInline] public bool coverageUsed() { return fullTarget(); }
-
 // Uncovered: straight through at IOR 1, no closure or hair of its own, emission and absorption kept
 func uncovered(inout surface: Surface, u: float) {
-    if (!coverageUsed() || u < surfaceCoverage(surface)) {
+    if (!fullTarget() || u < surfaceCoverage(surface)) {
         return;
     }
     var material: Material = {};
@@ -1314,7 +1308,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     ) -> TreeSample {
     let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
     // The point's draws, a sphere's or a triangle's, past the descent
-    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, init_random_state);
+    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
     let normal: float3 = select(smooth_n, float3(0.0f), sided);
     var lift_n: float3 = smooth_n;
     var start: float3 = origin + geometry_offset * lift_n;
@@ -1399,7 +1393,6 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     if (emitter.instance_index != UINT_MAX && (!scene.shadowFirst() || !all(transmitted == float3(0.0f)))) {
         let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
             context.depth, length(emitter_point - origin));
-        sample.random_state = surface.random_state;
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
@@ -1619,12 +1612,12 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
             context.depth, skip_slot);
     }
     if (all(seen == float3(0.0f))) {
-        return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
+        return SkySample(dir, float3(0.0f), float3(0.0f));
     }
     let radiance: float3 = skyRadiance(scene, ray.origin, surface, is_inside, dir
         , context, init_random_state
         );
-    return SkySample(dir, radiance, seen * radiance, init_random_state);
+    return SkySample(dir, radiance, seen * radiance);
 }
 
 // A direction by the environment's CDF: its row by the marginal, its column by the row's, uniform in the cell
@@ -2537,13 +2530,13 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             throughput *= weight;
         }
         weight = float3(1.0f);
-        if (coneUsed()) {
+        if (fullTarget()) {
             width += spread * along;
             spread += PI;
         }
         // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends
         let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
-        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
+        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
         var f: float3 = float3(0.0f);
         if (sampled) {
             light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b)
@@ -2691,7 +2684,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     } else if (absorptiveUsed()) {
         throughput *= exp(- extinction_in * hit.distance);
     }
-    if (coneUsed()) {
+    if (fullTarget()) {
         width += spread * hit.distance;
     }
 }
@@ -3045,7 +3038,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (!point_light_lighting) {
             surface = scene.surfaceAtPath(hit, select(ray.origin, nee_vertex.origin, scene.passesSeen()),
                 noiseAddress(r.seed, b), width, seen_b, arrivalLobe(b, prev.lobe), ray.unit_direction, at_raster);
-            if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
+            if (fullTarget() && surfaceCoverage(surface) < 1.0f) {
                 uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
             }
             front_n = surface.smooth_n;
@@ -3164,7 +3157,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let forced: bool = b == stop && rc == RC_LIGHT && !footprint && end_type != END_SKY;
         let replayed: bool = select(forced, k == end && end_type == END_NEE && footprint, arrived);
         let samples_light: bool = nee && select(scatter, replayed, replay);
-        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
+        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
         var lit: float3 = float3(0.0f);
         var context: ShadowContext = ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false,
             0.0f, 0.0f, noHit(), false);
@@ -3466,7 +3459,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (!straight && !inner) {
                 counts = taken(counts, bounceKind(lobe_index, through));
             }
-            if (coneUsed()) {
+            if (fullTarget()) {
                 // Omega = 1 / PDF ~= PI * theta^2
                 // => spread += 2 * theta = 2 * sqrt(1 / (PI * PDF)), at most PI; delta lobes keep it
                 spread += select(0.0f, min(2.0f * sqrt(1.0f / (PI * lobe.pdf)), PI), !delta);
