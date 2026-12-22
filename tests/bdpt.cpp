@@ -882,6 +882,10 @@ static bool film_clear = false;
 static double film_passed[3];
 bool fcptFilmClear() { return film_clear; }
 void HookScene_viewedSky_0(V through) { film_passed[0] += through.x, film_passed[1] += through.y, film_passed[2] += through.z; }
+// The emission the camera's own rays met, as a renderer's Emission pass hears it, summed over the paths
+static double light_seen[3] = {};  // In doubles: a float's sum of so many rounds them off
+bool fcptPassUsed() { return true; }
+void HookScene_viewedLight_0(V light) { for (int c = 0; c < 3; c++) light_seen[c] += light[c]; }
 bool fcptSceneUnchanged() { return false; }
 bool fcptPreviousScenes() { return false; }
 bool fcptReservoirsKept() { return true; }
@@ -1330,6 +1334,26 @@ static int filmed(uint32_t spp, uint32_t passes) {
     return failed;
 }
 
+// The emission the camera's own rays meet, heard apart for a renderer's Emission pass, is the picture of the box and its
+// lamps with every surface black, by both methods. A varying fog's, which no scene here has, the walk's row alone checks
+static int heard(uint32_t spp) {
+    int failed = 0;
+    buildScene('k');
+    for (Tri& t : tris) t.m.albedo = ZERO;
+    for (int which : {0, 1}) {
+        std::fill(light_seen, light_seen + 3, 0.0);
+        const Image image = render(which, spp);
+        const double pixels = double(image.frames) * W * H;
+        for (int c = 0; c < 3; c++) {
+            double all = 0;
+            for (uint32_t i = 0; i < W * H; i++) all += image.rgb[3 * i + c] / pixels;
+            failed += line(which ? "bdpt emission heard" : "pt emission heard", light_seen[c] / pixels, 0, all,
+                all > 0 && fabs(light_seen[c] / pixels - all) < 1e-4 * all);
+        }
+    }
+    return failed;
+}
+
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -1359,7 +1383,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = mode == "compare" && BDPT_STRATEGY == 0 ? filmed(spp, 31) + filmed(spp, 1) : 0;
+    int failed = mode == "compare" && BDPT_STRATEGY == 0 ? filmed(spp, 31) + filmed(spp, 1) + heard(spp) : 0;
     for (const char scene : scenes) {
         if ((scene < 'a' || scene > 'z') && strchr("12345678AKGHJ9", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
