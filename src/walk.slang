@@ -1417,16 +1417,23 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     return low;
 }
 
-[noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3
+// The transmittance toward the sky along dir from a vertex, lifted off its surface's side toward dir
+[ForceInline] func skyTransmittance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3
     , context: ShadowContext, random_state: uint
     ) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
     let front: bool = dot(context.side, dir) > 0.0f;
-    let transmitted: float3 = scene.shadowTransmittanceIn(ray, POW32,
+    return scene.shadowTransmittanceIn(ray, POW32,
         select(context.extinction_behind, context.extinction_front, front),
         select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe,
         context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
+}
+
+[noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3
+    , context: ShadowContext, random_state: uint
+    ) -> float3 {
+    let transmitted: float3 = skyTransmittance(scene, origin, surface, is_inside, dir, context, random_state);
     // The world shaded only where its light gets through
     if (scene.worldReadsPath() || all(transmitted == float3(0.0f))) {
         return transmitted;
