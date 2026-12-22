@@ -877,6 +877,11 @@ uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
 }
 bool fcptWorldReadsPath() { return false; }
 bool fcptFlagsEscapes() { return false; }
+// A transparent film's clear part, summed over the paths
+static bool film_clear = false;
+static double film_passed[3];
+bool fcptFilmClear() { return film_clear; }
+void HookScene_viewedSky_0(V through) { film_passed[0] += through.x, film_passed[1] += through.y, film_passed[2] += through.z; }
 bool fcptSceneUnchanged() { return false; }
 bool fcptPreviousScenes() { return false; }
 bool fcptReservoirsKept() { return true; }
@@ -1300,6 +1305,31 @@ static int compareStored(char scene, const Image& pt, const Image& bd) {
     return failed + (blocks > 0);
 }
 
+// A transparent film before a half clear white quad over the whole image, right of the middle a tinted pane of IOR 1 too: by
+// both methods one picture, without the sky behind, and the clear part of its closed form; one transparent pass allowed ends
+// what crosses both
+static int filmed(uint32_t spp, uint32_t passes) {
+    buildScene('9');
+    row = " t" + std::to_string(passes), fkBounceLimits = (0x1F7DF7DFu & ~(0x1Fu << 24)) | passes << 24;
+    film_clear = true;
+    Image images[2];
+    int failed = 0;
+    for (int which : {0, 1}) {
+        film_passed[0] = film_passed[1] = film_passed[2] = 0;
+        images[which] = render(which, spp);
+        const double pixels = double(images[which].frames) * W * H;
+        const V tint(0.3f, 0.8f, 0.9f);
+        for (int c = 0; c < 3; c++) {
+            const double truth = 0.25 * (1 + (passes > 1 ? sqrt(tint[c]) : 0)), error = 0.5 / sqrt(pixels * paths);
+            failed += line(which ? "bdpt film's clear part" : "pt film's clear part", film_passed[c] / pixels, error, truth,
+                fabs(film_passed[c] / pixels - truth) < 4 * error);
+        }
+    }
+    failed += compare('9', images[0], images[1]);
+    film_clear = false, row = "", fkBounceLimits = 0x1F7DF7DFu;
+    return failed;
+}
+
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -1329,7 +1359,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = 0;
+    int failed = mode == "compare" && BDPT_STRATEGY == 0 ? filmed(spp, 31) + filmed(spp, 1) : 0;
     for (const char scene : scenes) {
         if ((scene < 'a' || scene > 'z') && strchr("12345678AKGHJ9", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
