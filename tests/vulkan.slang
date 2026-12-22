@@ -232,13 +232,13 @@ void main(uint3 id: SV_DispatchThreadID, uint local: SV_GroupIndex, uint3 group:
     const uint child = pickChild(bounds, bounds, r.f, n, pick, probability);
 #ifdef FK_RESTIR
     const Domain dom = Domain(r.dir, r.radiance, Hit(r.f.xy, r.rc.x, r.rc.y, END_POINT, r.w));
-    const Vertex v = Vertex(r.w > 0.0f, LOBE_REFRACT, r.c, dot(dom.x0, dom.x1), (r.path >> PATH_INSIDE & 1u) != 0u);
+    const Vertex v = Vertex(LOBE_REFRACT, select(0.0f, r.c, r.w > 0.0f), dot(dom.x0, dom.x1), (r.path >> PATH_INSIDE & 1u) != 0u);
 #endif
     reservoirs[id.x] = finalize(sel, r.c * childShare(bounds, bounds, r.f, n, child) * solidAngle(probability, r.f, n)
         + importance(bounds, r.f, n) * sine(pick) * powerHeuristic(r.w, r.jac)
         * float(neeDecision(material, dot(n, r.dir), 1.0f, material.ior))
 #ifdef FK_RESTIR
-        + v.pdf * v.cos * dom.hit.distance * float(v.rough != v.inside)
+        + v.pdf * v.cos * dom.hit.distance * float(v.inside)
         + walkOver(dom, r)
 #endif
         );
