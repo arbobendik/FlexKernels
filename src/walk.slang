@@ -3139,9 +3139,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
         } else {
             prev.rough = false;
-            // Environment next event estimation never passes texels, escapes through them take the full weight
+            // Environment next event estimation never passes texels, escapes through them take the full weight; it passes
+            // lamps, past which escapes keep theirs
             prev.pdf = 0.0f;
-            sky_pdf = 0.0f;
+            if (!point_light_lighting) sky_pdf = 0.0f;
         }
         if ((!scatter || straight) && last_b < LAST_VERTEX) {
             last_b++;
