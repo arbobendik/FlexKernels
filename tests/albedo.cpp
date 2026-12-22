@@ -475,12 +475,11 @@ int main() {
     }
     // A sheen and a velvet in flat light over a diffuse, a plastic, a coat and both: white returns the 1 received, grey
     // E + (1 - E) * albedo, E integrated apart from this code; toward a view at that cosine the same
-    // The reflection of a gloss and of a coat below still takes the view's side alone, hence their rows' wider bounds
     // By velvet, the sheen's roughness, the base's index (1 for no gloss), coat, albedo and the light's cosine
     const float SHEENS[][8] = {{0, 0.3f, 1, 0, 1, 0.05f, 1}, {0, 0.3f, 1, 0, 1, 0.3f, 1}, {0, 0.3f, 1, 0, 1, 0.9f, 1}, {0, 1, 1, 0, 1, 0.05f, 1},
         {1, 0.3f, 1, 0, 1, 0.05f, 1}, {1, 0.3f, 1, 0, 1, 0.3f, 1}, {1, 1, 1, 0, 1, 0.05f, 1}, {1, 1, 1, 0, 1, 0.9f, 1},
-        {0, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.05f}, {1, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.08f}, {0, 0.3f, 1, 1, 1, 0.1f, 1, 0.05f},
-        {1, 0.3f, 1.5f, 1, 1, 0.1f, 1, 0.15f},
+        {0, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.03f}, {1, 0.3f, 1.5f, 0, 1, 0.1f, 1, 0.03f}, {0, 0.3f, 1, 1, 1, 0.1f, 1, 0.03f},
+        {1, 0.3f, 1.5f, 1, 1, 0.1f, 1, 0.03f},
         {0, 0.3f, 1, 0, 0.2f, 0.1f, 0.6915f}, {1, 0.3f, 1, 0, 0.2f, 0.1f, 0.7819f}};
     for (const auto &b : SHEENS) {
         Material m = {Vector<float, 3>(b[4], b[4], b[4]), ZERO, 0.3f, 0, 0, b[2], ZERO, ONE, 1, ZERO, ONE, b[1], 0, 0, ZERO, b[0]};
@@ -497,6 +496,42 @@ int main() {
         const bool bad = !(fabs(sum - b[6]) < within && fabs(seen - b[6]) < 0.005);
         printf("%s of roughness %g over index %g, coat %g, albedo %g in flat light at cosine %g: %.4f leaves, of %.4f within %g; toward that view %.4f%s\n",
             b[0] > 0 ? "velvet" : "sheen", b[1], b[2], b[3], b[4], b[5], sum, b[6], within, seen, bad ? " FAILED" : "");
+        failed |= bad;
+    }
+    // White metal under a coat, a sheen, a velvet and a coat under a velvet, whose reflections they weigh both ways: by its
+    // roughness, the coat, the sheen, the velvet and the light's cosine
+    const float LAYERED[][5] = {{0.3f, 1, 0, 0, 0.1f}, {0.6f, 1, 0, 0, 0.05f}, {1, 1, 0, 0, 0.05f}, {1, 1, 0, 0, 0.9f}, {0.6f, 0, 1, 0, 0.05f},
+        {0.6f, 0, 1, 1, 0.05f}, {1, 1, 1, 1, 0.05f}, {1, 1, 1, 1, 0.9f}};
+    for (const auto &b : LAYERED) {
+        Material m = {ONE, ZERO, b[0], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, Vector<float, 3>(b[2], b[2], b[2]), 0.3f, 0, 0, ZERO, b[3]};
+        m.coat = b[1], m.coat_roughness = 0.3f, m.coat_ior = 1.5f, m.coat_tint = ONE;
+        const Vector<float, 3> l(sqrtf(1 - b[4] * b[4]), 0, b[4]), from(-l.x, -l.y, -l.z);
+        double seen = 0, sum = 0;
+        for (unsigned i = 0; i < 1u << 18; i++) seen += sampleBSDF(from, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        for (int i = 0; i < 512; i++) for (int j = 0; j < 1024; j++) {
+            const float mu = (i + 0.5f) / 512, phi = (j + 0.5f) / 1024 * 2 * PI, across = sqrtf(1 - mu * mu);
+            sum += faceBSDF(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, n, m, 1, 1.5f, hash(1024 * i + j)).x
+                / l.z * mu * 2 * PI / 512 / 1024;
+        }
+        const bool bad = !(sum > 0.92 && sum < 1.04 && fabs(seen - 1) < 0.015);
+        printf("white metal of roughness %g under a coat of %g, sheen %g, velvet %g in flat light at cosine %g: %.4f leaves, 0.92 to 1.04; "
+            "toward that view %.4f of 1%s\n", b[0], b[1], b[2], b[3], b[4], sum, seen, bad ? " FAILED" : "");
+        failed |= bad;
+    }
+    // White glass under a sheen and a velvet: toward a view what they return and, of the rest, what the bare glass does
+    for (const float velvet : {0.0f, 1.0f}) for (const float mu : {0.2f, 0.8f}) {
+        Material m = {ONE, ZERO, 0.3f, 0, 1, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.3f, 0, 0, ZERO, velvet};
+        const Vector<float, 3> in_dir(-sqrtf(1 - mu * mu), 0, -mu);
+        double bare = 0, seen = 0;
+        for (int sheen = 0; sheen < 2; sheen++) {
+            m.sheen = sheen ? ONE : ZERO;
+            for (unsigned i = 0; i < 1u << 18; i++)
+                (sheen ? seen : bare) += sampleBSDF(in_dir, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        }
+        const double e = fmin(sheenProfile(-in_dir, n, m).albedo, 1), want = e + (1 - e) * bare;
+        const bool bad = !(fabs(seen - want) < 0.005);
+        printf("white glass under a %s at cosine %g: %.4f of %.4f%s\n", velvet > 0 ? "velvet" : "sheen", mu, seen, want,
+            bad ? " FAILED" : "");
         failed |= bad;
     }
     const Vector<float, 3> oblique(0.866f * cosf(0.3f), 0.866f * sinf(0.3f), -0.5f);
