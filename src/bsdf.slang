@@ -459,6 +459,16 @@ public float inverseSqrt(float x) {
     default: return true;
     }
 }
+// Whether some surface is rough and clear: a walk's consumer without any leaves out what its facets bounce on
+[ForceInline] public bool roughGlassUsed() {
+    __target_switch {
+#ifdef FK_RESTIR_PASSES
+    case cuda: __intrinsic_asm "fcptRoughGlassUsed()";
+    case cpp: __intrinsic_asm "fcptRoughGlassUsed()";
+#endif
+    default: return true;
+    }
+}
 // Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
 [ForceInline] public bool absorptiveUsed() {
     __target_switch {
@@ -1871,7 +1881,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // Rough glass: past G1_l of a bounce another facet stops it, where it bounces on, not lost: Smith's microsurface
 static const uint STREAM_FACETS = 640u;
 [CudaDeviceExport] public func roughGlass(material: Material, eta_i: float, eta_o: float) -> bool {
-    return material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f && eta_i != eta_o;
+    return roughGlassUsed() && material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f
+        && eta_i != eta_o;
 }
 
 struct Bounced {
