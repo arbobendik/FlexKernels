@@ -15,7 +15,8 @@
 // wall with normals painted into it; A a wall alone under a pane of clear glass and a sun of 0.01 degrees, its image
 // known; C two clear panes before a glowing wall, seen past a diffuse wall's edge and lighting that wall by a mirror
 // alone: black with 1 transparent pass, as each path to the light takes 2; K two hollow balls of glass as good as
-// smooth, of roughness 0.003 and 0.01.
+// smooth, of roughness 0.003 and 0.01; U a's walls with bumps of 35 degrees, one glossy, one clear coated, and a lamp
+// without size.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -91,6 +92,7 @@ static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is i
 static float at = 0;                // The scene's triangles and its camera moved by this along each axis
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
+static bool relief = false;         // Whether the normals painted are a relief's, a groove (U)
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
@@ -226,7 +228,7 @@ static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
-    backfacing_black = id == 't';
+    backfacing_black = id == 't', relief = id == 'U';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -462,6 +464,15 @@ static void buildScene(char id) {
             level(4, 0.7f, 4, 2, metal(V(0.9f, 0.9f, 0.9f), 0), -1);
         }
         if (id == '9') for (Tri& t : tris) if (t.instance == 0 && t.n.x < -0.5f) t.na = t.nb = t.nc = V(0.5f, 0, -0.8660254f);
+        if (relief) {
+            // Every face of the box leaning by 35 degrees to one side in one half and to the other in the other
+            for (Tri& t : tris) if (t.instance == 0) {
+                const V along = unit(fabsf(t.n.y) > 0.5f ? V(1, 0, 0.6f) : crossv(t.n, V(0.4f, 1, 0)));
+                t.na = t.nb = t.nc = scaled(t.n, 0.8191520f) + scaled(along, t.local % 2 ? 0.5735764f : -0.5735764f);
+                if (fabsf(t.n.x) > 0.5f) t.m.ior = 1.5f, t.m.roughness = t.n.x > 0 ? 0 : 0.4f;
+            }
+            lamps.push_back({V(0.5f, 0.6f, 0.3f), ZERO, ZERO, 0, 0, V(3, 3, 3)});
+        }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
             addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
@@ -762,6 +773,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         if (side < 0) s.material = lambert(ZERO);
     }
     s.coverage = t.coverage;
+    if (relief && t.instance == 0) s.relief_n = t.n;
     s.closure_offset = t.closure_offset, s.closure_count = t.closures;
     s.encloses = t.encloses, s.volume = t.volume;
     return s;
@@ -829,6 +841,7 @@ static uint32_t bounces = 8;
 uint32_t HookScene_maxBounces_0() { return bounces; }
 bool fcptDispersionUsed() { return dispersion_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
+bool fcptReliefUsed() { return relief; }
 // SMS's hooks, none of which a bidirectional path takes
 
 // ---- Camera: FCPT's pinhole, plane = x (2u / W - 1) + y (1 - 2v / H) + z, looking down -z into the box
@@ -1244,7 +1257,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ACK" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ACKU" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1268,7 +1281,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ACK", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ACKU", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
