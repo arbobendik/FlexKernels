@@ -2316,12 +2316,11 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
         var f: float3 = float3(0.0f);
+        let context: ShadowContext = ShadowContext(extinction_in, extinction_in, uint4(filling, filling),
+            ray.unit_direction, b, arrivalLobe(b, prev.lobe), false, along, width, noHit(), false);
         if (sampled) {
-            light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b)
-                , ShadowContext(extinction_in, extinction_in, uint4(filling, filling), ray.unit_direction, b,
-                    arrivalLobe(b, prev.lobe), false, along, width,
-                noHit(), false)
-                );
+            light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b),
+                context);
             // radiance = L * T / PDF_light
             // f = throughput * p(mu) * radiance * w_light, w_light = powerHeuristic(PDF_light, p(mu))
             // Delta lights and the last bounce: no competing phase sample, w_light = 1
@@ -2345,16 +2344,11 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     mv.x = ray.origin; mv.in_dir = ray.unit_direction;
                     mv.g_in = g_in; mv.wavelength = wavelength; mv.b = b; mv.last_b = last_b; mv.counts = counts;
                     mv.limits = limits;
-                    mv.context = ShadowContext(extinction_in, extinction_in, uint4(filling, filling),
-                        ray.unit_direction, b, arrivalLobe(b, prev.lobe), false, along, width, noHit(), false);
+                    mv.context = context;
                     let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
                         spectral_weight);
-                    if (any(mf != float3(0.0f))) {
-                        if (RESAMPLE && !sel.sums) sel.glow += mf / density;
-                        else offerLit<RESAMPLE>(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain,
-                            false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale,
-                            density);
-                    }
+                    if (RESAMPLE && !sel.sums) sel.glow += mf / density;
+                    else offerEnd<false>(sel, chain, END_NEE, b, mf, mf * scale / density);
                 }
             }
             let survival_probability: float = survivalProbability(abs(throughput), density);
@@ -2955,11 +2949,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 mv.limits = limits;
                 let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
                     spectral_weight);
-                if (any(mf != float3(0.0f))) {
-                    if (RESAMPLE && !sel.sums) sel.glow += mf / density;
-                    else offerLit<RESAMPLE>(sel, chain_found, chain, here, footprint, b, counts,
-                        chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale, density);
-                }
+                if (RESAMPLE && !sel.sums) sel.glow += mf / density;
+                else offerEnd<false>(sel, chain, END_NEE, b, mf, mf * scale / density);
             }
         }
         if (scatter && (live || passing)) {
