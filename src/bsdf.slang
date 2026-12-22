@@ -630,13 +630,16 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // Offset along the smooth normal to prevent unnatural hard shadow / reflection borders due to the difference
 // between the smooth normal and geometry
 [CudaDeviceExport] public func geometryOffset(t0: float3, t1: float3, t2: float3, n0: float3, n1: float3, n2: float3, geometry_n: float3, uvw: float3, position: float3) -> float {
+    let cosines: float3 = min(abs(float3(dot(geometry_n, normalize(n0)), dot(geometry_n, normalize(n1)),
+        dot(geometry_n, normalize(n2)))), float3(1.0f));
+    // None where the corners' normals are the face's: angles of 0
+    if (all(cosines == float3(1.0f))) return 0.0f;
     let edge1: float3 = t1 - t0;
     let edge2: float3 = t2 - t0;
     let edge3: float3 = t2 - t1;
     let min_edge_length: float = min(length(edge1), min(length(edge2), length(edge3)));
     let diffs: float3 = float3(distance(position, t0), distance(position, t1), distance(position, t2));
-    let angles: float3 = acos(min(abs(float3(dot(geometry_n, normalize(n0)), dot(geometry_n, normalize(n1)),
-        dot(geometry_n, normalize(n2)))), float3(1.0f)));
+    let angles: float3 = acos(cosines);
     // Limit angles to 45 degrees
     let angle_tan: float3 = clamp(tan(angles), float3(0.0f), float3(PI * 0.25f));
     // Keep geometry offset within reasonable range
