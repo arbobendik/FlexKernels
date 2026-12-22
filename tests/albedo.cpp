@@ -488,6 +488,29 @@ int main() {
         printf("coat r %g at cosine %g: white %.4f, E_c %.4f of %.4f, BSDF() %.4f%s\n", COAT_R[j], COSINES[k], w, b,
             E_C[j][k], e, ok ? "" : "  FAILED");
     }
+    // Coats over a white base, a share of it translucent: 1 at every view, sampled and by BSDF() over both hemispheres
+    for (const float share : {0.0f, 0.4f, 1.0f}) for (const float ior : {1.2f, 1.5f, 2.0f}) {
+        Material m = coated(Vector<float, 3>(1 - share, 1 - share, 1 - share), 0.5f);
+        m.translucent = Vector<float, 3>(share, share, share), m.coat_ior = ior;
+        double worst = 0, off = 0;
+        for (int k = 0; k < 3; k++) {
+            const Vector<float, 3> in_dir(-sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
+            double w = 0, e = 0, e2 = 0;
+            for (unsigned i = 0; i < 1u << 17; i++) {
+                w += sampleBSDF(in_dir, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 17);
+                const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
+                const float z = 2 * u.value - 1, s = sqrtf(fmaxf(0, 1 - z * z));
+                const Vector<float, 3> l(s * cosf(6.2831853f * v.value), s * sinf(6.2831853f * v.value), z);
+                const double f = faceBSDF(in_dir, l, n, n, m, 1, 1.5f, hash(i)).x * 12.566371;
+                e += f / (1 << 17), e2 += f * f / (1 << 17);
+            }
+            worst = fmax(worst, fabs(w - 1)), off = fmax(off, fabs(e - 1) / sqrt(fmax(e2 - e * e, 1e-12) / (1 << 17)));
+        }
+        const bool ok = worst < 1e-4 && off < 4;
+        failed |= !ok;
+        printf("coat of IOR %g over white, %g of it translucent: sampled off 1 by %.4f, BSDF() by %.1f errors%s\n", ior,
+            share, worst, off, ok ? "" : "  FAILED");
+    }
     {
         // Coat normal tilted 20 degrees, the view at cosine 0.5 to it: E_c as about the shading normal; coated glass
         // seen from inside returns all

@@ -94,6 +94,8 @@ __extern_cpp public struct Weights {
     // A stretched metal's rebounces: their albedo and their share toward l, loss.x + mu * (loss.y + mu * loss.z)
     __extern_cpp public float3 rebound;
     __extern_cpp public float3 loss;
+    // diffuse_weight of the light leaving behind, which crosses a coat once
+    __extern_cpp public float3 translucent_weight;
 }
 
 // A vertex's facets, drawn once from its random_state for sampleBSDF and every BSDF toward its lights: the VNDF's
@@ -112,11 +114,12 @@ struct HalfTerms {
     float G1_l;
 }
 
-// The coat at one microfacet coat_h: its own weight, and up and through on the base lobes under it
+// The coat at one microfacet coat_h: its own weight, and up, through and down on the base lobes under it
 struct CoatLayer {
     float3 coat;
     float3 up;
     float3 through;
+    float3 down;
 }
 
 // Tangent and roughness along tangent and bitangent, 0 when isotropic
@@ -865,13 +868,22 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // => coat = material.coat * f_c, behind * coat_tint^2 crossing the coat in and out
     // => up = mix(1, (1 - f_c) * series, material.coat) on the lobes leaving upward
     // => through = mix(1, (1 - f_c) * coat_tint, material.coat) on the refracted lobe crossing the coat once
-    var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f));
+    // down, on the diffuse leaving behind, translucent: past the light's bounces between base and coat, coatSeries'
+    // R_i and base, it crosses no coat again
+    // => down = mix(1, (1 - f_c) * coat_tint / (1 - base * R_i), material.coat), up from behind the coat
+    // A white base of albedo b, translucent 1 - b: b * (1 - R_i) / (1 - b * R_i) + (1 - b) / (1 - b * R_i) = 1
+    var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f), float3(1.0f));
     if (coatUsed() && material.coat > 0.0f && dot(coat_h, coat_h) > 0.0f) {
         let behind: bool = eta_i > eta_o;
         let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, eta_i, behind);
+        let up: float3 = mix(float3(1.0f), (1.0f - f_c) * select(float3(1.0f), coat_series, !behind), material.coat);
+        var down: float3 = up;
+        if (!behind && translucencyUsed() && rgb_to_greyscale(material.translucent) > 0.0f) {
+            down = mix(float3(1.0f), (1.0f - f_c) * material.coat_tint / (1.0f - coatBase(material)
+                * coatInner(coat_frame.ior)), material.coat);
+        }
         layer = CoatLayer(material.coat * f_c * select(float3(1.0f), material.coat_tint * material.coat_tint, behind),
-            mix(float3(1.0f), (1.0f - f_c) * select(float3(1.0f), coat_series, !behind), material.coat),
-            mix(float3(1.0f), (1.0f - f_c) * material.coat_tint, material.coat));
+            up, mix(float3(1.0f), (1.0f - f_c) * material.coat_tint, material.coat), down);
     }
     return layer;
 }
@@ -906,14 +918,25 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
     // => diffuse_weight = 1 - F_dielectric * G1_l, the rest of what it receives
-    let diffuse_weight: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
-        * (1.0f - half.F_dielectric * half.G1_l) * scale * layer.up;
+    let received: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
+        * (1.0f - half.F_dielectric * half.G1_l) * scale;
+    let diffuse_weight: float3 = received * layer.up;
+    let translucent_weight: float3 = received * layer.down;
     let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * scale
         * layer.through;
     let rebound_weight: float3 = rebound * scale * layer.up;
     // Add fresnel term for improved sampling performance
     let reflect_component: float = max(reflect_weight * F_greyscale, 0.0f);
-    let diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
+    var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
+    var share: float = translucentShare(material);
+    if (share > 0.0f) {
+        // Its two sides' weights, a stretched metal's rebounces in both, by translucentShare, the share of the one behind
+        // weighted alike
+        let front: float = diffuse_component;
+        let back: float = max(rgb_to_greyscale(translucent_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
+        diffuse_component += (back - front) * share;
+        share *= select(1.0f, back / diffuse_component, diffuse_component > 0.0f);
+    }
     let refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
     // p_sheen_velvet = min(sheen_component, 1), 1 without base lobes
     // p_lobe = lobe_component / base_component * (1 - p_sheen_velvet)
@@ -931,7 +954,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, 0.0f, rebound_weight, float3(0.0f));
+        coat_component * base_component_inv, share, rebound_weight, float3(0.0f), translucent_weight);
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -1062,7 +1085,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
-        sheen, toon, coated.coat, coated.p_coat, translucentShare(material), drawn.rebound, loss);
+        sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, loss,
+        drawn.translucent_weight);
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
@@ -1146,12 +1170,14 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Since cosine_hemisphere.y is n_dot_l over the unit hemisphere, we can simplify the throughput to:
     // => throughput = albedo * diffuse_weight
     //
-    // Translucent: BSDF = diffuse_weight * translucent / PI behind, PDF = share * |cosine_hemisphere.y| / PI
-    // => throughput = diffuse_weight * translucent / share behind, diffuse_weight * albedo / (1 - share) in front
+    // Translucent: BSDF = translucent_weight * translucent / PI behind, PDF = share * |cosine_hemisphere.y| / PI
+    // => throughput = translucent_weight * translucent / share behind, diffuse_weight * albedo / (1 - share) in front
     let share: float = w.translucent_share;
     let through: bool = dot(n_i, l) < 0.0f;
     let side: float = select(1.0f, select(1.0f - share, share, through), share > 0.0f);
-    var f: float3 = w.diffuse_weight * (select(material.albedo, material.translucent, through && share > 0.0f) / side);
+    let behind: bool = through && share > 0.0f;
+    var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind)
+        * (select(material.albedo, material.translucent, behind) / side);
     // A stretched metal's rebounces in front: + rebound * loss(l) / mean
     if (!through && w.loss.x > 0.0f) {
         let mu: float = dot(n_i, l);
@@ -1352,28 +1378,35 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         float3(0.0f), float3(1.0f));
 }
 
-// The base's light between it and the coat, summed over its bounces, 0 without coat
+// What the coat's inner face of IOR n returns of the base's diffuse light
 // R_e = 2 * integral_0^1 F(x, 1, n) * x dx
 //     = 1/2 + (n - 1)(3n + 1) / (6 (n + 1)^2) + n^2 (n^2 - 1)^2 / (n^2 + 1)^3 * ln((n - 1) / (n + 1))
 //       - 2 n^3 (n^2 + 2n - 1) / ((n^2 + 1)(n^4 - 1)) + 8 n^4 (n^4 + 1) / ((n^2 + 1)(n^4 - 1)^2) * ln(n)
 // R_i = 1 - (1 - R_e) / n^2
-// base = mix(albedo, metalMean, metallic), what the base returns at each meeting
+[ForceInline] func coatInner(n: float) -> float {
+    let n2: float = n * n;
+    let n4: float = n2 * n2;
+    let r_e: float = 0.5f + (n - 1.0f) * (3.0f * n + 1.0f) / (6.0f * (n + 1.0f) * (n + 1.0f))
+        + n2 * (n2 - 1.0f) * (n2 - 1.0f) / ((n2 + 1.0f) * (n2 + 1.0f) * (n2 + 1.0f))
+        * log((n - 1.0f) / (n + 1.0f))
+        - 2.0f * n2 * n * (n2 + 2.0f * n - 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f))
+        + 8.0f * n4 * (n4 + 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f) * (n4 - 1.0f)) * log(n);
+    return 1.0f - (1.0f - r_e) / n2;
+}
+
+// What the base under a coat returns at each meeting: base = mix(albedo, metalMean, metallic)
+[ForceInline] func coatBase(material: Material) -> float3 {
+    return mix(material.albedo, metalMean(material), material.metallic);
+}
+
+// The base's light between it and the coat, summed over its bounces, 0 without coat
 // series = coat_tint * sum_k (base * R_i)^k * (1 - R_i) * coat_tint, k = 0 -> inf, 1 behind
 // => series = coat_tint^2 * (1 - R_i) / (1 - base * R_i)
 [CudaDeviceExport] public func coatSeries(coat_frame: CoatFrame, material: Material) -> float3 {
     var series: float3 = float3(0.0f);
     if (coat_frame.ior > 0.0f) {
-        let n: float = coat_frame.ior;
-        let n2: float = n * n;
-        let n4: float = n2 * n2;
-        let r_e: float = 0.5f + (n - 1.0f) * (3.0f * n + 1.0f) / (6.0f * (n + 1.0f) * (n + 1.0f))
-            + n2 * (n2 - 1.0f) * (n2 - 1.0f) / ((n2 + 1.0f) * (n2 + 1.0f) * (n2 + 1.0f))
-            * log((n - 1.0f) / (n + 1.0f))
-            - 2.0f * n2 * n * (n2 + 2.0f * n - 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f))
-            + 8.0f * n4 * (n4 + 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f) * (n4 - 1.0f)) * log(n);
-        let r_i: float = 1.0f - (1.0f - r_e) / n2;
-        let base: float3 = mix(material.albedo, metalMean(material), material.metallic);
-        series = material.coat_tint * material.coat_tint * (1.0f - r_i) / (1.0f - base * r_i);
+        let r_i: float = coatInner(coat_frame.ior);
+        series = material.coat_tint * material.coat_tint * (1.0f - r_i) / (1.0f - coatBase(material) * r_i);
     }
     return series;
 }
