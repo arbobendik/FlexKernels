@@ -17,7 +17,7 @@
 // under a sun of 0.001 degrees, its image known; K two hollow balls of glass as good as
 // smooth, of roughness 0.003 and 0.01.
 // G a room about a lamp within a globe, J of one object with it, H a ball within a shell under a sky, all hidden from
-// shadow rays, their images known.
+// shadow rays, their images known. B and C a matte and a glossy floor of bumps beside the mesh's own normal.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -95,6 +95,7 @@ static float at = 0;                // The scene's triangles and its camera move
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
 static bool shadowless = false;     // Whether some object casts no shadow (G, H, J)
+static bool bumpy = false;  // Scenes B and C: waves on the floor, slopes up to 0.8
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
@@ -229,7 +230,7 @@ static float lift = 1e-4f;  // Of a ray's start off its surface
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    volumes = id == 'p' || id == 'q' || id == '7', dispersion_on = id == 'r';
+    volumes = id == 'p' || id == 'q' || id == '7', dispersion_on = id == 'r', bumpy = id == 'B' || id == 'C';
     backfacing_black = id == 't', shadowless = id == 'G' || id == 'H' || id == 'J';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
@@ -439,6 +440,7 @@ static void buildScene(char id) {
             if (t.n.y > 0.5f && id == '4') t.m = wall(V(0.7f, 0.7f, 0.7f)), t.m.roughness = 0.4f, t.m.ior = 1.5f;
             if (t.n.x < -0.5f && id == '4') t.na = t.nb = t.nc = V(0.5f, 0, -0.8660254f);
         }
+        if (id == 'C') for (Tri& t : tris) if (t.instance == 0 && t.n.y > 0.5f) t.m.roughness = 0.4f, t.m.ior = 1.5f;
         if (id == '6') {
             addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
             for (Tri& t : tris) if (t.instance == 2) t.na = t.nb = t.nc = scaled(t.n, 0.76604444f)
@@ -789,6 +791,10 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         - lengthv(scaled(t.a, 1 - u - v) + scaled(t.b, u) + scaled(t.c, v) - eye)) > 1e-3f);
     const V smooth = unit(scaled(t.na, 1 - u - v) + scaled(t.nb, u) + scaled(t.nc, v));
     Surface s = Surface{smooth, t.n, copysignf(lift, dotv(smooth, t.n)), t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
+    if (bumpy && t.instance == 0 && t.n.y > 0.5f) {
+        const V p = scaled(t.a, 1 - u - v) + scaled(t.b, u) + scaled(t.c, v);
+        s.bump_n = smooth, s.smooth_n = unit(smooth + V(0.8f * sinf(23 * p.x), 0, 0.8f * sinf(29 * p.z)));
+    }
     // Scene t's light, Blender's Mix Shader by Backfacing: its back no closure, black and not emitting. Seen along
     // dir as FCPT's surfaceAtPath, else (sceneSurfaceAt, no dir) from origin; where neither tells, as at the hit
     // itself, its view the ray just traced
@@ -1374,7 +1380,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678AKGHJ9" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678AKGHJ9BC" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1398,7 +1404,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = mode == "compare" && BDPT_STRATEGY == 0 ? filmed(spp, 31) + filmed(spp, 1) + heard(spp) : 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12345678AKGHJ9", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12345678AKGHJ9BC", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
