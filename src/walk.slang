@@ -717,7 +717,9 @@ func turnToSide(inout sampled: SampleBSDF, in_dir: float3, smooth_n: float3, geo
     if (rough_glass && material.transmission > 0.0f && material.roughness > 0.0f && (sampled.lobe == LOBE_REFRACT
         || sampled.lobe == LOBE_REFLECT)) {
         var rest: float3;
-        let onward: float4 = meetAgain(in_dir, smooth_n, material, eta, facets, far, rest);
+        // One that rough glass's facets bounced on (bounceOn) is glass's as it is
+        var onward: float4 = float4(sampled.throughput, 1.0f);
+        if (sampled.pdf >= 0.0f) onward = meetAgain(in_dir, smooth_n, material, eta, facets, far, rest);
         // Drawn from here on by numbers of its own: by the first meeting's, the facet and the lobe that sent it there would
         // choose again
         let turn: Random = pcg(stream(sampled.random_state, STREAM_ONWARD));
@@ -1402,13 +1404,19 @@ func closuresLight(in_dir: float3, light: TreeSample, surface: Surface, waveleng
         + density * density), weigh);
 }
 
-func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: float3, material: Material, eta_i: float, eta_o: float, competing: bool, facets: Facets, skip_slot: uint = 6u) -> float3 {
+func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: float3, material: Material, eta_i: float, eta_o: float, competing: bool, facets: Facets, random_state: uint, skip_slot: uint = 6u) -> float3 {
     let refracted: bool = dot(geometry_n, - in_dir) * dot(geometry_n, light.dir) <= 0.0f;
     var throughputs: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, light.dir, smooth_n, material, eta_i, eta_o, refracted, facets, throughputs, pdfs);
     if (skip_slot < 6u) pdfs[skip_slot] = 0.0f;
-    return lobeSum(throughputs, pdfs, light.density, competing && light.density != 0.0f) * light.radiance;
+    let weigh: bool = competing && light.density != 0.0f;
+    var f: float3 = lobeSum(throughputs, pdfs, light.density, weigh);
+    if (roughGlass(material, eta_i, eta_o)) {
+        f += glassToward(in_dir, light.dir, smooth_n, material, eta_i, eta_o, refracted, facets, random_state,
+            select(1.0f, light.density, light.density > 0.0f), weigh, false);
+    }
+    return f * light.radiance;
 }
 
 func environmentMapped<S: IScene>(scene: S) -> bool {
@@ -1547,6 +1555,15 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
             terms[i] = terms[i] * pdfs[i] / (select(0.0f, pdfs[i], competing) + pdf);
             f += terms[i];
         }
+    }
+    if (roughGlass(material, eta.x, eta.y)) {
+        // What its facets bounce on, as leaving by the lobe of that side
+        let more: float3 = glassToward(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets,
+            surface.random_state, pdf, competing, true);
+        let slot: uint = select(2u, 1u, refracted);
+        terms[slot] = select(float3(0.0f), terms[slot], pdfs[slot] > 0.0f) + more;
+        pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
+        f += more;
     }
     return f;
 }
@@ -1956,12 +1973,18 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool) -> fl
         sheenProfile(st.v_p, st.n_i, mat), coat_frame, coatSeries(coat_frame, mat), mat, st.eta.x, st.eta.y);
     let g1_v: float = maskingG1(st.v_p, st.n_i, 1.0f, alpha, frame);
     let g1_l: float = maskingG1(st.wo_p, st.n_i, select(1.0f, -1.0f, refracting), alpha, frame);
+    // The first bounce off rough glass, as BSDF() holds it
+    var leaves: float3 = float3(g1_l);
+    if (roughGlass(mat, st.eta.x, st.eta.y)) {
+        let share: float = leavingShare(g1_v, g1_l, refracting);
+        leaves = share * select(glassMasked(w, g1_l, share), float3(1.0f), refracting);
+    }
     if (refracting) {
         let denom: float = st.eta.x * v_dot_h + st.eta.y * l_dot_h;
         let jac_ho: float = st.eta.y * st.eta.y * abs(l_dot_h) / max(denom * denom, LEAST_NORMAL);
-        return w.refract_weight * sqrt(mat.albedo) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
+        return w.refract_weight * sqrt(mat.albedo) * leaves * (g1_v * v_dot_h / n_i_dot_v * jac_ho);
     }
-    return w.F * (g1_v * g1_l / (4.0f * n_i_dot_v));
+    return w.F * leaves * (g1_v / (4.0f * n_i_dot_v));
 }
 
 public struct ManifoldVertex {
@@ -2909,7 +2932,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (hair) lit = hairLight(scene, surface, ray.unit_direction, light, competing); else
                 if (mixed) lit = closuresLight(ray.unit_direction, light, surface, wavelength, competing);
                 else lit = lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y,
-                    competing, facets, skip_slot);
+                    competing, facets, surface.random_state, skip_slot);
             }
         }
         if (arrived) {
@@ -3019,6 +3042,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var dir: float3 = r.dir;
             var refracted: bool = lobe_index == LOBE_REFRACT;
             var wrong_side: bool = false;
+            // Minus the pdf of a ray that rough glass's facets bounced on
+            var bounced: float = 0.0f;
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
             var closure_total: float = 1.0f;
@@ -3073,7 +3098,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 dir = bsdf_sampled.unit_direction;
                 refracted = bsdf_sampled.refracted;
                 lobe = bsdf_sampled;
-                lobe.pdf = select(bsdf_sampled.pdf, 0.0f, wrong_side);
+                // Bounced on, a ray has no density for reuse, only its last bounce's against the light samples; in a
+                // mix, whose light samples hold no such bounces, it counts as one turned back
+                bounced = select(min(bsdf_sampled.pdf, 0.0f), 0.0f, wrong_side);
+                wrong_side = wrong_side || (mixed && bounced < 0.0f);
+                lobe.pdf = select(max(bsdf_sampled.pdf, 0.0f), 0.0f, wrong_side);
             }
             // Connections evaluate the given direction
             if (connect || arrived) {
@@ -3129,7 +3158,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 (arrived && inverse_footprint && (emit_end || (k == end && end_type == END_ENV && mapped)))
                 || (!arrived && b < last_b
                     && (!connect || (rough && (emit_end || (rc == RC_ENV && mapped))))));
-            var mis_pdf: float = lobe.pdf;
+            var mis_pdf: float = max(lobe.pdf, -bounced);
             if (mixed && !hair && mis_live) {
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
@@ -3211,9 +3240,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
             if (scene.manifoldUsed() && !straight) {
                 // A ray redrawn past the face, x's or a caster's, which no SMS solution takes, leaves its light the path tracer's
-                if (manifold_from_x) manifold_state = select(0u, manifold_state + 1u, !wrong_side && lobe_index == select(LOBE_REFLECT, LOBE_REFRACT, caster_refracting));
+                if (manifold_from_x) manifold_state = select(0u, manifold_state + 1u, !wrong_side && bounced == 0.0f && lobe_index == select(LOBE_REFLECT, LOBE_REFRACT, caster_refracting));
                 // mixed x: SMS over every non-delta closure lobe (manifoldVertexWeight)
-                else manifold_state = select(0u, 1u, !wrong_side && nee && !hair && !at_caster && b < last_b
+                else manifold_state = select(0u, 1u, !wrong_side && bounced == 0.0f && nee && !hair && !at_caster && b < last_b
                     && ((mixed && !delta) || (!mixed && (spread_out || roughness >= MANIFOLD_ROUGH))));
             }
         } else {

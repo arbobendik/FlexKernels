@@ -1032,7 +1032,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         vertex.index = count;
         lights[count - 1u] = vertex;
         let out_dir: float3 = sampled.unit_direction;
-        if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
+        // A ray that rough glass's facets bounced on is the camera subpath's alone, of no density
+        if (count >= most || sampled.pdf < 0.0f || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
             break;
         }
         delta_eta = select(float2(1.0f), eta, sampled.lobe == LOBE_REFRACT);
@@ -1479,6 +1480,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (wrongSide(is_inside, sampled.refracted, sampled.unit_direction, faced.geometry_n)) {
             turnToSide(sampled, in_dir, faced.smooth_n, faced.geometry_n, material, eta, facets,
                 scene.roughGlassUsed());
+            sampled.pdf = -1.0f;
+        }
+        if (sampled.pdf < 0.0f) {
             sampled.pdf = 0.0f;
             dvc = 0.0f;
         }

@@ -716,14 +716,23 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // The VNDF's density of the half vector for the refraction and the reflection alone, where its lobe has a share
     if (select(w.p_reflect, w.p_refract, refracted) > 0.0f) {
         let pdf_h: float = vndfPDF(v, ggx_n, n_i, abs(n_dot_v), alpha, frame, w.v_dot_h);
+        let G1_l: float = maskingG1(out_dir, n_i, select(1.0f, -1.0f, refracted), alpha, frame);
+        // Off rough glass G1_l is the chance to leave, in the density, as sampleBSDF draws it
+        let glass: bool = roughGlass(material, eta_i, eta_o);
+        var leaves: float = 1.0f;
+        var masked: float3 = float3(G1_l);
+        if (glass) {
+            leaves = leavingShare(maskingG1(v, n_i, 1.0f, alpha, frame), G1_l, refracted);
+            masked = select(glassMasked(w, G1_l, leaves), float3(1.0f), refracted);
+        }
         if (refracted) {
             // Refraction
-            pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o);
-            throughputs[1] = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), material, w);
+            pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o) * leaves;
+            throughputs[1] = refractBSDF(masked.x, material, w);
         } else {
             // Reflection at out_dir's reflective half vector
-            pdfs[2] = reflectPDF(pdf_h, w);
-            throughputs[2] = reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w);
+            pdfs[2] = reflectPDF(pdf_h, w) * leaves;
+            throughputs[2] = reflectBSDF(1.0f, w) * masked;
         }
     }
     // Sheen
@@ -1617,12 +1626,31 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 #endif
     // The VNDF's density of ggx_n, the refraction's and the reflection's
     let pdf_h: float = vndfPDF(v, ggx_n, n_i, n_i_dot_v, alpha, frame, w.v_dot_h);
-    // Refractive case
-    if (u - toon_share < w.p_diffuse + w.p_refract) {
-        return refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+    // Refractive case, otherwise assume reflective case
+    let refracts: bool = u - toon_share < w.p_diffuse + w.p_refract;
+    var sampled: SampleBSDF;
+    if (refracts) {
+        sampled = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+    } else {
+        sampled = reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
     }
-    // Otherwise assume reflective case.
-    return reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
+    if (roughGlass(material, eta_i, eta_o)) {
+        let G1_l: float = maskingG1(sampled.unit_direction, n_i, select(1.0f, -1.0f, refracts), alpha, frame);
+        let G1_v: float = maskingG1(v, n_i, 1.0f, alpha, frame);
+        let leaves: float = leavingShare(G1_v, G1_l, refracts);
+        let random_g: Random = pcg(stream(random_state, STREAM_FACETS));
+        let random_l: Random = pcg(random_g.state);
+        var height: float = pow(random_g.value, G1_v);
+        sampled.pdf *= leaves;
+        if (climbs(height, G1_l, sampled.unit_direction, n_i, alpha, frame, refracts, random_l.value)) {
+            sampled.throughput *= select(glassMasked(w, G1_l, leaves), float3(1.0f), refracts) / G1_l;
+        } else {
+            sampled.throughput = select(w.onward / w.p_reflect, refractBSDF(1.0f, material, w), refracts);
+            sampled = bounceOn(sampled, height, n_i, alpha, frame, material, eta_i, eta_o, random_l.state, float3(0.0f),
+                0.0f, false, false).sampled;
+        }
+    }
+    return sampled;
 }
 
 // Rough glass: a bounce that another facet stops bounces on there, not lost: Smith's microsurface
@@ -1756,6 +1784,37 @@ func facetToward(v: float3, l: float3, height: float, n: float3, alpha: float, f
     }
     return Bounced(SampleBSDF(ray.unit_direction, float3(0.0f), ray.random_state, ray.refracted, LOBE_REFLECT,
         -LEAST_NORMAL), lit);
+}
+
+// What rough glass's further bounces send toward a light sample, over its density, refracted where l lies behind the
+// face: the first bounce drawn as sampleBSDF's, by its lobes' weights
+[noinline] [CudaDeviceExport] public func glassToward(in_dir: float3, l: float3, smooth_n: float3, material: Material,
+    eta_i: float, eta_o: float, refracted: bool, facets: Facets, random_init: uint, density: float, competing: bool,
+    sky: bool) -> float3 {
+    let v: float3 = negate(in_dir);
+    let n_i: float3 = smooth_n * sign(dot(smooth_n, v));
+    let alpha: float = material.roughness * material.roughness;
+    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
+    let coat_frame: CoatFrame = coatFrame(material, n_i);
+    let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h, frame,
+        sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material), material, eta_i, eta_o);
+    let through: float3 = w.refract_weight * sqrt(material.albedo) * sign(length(w.refracted));
+    let reflects: float = rgb_to_greyscale(w.onward);
+    let both: float = reflects + rgb_to_greyscale(through);
+    let random_f: Random = pcg(stream(random_init, STREAM_FACETS + 1u));
+    let random_g: Random = pcg(random_f.state);
+    let passes: bool = random_f.value * both >= reflects;
+    let dir: float3 = select(normalize(reflect(in_dir, facets.h)), w.refracted, passes);
+    let random_l: Random = pcg(random_g.state);
+    var height: float = pow(random_g.value, maskingG1(v, n_i, 1.0f, alpha, frame));
+    let G1_l: float = maskingG1(dir, n_i, select(1.0f, -1.0f, passes), alpha, frame);
+    if (!(both > 0.0f) || refracted != (dot(n_i, l) < 0.0f)
+        || climbs(height, G1_l, dir, n_i, alpha, frame, passes, random_l.value)) {
+        return float3(0.0f);
+    }
+    let part: float3 = select(w.onward / reflects, through / (both - reflects), passes) * both;
+    return bounceOn(SampleBSDF(dir, part, 0u, passes, LOBE_REFRACT, 0.0f), height, n_i, alpha, frame, material, eta_i,
+        eta_o, random_l.state, l, density, competing, sky).lit;
 }
 
 [CudaDeviceExport] public func drawFacets(in_dir: float3, n: float3, material: Material, random_state: uint) -> Facets {
