@@ -371,6 +371,14 @@ static void buildScene(char id) {
             addBall(4, V(-0.48f, -0.5f, 0), 0.48f, 0, metal(V(0.9f, 0.9f, 0.9f), 0), 1);
             addBall(5, V(0.48f, -0.5f, 0), 0.48f, 0, rough, 1);
         }
+        if (id == '9') {
+            // A white Lambert half covered, facing the camera, a tinted pane of IOR 1 behind its right half, the sky alone
+            tris.clear(), offsets.clear(), setSky(16, 8, V(0.5f, 0.5f, 0.5f)), p_sky = 1;
+            addQuad(2, V(-3, -3, 0), V(3, -3, 0), V(3, 3, 0), V(-3, 3, 0), lambert(V(0.9f, 0.9f, 0.9f)), V(0, 0, 1));
+            tris.back().coverage = tris[tris.size() - 2].coverage = 0.5f;
+            addQuad(3, V(0, -3, -0.5f), V(3, -3, -0.5f), V(3, 3, -0.5f), V(0, 3, -0.5f), glass(1.0f, V(0.3f, 0.8f, 0.9f)),
+                V(0, 0, 1));
+        }
         if (id == 'o') {
             // A yellow Lambert half covered before the back wall, a tinted pane of IOR 1 nearer the camera
             addQuad(2, V(-0.7f, -0.9f, -0.4f), V(-0.1f, -0.9f, -0.4f), V(-0.1f, 0.1f, -0.4f), V(-0.7f, 0.1f, -0.4f),
@@ -1337,8 +1345,8 @@ int main(int argc, char** argv) {
             limits.push_back({" v0", 0x1F7DF7DFu & ~(0x1Fu << 18)}),
                 limits.push_back({" v1", (0x1F7DF7DFu & ~(0x1Fu << 18)) | 1u << 18}),
                 limits.push_back({" t3", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 3u << 24});
-        // Scenes o's and u's panes under 1 and 2 transparent passes
-        if ((scene == 'o' || scene == 'u') && rows == "all")
+        // Scenes o's, u's and 9's panes under 1 and 2 transparent passes
+        if ((scene == 'o' || scene == 'u' || scene == '9') && rows == "all")
             limits.push_back({" t1", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 1u << 24}),
                 limits.push_back({" t2", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 2u << 24});
         // Blender's default limits by kind: diffuse 4, glossy 4, transmission 12, volume 0, transparent 8

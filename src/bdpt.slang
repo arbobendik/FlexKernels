@@ -1518,7 +1518,12 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (total > 0.0f) sampled = sampleBSDF(in_dir, faced.smooth_n, material, eta.x, eta.y, facets,
             faced.random_state, float2(0.0f));
         if (total > 0.0f && sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
-            // A straight pass, no vertex, as the path tracer's
+            // A straight pass, no vertex, as the path tracer's; the camera's own edge ends at the limit of passes by itself,
+            // its last passes uncounted at no vertex before it
+            if (viewed && extractBits(counts, BOUNCE_TRANSPARENT, 5u) > extractBits(limits, BOUNCE_TRANSPARENT, 5u)) {
+                finished = true;
+                continue;
+            }
             beta *= sampled.throughput * total;
             counts = counted(counts, BOUNCE_TRANSPARENT);
             bdptCross(scene, surface, hit, in_dir, in_dir, wavelength, medium, filling);
