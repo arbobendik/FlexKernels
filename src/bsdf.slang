@@ -721,7 +721,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Diffuse
     if (diffuse_on && w.p_diffuse > 0.0f) {
         pdfs[0] = diffusePDF(n_i_dot_l, abs(n_dot_v), material, w);
-        throughputs[0] = diffuseBSDF(out_dir, n_i, material, w);
+        throughputs[0] = diffuseBSDF(out_dir, n_i, material, w, frame);
     }
     // The VNDF's density of the half vector for the refraction and the reflection alone, where its lobe has a share
     if (select(w.p_reflect, w.p_refract, refracted) > 0.0f) {
@@ -1090,9 +1090,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // => as much leaves toward each view as without pass(l), and white returns of a light from one direction the 1 it
 // receives within the fit, where the view's side alone returned up to 1.66
 // (1 / mean, pass(l)), by diffuseBSDF alone: of what else reads the gloss, only a coat and a sheen need its mean
-[ForceInline] func glossLight(r: float, l: float3, n_i: float3, mu: float, material: Material) -> float2 {
+[ForceInline] func glossLight(r: float, l: float3, n_i: float3, mu: float, material: Material, frame: AnisotropicFrame)
+    -> float2 {
     if (!(r * r > 0.0f)) return float2(1.0f);
-    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let gloss: float3 = glossOver(r, material, frame);
     return float2(gloss.z, glossPass(glossToward(gloss.xy, l, n_i, frame), abs(mu)));
 }
@@ -1335,7 +1335,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         alpha > 0.0f && v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
 }
 
-[CudaDeviceExport] public func diffuseBSDF(l: float3, n_i: float3, material: Material, w: Weights) -> float3 {
+[CudaDeviceExport] public func diffuseBSDF(l: float3, n_i: float3, material: Material, w: Weights,
+    frame: AnisotropicFrame) -> float3 {
     // BSDF = diffuse_weight * albedo / PI
     // => BSDF * n_dot_l = diffuse_weight * albedo * n_dot_l / PI
 
@@ -1354,7 +1355,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let behind: bool = through && share > 0.0f;
     // Under a gloss: * pass(l) / mean
     let mu: float = dot(n_i, l);
-    let gloss: float2 = glossLight(w.gloss, l, n_i, mu, material);
+    let gloss: float2 = glossLight(w.gloss, l, n_i, mu, material, frame);
     var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind) * gloss.x * gloss.y
         * (select(material.albedo, material.translucent, behind) / side);
     // Under a coat: * what it passes of a light from l, 1 - what it returns of it: about a normal n_c tilted from n_i
@@ -1377,7 +1378,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 // Diffuse case of sampleBSDF, u its draw over the base lobes
 [CudaDeviceExport] public func diffuseSample(u: float, n_i: float3, n_i_dot_v: float, material: Material, w: Weights,
-    random_state: uint) -> SampleBSDF {
+    frame: AnisotropicFrame, random_state: uint) -> SampleBSDF {
     let random_d: float2 = drawPair(random_state, NOISE_DIR_1);
     // Sample cosine weighted hemisphere
     let cosine_hemisphere: float3 = sampleCosWeightedHemisphere(random_d.x, random_d.y);
@@ -1385,7 +1386,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let through: bool = u < w.p_diffuse * w.translucent_share;
     let toward: float = select(cosine_hemisphere.y, - cosine_hemisphere.y, through);
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
-    return SampleBSDF(dir, diffuseBSDF(dir, n_i, material, w), random_state, through, LOBE_DIFFUSE,
+    return SampleBSDF(dir, diffuseBSDF(dir, n_i, material, w, frame), random_state, through, LOBE_DIFFUSE,
         diffusePDF(toward, n_i_dot_v, material, w));
 }
 
@@ -1749,7 +1750,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let u: float = random_p.value - w.p_sheen_velvet - w.p_coat;
     // Diffuse case
     if (u < w.p_diffuse) {
-        return diffuseSample(u, n_i, n_i_dot_v, material, w, random_state);
+        return diffuseSample(u, n_i, n_i_dot_v, material, w, frame, random_state);
     }
 #ifdef FK_TOON
     // Toon case

@@ -41,7 +41,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     TermsV throughput;
     if (lobe == 0) {
         pdf = diffusePDF(n_i_dot_l, n_i_dot_v, m, w);
-        throughput = diffuseBSDF(out_dir, n_i, m, w);
+        throughput = diffuseBSDF(out_dir, n_i, m, w, frame);
     } else if (lobe == 1) {
         pdf = refractPDF(dot_0(out_dir, h), vndfPDF(v, h, n_i, n_i_dot_v, alpha, frame, w.v_dot_h), w, eta_i, eta_o);
         throughput = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), m, w);

@@ -53,7 +53,7 @@ const LOBES = /* wgsl */ `
 fn parity_throughput(l: vec3<f32>, n_i: vec3<f32>, alpha: f32, material: Material, lobes: Weights, lobe: u32)
     -> vec3<f32> {
     let frame = anisotropicFrame(material, n_i);
-    if (lobe == 0u) { return diffuseBSDF(l, n_i, material, lobes); }
+    if (lobe == 0u) { return diffuseBSDF(l, n_i, material, lobes, frame); }
     if (lobe == 1u) { return refractBSDF(maskingG1(l, n_i, -1.0, alpha, frame), material, lobes); }
     return reflectBSDF(maskingG1(l, n_i, 1.0, alpha, frame), lobes);
 }
