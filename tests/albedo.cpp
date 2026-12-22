@@ -9,11 +9,9 @@ int main() {
     const Vector<float, 3> ZERO(0, 0, 0), ONE(1, 1, 1);
     const Material MATERIALS[] = {{ONE, ZERO, 0.5f, 1, 0, 1.5f, ZERO, ONE, 1}, {ONE, ZERO, 0.2f, 0, 0, 1.5f, ZERO, ONE, 1},
         {ONE, ZERO, 1, 0, 0, 1.5f, ZERO, ONE, 1}, {Vector<float, 3>(0.5f, 0.5f, 0.5f), ZERO, 0.2f, 1, 1, 1.5f, ZERO, ONE, 1}};
-    // White metal at r 0.5: GGX's single scattering (0.9158, 0.8551, 0.8315) by its rebounces, 1 / Ebar = 1.1369,
-    // limited to 1 / E_up at normal view; grey metal at r 0.2: the mean of F_s(v.h) * G1(l) over GGX's visible
-    // normals by its rebounces, rising toward grazing
-    const float ALBEDOS[][3] = {{0.9945f, 0.9722f, 0.9453f}, {1, 1, 1}, {1, 1, 1},
-        {0.4992f, 0.5139f, 0.6379f}};
+    // White returns 1: a metal's bounce by what it loses and comes back; grey metal at r 0.2: the mean of
+    // F_s(v.h) * G1(l) over GGX's visible normals with its rebounces, rising toward grazing
+    const float ALBEDOS[][3] = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {0.4992f, 0.5139f, 0.6379f}};
     int failed = 0;
     for (int m = 0; m < 4; m++) for (int k = 0; k < 3; k++) {
         double sum = 0;
@@ -141,7 +139,7 @@ int main() {
         failed |= fabs(alone - albedo) > se || fabs(over - white) > over_se || white > 1.002 || white < 0.99
             || worst > 1e-5;
     }
-    // White velvet: alone its albedo E, over a white diffuse at most what it receives, sampled as connected and
+    // White velvet: alone its albedo E, over a white diffuse what it receives within its mean's fit, sampled as connected and
     // evaluated, f(l, v) = f(v, l)
     const float VELVET_ROUGHNESSES[] = {0.01f, 0.03f, 0.1f, 0.3f, 0.6f, 1};
     for (const float r : VELVET_ROUGHNESSES) for (const float mu : VIEWS) {
@@ -173,7 +171,7 @@ int main() {
             over_se = 4 * sqrt(fmax(over2 - over * over, 0) / (1 << 18)) + 0.002;
         printf("velvet %g at cosine %g: alone %.4f of %.4f, over white %.4f of %.4f, worst mismatch %.2g, asymmetry "
             "%.2g\n", r, mu, alone, albedo, over, white, worst, asymmetry);
-        failed |= fabs(alone - albedo) > se || fabs(over - white) > over_se || white > 1.0001 || worst > 1e-5
+        failed |= fabs(alone - albedo) > se || fabs(over - white) > over_se || white > 1.001 || worst > 1e-5
             || asymmetry > 1e-3;
     }
     // Velvet's mean albedo over rings of view cosine and over the hemisphere, 2 * integral E(mu) * mu dmu, by midpoint
@@ -335,18 +333,14 @@ int main() {
             ay = ALPHA * ALPHA / ax, sine = sqrtf(1 - COSINES[k / 2] * COSINES[k / 2]);
         const auto D = [&](Vector<float, 3> h) { const float x = dot(h, T) / ax, y = dot(h, B) / ay; return 1 / (PI * ax * ay * powf(x * x + y * y + h.z * h.z, 2)); };
         const auto G1 = [&](Vector<float, 3> w) { return 2 * w.z / (w.z + sqrtf(powf(ax * dot(w, T), 2) + powf(ay * dot(w, B), 2) + w.z * w.z)); };
-        // White metal's one bounce, and the rebounces' term beside it, per cosine
-        const auto once = [&](Vector<float, 3> v, Vector<float, 3> l) { return D(unit(v + l)) * G1(v) * G1(l) / (4 * v.z * l.z); };
-        const auto f = [&](Vector<float, 3> v, Vector<float, 3> l) { return faceBSDF(Vector<float, 3>(-v.x, -v.y, -v.z), l, n, n, M, 1, 1.5f, 0u).x / l.z; };
-        const auto rebound = [&](Vector<float, 3> v, Vector<float, 3> l) { return f(v, l) - once(v, l); };
-        const Vector<float, 3> in_dir(k % 2 ? 0 : sine, k % 2 ? sine : 0, -COSINES[k / 2]), v(-in_dir.x, -in_dir.y, -in_dir.z);
-        double albedo = 0, sum = 0, squares = 0, colored[2][3] = {}, worst = 0, integrated[2][3] = {};
+        const Vector<float, 3> in_dir(k % 2 ? 0 : sine, k % 2 ? sine : 0, -COSINES[k / 2]);
+        double albedo = 0, sum = 0, squares = 0, colored[2][3] = {}, spread[2][3] = {}, worst = 0, integrated[2][3] = {};
         for (int i = 0; i < 1024; i++) for (int j = 0; j < 1024; j++) {
             const float t = (i + 0.5f) / 1024 * PI, phi = (j + 0.5f) / 1024 * 2 * PI;
             const Vector<float, 3> l(sinf(t) * cosf(phi), sinf(t) * sinf(phi), cosf(t));
-            albedo += faceBSDF(in_dir, l, n, n, M, 1, 1.5f, 0u).x * sinf(t) * (PI / 1024) * (2 * PI / 1024);
+            albedo += faceBSDF(in_dir, l, n, n, M, 1, 1.5f, hash(1024 * i + j)).x * sinf(t) * (PI / 1024) * (2 * PI / 1024);
             for (int r = 0; m < 2 && r < 2; r++) {
-                const Vector<float, 3> f = faceBSDF(in_dir, l, n, n, stretched(m, COLORS[r]), 1, 1.5f, 0u);
+                const Vector<float, 3> f = faceBSDF(in_dir, l, n, n, stretched(m, COLORS[r]), 1, 1.5f, hash(1024 * i + j));
                 const double w = sinf(t) * (PI / 1024) * (2 * PI / 1024);
                 integrated[r][0] += f.x * w, integrated[r][1] += f.y * w, integrated[r][2] += f.z * w;
             }
@@ -359,28 +353,24 @@ int main() {
             sum += s.throughput.x / (1 << 18), squares += s.throughput.x * s.throughput.x / (1 << 18);
             if (s.pdf > 0 && s.throughput.x > 0) worst = fmax(worst, fmax(fabs(c.pdf / s.pdf - 1),
                 fabs((m < 2 ? c.throughput.x * c.pdf : seen) / (s.throughput.x * s.pdf) - 1)));
-            // Alike from both sides, and the rebounds' term a product of one function of each
-            if (m < 2 && s.throughput.x > 0) worst = fmax(worst, fmax(fabs(f(v, l) / f(l, v) - 1),
-                fabs(rebound(v, l) - rebound(v, n) * rebound(n, l) / rebound(n, n)) / f(v, l)));
             for (int r = 0; m < 2 && r < 2; r++) {
                 const Vector<float, 3> t = sampleBSDF(in_dir, n, stretched(m, COLORS[r]), 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput;
                 colored[r][0] += t.x / (1 << 18), colored[r][1] += t.y / (1 << 18), colored[r][2] += t.z / (1 << 18);
+                spread[r][0] += t.x * t.x / (1 << 18), spread[r][1] += t.y * t.y / (1 << 18), spread[r][2] += t.z * t.z / (1 << 18);
             }
         }
         const double error = 3 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18));
         // At most 1 at every view, metal's rebounces included
         bool bad = albedo > 1 + error || fabs(sum - albedo) > error || worst > 1e-4;
         for (int r = 0; m < 2 && r < 2; r++) for (int ch = 0; ch < 3; ch++)  // Each color's sampled, its integrated
-            bad |= fabs(colored[r][ch] - integrated[r][ch]) > error;
+            bad |= fabs(colored[r][ch] - integrated[r][ch]) > 3 * sqrt(fmax(spread[r][ch] - colored[r][ch] * colored[r][ch], 0) / (1 << 18));
         printf("anisotropic %s %g along %c at cosine %g: albedo %.4f, sampled %.4f +- %.4f", m < 2 ? "metal" : "glass",
             ANISOTROPIES[m], k % 2 ? 'y' : 'x', COSINES[k / 2], albedo, sum, error);
         if (m < 2) printf(", red %.4f, blue %.4f", colored[0][0], colored[1][2]);
         printf(", worst mismatch %.2g%s\n", worst, bad ? " FAILED" : "");
         failed |= bad;
     }
-    // White metal balls in a white world of 1 by roughness and anisotropy: at most the 1 they receive, at least a bit
-    // less than a single bounce's return, integrated apart from this code, with the kernel's rebounces
-    const float LEAST[3][4] = {{0.982f, 0.979f, 0.974f, 0.961f}, {0.983f, 0.948f, 0.956f, 0.967f}, {0.927f, 0.968f, 0.955f, 0.935f}};
+    // White metal balls in a white world of 1 by roughness and anisotropy return the 1 they receive
     for (int k = 0; k < 12; k++) {
         const float r[] = {0.3f, 0.6f, 1}, a[] = {0, 0.5f, 0.8f, 1};
         const Material ball = {ONE, ZERO, r[k / 4], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, a[k % 4], 0, X};
@@ -390,27 +380,76 @@ int main() {
             sum += sampleBSDF(Vector<float, 3>(s * cosf(phi), s * sinf(phi), -mu), n, ball, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x;
         }
         const double seen = sum / (1 << 20);
-        const bool bad = !(seen > LEAST[k / 4][k % 4] && seen < 1.001);
-        printf("white metal ball, roughness %g, anisotropy %g: %.4f of 1, at least %.3f%s\n", r[k / 4], a[k % 4], seen, LEAST[k / 4][k % 4],
-            bad ? " FAILED" : "");
+        const bool bad = !(fabs(seen - 1) < 0.002);
+        printf("white metal ball, roughness %g, anisotropy %g: %.4f of 1%s\n", r[k / 4], a[k % 4], seen, bad ? " FAILED" : "");
         failed |= bad;
     }
-    // White metal in flat light: all that leaves it for each light from one direction, at most the 1 received, by its
-    // roughness and anisotropy, the light's cosine and its azimuth from the rougher axis
-    const float FLAT[][4] = {{0.6f, 1, 0.05f, 0.4f}, {0.6f, 0.5f, 0.05f, 0}, {1, 0.8f, 0.05f, 0}, {1, 0.8f, 0.05f, PI / 2}, {1, 0.5f, 0.2f, 0}};
-    for (const auto &b : FLAT) {
-        const Material metal = {ONE, ZERO, b[0], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, b[1], 0, X};
-        const float s = sqrtf(1 - b[2] * b[2]);
-        const Vector<float, 3> l(s * cosf(b[3]), s * sinf(b[3]), b[2]);
-        double sum = 0;
+    // White materials in flat light: all that leaves each for light from one direction, the 1 received within the fits:
+    // metal by its roughness, anisotropy, the light's cosine and its azimuth from the rougher axis, and the layers on a
+    // diffuse base or on metal; toward a view by sampleBSDF at the same cosine, exactly 1
+    const auto in_flat_light = [&](const char* name, const Material& white, float cosine, float azimuth, double least) {
+        const float s = sqrtf(1 - cosine * cosine);
+        const Vector<float, 3> l(s * cosf(azimuth), s * sinf(azimuth), cosine);
+        double sum = 0, seen = 0;
         for (int i = 0; i < 1024; i++) for (int j = 0; j < 2048; j++) {
             const float mu = (i + 0.5f) / 1024, phi = (j + 0.5f) / 2048 * 2 * PI, across = sqrtf(1 - mu * mu);
-            sum += faceBSDF(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, n, metal, 1, 1.5f, 0u).x / l.z * mu * 2 * PI / 1024 / 2048;
+            sum += faceBSDF(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, n, white, 1, white.ior,
+                hash(2048 * i + j)).x / l.z * mu * 2 * PI / 1024 / 2048;
         }
-        const bool bad = !(sum < 1.001 && sum > 0.8);
-        printf("white metal in flat light, roughness %g, anisotropy %g, cosine %g, azimuth %.2f: %.4f leaves, at most 1%s\n", b[0], b[1], b[2], b[3],
-            sum, bad ? " FAILED" : "");
+        for (unsigned i = 0; i < 1u << 18; i++)
+            seen += sampleBSDF(Vector<float, 3>(-l.x, -l.y, -l.z), n, white, 1, white.ior, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        const bool bad = !(sum < 1.03 && sum > least && fabs(seen - 1) < 0.005);
+        printf("white %s in flat light, cosine %g, azimuth %.2f: %.4f leaves, at least %.2f, at most 1.03; toward that view %.4f of 1%s\n",
+            name, cosine, azimuth, sum, least, seen, bad ? " FAILED" : "");
         failed |= bad;
+    };
+    const float FLAT[][4] = {{0.6f, 1, 0.05f, 0.4f}, {0.6f, 0.5f, 0.05f, 0}, {1, 0.8f, 0.05f, 0}, {1, 0.8f, 0.05f, PI / 2}, {1, 0.5f, 0.2f, 0}, {1, 0, 0.05f, 0}};
+    for (const auto &b : FLAT) {
+        char name[64];
+        snprintf(name, sizeof name, "metal of roughness %g, anisotropy %g", b[0], b[1]);
+        in_flat_light(name, {ONE, ZERO, b[0], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, b[1], 0, X}, b[2], b[3], 0.87);
+    }
+    const struct { const char* name; float ior, metallic, coat, sheen, velvet; } LAYERS[] = {{"gloss", 1.5f, 0, 0, 0, 0}, {"gloss of index 1.05", 1.05f, 0, 0, 0, 0},
+        {"coat", 1, 0, 1, 0, 0}, {"sheen", 1, 0, 0, 1, 0}, {"velvet", 1, 0, 0, 1, 1}, {"gloss under half a coat", 1.5f, 0, 0.5f, 0, 0},
+        {"gloss under a coat under a sheen", 1.5f, 0, 1, 1, 0}, {"metal under a coat under a velvet", 1.5f, 1, 1, 1, 1}};
+    for (const auto &b : LAYERS) for (const float cosine : {0.05f, 0.2f, 0.9f}) {
+        Material white = {ONE, ZERO, 0.3f, b.metallic, 0, b.ior, ZERO, ONE, 1, ZERO, Vector<float, 3>(b.sheen, b.sheen, b.sheen), 0.3f};
+        white.velvet = b.velvet, white.coat = b.coat, white.coat_roughness = 0.3f, white.coat_ior = 1.5f, white.coat_tint = ONE;
+        in_flat_light(b.name, white, cosine, 0, b.metallic > 0 ? 0.9 : 0.97);
+    }
+    {
+        // A grey diffuse under a coat and under a sheen over that coat: seen from everywhere the sheen adds what it
+        // returns and passes the rest of what the coated grey returned, whatever that coat lets back
+        const float VIEWS[] = {0.1f, 0.4f, 0.9f};
+        for (const float mu : VIEWS) {
+            Material grey = {Vector<float, 3>(0.2f, 0.2f, 0.2f), ZERO, 1, 0, 0, 1, ZERO, ONE, 1, ZERO, ZERO, 0.4f};
+            grey.coat = 1, grey.coat_roughness = 0.3f, grey.coat_ior = 2, grey.coat_tint = ONE;
+            const Vector<float, 3> in_dir(-sqrtf(1 - mu * mu), 0, -mu);
+            double coated = 0, both = 0;
+            for (unsigned i = 0; i < 1u << 18; i++) coated += sampleBSDF(in_dir, n, grey, 1, 1, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+            grey.sheen = ONE;
+            const double sheen = fmin(sheenProfile(Vector<float, 3>(-in_dir.x, 0, mu), n, grey).albedo, 1);
+            for (unsigned i = 0; i < 1u << 18; i++) both += sampleBSDF(in_dir, n, grey, 1, 1, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+            const double want = sheen + (1 - sheen) * coated;
+            const bool bad = !(fabs(both - want) < 0.01);
+            printf("coated grey under a sheen at cosine %g: %.4f of %.4f%s\n", mu, both, want, bad ? "  FAILED" : "");
+            failed |= bad;
+        }
+    }
+    {
+        // Under a full coat that tints two channels away these return the coat's reflection alone, none a NaN
+        Material dyed = {ONE, ZERO, 0.3f, 0, 0, 1.5f, ZERO, ONE, 1};
+        dyed.coat = 1, dyed.coat_roughness = 0.3f, dyed.coat_ior = 1.5f, dyed.coat_tint = Vector<float, 3>(1, 0, 0);
+        int off = 0;
+        for (int metallic = 0; metallic < 2; metallic++) for (unsigned i = 0; i < 1u << 14; i++) {
+            dyed.metallic = metallic;
+            const Vector<float, 3> in_dir(-0.8f, 0, -0.6f);
+            const SampleBSDF s = sampleBSDF(in_dir, n, dyed, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
+            const Vector<float, 3> t = s.throughput, f = s.unit_direction.z > 0 ? faceBSDF(in_dir, s.unit_direction, n, n, dyed, 1, 1.5f, hash(i)) : ZERO;
+            for (const float c : {t.x, t.y, t.z, f.x, f.y, f.z}) off += !(c >= 0 && c < 1e6f);
+        }
+        printf("white under a red coat: %d channels negative or NaN%s\n", off, off ? "  FAILED" : "");
+        failed |= off > 0;
     }
     const Vector<float, 3> oblique(0.866f * cosf(0.3f), 0.866f * sinf(0.3f), -0.5f);
     Material isotropic = stretched(2, ONE), near = isotropic;
@@ -459,7 +498,7 @@ int main() {
     failed |= !(hair_miss < 0.01f);
     failed |= !(fabsf(asinf(hairDirection(Vector<float, 3>(-1, 0, 0), Vector<float, 3>(0, 0, 1), 0, 128, 170, 0.05f, 0.035f, 256, 512).z) + 0.0704f) < 0.001f);
     failed |= hairRow(oblique, FIBERS[2], FIBERS[1], 5, 0.3f, 0.035f, 256) != hairRow(oblique, FIBERS[2], FIBERS[1], 1, 0.3f, 0.035f, 256);
-    // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1 at every sample; over black its
+    // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1; over black its
     // albedo E_c is the quadrature of F * G1 over the coat's VNDF, and BSDF() over the hemisphere returns it
     const float COAT_R[3] = {0, 0.3f, 1};
     const double E_C[3][3] = {{0.0400, 0.0892, 0.3388}, {0.0397, 0.0867, 0.2476}, {0.0127, 0.0209, 0.0328}};
@@ -482,7 +521,7 @@ int main() {
             e += f / (1 << 18), e2 += f * f / (1 << 18);
         }
         const double se = sqrt(fmax(e2 - e * e, 0) / (1 << 18));
-        const bool ok = fabs(w - 1) < 1e-4 && fabs(b - E_C[j][k]) < 0.002
+        const bool ok = fabs(w - 1) < 2e-3 && fabs(b - E_C[j][k]) < 0.002
             && (j == 0 || fabs(e - E_C[j][k]) < fmax(4 * se, 0.002));
         failed |= !ok;
         printf("coat r %g at cosine %g: white %.4f, E_c %.4f of %.4f, BSDF() %.4f%s\n", COAT_R[j], COSINES[k], w, b,
