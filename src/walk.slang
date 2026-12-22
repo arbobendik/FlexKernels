@@ -1810,7 +1810,7 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
 func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit, light: Hit,
     inout rng: uint) -> Hit {
     var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = own;
-    for (var hop: uint = 0u; hop < 16u; hop++) {
+    for (var hop: uint = 0u; hop < 32u; hop++) { // Past all LAST_VERTEX lets a path cross
         let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false);
         if (h.instance_index == UINT_MAX || (h.is_point_light != 0u && light.is_point_light != 0u
             && h.instance_index == light.instance_index)) return noHit();
