@@ -1173,35 +1173,40 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [ForceInline] func metalAlphas(material: Material, frame: AnisotropicFrame) -> float2 {
     return select(float2(material.roughness * material.roughness), frame.alphas, frame.alphas.x > 0.0f);
 }
-// Of a stretched metal: the share it takes of its own fit below, from none to all over the first fifth of difference
-// between the axes, a transition, not physics
-[ForceInline] func metalStretch(alphas: float2) -> float {
-    return clamp(5.0f - 5.0f * min(alphas.x, alphas.y) / max(max(alphas.x, alphas.y), LEAST_NORMAL), 0.0f, 1.0f);
+// What a metal loses toward w, a stretched one as much as a round one of alpha a, a fit of its integral like metalLoss:
+// white returns 0.947 to 1.053 toward any view, 0.97 to 1.03 up to an anisotropy of 0.5, a ball of it 0.98 to 1.01
+// R = sqrt((alpha_x^2 + alpha_y^2) / 2), e = 2 * ln(R^2 / (alpha_x * alpha_y)), k = R / (0.5 + R), m = mu / (mu + R/2)
+// 1 + c = (alpha along w / R)^2, 1 - c across it, t = ln(along / across)
+// ln(a / R) = t^2 * m * (3.1444 k - 0.7506 - 2.0993 k^2 + m * (0.4657 m - 1.4077 k)) - e * k * (0.0354 k + 0.0681 m)
+//     + c * (0.7706 k - 0.7645 + m * (2.1992 - 5.1478 k + 3.4088 k^2))
+// Past a = 1: 1 - loss = (1 - metalLoss(1, mu)) * a^-(0.5461 + 1.3056 mu + 0.5589 ln(a))
+[ForceInline] func lossToward(material: Material, frame: AnisotropicFrame, n_i: float3, w: float3) -> float {
+    let mu: float = clamp(dot(n_i, w), 0.0f, 1.0f);
+    if (!(frame.alphas.x > 0.0f)) return metalLoss(material.roughness * material.roughness, mu);
+    let local: float3 = anisotropicLocal(w, frame.tangent, n_i);
+    let squares: float2 = frame.alphas * frame.alphas;
+    let R2: float = 0.5f * (squares.x + squares.y);
+    let R: float = sqrt(R2);
+    let x2: float = local.x * local.x;
+    let c: float = (squares.x - squares.y) * (x2 / max(x2 + local.y * local.y, LEAST_NORMAL) - 0.5f) / R2;
+    let t: float = 0.5f * log((1.0f + c) / (1.0f - c));
+    let e: float = 2.0f * log(R2 / (frame.alphas.x * frame.alphas.y));
+    let k: float = R / (0.5f + R);
+    let m: float = mu / (mu + 0.5f * R);
+    let a: float = R * exp(t * t * m * (k * (3.1444f - 2.0993f * k) - 0.7506f + m * (0.4657f * m - 1.4077f * k))
+        - e * k * (0.0354f * k + 0.0681f * m)
+        + c * (0.7706f * k - 0.7645f + m * (2.1992f + k * (3.4088f * k - 5.1478f))));
+    let past: float = log(max(a, 1.0f));
+    return 1.0f - (1.0f - metalLoss(min(a, 1.0f), mu)) * exp(- past * (0.5461f + 1.3056f * mu + 0.5589f * past));
 }
-// Its loss(mu) = loss.x + mu * (loss.y + mu * loss.z)
-// z = 1 - 1 / sqrt((1 + alpha_x^2) * (1 + alpha_y^2)), a = min(alpha_x, alpha_y), p = z / (0.04 + z)
-// loss(mu) = z * (0.8276 - 0.2227 a + mu * (1.6401 p + z * (0.3554 a - 1.0135)) - mu^2 * 0.47 p): a fit of 1 - E from
-// below for r in [0.02, 1] and aspect in [0.01, 1], 0.8276 a margin below the fit's 0.828 => white returns
-// E + loss(mu) <= 1 from either side, a white ball at least 0.93
-[ForceInline] func stretchedLoss(alphas: float2) -> float3 {
-    let a: float = min(alphas.x, alphas.y);
-    let z: float = 1.0f - 1.0f / sqrt((1.0f + alphas.x * alphas.x) * (1.0f + alphas.y * alphas.y));
-    let p: float = z / (0.04f + z);
-    return z * float3(0.8276f - 0.2227f * a, 1.6401f * p + z * (0.3554f * a - 1.0135f), - 0.47f * p);
-}
-// Either's toward mu and its cosine mean, 2 * integral_0^1 mu * loss(mu) dmu = loss.x + 2 / 3 * loss.y + loss.z / 2
-[ForceInline] func lossToward(alphas: float2, mu: float) -> float {
-    let round: float = metalLoss(sqrt(alphas.x * alphas.y), mu);
-    let stretch: float = metalStretch(alphas);
-    if (!(stretch > 0.0f)) return round;
-    let loss: float3 = stretchedLoss(alphas);
-    let m: float = clamp(mu, 0.0f, 1.0f);
-    return round + (loss.x + m * (loss.y + m * loss.z) - round) * stretch;
-}
-[ForceInline] func lossMean(alphas: float2) -> float {
-    let round: float = metalLossMean(sqrt(alphas.x * alphas.y));
-    let loss: float3 = stretchedLoss(alphas);
-    return round + (loss.x + loss.y * (2.0f / 3.0f) + loss.z * 0.5f - round) * metalStretch(alphas);
+// Its cosine mean: metalLossMean(sqrt(alpha_x * alpha_y)) * exp(e * (0.2613 + 0.455 k - 0.8475 k^2 + 0.0138 e))
+[ForceInline] func lossMean(material: Material, frame: AnisotropicFrame) -> float {
+    let mean: float = metalLossMean(material.roughness * material.roughness);
+    if (!(frame.alphas.x > 0.0f)) return mean;
+    let R2: float = 0.5f * dot(frame.alphas, frame.alphas);
+    let e: float = 2.0f * log(R2 / (frame.alphas.x * frame.alphas.y));
+    let k: float = sqrt(R2) / (0.5f + sqrt(R2));
+    return mean * exp(e * (0.2613f + k * (0.455f - 0.8475f * k) + 0.0138f * e));
 }
 
 // The weights and shares of the lobes at a vertex, each by the facets reaching out_dir through it
@@ -1260,8 +1265,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         let F: float3 = metalMean(material);
         let z: float = 1.0f - 1.0f / sqrt((1.0f + alphas.x * alphas.x) * (1.0f + alphas.y * alphas.y));
         let q: float = (1.0f - z) * (1.0f + z * (1.0f - z));
-        loss = 1.0f / max(lossMean(alphas), BIAS);
-        rebound = material.metallic * lossToward(alphas, dot(n_i, v)) * F * F * q / (1.0f - F * (1.0f - q));
+        loss = 1.0f / max(lossMean(material, frame), BIAS);
+        rebound = material.metallic * lossToward(material, frame, n_i, v) * F * F * q / (1.0f - F * (1.0f - q));
     }
     // Under a coat too: what leaves in front is weighed by what the coat passes of the light from l, as coatLayer's up is
     // by what it passes toward v; behind it crosses none
@@ -1428,7 +1433,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // even
     if (!through && any(w.rebound > float3(0.0f))) {
         var toward: float = 1.0f;
-        if (w.loss > 0.0f) toward = lossToward(metalAlphas(material, anisotropicFrame(material, n_i)), mu) * w.loss;
+        if (w.loss > 0.0f) toward = lossToward(material, anisotropicFrame(material, n_i), n_i, l) * w.loss;
         f += w.rebound * pass * (toward / side);
     }
     return f / w.p_diffuse;

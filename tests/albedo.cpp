@@ -370,8 +370,8 @@ int main() {
             }
         }
         const double error = 3 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18));
-        // At most 1 at every view, metal's rebounces included
-        bool bad = albedo > 1 + error || fabs(sum - albedo) > error || worst > 1e-4;
+        // At most 1 at every view, metal's rebounces included within their fit
+        bool bad = albedo > (m < 2 ? 1.053 : 1) + error || fabs(sum - albedo) > error || worst > 1e-4;
         for (int r = 0; m < 2 && r < 2; r++) for (int ch = 0; ch < 3; ch++)  // Each color's sampled, its integrated
             bad |= fabs(colored[r][ch] - integrated[r][ch]) > error;
         printf("anisotropic %s %g along %c at cosine %g: albedo %.4f, sampled %.4f +- %.4f", m < 2 ? "metal" : "glass",
@@ -400,10 +400,7 @@ int main() {
             steep, fitted, mean, bad ? " FAILED" : "");
         failed |= bad;
     }
-    // White metal balls in a white world of 1 by roughness and anisotropy: the 1 they receive within the round loss' fit,
-    // stretched at least a bit less, as theirs is fitted from below
-    const float LEAST[3][4] = {{0.99f, 0.979f, 0.974f, 0.961f}, {0.99f, 0.948f, 0.956f, 0.967f},
-        {0.99f, 0.968f, 0.955f, 0.935f}};
+    // White metal balls in a white world of 1 by roughness and anisotropy: the 1 they receive within the losses' fits
     for (int k = 0; k < 12; k++) {
         const float r[] = {0.3f, 0.6f, 1}, a[] = {0, 0.5f, 0.8f, 1};
         const Material ball = {ONE, ZERO, r[k / 4], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, a[k % 4], 0, X};
@@ -413,13 +410,13 @@ int main() {
             sum += sampleBSDF(Vector<float, 3>(s * cosf(phi), s * sinf(phi), -mu), n, ball, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x;
         }
         const double seen = sum / (1 << 20);
-        const bool bad = !(seen > LEAST[k / 4][k % 4] && seen < 1.005);
-        printf("white metal ball, roughness %g, anisotropy %g: %.4f of 1, at least %.3f%s\n", r[k / 4], a[k % 4], seen, LEAST[k / 4][k % 4],
+        const bool bad = !(seen > (k % 4 ? 0.98 : 0.99) && seen < (k % 4 ? 1.01 : 1.005));
+        printf("white metal ball, roughness %g, anisotropy %g: %.4f of 1%s\n", r[k / 4], a[k % 4], seen,
             bad ? " FAILED" : "");
         failed |= bad;
     }
     // White metal in flat light: all that leaves it for each light from one direction, the 1 received within the fit,
-    // stretched at most that, toward a view at the same cosine alike, by its roughness and anisotropy, the light's cosine
+    // toward a view at the same cosine alike, by its roughness and anisotropy, the light's cosine
     // and its azimuth from the rougher axis
     const float FLAT[][4] = {{0.6f, 1, 0.05f, 0.4f}, {0.6f, 0.5f, 0.05f, 0}, {1, 0.8f, 0.05f, 0}, {1, 0.8f, 0.05f, PI / 2}, {1, 0.5f, 0.2f, 0},
         {0.3f, 0, 0.1f}, {0.4f, 0, 0.3f}, {0.5f, 0, 0.05f}, {0.8f, 0, 0.05f}, {0.8f, 0, 1}, {1, 0, 0.05f}, {1, 0, 0.7f}, {1, 0, 1}};
@@ -434,7 +431,8 @@ int main() {
         }
         double seen = 0;
         for (unsigned i = 0; i < 1u << 18; i++) seen += sampleBSDF(Vector<float, 3>(-l.x, -l.y, -l.z), n, metal, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
-        const bool bad = !(sum < (b[1] > 0 ? 1.001 : 1.01) && sum > (b[1] > 0 ? 0.8 : 0.985) && fabs(seen - sum) < 0.006);
+        const bool bad = !(sum < (b[1] > 0 ? 1.053 : 1.01) && sum > (b[1] > 0 ? 0.947 : 0.985)
+            && fabs(seen - sum) < 0.006);
         printf("white metal in flat light, roughness %g, anisotropy %g, cosine %g, azimuth %.2f: %.4f leaves of 1; toward that view %.4f%s\n", b[0], b[1], b[2], b[3],
             sum, seen, bad ? " FAILED" : "");
         failed |= bad;
