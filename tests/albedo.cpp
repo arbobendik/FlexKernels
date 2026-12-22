@@ -477,8 +477,8 @@ int main() {
             }
         }
         const double error = 3 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18));
-        // At most 1 at every view, metal's rebounces included
-        bool bad = albedo > 1 + error || fabs(sum - albedo) > error || worst > 1e-4;
+        // White metal absorbs nothing: 1 at every view
+        bool bad = (m < 2 ? fabs(albedo - 1) : albedo - 1) > error || fabs(sum - albedo) > error || worst > 1e-4;
         for (int r = 0; m < 2 && r < 2; r++) for (int ch = 0; ch < 3; ch++)  // Each color's sampled, its integrated
             bad |= fabs(colored[r][ch] - integrated[r][ch]) > error;
         printf("anisotropic %s %g along %c at cosine %g: albedo %.4f, sampled %.4f +- %.4f", m < 2 ? "metal" : "glass",
@@ -487,38 +487,18 @@ int main() {
         printf(", worst mismatch %.2g%s\n", worst, bad ? " FAILED" : "");
         failed |= bad;
     }
-    // White metal balls in a white world of 1 by roughness and anisotropy: round the 1 they receive, stretched at least a bit
-    // less than a single bounce's return, integrated apart from this code, with the kernel's rebounces
-    const float LEAST[3][4] = {{0, 0.979f, 0.974f, 0.961f}, {0, 0.948f, 0.956f, 0.967f}, {0, 0.968f, 0.955f, 0.935f}};
+    // White metal balls in a white world of 1 by roughness and anisotropy: the 1 they receive, as they absorb nothing
     for (int k = 0; k < 12; k++) {
         const float r[] = {0.3f, 0.6f, 1}, a[] = {0, 0.5f, 0.8f, 1};
         const Material ball = {ONE, ZERO, r[k / 4], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, a[k % 4], 0, X};
-        double sum = 0;
+        Mean mean;
         for (unsigned i = 0; i < 1u << 20; i++) {
             const float mu = sqrtf(((i & 1023) + 0.5f) / 1024), phi = 2 * PI * ((i >> 10) + 0.5f) / 1024, s = sqrtf(1 - mu * mu);
-            sum += sampleBSDF(Vector<float, 3>(s * cosf(phi), s * sinf(phi), -mu), n, ball, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x;
+            mean.add(sampleBSDF(Vector<float, 3>(s * cosf(phi), s * sinf(phi), -mu), n, ball, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
         }
-        const double seen = sum / (1 << 20);
-        const bool bad = !(k % 4 ? seen > LEAST[k / 4][k % 4] && seen < 1.001 : fabs(seen - 1) <= METAL_REST);
-        printf("white metal ball, roughness %g, anisotropy %g: %.4f of 1%s\n", r[k / 4], a[k % 4], seen,
+        const bool bad = !(fabs(mean.value() - 1) <= LIMIT * mean.error() + (k % 4 ? ROUNDING : METAL_REST));
+        printf("white metal ball, roughness %g, anisotropy %g: %.4f +- %.4f, due 1%s\n", r[k / 4], a[k % 4], mean.value(), mean.error(),
             bad ? " FAILED" : "");
-        failed |= bad;
-    }
-    // White metal in flat light: all that leaves it for each light from one direction, at most the 1 received, by its
-    // roughness and anisotropy, the light's cosine and its azimuth from the rougher axis
-    const float FLAT[][4] = {{0.6f, 1, 0.05f, 0.4f}, {0.6f, 0.5f, 0.05f, 0}, {1, 0.8f, 0.05f, 0}, {1, 0.8f, 0.05f, PI / 2}, {1, 0.5f, 0.2f, 0}};
-    for (const auto &b : FLAT) {
-        const Material metal = {ONE, ZERO, b[0], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, b[1], 0, X};
-        const float s = sqrtf(1 - b[2] * b[2]);
-        const Vector<float, 3> l(s * cosf(b[3]), s * sinf(b[3]), b[2]);
-        double sum = 0;
-        for (int i = 0; i < 1024; i++) for (int j = 0; j < 2048; j++) {
-            const float mu = (i + 0.5f) / 1024, phi = (j + 0.5f) / 2048 * 2 * PI, across = sqrtf(1 - mu * mu);
-            sum += faceBSDF(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, n, metal, 1, 1.5f, 0u).x / l.z * mu * 2 * PI / 1024 / 2048;
-        }
-        const bool bad = !(sum < 1.001 && sum > 0.8);
-        printf("white metal in flat light, roughness %g, anisotropy %g, cosine %g, azimuth %.2f: %.4f leaves, at most 1%s\n", b[0], b[1], b[2], b[3],
-            sum, bad ? " FAILED" : "");
         failed |= bad;
     }
     const Vector<float, 3> oblique(0.866f * cosf(0.3f), 0.866f * sinf(0.3f), -0.5f);
@@ -724,6 +704,20 @@ int main() {
             failed |= lightRow("white metal", {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1}, r, c, 0, true, false, false, METAL_REST);
         for (const bool inside : {false, true}) for (const float r : {0.0f, 0.1f, 0.3f, 0.6f, 1.0f})
             failed |= clearRow({WHITE, BLACK, r, 0, 1, r > 0 ? 1 : 1.5f, BLACK, WHITE, 1}, c, inside);
+        for (const float r : WIDTHS) {
+            Material metal = {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1}, half = metal, coat = metal, sheen = metal;
+            metal.tangent = V(1, 0, 0);
+            for (const float a : {0.5f, 1.0f}) for (const float turns : {0.0f, 0.125f, 0.25f}) {
+                if (turns > 0 && c == 1) continue;
+                metal.anisotropy = a;
+                failed |= lightRow("white brushed metal", metal, r, c, TAU * turns, true);
+            }
+            half.metallic = 0.5f, sheen.sheen = WHITE, sheen.sheen_roughness = r;
+            coat.coat = 1, coat.coat_roughness = r, coat.coat_ior = 1.5f, coat.coat_tint = WHITE;
+            failed |= lightRow("white half metal, half diffuse", half, r, c, 0, true, false, false, METAL_REST);
+            failed |= lightRow("coat over white metal", coat, r, c, 0, true, false, false, METAL_REST);
+            failed |= lightRow("sheen over white metal", sheen, r, c, 0, true, false, false, METAL_REST);
+        }
     }
     return failed;
 }
