@@ -736,6 +736,8 @@ func leaned(x: float3, g: float3, turn: float) -> float3 {
     -> float3 {
     let facing: float = facingSign(transmission, geometry_n, dir);
     var n: float3 = smooth_n * facing;
+    // Nowhere where n.v is LEAN_WIDTH or more on the face's side of v, as in nearly every hit: leanOf's turn is 1
+    if (dot(n, dir) * select(1.0f, -1.0f, dot(geometry_n * facing, dir) <= 0.0f) >= LEAN_WIDTH) return n;
     let turn: float = leanOf(n, geometry_n * facing, - dir).turn;
     if (turn < 1.0f && !(transmission > 0.0f && ior == 1.0f)) n = normalize(leaned(n, geometry_n * facing, turn));
     return n * select(1.0f, -1.0f, !(transmission > 0.0f) && dot(n, dir) > 0.0f);
