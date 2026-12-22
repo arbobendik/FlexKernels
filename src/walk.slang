@@ -59,6 +59,8 @@ static const uint MANIFOLD_SURE_TRIALS = 64u;
 // r_i = |p_i| + |dp/du| + |dp/dv| >= |corners|; converged: sum |C_i|^2 < sum (MANIFOLD_EPS + MANIFOLD_ULPS r_i / d_i)^2
 static const float MANIFOLD_SAME = 1e-4f;
 static const float MANIFOLD_ULPS = 9.5367432e-7f;
+// 2^-20, a ray's ends off a face (offFace)
+static const float FACE_ROUNDING = 9.5367432e-7f;
 // Pivot stepped while |det| > MANIFOLD_CONDITION |col_1| |col_2|
 static const float MANIFOLD_CONDITION = 1e-6f;
 // BSDF slot masks: diffuse {0, 3, 4}, transmission {1}, reflection {2}, coat {5}
@@ -1196,8 +1198,15 @@ public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 
     return passed;
 }
 
-// Shadow test from origin lifted along lift_n toward light_dir, short of its end (light, the hit it ends on, skipped):
-// the light sample's, and bidirectional tracing's connections'
+// A ray's end p on a face, off it along n: a hit errs off its face by 4 u of its coordinates and distance at most in
+// float's rounding u = 2^-24, so that a ray over reach ending, or one starting, four times that off the face, 2^-20 of
+// them, never meets it nor one it lies in, at any angle, and meets every other one between
+[ForceInline] func offFace(p: float3, n: float3, reach: float) -> float3 {
+    return p + FACE_ROUNDING * (max(max(abs(p.x), abs(p.y)), abs(p.z)) + reach) * n;
+}
+
+// Shadow test from origin lifted along lift_n over light_dir to its end, off any face there (light, the hit it ends on,
+// skipped): the light sample's, and bidirectional tracing's connections'
 [ForceInline] func lightTransmittance<S: IScene>(scene: S, origin: float3, lift_n: float3, geometry_offset: float,
     light_dir: float3, context: ShadowContext, random_state: uint, light: Hit) -> float3 {
     let unit_light_dir: float3 = normalize(light_dir);
@@ -1211,7 +1220,7 @@ public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 
         let front: bool = dot(context.side, light_dir + geometry_offset * lift_n) > 0.0f;
         var left: Hit;
         if (context.fiber) left = context.own; else left = noHit();
-        transmitted = scene.shadowTransmittanceIn(light_ray, shadowLength(light_dir),
+        transmitted = scene.shadowTransmittanceIn(light_ray, length(light_dir),
             select(context.extinction_behind, context.extinction_front, front),
             select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe,
             context.surface && !context.fiber, context.length, context.width, left, light);
@@ -1299,6 +1308,8 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
             shadow = sample.dir * raySphere(light.position, light.variance, Ray(start, sample.dir), POW32);
             emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
             emitter_point = start + shadow;
+            // Into the lamp, which blocks nothing, by the rounding: a wall touching it lies before the end
+            shadow *= 1.0f + FACE_ROUNDING;
             if (sided) lift_n = smooth_n * sign(dot(geometry_n, sample.dir));
         }
     } else {
@@ -1326,7 +1337,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         emitter_point = point;
         sample.dir = normalize(point - start);
         sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
-        shadow = point - start;
+        shadow = offFace(point, normalize(normal) * sign(dot(normal, start - point)), length(point - start)) - start;
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
         init_random_state, emitter);
@@ -1821,7 +1832,7 @@ func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d
             if (!(s.skip || s.alone || surfaceCoverage(s) < 1.0f || s.material.transmission > 0.0f)) return noHit();
         }
         rem -= h.distance; if (!(rem > 0.0f)) return noHit();
-        pos = hp; surf = true; left = h;
+        pos = hp; surf = h.is_point_light == 0u; left = h;
     }
     return noHit();
 }
@@ -3314,8 +3325,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             density *= survival_probability;
         }
         if (!(straight || hair || point_light_lighting)) hit = noHit();
+        // Past a lamp from no margin, as a wall may stand right behind it
         hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
-            !hair, hit, nee_vertex.has(VERTEX_VIEWED)
+            !(hair || point_light_lighting), hit, nee_vertex.has(VERTEX_VIEWED)
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {

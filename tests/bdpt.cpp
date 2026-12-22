@@ -15,7 +15,8 @@
 // wall with normals painted into it; A a wall alone under a pane of clear glass and a sun of 0.01 degrees, its image
 // known; C two clear panes before a glowing wall, seen past a diffuse wall's edge and lighting that wall by a mirror
 // alone: black with 1 transparent pass, as each path to the light takes 2; K two hollow balls of glass as good as
-// smooth, of roughness 0.003 and 0.01.
+// smooth, of roughness 0.003 and 0.01; M a closed box seen from outside, in it a sphere lamp touching its wall,
+// a rectangle facing it and a glowing square, both 1e-5 off it: black; L the three outside at that wall.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -442,6 +443,18 @@ static void buildScene(char id) {
             lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.01f * PI_F / 180), 0,
                 V(1e8f, 1e8f, 1e8f)});
             sun = 0, p_sun = 1;
+        }
+        if (id == 'L' || id == 'M') {
+            // Flat faces' rays start on them, as renderers' (geometryOffset)
+            const float side = id == 'M' ? -1 : 1;
+            lift = 0, tris.clear(), offsets.clear(), addBox(0, V(0, 0, -0.5f), V(1, 1, 0.5f), 0, white);
+            for (const float y : {-1.0f, 1.0f})
+                addQuad(0, V(-1, y, 0.1f), V(1, y, 0.1f), V(1, y, 1), V(-1, y, 1), white, V(0, -y, 0));
+            lamps.push_back({V(-0.5f, 0.3f, side * 0.1f), ZERO, ZERO, 0.1f, 0, V(12, 12, 12)});
+            const float x = 0.2f, y = -0.3f, z = side * 1e-5f;
+            lamps.push_back({V(0.5f, 0.3f, z), V(x, 0, 0), V(0, -x, 0), 0, 1, V(8, 8, 8)});
+            addQuad(1, V(-x, y - x, z), V(x, y - x, z), V(x, y + x, z), V(-x, y + x, z), lambert(ZERO, 8),
+                V(0, 0, side));
         }
         if (id == 'C') {
             tris.clear(), offsets.clear();
@@ -1133,11 +1146,13 @@ static int report(const char* what, char scene, const Image& image) {
     char name[64];
     int failed = 0;
     const char* channel[4] = {"", " r", " g", " b"};
-    const bool dark = (scene == 'A' && strcmp(what, "pt") == 0) || (scene == 'C' && row == " t1");  // By the path tracer A, whose sun it never finds
+    // M's wall: two points of its one face, rounded about 1e-8 apart, join at cosines as small, 1e-10 of L's light
+    const double least = scene == 'M' ? 1e-9 : 0;
+    const bool dark = (scene == 'A' && strcmp(what, "pt") == 0) || scene == 'M' || (scene == 'C' && row == " t1");  // By the path tracer A, whose sun it never finds
     for (int c = 0; c < 4; c++) {
         snprintf(name, sizeof name, "%s %c%s mean%s", what, scene, row.c_str(), channel[c]);
         failed += line(name, image.whole[c].mean(), image.whole[c].se(), NAN,
-            c > 0 || ((image.whole[0].mean() > 0) != dark && image.nonfinite == 0));
+            c > 0 || ((image.whole[0].mean() > least) != dark && image.nonfinite == 0));
     }
     printf("%s %c%s: %ld frames of %u paths at %ux%u in %.2f s, %ld non-finite, %ld splats (%ld off the image)\n", what,
         scene, row.c_str(), image.frames, paths, W, H, image.seconds, image.nonfinite, splats, splats_off);
@@ -1260,7 +1275,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ACK" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ACKLM" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1284,7 +1299,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12389ACK", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12389ACKLM", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1370,6 +1385,16 @@ int main(int argc, char** argv) {
                 if (bd.frames) {
                     const double mean = bd.whole[0].mean(), error = bd.whole[0].se();
                     failed += line("bdpt A of its closed form", mean, error, truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
+                }
+            }
+            if (scene == 'L') {
+                // Its image integrated by its geometry alone: the sphere's light on a point PI L r^2 cos / d^2, the
+                // rectangle's and the square's over their points, floor and walls lighting each other by form factors
+                const double truth = 0.5473;
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = image->whole[0].se();
+                    failed += line(image == &pt ? "pt L of its geometry" : "bdpt L of its geometry", mean, error, truth,
+                        fabs(mean - truth) < 0.005 * truth + 3 * error);
                 }
             }
             if (scene == '3') {

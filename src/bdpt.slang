@@ -223,13 +223,13 @@ func bdptAdd(a: uint, b: uint) -> uint {
 // query has it
 func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3, own: Hit) -> uint {
     let toward: float3 = target - origin;
-    let reach: float = shadowLength(toward);
+    let reach: float = length(toward);
     var ray: Ray = Ray(origin, normalize(toward));
     var along: float = 0.0f;
     var left: Hit = own;
     var passes: uint = 0u;
     for (; passes < 32u; passes++) {
-        let hit: Hit = scene.traverseInstanceBVH(ray, true, reach - along, true, left, false);
+        let hit: Hit = scene.traverseInstanceBVH(ray, true, reach - along, left.is_point_light == 0u, left, false);
         if (hit.instance_index == UINT_MAX || !(hit.distance < reach - along)) {
             break;
         }
@@ -494,7 +494,7 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, out filling: uint
     var probe: Ray = ray;
     var skip: Hit = left;
     for (var i: uint = 0u; i < BDPT_SURFACES; i++) {
-        let hit: Hit = scene.traverseInstanceBVH(probe, false, POW32, true, skip, false);
+        let hit: Hit = scene.traverseInstanceBVH(probe, false, POW32, skip.is_point_light == 0u && i > 0u, skip, false);
         if (hit.instance_index == UINT_MAX) {
             break;
         }
@@ -563,13 +563,14 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
     }
     let cos_y: float = select(abs(dot(nee.geometry_n, e)), 1.0f, vertex.medium);
     // The vertex lifted toward the camera, the camera ray from the near plane short of it
-    let lifted: float3 = vertex.p + nee.offset * nee.smooth_n * sign(dot(nee.geometry_n, e));
+    let lifted: float3 = offFace(vertex.p + nee.offset * nee.smooth_n * sign(dot(nee.geometry_n, e)),
+        nee.geometry_n * sign(dot(nee.geometry_n, e)), sqrt(d2));
     let toward: float3 = lifted - seen.start;
     let ray: Ray = Ray(seen.start, normalize(toward));
     var filling: uint2;
     let camera: Medium = scene.cameraMedium(ray.unit_direction, length(toward), filling);
     if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
-    let transmitted: float3 = scene.shadowTransmittanceIn(ray, shadowLength(toward), camera.extinction, filling,
+    let transmitted: float3 = scene.shadowTransmittanceIn(ray, length(toward), camera.extinction, filling,
         vertex.state, 0u, LOBE_NONE, false, length(toward), 0.0f, noHit(), noHit());
     if (all(transmitted == float3(0.0f))) {
         return;
@@ -704,7 +705,9 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
         let z: float = 1.0f - 2.0f * random_uv.x;
         let r: float = sqrt(max(1.0f - z * z, 0.0f));
         normal = float3(r * cos(2.0f * PI * random_uv.y), r * sin(2.0f * PI * random_uv.y), z);
-        start.p = light.position + light.variance * normal;
+        // Within the lamp, which blocks nothing, by the rounding its ray's start is lifted by and as much again: a wall
+        // touching it lies past the start
+        start.p = offFace(light.position + light.variance * normal, -2.0f * normal, 0.0f);
         pdf_area = probability / (4.0f * PI * light.variance * light.variance);
         emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
     } else {
@@ -828,9 +831,10 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
     // against the camera's n_C = 1): the C strategies s = 0 and s = 1 enter the light side through these alone
     var dvcm: float = 1.0f / (emission * share);
     var dvc: float = start.cos / (emission * share);
-    var ray: Ray = Ray(start.p, dir);
-    var left: Hit = emitter;
-    var on_surface: bool = true;
+    // Off the light's own face, and so past no margin, where a wall may stand
+    var ray: Ray = Ray(offFace(start.p, start.omega, 0.0f), dir);
+    var left: Hit = noHit();
+    var on_surface: bool = false;
     var prev_p: float3 = start.p;
     // The medium it starts in where the scene has volumes, the host's flag
     var filling: uint2 = uint2(UINT_MAX);
@@ -980,13 +984,17 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         }
         if (scene.lampsUsed() && hit.is_point_light == 1u) {
             // Lamps occlude nothing, passed through as the path tracer's rays pass them, a transparent pass from y_1 on
-            counts = counted(counts, BOUNCE_TRANSPARENT);
+            // but the one it starts in
+            if (count > 0u || hit.instance_index != emitter.instance_index || emitter.is_point_light == 0u) {
+                counts = counted(counts, BOUNCE_TRANSPARENT);
+            }
             if (count > 0u && !withinLimits(counts, limits)) {
                 break;
             }
+            // From no margin, as a wall may stand right behind it
             ray.origin = p;
             left = hit;
-            on_surface = true;
+            on_surface = false;
             continue;
         }
         var surface: Surface = scene.surfaceAtPath(hit, prev_p, state, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
@@ -1077,9 +1085,11 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         pending = true;
         prev_p = p;
         bdptCross(scene, surface, hit, in_dir, out_dir, 0.0f, medium, filling);
-        ray = Ray(p + faced.geometry_offset * faced.smooth_n * sign(dot(out_dir, faced.geometry_n)), out_dir);
+        let up: float = sign(dot(out_dir, faced.geometry_n));
+        ray = Ray(offFace(p + faced.geometry_offset * faced.smooth_n * up, up * faced.geometry_n, hit.distance),
+            out_dir);
         left = noHit();
-        on_surface = true;
+        on_surface = false;
     }
     // Each vertex traced to the camera, t = 1, from one place: the module's compile inlines bdptSplat (it traces) at
     // every call
@@ -1230,7 +1240,8 @@ func bdptJoin<S: IScene>(scene: S, surface: Surface, medium: bool, g: float, nee
         light_forward, light_reverse, light_nee);
     let cos_z: float = select(abs(dot(nee.geometry_n, e)), 1.0f, medium);
     let cos_y: float = select(abs(dot(light_nee.geometry_n, e)), 1.0f, y.medium);
-    let lift_y: float3 = y.p - light_nee.offset * light_nee.smooth_n * sign(dot(light_nee.geometry_n, e));
+    let lift_y: float3 = offFace(y.p - light_nee.offset * light_nee.smooth_n * sign(dot(light_nee.geometry_n, e)),
+        - light_nee.geometry_n * sign(dot(light_nee.geometry_n, e)), sqrt(d2));
     let lift_z: float3 = select(nee.smooth_n * sign(dot(nee.geometry_n, e)), e, medium);
     let transmitted: float3 = lightTransmittance(scene, p, lift_z, nee.offset, lift_y - (p + nee.offset * lift_z),
         context, y.state, noHit());
@@ -1433,7 +1444,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 continue;
             }
             counts = counted(counts, BOUNCE_TRANSPARENT);
-            hit = scene.traverseInstanceBVH(ray, false, POW32, true, hit, viewed);
+            hit = scene.traverseInstanceBVH(ray, false, POW32, false, hit, viewed);
             continue;
         }
         var surface: Surface = scene.surfaceAtPath(hit, from, address, 0.0f, b, lobe, in_dir,
