@@ -50,6 +50,8 @@ public static const uint STREAM_MEDIUM = 320u;
 public static const uint STREAM_CAMERA = 384u;
 // Specular manifold sampling
 public static const uint STREAM_MANIFOLD = 448u;
+// Whether a reflection the facets stop meets them again
+public static const uint STREAM_ONWARD = 576u;
 static const uint MANIFOLD_MAX_ITER = 20u;
 // Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M / t, w_t = t / M
 static const uint MANIFOLD_SURE_TRIALS = 64u;
@@ -752,6 +754,34 @@ func facingRay(inout surface: Surface, dir: float3) {
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
+}
+
+// A ray sampled to the wrong side of the face, mirrored back: but of a rough transmitting face what glass sent there, all
+// of a refraction and meetAgain's share of a reflection, which meets the facets again about the face's normal, as glass
+func turnToSide(inout sampled: SampleBSDF, in_dir: float3, smooth_n: float3, geometry_n: float3, material: Material,
+    eta: float2, facets: Facets) {
+    let far: bool = sampled.refracted;
+    if (material.transmission > 0.0f && material.roughness > 0.0f && (far || sampled.lobe == LOBE_REFLECT)) {
+        var rest: float3;
+        let onward: float4 = meetAgain(in_dir, smooth_n, material, eta, facets, far, rest);
+        if (pcg(stream(sampled.random_state, STREAM_ONWARD)).value < onward.w) {
+            var glass: Material = material;
+            glass.metallic = 0.0f;
+            glass.transmission = 1.0f;
+            // A refraction meets the face again from its other side
+            let again: SampleBSDF = sampleBSDF(sampled.unit_direction, geometry_n, glass, select(eta.x, eta.y, far),
+                select(eta.y, eta.x, far), drawFacets(sampled.unit_direction, geometry_n, glass, sampled.random_state),
+                sampled.random_state, float2(0.0f));
+            sampled.unit_direction = again.unit_direction;
+            sampled.refracted = again.refracted != far;
+            sampled.throughput = onward.xyz * again.throughput;
+            sampled.lobe = again.lobe;
+            return;
+        }
+        // Metal's and the gloss's part, as an opaque face's
+        sampled.throughput *= rest;
+    }
+    sampled.unit_direction -= 2.0f * dot(sampled.unit_direction, geometry_n) * geometry_n;
 }
 
 // The zero Surface
@@ -3105,23 +3135,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     path_done = true;
                     continue;
                 }
-                // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's;
-                // bdpt.slang's turnToSide follows these steps
+                // Rays sampled to the wrong side of the face are sampled again or mirrored, as the path tracer's
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
-                if (wrong_side && material.transmission > 0.0f && material.roughness > 0.0f) {
-                    // A refraction meets the face again from its other side
-                    let far: bool = bsdf_sampled.refracted;
-                    let geometry_bsdf_sampled: SampleBSDF = sampleBSDF(bsdf_sampled.unit_direction, surface.geometry_n,
-                        material, select(eta.x, eta.y, far), select(eta.y, eta.x, far), drawFacets(
-                        bsdf_sampled.unit_direction, surface.geometry_n, material, bsdf_sampled.random_state),
-                        bsdf_sampled.random_state, float2(0.0f));
-                    bsdf_sampled.unit_direction = geometry_bsdf_sampled.unit_direction;
-                    bsdf_sampled.refracted = geometry_bsdf_sampled.refracted != far;
-                    bsdf_sampled.throughput = geometry_bsdf_sampled.throughput;
-                    bsdf_sampled.lobe = geometry_bsdf_sampled.lobe;
-                } else if (wrong_side) {
-                    bsdf_sampled.unit_direction -= 2.0f * dot(bsdf_sampled.unit_direction, surface.geometry_n) * surface.geometry_n;
-                }
+                if (wrong_side) turnToSide(bsdf_sampled, ray.unit_direction, surface.smooth_n, surface.geometry_n, material,
+                    eta, facets);
                 if (mixed && !hair) {
                     bsdf_sampled.throughput *= closure_total;
                 }
