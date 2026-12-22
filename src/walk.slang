@@ -2646,8 +2646,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #endif
         if (REGEN && path_done) {
 #ifdef FK_RESTIR_PASSES
-            if (replay || !sel.sums || !scene.regenerates() || scene.samples() != 1u
-                || !nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
+            if (replay || !sel.sums || !scene.regenerates() || scene.samples() != 1u) {
+                break;
+            }
+            // Asked apart: in one condition with those above, a compiler keeps the last path's dom along the whole walk
+            if (!nextPath(scene, sel, scale, float3(0.0f), r, dom)) {
                 break;
             }
             pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
