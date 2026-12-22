@@ -66,7 +66,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (SampleBSDF [a-zA-Z]+Sample|float [a-zA-Z]+PDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF)\(/__device__ FK_ONCE \1(/' $@
 	sed -i -E 's/^__device__ (float3  (sampleHalfVector|lobeSum))\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E '/ (skyColor|skyLit|closures[A-Za-z]+|manifold[A-Za-z]+)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@
+	sed -i -E '/ (skyColor|skyLit|turnToSide|closures[A-Za-z]+|manifold[A-Za-z]+)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightBSDF_0|float3  skyLobes_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  manifold_hook)\(/static __device__ \1(/' $@

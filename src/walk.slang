@@ -788,8 +788,9 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
 
 // A ray sampled to the wrong side of the face, mirrored back: but of a rough transmitting face what glass sent there, all
 // of a refraction and meetAgain's share of a reflection, which meets the facets again about the face's normal, as glass
-func turnToSide(inout sampled: SampleBSDF, in_dir: float3, smooth_n: float3, geometry_n: float3, material: Material,
-    eta: float2, facets: Facets) {
+// Called, not copied into the walk, whose steps it lengthens by a quarter though few of its bounces come here
+[noinline] func turnToSide(inout sampled: SampleBSDF, in_dir: float3, smooth_n: float3, geometry_n: float3,
+    material: Material, eta: float2, facets: Facets) {
     let far: bool = sampled.refracted;
     if (material.transmission > 0.0f && material.roughness > 0.0f && (far || sampled.lobe == LOBE_REFLECT)) {
         var rest: float3;
