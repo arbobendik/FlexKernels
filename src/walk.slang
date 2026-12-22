@@ -837,6 +837,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, subsurfaceUsed, (), false, "fcptSubsurfaceUsed()") \
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     XB(bool, dispersionUsed, (), dispersiveUsed(), "fcptDispersionUsed()") \
+    /* Whether a scattering vertex samples a mapped sky: where every such shadow ray is stopped, as in fog under water, a */ \
+    /* host may deny it, and phase rays alone bring that sky; a wrong no loses what is clear to shadow rays alone */ \
+    XB(bool, fogSkyUsed, (), true, "fcptFogSkyUsed()") \
     XB(bool, lampsUsed, (), lampsFeature(), "fcptLampsUsed()") \
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     XB(bool, mediaUsed, (), false, "fcptMediaUsed()") \
@@ -2713,7 +2716,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         // The sky sampled too, or replaying a path that sample ends, by its CDF as at a surface, through what is clear
         // to shadow rays: sky_f = throughput * T * L * p(mu) / (PDF_env + p(mu)), what escapeWeight leaves it
         var sky_f: float3 = float3(0.0f);
-        if (environmentMapped(scene) && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
+        if (scene.fogSkyUsed() && environmentMapped(scene)
+            && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
             let address: uint = noiseAddress(r.seed, b);
             let dir: float3 = skyDirection(scene, address);
             let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b);
@@ -2736,7 +2740,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         if (!replay) {
             offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, b, counts,
                 chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
-            if (any(sky_f != float3(0.0f))) offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
+            if (scene.fogSkyUsed() && any(sky_f != float3(0.0f)))
+                offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
                 chain, chain, false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), sky_f, END_SKY, scale,
                 density);
             if (scene.manifoldUsed()) {
@@ -2764,7 +2769,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             }
             density *= survival_probability;
         }
-        // The last vertex's light samples take all light but an unmapped sky, which its phase ray brings where it is lit
+        // The last vertex's light samples take all light but a sky they don't sample, which its phase ray brings where it is lit
         var phase_pdf: float = 0.0f;
         ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
         if (!subsurface) counts = taken(counts, BOUNCE_VOLUME);
@@ -2773,8 +2778,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             scatter_in *= 0.5f * albedo * albedo * albedo;
             extinction_in *= 0.5f;
         }
-        nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | VERTEX_SKY | select(0u, VERTEX_LAST, b >= last_b),
-            phase_pdf, ray.origin, float3(0.0f), 0.0f);
+        nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | select(0u, VERTEX_SKY, scene.fogSkyUsed())
+            | select(0u, VERTEX_LAST, b >= last_b), phase_pdf, ray.origin, float3(0.0f), 0.0f);
         if (scene.veiledUsed()) {
             nee_vertex.flags |= vertexTold(kind, arrivalLobe(b, prev.lobe), seenDepth(scene, b, spared, counts));
             if (!subsurface && scene.insideVeiled(ray, BOUNCE_VOLUME)) {
@@ -2785,7 +2790,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         }
         // Scattering vertex: never reconnected, its sky weighed by nee_vertex alone
         prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
-        if (b >= last_b && (environmentMapped(scene)
+        if (b >= last_b && ((scene.fogSkyUsed() && environmentMapped(scene))
             || !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), prev.lobe))) {
             return true;
         }

@@ -2,7 +2,7 @@
 // hooks.h: 0, but a key none and what any scene needs true. build/%/hooks.o holds them weak: a test's own go before them
 import { readFileSync } from "node:fs";
 const NONE = ["outsideAlone", "outsideFills", "takeItem"];
-const TRUE = ["MediaUsed", "CameraMediaUsed", "ShadowFirst", "ReservoirsKept", "RoughGlassUsed"];
+const TRUE = ["MediaUsed", "CameraMediaUsed", "ShadowFirst", "ReservoirsKept", "RoughGlassUsed", "FogSkyUsed"];
 console.log('#include "pathtracer.cpp"');
 for (const [, result, call, name] of readFileSync(process.argv[2], "utf8").matchAll(/^(\S.*?) +(HookScene_(\w+)_0\(.*\));$/gm))
   console.log(`${result} ${call} { ${result === "void" ? "" : `return ${NONE.includes(name) ? "0xFFFFFFFFu" : "{}"};`} }`);
