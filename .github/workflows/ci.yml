@@ -17,10 +17,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers spirv-tools
+      - name: Install the CUDA compiler the CUDA test is built with
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-5
       - run: npm ci
       - run: make lint
       - run: make
-      - run: make test
+      - run: make test CUDA_TEST=compile-cuda NVCC=/usr/local/cuda-13.5/bin/nvcc  # Runners have no NVIDIA card
       - uses: actions/upload-artifact@v7
         with:
           name: build
