@@ -7,9 +7,7 @@ ACTIONLINT_VERSION ?= 1.7.7
 ACTIONLINT ?= .deps/actionlint
 SOURCE = src/bsdf.slang src/walk.slang src/noise.slang src/bdpt.slang
 NVCC ?= nvcc
-FLEX_CUDA_PT ?= ../flex-cuda-pt
-# Golden sources
-REFERENCE ?= $(FLEX_CUDA_PT)/src/shaders
+# Golden source
 FLEXLIGHT ?= ../FlexLight
 WGSL_REFERENCE ?= $(FLEXLIGHT)/src/flexlight/webgpu/shaders/pathtracer-compute.wgsl
 
@@ -206,15 +204,15 @@ build/coverage-cpu: tests/coverage.cpp build/cpp-restir/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir \
 		-DGENERATED='"build/cpp-restir/pathtracer.cpp"' $< -o $@
 
-build/parity-cuda: tests/parity.cpp build/cuda/pathtracer.cuh $(REFERENCE)/renderer.h
-	$(NVCC) -std=c++20 -O2 -x cu -Ibuild/cuda -I$(SLANG_PATH)/include -I$(REFERENCE) $< -o $@
+build/parity-cuda: tests/parity.cpp build/cuda/pathtracer.cuh
+	$(NVCC) -std=c++20 -O2 -DFK_UNTOON=1 -x cu -Ibuild/cuda -I$(SLANG_PATH)/include $< -o $@
 
 $(ACTIONLINT):
 	mkdir -p .deps
 	curl -sSfL https://github.com/rhysd/actionlint/releases/download/v$(ACTIONLINT_VERSION)/actionlint_$(ACTIONLINT_VERSION)_linux_amd64.tar.gz \
 		| tar -xz -C .deps actionlint
 
-.PHONY: all lint test test-cpu test-wgsl test-cuda test-vulkan golden-wgsl clean
+.PHONY: all lint test test-cpu test-wgsl compile-cuda test-cuda test-vulkan golden-wgsl clean
 lint: $(ACTIONLINT)
 	$(ACTIONLINT)
 
@@ -257,6 +255,8 @@ test-wgsl: build/wgsl/pathtracer.wgsl build/wgsl-restir/pathtracer.wgsl build/pa
 	node tests/wgsl.mjs $< < tests/golden-wgsl.txt > build/wgsl.txt
 	build/parity-cpu < tests/golden-wgsl.txt > build/cpu-wgsl.txt
 	node tests/compare.mjs build/cpu-wgsl.txt build/wgsl.txt 58
+
+compile-cuda: build/parity-cuda  # Needs no GPU
 
 test-cuda: build/parity-cuda
 	$< < tests/golden-cuda.txt > build/cuda.txt
