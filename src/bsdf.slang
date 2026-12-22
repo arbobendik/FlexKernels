@@ -96,6 +96,8 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 loss;
     // diffuse_weight of the light leaving behind, which crosses a coat once
     __extern_cpp public float3 translucent_weight;
+    // sqrt(F0) of the gloss over the diffuse, 0 without
+    __extern_cpp public float gloss;
 }
 
 // A vertex's facets, drawn once from its random_state for sampleBSDF and every BSDF toward its lights: the VNDF's
@@ -968,7 +970,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, share, rebound_weight, float3(0.0f), translucent_weight);
+        coat_component * base_component_inv, share, rebound_weight, float3(0.0f), translucent_weight, 0.0f);
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -982,6 +984,64 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let coat_h: float3 = select(float3(0.0f), coat_frame.normal, coatUsed() && material.coat > 0.0f);
     return lobeWeights(in_dir, v, n_i, n_i, coat_h, n_i, coat_h, anisotropicFrame(material, n_i),
         sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material), material, eta_i, eta_o);
+}
+
+// A gloss as glossPass takes it, by its alpha and r = |eta_i - eta_o| / (eta_i + eta_o), sqrt(F0): (alpha * k, k^2),
+// k^2 = max(0.14 * (1 - r)^2 / r, 1), as F rises over flatter angles alone the less the indices differ, 1 from r = 0.116
+[ForceInline] func glossOf(alpha: float, r: float) -> float2 {
+    if (0.14f * (1.0f - r) * (1.0f - r) <= r) return float2(alpha, 1.0f);
+    let k2: float = max(0.14f * (1.0f - r) * (1.0f - r) / max(r, BIAS), 1.0f);
+    return float2(alpha * sqrt(k2), k2);
+}
+// What it passes toward mu, its F0 aside, a and m its alpha and the cosine times k
+// s = 1 - sqrt(m^2 + 0.4713 * a^2 / (a + 0.3816 * m^2 + 0.018)), pass = 1 - 0.1657 s^2 - 0.8114 s^6: over its mean
+// within 0.014 of 1 - F * G1_l averaged over the visible normals at an index of 1.5, within 0.045 from 1.01 to 2.4
+[ForceInline] func glossPass(gloss: float2, mu: float) -> float {
+    let m2: float = min(gloss.y * mu * mu, 1.0f);
+    let s: float = 1.0f - min(sqrt(m2 + 0.4713f * gloss.x * gloss.x / (gloss.x + 0.3816f * m2 + 0.018f)), 1.0f);
+    let s2: float = s * s;
+    return 1.0f - s2 * (0.1657f + 0.8114f * s2 * s2);
+}
+// Its cosine mean, within 0.0006: a fit at k = 1, and past m = 1 nothing is lost => the mean of the loss is
+// (1 - mean) / k^2
+[ForceInline] func glossMean(gloss: float2) -> float {
+    let a: float = min(gloss.x, 1.0f);
+    let mean: float = 1.0023f - 0.0594f / (1.0f + a * (3.3383f + 5.6188f * a));
+    if (gloss.y == 1.0f) return mean;
+    return (gloss.y - 1.0f + mean) / gloss.y;
+}
+
+// The alpha of the round gloss that returns of light at cosine mu and an azimuth, cos2 the square of its cosine from the
+// first axis, what a stretched one does: G1's there, a = sqrt(alpha_x^2 * cos2 + alpha_y^2 * (1 - cos2)), toward the
+// mean m of both axes the more the rougher the gloss and the steeper the light, as its facets then turn it off that
+// azimuth: a + (m - a) * s / (1 + s), s = min(m * sqrt(alpha_x * alpha_y), 1) * (0.3 + 4 mu + 12 mu^2), a fit
+[ForceInline] func stretchedAlpha(alphas: float2, cos2: float, mu: float) -> float {
+    let a: float = sqrt(alphas.x * alphas.x * cos2 + alphas.y * alphas.y * (1.0f - cos2));
+    let m: float = 0.5f * (alphas.x + alphas.y);
+    let s: float = min(m * sqrt(alphas.x * alphas.y), 1.0f) * (0.3f + mu * (4.0f + 12.0f * mu));
+    return a + (m - a) * s / (1.0f + s);
+}
+
+// Diffuse under a gloss of sqrt(F0) r: it takes what the gloss returns toward l off the light coming in, as it takes what
+// it returns toward v off what leaves: BSDF = weight(v) * pass(l) / (PI * mean), mean the cosine mean of pass(l)
+// => as much leaves toward each view as without pass(l), and white returns of a light from one direction the 1 it
+// receives within the fit, where the view's side alone returned up to 1.66
+// (1 / mean, pass(l)), by diffuseBSDF alone, as no other lobe reads it
+[ForceInline] func glossLight(r: float, l: float3, n_i: float3, mu: float, material: Material) -> float2 {
+    if (!(r * r > 0.0f)) return float2(1.0f);
+    var gloss: float2 = glossOf(material.roughness * material.roughness, r);
+    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
+    if (!(frame.alphas.x > 0.0f)) return float2(1.0f / glossMean(gloss), glossPass(gloss, abs(mu)));
+    // Stretched: the mean over the azimuth too, by the two of Gauss and Chebyshev, cos^2 = (1 +- sqrt(1/2)) / 2, at a
+    // cosine of 0.5
+    let k: float = sqrt(gloss.y);
+    let even: float = 2.0f / (glossMean(float2(stretchedAlpha(frame.alphas, 0.8535534f, 0.5f) * k, gloss.y))
+        + glossMean(float2(stretchedAlpha(frame.alphas, 0.1464466f, 0.5f) * k, gloss.y)));
+    // Its alpha toward l
+    let w: float3 = anisotropicLocal(l, frame.tangent, n_i);
+    let x2: float = w.x * w.x;
+    gloss.x = stretchedAlpha(frame.alphas, x2 / max(x2 + w.y * w.y, LEAST_NORMAL), abs(w.z)) * k;
+    return float2(even, glossPass(gloss, abs(mu)));
 }
 
 // The weights and shares of the lobes at a vertex, each by the facets reaching out_dir through it
@@ -1100,7 +1160,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
         sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, loss,
-        drawn.translucent_weight);
+        drawn.translucent_weight, select(r, 0.0f, eta_i > eta_o));
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
@@ -1190,11 +1250,13 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let through: bool = dot(n_i, l) < 0.0f;
     let side: float = select(1.0f, select(1.0f - share, share, through), share > 0.0f);
     let behind: bool = through && share > 0.0f;
-    var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind)
+    // Under a gloss: * pass(l) / mean
+    let mu: float = dot(n_i, l);
+    let gloss: float2 = glossLight(w.gloss, l, n_i, mu, material);
+    var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind) * gloss.x * gloss.y
         * (select(material.albedo, material.translucent, behind) / side);
     // A stretched metal's rebounces in front: + rebound * loss(l) / mean
     if (!through && w.loss.x > 0.0f) {
-        let mu: float = dot(n_i, l);
         f += w.rebound * ((w.loss.x + mu * (w.loss.y + mu * w.loss.z)) / side);
     }
     return f / w.p_diffuse;
