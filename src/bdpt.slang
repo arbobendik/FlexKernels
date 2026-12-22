@@ -273,13 +273,14 @@ func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4) -> float {
 }
 
 // The sun's density of a light subpath's direction omega toward it: uniform in the cone it subtends from the scene's
-// centre, 0 outside it
+// centre, 0 outside it, by the sine of the angle between them, as a small sun's cosines all round to 1
 func bdptSunDensity<S: IScene>(scene: S, sun: uint, omega: float3) -> float {
     let light: Light = scene.light(sun);
     let centre: float3 = scene.sceneSphere().xyz;
     let to_sun: float3 = light.position - centre;
-    let cos_max: float = sqrt(max(1.0f - light.variance * light.variance / dot(to_sun, to_sun), 0.0f));
-    return select(0.0f, sphereDensity(light.position, light.variance, centre), dot(omega, normalize(to_sun)) >= cos_max);
+    let across: float3 = cross(omega, normalize(to_sun));
+    return select(0.0f, sphereDensity(light.position, light.variance, centre), dot(omega, to_sun) > 0.0f
+        && dot(across, across) <= light.variance * light.variance / dot(to_sun, to_sun));
 }
 
 // Density of a light subpath from the sky toward omega: P_sky * PDF_environment(omega) / (PI R^2), its origin on the
@@ -623,7 +624,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
             let light: Light = scene.light(lights.x);
             start.kind = 2u;
             start.omega = sampleSphere(light.position, light.variance, sphere.xyz, random_dir.x, random_dir.y);
-            pdf_dir = sun * bdptSunDensity(scene, lights.x, start.omega);
+            pdf_dir = sun * sphereDensity(light.position, light.variance, sphere.xyz);  // Drawn within the cone
             emitter = Hit(float2(0.0f), lights.x, 0u, 1u, 0.0f);
             start.slot = scene.lightSlot(emitter);
             at = light.position - start.omega * light.variance;
