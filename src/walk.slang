@@ -1741,9 +1741,9 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
 }
 
 // Trace past transparent cutouts and IOR=1 volume boundaries to reach a manifold caster
-// Lamp hit: passed, light (the sampled one): noHit()
-func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, light: Hit) -> Hit {
-    var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = noHit();
+// own: the caster it leaves from, never met again, else noHit(); lamp hit: passed, light (the sampled one): noHit()
+func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit, light: Hit) -> Hit {
+    var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = own;
     for (var hop: uint = 0u; hop < 16u; hop++) {
         let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false);
         if (h.instance_index == UINT_MAX || (h.is_point_light != 0u && light.is_point_light != 0u
@@ -1873,7 +1873,7 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
         }
         if (iter == MANIFOLD_MAX_ITER || !solvable) return false;
         var cand: ManifoldChain = c; var projected: bool = true;
-        var origin: float3 = x_proj; var surface: bool = x_is_surface;
+        var origin: float3 = x_proj; var surface: bool = x_is_surface; var own: Hit = noHit();
         for (var i: uint = 0u; i < c.k && projected; i++) {
             let scale: float = beta * step[i].w;
             let next_uv: float2 = c.hits[i].uv + duv[i] * scale;
@@ -1883,12 +1883,12 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
                 let tl2: float = dot(to_t, to_t);
                 projected = tl2 > 1e-12f;
                 if (projected) {
-                    let proj: Hit = manifoldTraceCaster(scene, origin, to_t * rsqrt(tl2), POW32, surface, noHit());
+                    let proj: Hit = manifoldTraceCaster(scene, origin, to_t * rsqrt(tl2), POW32, surface, own, noHit());
                     projected = proj.instance_index == c.hits[i].instance_index;
                     if (projected) cand.hits[i] = proj;
                 }
             }
-            origin = manifoldPoint(scene, cand.hits[i]); surface = true;
+            origin = manifoldPoint(scene, cand.hits[i]); surface = true; own = cand.hits[i];
         }
         var next_err2: float; var next_facing: bool;
         moved = projected && manifoldChainEval(scene, x, L_vec, is_distant, ref, cand, steps, next_err2, next_facing)
@@ -2005,7 +2005,7 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
         let wo: float3 = select(2.0f * cos_i * m - v_p, (ratio * cos_i - sqrt(max(1.0f - sin2_t, 0.0f))) * m
             - ratio * v_p, c.refracting[i]);
         prev = p; hit = noHit();
-        if (!(c.refracting[i] && sin2_t >= 1.0f)) hit = manifoldTraceCaster(scene, p, normalize(wo), POW32, true, light);
+        if (!(c.refracting[i] && sin2_t >= 1.0f)) hit = manifoldTraceCaster(scene, p, normalize(wo), POW32, true, c.hits[i], light);
     }
     if (first && hit.instance_index == UINT_MAX) c.k = most;
     return hit.instance_index == UINT_MAX && c.k == most;
