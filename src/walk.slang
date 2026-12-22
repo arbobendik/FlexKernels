@@ -752,6 +752,11 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
     /* constant where it compiles */ \
     XB(bool, flagsEscapes, (), false, "fcptFlagsEscapes()") \
+    /* Whether the film is transparent: a ray still the camera's (VERTEX_VIEWED) escaping meets no sky, but hands on */ \
+    /* what came straight through all it met, its share of the pixel's sum, once a path and never by a replay: alpha */ \
+    /* is 1 less that sum; item is a regenerating launch's (takeItem), else UINT_MAX, the launch's own pixel */ \
+    XB(bool, filmClear, (), false, "fcptFilmClear()") \
+    X(void, viewedSky, (uint item, float3 through), "", "fcptViewedSky($0, $1)") \
     XB(bool, manifoldUsed, (), false, "fcptManifoldUsed()") \
     /* A surface as SMS's walks read it: without a path's side effects (denoising guides, closure slots) */ \
     X(Surface, manifoldSurfaceAt, (Hit hit, float3 origin, uint init_random_state), "Surface()", \
@@ -2439,16 +2444,22 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 
 // An escape along ray, which ends the walk: its environment weighed against the sky's light sampling, returned
 // replaying, else offered into sel
-func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
+func escape<S: IScene, let RESAMPLE: bool, let REGEN: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
     scale: float, chain: Reservoir, chain_throughput: float3, b: uint, ray: Ray, throughput: float3,
     density: float, prev: Vertex, nee_vertex: NEEVertex, spectral_weight: float3, wavelength: float,
     counts: uint, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
-    let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
-        , b, prev.lobe | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
-        ), spectral_weight, wavelength);
+    var f: float3 = float3(0.0f);
+    if (scene.filmClear() && nee_vertex.has(VERTEX_VIEWED)) {
+        if (!replay) scene.viewedSky(select(UINT_MAX, sel.random_state, REGEN),
+            pathColor(throughput, spectral_weight, wavelength) * scale / density);
+    } else {
+        f = pathColor(throughput * environment(scene, ray.unit_direction
+            , b, prev.lobe | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
+            ), spectral_weight, wavelength);
+    }
     if (replay) {
         if (b == stop && rc == RC_ENV) {
             return Shift(f * weight / r.jac, density / r.jac);
@@ -2695,7 +2706,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 continue;
             }
             if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
-                let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale,
+                let escaped: Shift = escape<S, RESAMPLE, REGEN>(scene, r, replay, stop, rc, end, end_type, scale,
                     chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, spectral_weight,
                     wavelength, counts, sel);
                 if (!REGEN || replay) {
@@ -3206,7 +3217,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
         var last: bool = (live && b >= last_b && (nee || !scatter)) || (!live && !passing);
         if (live && last && scatter && (hair || !environmentMapped(scene))) {
-            last = !skyLit(scene, ray.unit_direction, b, prev.lobe);
+            last = !skyLit(scene, ray.unit_direction, b, prev.lobe)
+                && !(scene.filmClear() && nee_vertex.has(VERTEX_VIEWED));
         }
         if (replay && last) {
             return fail;
@@ -3263,7 +3275,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var escaped: Shift = fail;
             if ((b <= last_b || straight) && !(scene.manifoldUsed() && manifold_state == 2u
                 && environmentMapped(scene))) {
-                escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain, chain_throughput, b,
+                escaped = escape<S, RESAMPLE, REGEN>(scene, r, replay, stop, rc, end, end_type, scale, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, spectral_weight, wavelength, counts, sel);
             }
             if (!REGEN || replay) {

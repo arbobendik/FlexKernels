@@ -46,6 +46,8 @@ struct TestScene : IScene {
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
     bool flagsEscapes() { return true; }
+    bool filmClear() { return true; }
+    void viewedSky(uint item, float3 through) {}
     bool manifoldUsed() { return false; }
     Surface manifoldSurfaceAt(Hit hit, float3 origin, uint init_random_state) {
         return surfaceAt(hit, origin, init_random_state);

@@ -269,6 +269,11 @@ static V below(0, 0, 0);
 static bool lobe_world = false;
 bool fcptWorldReadsPath() { return lobe_world; }
 bool fcptFlagsEscapes() { return true; }
+// A transparent film's clear part, summed over the paths
+static bool film_clear = false;
+static double film_passed[3];
+bool fcptFilmClear() { return film_clear; }
+void HookScene_viewedSky_0(uint32_t, V through) { film_passed[0] += through.x, film_passed[1] += through.y, film_passed[2] += through.z; }
 static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (sun_rad > 0) {
@@ -1028,6 +1033,31 @@ int main() {
     furnace("white sphere covered at 0.3", camera, center, 0.3f, 1, failed);
     scene[0].material = lambert(0, 0);
     furnace("black sphere covered at 0.3", camera, center, 0.3f, 0.49, failed);
+    {
+        // A transparent film: behind one and two half clear layers it keeps a half and a quarter of the camera's rays and
+        // none of their sky, whose light a white one scatters to them stays; grey glass of IOR 1 passes them by weight, by its
+        // albedo's root a crossing, at a last vertex and under a black sky too
+        film_clear = true;
+        const auto filmed = [&](const char* name, V from, Material material, float coverage, double color, double passed) {
+            scene[0].material = material, scene[0].coverage = coverage, film_passed[0] = 0;
+            furnace(name, from, center, 0.3f, color, failed);
+            const double share = film_passed[0] / (1 << 17), off = 4 * sqrt(0.25 / (1 << 17));
+            const bool ok = fabs(share - passed) < off;
+            failed += !ok;
+            printf("  the film's clear part       %.5f of %.5f%s\n", share, passed, ok ? "" : "  FAILED");
+        };
+        const V inside = center + V(0, 0, 0.5f);
+        Material grey = dielectric(1);
+        grey.albedo = V(0.6f, 0.6f, 0.6f);
+        filmed("film past a half clear layer", inside, lambert(0, 0), 0.5f, 0, 0.5);
+        filmed("film past two", camera, lambert(0, 0), 0.5f, 0, 0.25);
+        filmed("film past two, white", camera, lambert(1, 0), 0.5f, 0.75, 0.25);
+        filmed("film past two grey", camera, grey, 1, 0, 0.6);
+        bounces = 0, sky = 0;
+        filmed("  black sky, last vertex", camera, lambert(0, 0), 0.5f, 0, 0.25);
+        filmed("  grey", camera, grey, 1, 0, 0.6);
+        bounces = 64, sky = 1, film_clear = false;
+    }
     {
         // A rough 2.0 coat over 1.5 glass returns all it receives once the light it traps inside has the bounces to
         // leave
