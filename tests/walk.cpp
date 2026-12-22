@@ -18,6 +18,7 @@ static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
 static bool mesh_encloses = false, manifold_on = false;
+static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
 static std::vector<Shape> scene;
@@ -133,7 +134,9 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const Tri& tr = mesh[hit.triangle_index];
         const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
         const V ns = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
-        return Surface{ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        if (hit.triangle_index == mesh_light) surface.material.emissive = scaled(ONE, 5);
+        return surface;
     }
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].material.ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
@@ -185,17 +188,21 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V, uint32_t
 static bool sun = false; static const V SUN(1e4f, 0, 0); static V sun_pos = SUN; static float sun_intensity = 1e8f;
 static int light_reads = 0;
 Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
+    if (mesh_light != 0xFFFFFFFFu) return Vector<uint32_t, 4>(1, MESH_INST, mesh_light, 0);
     return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, 0, 0, lamp_soft ? 3 : 0);
 }
 uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
+    if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), 1, -1};
     return lamp_sampled ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
 Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
-uint32_t HookScene_lightSlot_0(Hit) { return 0; }
+uint32_t HookScene_lightSlot_0(Hit hit) {
+    return mesh_light == 0xFFFFFFFFu || (hit.instance_index == MESH_INST && hit.triangle_index == mesh_light) ? 0 : 0xFFFFFFFFu;
+}
 static bool slot_leaf = false;
-bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf || lamp_sampled; }
+bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf || lamp_sampled || mesh_light != 0xFFFFFFFFu; }
 Light HookScene_light_0(uint32_t) {
     return lamp_sampled ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
@@ -361,7 +368,7 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
         if (hit.instance_index == 0xFFFFFFFFu) return tr;
         if (hit.instance_index == MESH_INST) return ZERO;
         const Shape& s = scene[hit.instance_index]; const Material& m = s.material;
-        if (!(m.transmission == 1 && m.ior == 1)) { tr = scaled(tr, 1 - s.coverage); if (!(tr.x > 0 || tr.y > 0 || tr.z > 0)) return ZERO; }
+        if (!(m.transmission == 1 && m.ior == 1)) { tr = scaled(tr, refracted_share && m.ior == 1 ? m.transmission : 1 - s.coverage); if (!(tr.x > 0 || tr.y > 0 || tr.z > 0)) return ZERO; }
         else if (s.encloses) {
             const V n = scaled(ray.origin + scaled(ray.unit_direction, hit.distance) - s.center, (s.inward ? -1 : 1) / s.radius);
             *ext = dotv(ray.unit_direction, n) > 0 ? world.extinction : s.volume.extinction; *fill = Vector<uint32_t, 2>(0xFFFFFFFFu, 0xFFFFFFFFu);
@@ -1792,8 +1799,9 @@ int main() {
         };
         // PT of 2^19 paths against SMS of ns paths, seeds of its own, on channels 0 .. channels - 1: PT > 0 (or, where
         // dark, both exactly 0) and z <= 3 on each; where measured, printed alone
+        // Where truth is given, each within 3 standard errors of it too
         auto check = [&](const char* name, V cam, V dir, int channels = 1, int ns = 1 << 14, bool dark = false,
-            bool measured = false) {
+            bool measured = false, double truth = 0) {
             const clock_t t0 = clock();
             double pm[3], pse[3], psd[3], sm[3], sse[3], ssd[3];
             manifold_on = false; runRay3(cam, dir, 1 << 19, pm, pse, psd);
@@ -1806,6 +1814,7 @@ int main() {
                 printf("%s%s PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)", c ? ";" : "",
                     channels > 1 ? (c == 0 ? " R" : c == 1 ? " G" : " B") : "", pm[c], pse[c], psd[c], sm[c], sse[c],
                     ssd[c], z);
+                if (truth > 0) ok = ok && fabs(pm[c] - truth) <= 3 * pse[c] && fabs(sm[c] - truth) <= 3 * sse[c], printf(" of %.5f", truth);
             }
             printf(" [%.1f s]%s\n", double(clock() - t0) / CLOCKS_PER_SEC, measured ? " (measured only)" : ok ? "" : "  FAILED");
             failed += !ok && !measured;
@@ -2043,6 +2052,55 @@ int main() {
             failed += own_faces > 0;
             printf("  %ld of its chains' rays met the face they leave again%s\n", own_faces, own_faces > 0 ? "  FAILED" : "");
             camera_fog = none;
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        }
+        // 5h3. Against the exact light a floor point gets from the glowing triangle past flat glass faces, by quadrature over
+        // its cosine weighted directions, the bounces for that one chain: a block whose top glows, the chain ending on a
+        // caster; then a pane, a face looking down and one looking up, with a veil half clear or half covering inside it
+        {
+            sun_rad = 0, cdf = false;
+            const V x(0.05f, 0.03f, 0), under(0.05f, 0.03f, 0.04f), down(0, 0, -1), up(0, 0, 1);
+            auto exact = [&](std::initializer_list<double> faces) {
+                const V *q = mesh[mesh_light].p;
+                double sum = 0;
+                const int n = 2048;
+                for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
+                    double s = sqrt((i + 0.5) / n), c = sqrt(1 - s * s), z = 0, r = 0, T = 1, in = 1, out = 1.5;
+                    const double a = 6.283185307179586 * (j + 0.5) / n;
+                    for (const double face : faces) {
+                        const double st = s * in / out, ct = sqrt(1 - st * st), rs = (in * c - out * ct) / (in * c + out * ct),
+                            rp = (out * c - in * ct) / (out * c + in * ct);
+                        r += (face - z) * s / c, z = face, T *= 1 - 0.5 * (rs * rs + rp * rp), s = st, c = ct, std::swap(in, out);
+                    }
+                    r += (q[0].z - z) * s / c;
+                    const double px = x.x + r * cos(a), py = x.y + r * sin(a);
+                    auto side = [&](int k) { const V &g = q[k], &h = q[(k + 1) % 3]; return (h.x - g.x) * (py - g.y) - (h.y - g.y) * (px - g.x) > 0; };
+                    if (side(0) == side(1) && side(1) == side(2)) sum += T;
+                }
+                return 0.8 * 5 * sum / n / n;
+            };
+            buildBox(V(-1, -1, 1), V(1, 1, 1.5f));
+            mesh_light = 0;
+            while (mesh[mesh_light].n[0].z < 0.5f) mesh_light++;
+            bounces = 1;
+            check("glowing glass block, its top by its bottom", under, down, 1, 1 << 14, false, false, exact({1}));
+            buildSheet(1, 1, -4, 4, -4, 4, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            for (int k = 0; k < 2; k++) {
+                mesh.push_back({{mesh[k].p[0] + up, mesh[k].p[1] + up, mesh[k].p[2] + up}, {up, up, up}});
+                mesh[k] = {{mesh[k].p[0], mesh[k].p[2], mesh[k].p[1]}, {down, down, down}};
+            }
+            mesh_light = mesh.size(), mesh_hi.z = 3.001f;
+            mesh.push_back({{V(-0.6f, -0.5f, 3), V(0.7f, -0.4f, 3), V(0.1f, 0.8f, 3)}, {up, up, up}});
+            bounces = 2;
+            Material veil = lambert(1, 0);
+            for (const bool clears : {true, false}) {
+                veil.transmission = clears ? 0.5f : 0, refracted_share = clears;
+                scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none},
+                    {V(0, 0, 101.5f), 100, false, veil, clears ? 1 : 0.5f, false, none}};
+                check(clears ? "half clear veil in a pane" : "half covering veil in a pane", under, down, 1, 1 << 14, false, false,
+                    0.5 * exact({1, 2}));
+            }
+            refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
         // 5i. Contact caustics: x 1e-3 below a flat glass sheet at the origin, 1e-2 and 0.5 below it at (1000, 1000, 0)
