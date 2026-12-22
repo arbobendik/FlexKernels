@@ -59,6 +59,7 @@ struct TestScene : IScene {
         return float3x3(float3(0.0f, 0.0f, 1.0f), float3(0.0f, 0.0f, 1.0f), float3(0.0f, 0.0f, 1.0f));
     }
     bool isManifoldCaster(Hit hit) { return hit.instance_index == 0u; }
+    uint manifoldMaterial(Hit hit) { return hit.triangle_index; }
     Hit sampleManifoldCaster(float3 origin, float3 axis, float3 u) { return Hit(u.yz, 0u, 0u, 0u, 0.0f); }
     float3 manifoldCallable(ManifoldVertex v, uint seed, float3 throughput, float3 spectral_weight) {
         return manifoldSample(this, v, seed, throughput, spectral_weight);
