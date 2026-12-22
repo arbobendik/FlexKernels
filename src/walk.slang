@@ -267,10 +267,12 @@ __extern_cpp public struct TreeSample {
 #endif
 }
 
-// Light sampling at the vertex the ray left, for MIS of the emission the ray meets: its light sampled over its normal's
-// side or all around
+// Light sampling at the vertex the ray left, for MIS of the emission and the sky the ray meets: its light sampled over its
+// normal's side or all around, as the walk's last, and its sky
 public static const uint VERTEX_LIT = 1u;
 public static const uint VERTEX_AROUND = 2u;
+public static const uint VERTEX_LAST = 4u;
+public static const uint VERTEX_SKY = 8u;
 __extern_cpp public struct NEEVertex {
     __extern_cpp public uint flags;
     __extern_cpp public float pdf;
@@ -2262,7 +2264,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     chain: Reservoir, chain_throughput: float3, is_inside: bool, filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
-    inout prev: Vertex, inout nee_vertex: NEEVertex, inout sky_pdf: float, inout sel: Selection, wavelength: float,
+    inout prev: Vertex, inout nee_vertex: NEEVertex, inout sel: Selection, wavelength: float,
     spectral_weight: float3, last_b: uint, limits: uint, inout counts: uint, inout manifold_state: uint,
     out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
@@ -2374,10 +2376,10 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         var phase_pdf: float = 0.0f;
         ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
         counts = taken(counts, BOUNCE_VOLUME);
-        nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND, select(phase_pdf, 0.0f, b >= last_b), ray.origin, float3(0.0f), 0.0f);
+        nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | select(0u, VERTEX_LAST, b >= last_b), phase_pdf, ray.origin,
+            float3(0.0f), 0.0f);
         // Scattering vertex: never reconnected, PDF 0 against the sky
         prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
-        sky_pdf = prev.pdf;
         if (b >= last_b && !skyLit(scene, ray.unit_direction, b, prev.lobe)) {
             return true;
         }
@@ -2441,11 +2443,11 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 // replaying, else offered into sel
 func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
     scale: float, strata: uint, chain: Reservoir, chain_throughput: float3, b: uint, ray: Ray, throughput: float3,
-    density: float, prev: Vertex, nee_vertex: NEEVertex, sky_pdf: float, spectral_weight: float3, wavelength: float,
+    density: float, prev: Vertex, nee_vertex: NEEVertex, spectral_weight: float3, wavelength: float,
     counts: uint, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     // BSDF sampled escapes share the environment with its next event estimation
-    let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, nee_vertex.has(VERTEX_LIT)), ray.unit_direction);
+    let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
     let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
         , b, prev.lobe | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
         ), spectral_weight, wavelength);
@@ -2477,7 +2479,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
 #define WAVE_LOCALS(X) X(Ray, ray) X(Hit, hit) X(float, spread) X(float, width) \
     X(float3, scatter_in) X(float3, extinction_in) X(float, g_in) X(uint2, filling) X(float3, throughput) \
     X(float, density) X(float, wavelength) X(float3, spectral_weight) X(NEEVertex, nee_vertex) X(Vertex, prev) \
-    X(float, sky_pdf) X(bool, is_inside)
+    X(bool, is_inside)
 #define WAVE_RESTIR(X) X(Reservoir, chain) X(float3, chain_throughput) X(float, threshold) X(uint, strata)
 #define WAVE_FIELD(T, n) T n;
 public struct WaveState {
@@ -2496,7 +2498,7 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     out scatter_in: float3, out extinction_in: float3,
     out g_in: float, out filling: uint2, out throughput: float3, out density: float, out is_inside: bool,
     out wavelength: float, out spectral_weight: float3, out nee_vertex: NEEVertex, out threshold: float,
-    out prev: Vertex, out sky_pdf: float, out chain: Reservoir, out strata: uint, out chain_throughput: float3) {
+    out prev: Vertex, out chain: Reservoir, out strata: uint, out chain_throughput: float3) {
     ray = Ray(dom.x1, normalize(dom.x1 - dom.x0));
     hit = dom.hit;
     spread = 0.0f;
@@ -2523,7 +2525,6 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     nee_vertex = NEEVertex(0u, 0.0f, float3(0.0f), float3(0.0f), 0.0f);
     threshold = 0.0f;
     prev = {};
-    sky_pdf = 0.0f;
     // Template for generated paths reconnecting at the first vertex meeting both footprint criteria
     chain = emptyReservoir();
     chain.seed = r.seed;
@@ -2582,7 +2583,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var threshold: float = 0.0f;
     var reconnection: float3 = float3(0.0f);
     var prev: Vertex;
-    var sky_pdf: float;
     var chain: Reservoir = emptyReservoir();
     var strata: uint = 0u;
     var chain_throughput: float3 = float3(0.0f);
@@ -2598,7 +2598,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     } else
 #endif
     pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
-        throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, sky_pdf, chain,
+        throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, chain,
         strata, chain_throughput);
     var viewed: bool = true;
     var camera_b: uint = UINT_MAX;
@@ -2638,7 +2638,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 break;
             }
             pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
-                throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, sky_pdf,
+                throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev,
                 chain, strata, chain_throughput);
             viewed = true;
             camera_pending = fullTarget();
@@ -2669,7 +2669,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
             if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
-                width, spread, prev, nee_vertex, sky_pdf, sel, wavelength, spectral_weight,
+                width, spread, prev, nee_vertex, sel, wavelength, spectral_weight,
                 lastVertex(scene, counts, RESAMPLE && !sel.sums), limits, counts, manifold_state, ended)) {
                 if (!REGEN || replay) {
                     return ended;
@@ -2680,7 +2680,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             viewed = viewed && b == unscattered;
             if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
                 let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata,
-                    chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight,
+                    chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, spectral_weight,
                     wavelength, counts, sel);
                 if (!REGEN || replay) {
                     return escaped;
@@ -2810,7 +2810,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             emission *= select(powerHeuristic(nee_vertex.pdf, lightPdf<S, REGEN>(scene, nee_vertex.origin,
                 select(nee_vertex.smooth_n, float3(0.0f), nee_vertex.has(VERTEX_AROUND)),
                 nee_vertex.origin + nee_vertex.offset * nee_vertex.smooth_n, scene.lightSlot(hit), ray.origin)), 0.0f,
-                nee_vertex.pdf == 0.0f);
+                nee_vertex.has(VERTEX_LAST) || nee_vertex.pdf == 0.0f);
         }
         // Replaying the suffix after the reconnection vertex up to the emission it ends at
         if (replay && rc == RC_SURFACE && b > k && b == end && (end_type == END_EMIT || end_type == END_POINT)) {
@@ -3089,7 +3089,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     surfaceClosureCount(surface), wavelength, mis_refracted, surface.random_state);
             }
             if (nee && !delta && !wrong_side) {
-                nee_vertex = NEEVertex(VERTEX_LIT | select(0u, VERTEX_AROUND, sided), select(mis_pdf, 0.0f, b >= last_b), ray.origin,
+                nee_vertex = NEEVertex(VERTEX_LIT | select(0u, VERTEX_AROUND, sided) | select(0u, VERTEX_LAST, b >= last_b)
+                    | select(VERTEX_SKY, 0u, hair), mis_pdf, ray.origin,
                     surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, through));
             } else if (hair || wrong_side || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
                 nee_vertex.flags = 0u;
@@ -3136,8 +3137,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (!straight) {
                 counts = taken(counts, bounceKind(lobe_index, through));
             }
-            sky_pdf = select(mis_pdf, sky_pdf, !wrong_side && lobe_index == LOBE_REFRACT && eta.x == eta.y);
-            sky_pdf = select(sky_pdf, 0.0f, hair);
             if (coneUsed()) {
                 // Omega = 1 / PDF ~= PI * theta^2
                 // => spread += 2 * theta = 2 * sqrt(1 / (PI * PDF)), at most PI; delta lobes keep it
@@ -3173,7 +3172,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // Environment next event estimation never passes texels, escapes through them take the full weight; it passes
             // lamps, past which escapes keep theirs
             prev.pdf = 0.0f;
-            if (!point_light_lighting) sky_pdf = 0.0f;
+            if (!point_light_lighting) nee_vertex.flags &= ~VERTEX_SKY;
         }
         if (!scatter || straight) {
             counts = counted(counts, BOUNCE_TRANSPARENT);
@@ -3229,7 +3228,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let unscattered: uint = b;
             if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
-                nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, ended)) {
+                nee_vertex, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, ended)) {
                 if (!REGEN || replay) {
                     return ended;
                 }
@@ -3243,7 +3242,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if ((b <= last_b || straight) && !(scene.manifoldUsed() && manifold_state == 2u
                 && environmentMapped(scene))) {
                 escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, strata, chain, chain_throughput, b,
-                    ray, throughput, density, prev, nee_vertex, sky_pdf, spectral_weight, wavelength, counts, sel);
+                    ray, throughput, density, prev, nee_vertex, spectral_weight, wavelength, counts, sel);
             }
             if (!REGEN || replay) {
                 return escaped;
