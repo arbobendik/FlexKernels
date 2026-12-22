@@ -50,6 +50,10 @@ public static const uint STREAM_MEDIUM = 320u;
 public static const uint STREAM_CAMERA = 384u;
 // Specular manifold sampling
 public static const uint STREAM_MANIFOLD = 448u;
+// Walks of subsurface scattering, whose medium this asymmetry marks, none a phase function's
+public static const uint STREAM_SUBSURFACE = 512u;
+public static const float PHASE_SUBSURFACE = 2.0f;
+static const uint SUBSURFACE_STEPS = 4096u;
 static const uint MANIFOLD_MAX_ITER = 20u;
 // Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M / t, w_t = t / M
 static const uint MANIFOLD_SURE_TRIALS = 64u;
@@ -742,6 +746,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         float3 dir, float2 raster), "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6, $7)") \
     X(float, majorant, (uint filling), "0.0f", "fcptMajorant($0)") \
     XB(bool, varyingUsed, (), false, "fcptVaryingUsed()") \
+    XB(bool, subsurfaceUsed, (), false, "fcptSubsurfaceUsed()") \
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     XB(bool, dispersionUsed, (), dispersiveUsed(), "fcptDispersionUsed()") \
     XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
@@ -2256,13 +2261,99 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     return sum / q;
 }
 
+func largest(v: float3) -> float {
+    return max(v.x, max(v.y, v.z));
+}
+
+// Subsurface scattering's walk from hit's ray to the face it leaves its body by: isotropic, vertex b of its path
+// however many steps it takes, ended by roulette on carried, what it keeps of the most it came with, a replay's too,
+// which takes it alike. Whether roulette ended it. Each flight's channel c by its share of that, p_c = carried_c / sum
+// carried, which bounds a long walk of unlike channels:
+// PDF(t) = sum_c p_c scatter_c exp(-scatter_c t), P(t > d) = sum_c p_c exp(-scatter_c d)
+// lit: the light its steps sample, against their phase rays: at step k with probability 1 / k, weighed by k, as the
+// face hides all lights outside it, or at every step once one has seen a lamp, within the body then
+// Approximation: past SUBSURFACE_STEPS over all walks of its stay in the body, stayed, which its face may turn back,
+// light leaves by where it came in (stay, a ray from within back to there), with all it carries, as white would else
+// walk (size / path)^2 steps, or seek a small opening of its face forever, and one such path holds up a whole launch.
+// Of a white sphere's paths behind a smooth face of IOR 1.4 0.09 % at a radius of 50 mean free paths, 1.5 % at 100,
+// 2.8 % at 200, 3.8 % at 10000, 0.5 % at radii of (1, 0.2, 0.1) / 10; more under a face mostly closed. White returns all
+// it gets as by 65536 steps, but less of it by its unlit side: at worst 0.207 for 0.213, in blue at those radii, and
+// 0.195 for 0.200 in a channel of no radius; a colour of 0.95 the same
+func walkSubsurface<S: IScene>(scene: S, seed: uint, b: uint, competes: bool, filling: uint2, lobe: uint, width: float,
+    inout scatter: float3, inout extinction: float3, inout ray: Ray, inout hit: Hit, inout throughput: float3,
+    inout lit: float3, inout steps: uint, inout stay: Ray, inout stayed: uint) -> bool {
+    if (stayed == 0u) {
+        stay = Ray(ray.origin + 0.5f * hit.distance * ray.unit_direction, - ray.unit_direction);
+    } else if (stayed >= SUBSURFACE_STEPS) {
+        ray = stay;
+        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false);
+    }
+    stayed++;
+    // What it carries per channel over the most of them, taken from throughput: a turn at the face keeps the shares
+    let top: float = largest(throughput);
+    var carried: float3 = select(float3(1.0f), throughput / top, top > 0.0f);
+    throughput = float3(top);
+    let phase: float = 0.25f * INV_PI;
+    var state: uint = seed;
+    var seen: bool = false;
+    // A mean free path the coordinates cannot hold a step of, as long as 8 of their ulps, or the walk stood still
+    let held: float = min(1.0f, 1.0f / (largest(extinction) * largest(abs(ray.origin)) * 9.5367432e-7f));
+    scatter *= held;
+    extinction *= held;
+    while (hit.instance_index != UINT_MAX) {
+        let share: float3 = carried / (carried.x + carried.y + carried.z);
+        let c: Random = pcg(state);
+        let t: Random = pcg(c.state);
+        let along: float = -log(1.0f - t.value) / select(select(scatter.x, scatter.y, c.value >= share.x), scatter.z,
+            c.value >= share.x + share.y);
+        if (!(along < hit.distance) || stayed >= SUBSURFACE_STEPS) {
+            // Past the bound it leaves with all it carries, whatever its last flight's length
+            if (stayed >= SUBSURFACE_STEPS) scatter = extinction = float3(0.0f);
+            // toHit weighs the last flight by flightWeight's equal shares: theirs over these
+            let survived: float3 = exp(- scatter * hit.distance);
+            carried *= (survived.x + survived.y + survived.z) / (3.0f * dot(share, survived));
+            break;
+        }
+        carried *= scatter * exp(- extinction * along) / dot(share * scatter, exp(- scatter * along));
+        ray.origin += along * ray.unit_direction;
+        steps++;
+        stayed++;
+        let u: Random = pcg(t.state);
+        let v: Random = pcg(u.state);
+        let w: Random = pcg(v.state);
+        let q: Random = pcg(w.state);
+        state = q.state;
+        let taken: float = select(1.0f / float(steps), 1.0f, seen);
+        if (w.value < taken) {
+            let light: TreeSample = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f,
+                true, noiseAddress(state, b), ShadowContext(extinction, extinction, uint4(filling, filling),
+                ray.unit_direction, b, lobe, false, along, width, noHit(), false));
+            lit += throughput * carried * light.radiance * (phase / taken * powerHeuristic(light.density,
+                select(0.0f, phase, competes && light.density > 0.0f)));
+            seen = seen || any(light.radiance > float3(0.0f));
+        }
+        let survival_probability: float = min(largest(carried), 1.0f);
+        if (!(q.value < survival_probability)) {
+            return true;
+        }
+        carried /= survival_probability;
+        let z: float = 1.0f - 2.0f * u.value;
+        let r: float = sqrt(max(1.0f - z * z, 0.0f));
+        ray.unit_direction = float3(r * cos(2.0f * PI * v.value), r * sin(2.0f * PI * v.value), z);
+        if (stayed >= SUBSURFACE_STEPS) ray = stay;
+        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false);
+    }
+    throughput *= carried;
+    return false;
+}
+
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
     chain: Reservoir, chain_throughput: float3, is_inside: bool, filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
     inout prev: Vertex, inout nee_vertex: NEEVertex, inout sel: Selection, wavelength: float,
     spectral_weight: float3, last_b: uint, limits: uint, inout counts: uint, inout manifold_state: uint,
-    out ended: Shift) -> bool {
+    inout stay: Ray, inout stayed: uint, out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
     let varying: bool = scene.varyingUsed() && any(filling != UINT_MAX);
     var collides: bool = any(scatter_in > 0.0f) && filling.x == UINT_MAX;
@@ -2275,6 +2366,41 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     // Tracking weight and emission up to the next collision
     weight = float3(1.0f);
     glowed = float3(0.0f);
+    if (scene.subsurfaceUsed() && g_in == PHASE_SUBSURFACE) {
+        var lit: float3 = float3(0.0f);
+        var steps: uint = 0u;
+        let ends: bool = walkSubsurface(scene, stream(r.seed, b + STREAM_SUBSURFACE), b + 1u, b + 1u < last_b, filling,
+            arrivalLobe(b + 1u, prev.lobe), width, scatter_in, extinction_in, ray, hit, throughput, lit, steps, stay,
+            stayed);
+        if (steps > 0u) {
+            scene.scattered(scatter_in, extinction_in);
+            b++;
+            if (b > last_b || !withinLimits(counts, limits)) {
+                return true;
+            }
+            let f: float3 = pathColor(lit, spectral_weight, wavelength);
+            if (replay && b == stop) {
+                if (rc == RC_LIGHT && extractBits(r.path, PATH_TYPE, 3u) == END_NEE && resamplingTarget(f) > 0.0f) {
+                    ended = Shift(f, 1.0f);
+                }
+                return true;
+            }
+            if (!replay) {
+                offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain,
+                    false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
+            }
+            if (ends) {
+                return true;
+            }
+            nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | select(0u, VERTEX_LAST, b >= last_b), 0.25f * INV_PI,
+                ray.origin, float3(0.0f), 0.0f);
+            prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
+            if (scene.manifoldUsed()) manifold_state = 0u;
+            if (coneUsed()) spread += PI;
+        }
+        weight = flightWeight(scatter_in, extinction_in, hit.distance, false);
+        return false;
+    }
     while (hit.instance_index != UINT_MAX) {
         var along: float = hit.distance;
         if (varying) {
@@ -2384,10 +2510,15 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 }
 
 // A candidate ending at b offered, or without resampling its weight summed alone, rejected as offer rejects it
+// Ends past the vertices a reservoir holds, which a stay in a subsurface's body alone reaches, are added unresampled
 [ForceInline] func offerEnd<S: IScene, let RESAMPLE: bool>(scene: S, inout sel: Selection, candidate: Reservoir,
     end_type: uint, b: uint, f: float3, scale: float, density: float) {
     let weight: float3 = f * scale / density;
-    if (RESAMPLE) {
+    let last: uint = select(LAST_VERTEX, LAST_VERTEX + 1u, end_type == END_EMIT || end_type == END_POINT);
+    if (RESAMPLE && scene.subsurfaceUsed() && !sel.sums && b > last) {
+        let w: float = resamplingTarget(weight);
+        if (w > 0.0f && w < 3.0e38f) sel.glow += f / density;
+    } else if (RESAMPLE) {
         offer(sel, withEnd(candidate, end_type, b, f), weight);
     } else {
         let w: float = resamplingTarget(weight);
@@ -2636,10 +2767,15 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #endif
     var raster: float2 = dom.raster;
     var path_done: bool = false;
+    // Of a stay in a subsurface's body: the way back out, and its steps; the vertices such stays spare the bounces
+    var stay: Ray = ray;
+    var stayed: uint = 0u;
+    var spared: uint = 0u;
 #ifdef FK_WAVE
     if (wave.resume) {
         camera_b = wave.s.camera_b;
         raster = wave.s.raster;
+        if (scene.subsurfaceUsed()) { spared = wave.s.manifold_state >> 3u; manifold_state &= 7u; }
     }
     for (var b: uint = select(camera_b + 1u, wave.s.b, wave.resume); ; b++) {
 #else
@@ -2662,6 +2798,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             b = 0u;
             counts = 0u;
             manifold_state = 0u;
+            spared = 0u;
             path_done = false;
 #else
             break;
@@ -2685,7 +2822,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
                 width, spread, prev, nee_vertex, sel, wavelength, spectral_weight,
-                lastVertex(scene, counts, RESAMPLE && !sel.sums), limits, counts, manifold_state, ended)) {
+                lastVertex(scene, counts, RESAMPLE && !sel.sums), limits, counts, manifold_state, stay, stayed,
+                ended)) {
                 if (!REGEN || replay) {
                     return ended;
                 }
@@ -2717,7 +2855,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 wave.x.threshold = threshold;
             }
             wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
-            wave.s.manifold_state = manifold_state; wave.s.counts = counts;
+            wave.s.manifold_state = manifold_state | spared << 3u; wave.s.counts = counts;
             // Read for reconnections alone: without resampling none kept across the walk to be stored
             if (!RESAMPLE) { wave.s.prev = Vertex(prev.lobe, 0.0f, 0.0f, false); wave.s.camera_b = 0u; }
             wave.suspended = true;
@@ -2726,7 +2864,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #endif
         let at_raster: float2 = raster; raster = float2(-1.0f);
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
-        if (replay && b == end && end > lastVertex(scene, counts, RESAMPLE && !sel.sums)
+        if (replay && b == end && !(scene.subsurfaceUsed() && g_in == PHASE_SUBSURFACE)
+            && end > lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared
             + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT)) {
             return fail;
         }
@@ -2741,9 +2880,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var scatter: bool = false;
         var straight: bool = false;
         var geometry_density: float = 0.0f;
+        var inner: bool = false;
         if (!point_light_lighting) {
             surface = scene.surfaceAtPath(hit, ray.origin, noiseAddress(r.seed, b), width, b, arrivalLobe(b, prev.lobe), ray.unit_direction
                 , at_raster);
+            // A subsurface's face from within its body, where the light may turn back: neither it nor the walk to it is
+            // a bounce to any limit, as they belong to the one event that entered; roulette ends them
+            inner = scene.subsurfaceUsed() && g_in == PHASE_SUBSURFACE && surfaceEncloses(surface)
+                && arrivesBehind(ray.unit_direction, surface.geometry_n);
+            if (!inner) stayed = 0u;
+            if (inner) spared += 2u;
             if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
                 uncovered(surface, draw(noiseAddress(r.seed, b), NOISE_COVERAGE).value);
             }
@@ -2767,7 +2913,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
         }
         // Formed again past the hit's shading and past the trace, not kept across them
-        var last_b: uint = lastVertex(scene, counts, RESAMPLE && !sel.sums);
+        var last_b: uint = lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared;
         let footprint: bool = scatter && prev.pdf > 0.0f && prev.pdf * geometry_density * threshold <= 1.0f
             && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
@@ -3155,7 +3301,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             prev = Vertex(lobe_index, select(0.0f, lobe.pdf, rough), abs(dot(surface.geometry_n, dir)), is_inside);
             // Its bounce by kind, a transparent pass's apart
-            if (!straight) {
+            if (!straight && !inner) {
                 counts = taken(counts, bounceKind(lobe_index, through));
             }
             if (coneUsed()) {
@@ -3197,7 +3343,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (!scatter || straight) {
             counts = counted(counts, BOUNCE_TRANSPARENT);
-            last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums);
+            last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared;
         }
         // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
         // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
@@ -3239,7 +3385,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             hit.uv = rc_hit.uv;
             hit.distance = distance(reconnection, ray.origin);
         }
-        last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums);
+        last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared;
         // The connection to the environment direction has to escape the scene
         if (replay && b == stop && rc == RC_ENV && hit.instance_index != UINT_MAX) {
             return fail;
@@ -3248,7 +3394,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var ended: Shift = {};
             if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
-                nee_vertex, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, ended)) {
+                nee_vertex, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, stay, stayed,
+                ended)) {
                 if (!REGEN || replay) {
                     return ended;
                 }

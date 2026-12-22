@@ -47,6 +47,7 @@ struct TestScene : IScene {
     bool worldReadsPath() { return false; }
     bool flagsEscapes() { return true; }
     bool manifoldUsed() { return false; }
+    bool subsurfaceUsed() { return false; }
     Surface manifoldSurfaceAt(Hit hit, float3 origin, uint init_random_state) {
         return surfaceAt(hit, origin, init_random_state);
     }
