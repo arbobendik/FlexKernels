@@ -437,6 +437,38 @@ int main() {
             b[0], b[1], b[2], b[3], gloss + sum, within, seen, bad ? " FAILED" : "");
         failed |= bad;
     }
+    // A coat in flat light over a diffuse and over a plastic: all that leaves for light from one direction, by its
+    // roughness, index and share, the base's gloss (index 1 for none) and albedo and the light's cosine. White returns the
+    // 1 received, grey E + (1 - E) * albedo * (1 - R_i) / (1 - albedo * R_i), the coat's return E integrated apart
+    // from this code; toward a view at that cosine the same. The last one's normal is tilted aside from the light
+    const float COATS[][8] = {{0.3f, 1.5f, 1, 1, 1, 0.05f, 1}, {0.3f, 1.5f, 1, 1, 1, 0.2f, 1}, {0.3f, 1.5f, 1, 1, 1, 0.9f, 1}, {0.1f, 1.5f, 1, 1, 1, 0.1f, 1},
+        {0.6f, 1.5f, 1, 1, 1, 0.1f, 1}, {0.3f, 2, 1, 1, 1, 0.1f, 1}, {0.3f, 1.5f, 0.5f, 1, 1, 0.1f, 1}, {0.3f, 1.5f, 1, 1.5f, 1, 0.1f, 1},
+        {0.3f, 1.5f, 0.5f, 1.5f, 1, 0.05f, 1}, {0.3f, 1.5f, 1, 1, 0.2f, 0.05f, 0.4179f}, {0.3f, 1.5f, 1, 1, 0.2f, 0.9f, 0.1288f},
+        {0.3f, 1.5f, 1, 1, 1, 0.05f, 1, 10}};
+    for (const auto &b : COATS) {
+        Material m = {Vector<float, 3>(b[4], b[4], b[4]), ZERO, 0.3f, 0, 0, b[3], ZERO, ONE, 1, ZERO, ZERO, 0.5f};
+        m.coat = b[2], m.coat_roughness = b[0], m.coat_ior = b[1], m.coat_tint = ONE;
+        if (b[7] > 0) m.coat_normal = Vector<float, 3>(0, sinf(b[7] * PI / 180), cosf(b[7] * PI / 180));
+        const Vector<float, 3> l(sqrtf(1 - b[5] * b[5]), 0, b[5]), from(-l.x, -l.y, -l.z);
+        double seen = 0, sum = 0;
+        // The coat's own return, alike from both sides, by sampling, as no grid of views holds a narrow highlight
+        for (unsigned i = 0; i < 1u << 18; i++) {
+            const SampleBSDF s = sampleBSDF(from, n, m, 1, b[3], hash(i), Vector<float, 2>(0, 0));
+            seen += s.throughput.x / (1 << 18), sum += (s.lobe == 5u && !(b[7] > 0)) * s.throughput.x / (1 << 18);
+        }
+        for (int i = 0; i < 512; i++) for (int j = 0; j < 1024; j++) {
+            const float mu = (i + 0.5f) / 512, phi = (j + 0.5f) / 1024 * 2 * PI, across = sqrtf(1 - mu * mu);
+            for (const unsigned lobe : {0u, 2u, 5u}) {
+                if (lobe == 5u && !(b[7] > 0)) continue;
+                const SampleBSDF d = towardLobe(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, m, 1, b[3], lobe, hash(1024 * i + j));
+                if (d.pdf > 0) sum += d.throughput.x * d.pdf / l.z * mu * 2 * PI / 512 / 1024;
+            }
+        }
+        const bool bad = !(fabs(sum - b[6]) < 0.03 && fabs(seen - b[6]) < 0.005);
+        printf("coat %g of roughness %g, index %g over index %g, albedo %g, tilted %g degrees, in flat light at cosine %g: %.4f leaves, of %.4f within 0.03; toward that view %.4f%s\n",
+            b[2], b[0], b[1], b[3], b[4], b[7], b[5], sum, b[6], seen, bad ? " FAILED" : "");
+        failed |= bad;
+    }
     const Vector<float, 3> oblique(0.866f * cosf(0.3f), 0.866f * sinf(0.3f), -0.5f);
     Material isotropic = stretched(2, ONE), near = isotropic;
     isotropic.anisotropy = 0, near.anisotropy = 1e-6f;
@@ -484,7 +516,7 @@ int main() {
     failed |= !(hair_miss < 0.01f);
     failed |= !(fabsf(asinf(hairDirection(Vector<float, 3>(-1, 0, 0), Vector<float, 3>(0, 0, 1), 0, 128, 170, 0.05f, 0.035f, 256, 512).z) + 0.0704f) < 0.001f);
     failed |= hairRow(oblique, FIBERS[2], FIBERS[1], 5, 0.3f, 0.035f, 256) != hairRow(oblique, FIBERS[2], FIBERS[1], 1, 0.3f, 0.035f, 256);
-    // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1 at every sample; over black its
+    // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1 on average; over black its
     // albedo E_c is the quadrature of F * G1 over the coat's VNDF, and BSDF() over the hemisphere returns it
     const float COAT_R[3] = {0, 0.3f, 1};
     const double E_C[3][3] = {{0.0400, 0.0892, 0.3388}, {0.0397, 0.0867, 0.2476}, {0.0127, 0.0209, 0.0328}};
@@ -507,7 +539,7 @@ int main() {
             e += f / (1 << 18), e2 += f * f / (1 << 18);
         }
         const double se = sqrt(fmax(e2 - e * e, 0) / (1 << 18));
-        const bool ok = fabs(w - 1) < 1e-4 && fabs(b - E_C[j][k]) < 0.002
+        const bool ok = fabs(w - 1) < 1e-3 && fabs(b - E_C[j][k]) < 0.002
             && (j == 0 || fabs(e - E_C[j][k]) < fmax(4 * se, 0.002));
         failed |= !ok;
         printf("coat r %g at cosine %g: white %.4f, E_c %.4f of %.4f, BSDF() %.4f%s\n", COAT_R[j], COSINES[k], w, b,
@@ -531,7 +563,7 @@ int main() {
             }
             worst = fmax(worst, fabs(w - 1)), off = fmax(off, fabs(e - 1) / sqrt(fmax(e2 - e * e, 1e-12) / (1 << 17)));
         }
-        const bool ok = worst < 1e-4 && off < 4;
+        const bool ok = worst < 1e-3 && off < 4;
         failed |= !ok;
         printf("coat of IOR %g over white, %g of it translucent: sampled off 1 by %.4f, BSDF() by %.1f errors%s\n", ior,
             share, worst, off, ok ? "" : "  FAILED");
