@@ -845,6 +845,7 @@ bool fcptPreviousScenes() { return false; }
 bool fcptReservoirsKept() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
+bool fcptRoughGlassUsed() { return true; }
 // SMS's hooks, none of which a bidirectional path takes
 bool fcptManifoldUsed() { return false; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
