@@ -85,7 +85,7 @@ __device__ Result evaluate(const Case& c) {
     const Vec v = vec(minus_in);
     const AnisotropicFrame frame = anisotropicFrame(material, vec(n_i));
     r.lobes = lobeWeights(in_dir, v, vec(n_i), vec(ggx_n), vec(zero), vec(ggx_n), vec(zero), frame,
-        sheenProfile(v, vec(n_i), material), CoatFrame{}, vec(zero), material, c.in[18], c.in[19]);
+        sheenProfile(v, vec(n_i), material), CoatFrame{}, material, c.in[18], c.in[19]);
     r.n_dot_h = dot3(vec(n_i), vec(ggx_n));
     r.grey_F = rgb_to_greyscale(r.lobes.F);
     const float p_lobe[] = {r.lobes.p_diffuse, r.lobes.p_refract, r.lobes.p_reflect};
