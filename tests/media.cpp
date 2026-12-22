@@ -24,7 +24,7 @@ int main() {
                         Hit hit = {};
                         const MediumSides sides = mediumSides_0(&surface, surface.geometry_n, &medium,
                             Vector<uint32_t, 2>(AIR, 0xFFFFFFFFu), in, &hit);
-                        const bool front = (dot_0(dir, g) > 0.0f) == (dot_0(g, sides.face) > 0.0f);
+                        const bool front = (dot_0(dir, g) > 0.0f) == (dot_0(g, f) > 0.0f);
                         const Medium left = front ? sides.front : sides.behind;
                         const unsigned filling = front ? sides.fillings.z : sides.fillings.x;
                         // sides[0] behind g, sides[1] in front of it
