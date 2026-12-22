@@ -2165,5 +2165,23 @@ int main() {
         occluder_rule = false;
         lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = lamp_sampled = summing = false;
     }
+    {
+        // A white face with a normal painted into it under a sun of irradiance 1 across its rays:
+        // Lambert's cosine about the normal it is shaded by, over PI. Away from the view that is the opposite of the painted
+        // one, which the sun was sampled by; toward it the painted one, whose lift led into the face. From behind no light
+        const V g(0, 0, 1);
+        camera_fog = none, varying = seen = false, bounces = 1, sky = 0, cdf = lamp_soft = lamp_sampled = resampled = false;
+        lamp_radius = lamp_glow = 0, sun = summing = true, sun_intensity = 1e8f;
+        scene = {{scaled(g, -1), 1, false, lambert(1, 0), 1, false, none}};
+        struct Painted { const char* name; float tilt; V view, sun; double cosine; } rows[] = {
+            {"normal into its face, from the view", 120, V(-3, 0, 4), V(-8000, 0, 6000), 0.8 * 0.8660254 + 0.6 * 0.5},
+            {"  the sun behind the face", 120, V(-3, 0, 4), V(-8000, 0, -6000), 0},
+            {"normal into its face, to the view", 100, V(4, 0, 3), V(8000, 0, 6000), 0.8 * 0.9848078 - 0.6 * 0.1736482}};
+        for (const Painted& row : rows) {
+            scene[0].tilt = row.tilt * 0.017453293f, sun_pos = row.sun;
+            furnace(row.name, row.view, ZERO, 0, row.cosine / M_PI, failed);
+        }
+        sky = 1, summing = sun = false, bounces = 0, sun_pos = SUN;
+    }
     return failed;
 }
