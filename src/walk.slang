@@ -1220,13 +1220,13 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     var shadow: float3;
     var emitter: Hit = noHit();
     var emitter_point: float3 = float3(0.0f);
-    // A lamp's sphere or a soft lamp's disk facing the shadow ray's start: the start lifted toward the lamp's centre
-    if (sided && ((lamp && shape == 0u) || shape == 3u)) {
-        lift_n = smooth_n * sign(dot(geometry_n, scene.light(leaf.y).position - origin));
-        start = origin + geometry_offset * lift_n;
-    }
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
+        // A sphere, which the face's plane may cut, drawn from the unlifted point and lifted to the side drawn
+        if (sided) {
+            lift_n = smooth_n * sign(dot(geometry_n, light.position - origin));
+            start = origin + select(geometry_offset, 0.0f, light.variance > 0.0f) * lift_n;
+        }
         if (light.variance == 0.0f) {
             // Delta light at the center: radiance / PDF = I / (d^2 * P(light))
             shadow = light.position - start;
@@ -1239,6 +1239,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
             shadow = sample.dir * raySphere(light.position, light.variance, Ray(start, sample.dir), POW32);
             emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
             emitter_point = start + shadow;
+            if (sided) lift_n = smooth_n * sign(dot(geometry_n, sample.dir));
         }
     } else {
         var triangle_index: uint = UINT_MAX;
@@ -1256,7 +1257,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
             return sample;
         }
         if (sided) {
-            lift_n = select(smooth_n * sign(dot(geometry_n, point - origin)), lift_n, shape == 3u);
+            lift_n = smooth_n * sign(dot(geometry_n, point - origin));
             start = origin + geometry_offset * lift_n;
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
