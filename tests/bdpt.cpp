@@ -724,6 +724,8 @@ static std::vector<uint32_t> trace_log;
 static bool trace_on = false;
 static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which the walks never should
 static long transmitted = 0, met = 0;  // Surfaces a transmitted ray met, of all met by paths
+static bool path_told = false;  // Surfaces are told Ray Depth and Ray Length without the clear ones passed
+static long told = 0, told_misfits = 0; static V eye = ZERO;  // The camera's origin
 static long crooked_surfaces = 0;  // Asked along no unit direction, as one of two points rounding to one is
 static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
@@ -770,7 +772,8 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t
     }
     return attenuated(through, extinction, l - before);
 }
-Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t lobe, V dir, V2) {
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t lobe, V dir, V2,
+    uint32_t passed, float length) {
     met++, transmitted += lobe == 1;
     crooked_surfaces += dotv(dir, dir) != 0 && !(fabsf(lengthv(dir) - 1) < 1e-3f);
     if (hit.is_point_light) {
@@ -781,6 +784,9 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     }
     const Tri& t = tris[hit.triangle_index];
     const float u = hit.uv.x, v = hit.uv.y;
+    // A camera's ray, past clear surfaces too, is of depth 0 and as long as the camera is far
+    told += passed > 0 && lobe == 3, told_misfits += path_told && lobe == 3 && (depth != passed || fabsf(length
+        - lengthv(scaled(t.a, 1 - u - v) + scaled(t.b, u) + scaled(t.c, v) - eye)) > 1e-3f);
     const V smooth = unit(scaled(t.na, 1 - u - v) + scaled(t.nb, u) + scaled(t.nc, v));
     Surface s = Surface{smooth, t.n, copysignf(lift, dotv(smooth, t.n)), t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
     // Scene t's light, Blender's Mix Shader by Backfacing: its back no closure, black and not emitting. Seen along
@@ -798,7 +804,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     return s;
 }
 Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
-    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 3, ZERO, V2(-1, -1));
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 4, ZERO, V2(-1, -1), 0, 0);
 }
 V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t, uint32_t, float) {
     const Lamp& l = lamps[k];
@@ -875,6 +881,7 @@ uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
     return !light.is_point_light && light.instance_index == hit.instance_index && emissive(tris[hit.triangle_index]) ? 2
         : 1;
 }
+bool fcptPathTold() { return path_told; }
 bool fcptWorldReadsPath() { return false; }
 bool fcptFlagsEscapes() { return false; }
 // A transparent film's clear part, summed over the paths
@@ -1205,10 +1212,13 @@ static int report(const char* what, char scene, const Image& image) {
         failed += transmitted > 0 || met == 0;
         printf("%s %c%s: %ld of %ld surfaces met by a transmitted ray%s\n", what, scene, row.c_str(), transmitted, met,
             transmitted > 0 || met == 0 ? "  FAILED" : "");
+        failed += told_misfits > 0 || told == 0;
+        printf("%s %c%s: %ld misfits of depth or length, %ld surfaces a camera's ray met past clear ones%s\n", what, scene,
+            row.c_str(), told_misfits, told, told_misfits > 0 || told == 0 ? "  FAILED" : "");
     }
     failed += line((std::string(what) + " surfaces shaded along no unit direction").c_str(), double(crooked_surfaces),
         0, 0, crooked_surfaces == 0);
-    lamp_surfaces = crooked_surfaces = transmitted = met = 0;
+    lamp_surfaces = crooked_surfaces = transmitted = met = told = told_misfits = 0;
     return failed;
 }
 // Differences b - a in combined standard errors: the image's by channel past 4, blocks' and pixels' past 3
@@ -1392,6 +1402,7 @@ int main(int argc, char** argv) {
             continue;
         }
         buildScene(scene);
+        path_told = scene == 'o' || scene == 'u', eye = camera.origin;
         printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
             lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);
         // The media scenes' rows: Cycles' volume bounces 0 and 1, 3 transparent passes, besides no limits; Blender's

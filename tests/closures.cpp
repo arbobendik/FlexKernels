@@ -80,7 +80,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
     }
     return hit;
 }
-Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, uint32_t, V, F2) {
+Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, uint32_t, V, F2, uint32_t, float) {
     const Sphere& s = SPHERES[hit.instance_index];
     const V n = BEHIND ? V(0, 0, 1) : scaled(o - s.center, 1.0f / s.radius);
     Surface sf = {n, n, 1e-4f, s.mat, false, st, 1.0f, false, {ZERO, ZERO}, 0xFFFFFFFFu};
@@ -88,7 +88,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V o, uint32_t st, float, uint32_t, ui
     return sf;
 }
 Surface sceneSurfaceAt(Hit h, V o, uint32_t s) {
-    return HookScene_surfaceAtPath_0(h, o, s, 0, 1, 0, ZERO, F2(0, 0));
+    return HookScene_surfaceAtPath_0(h, o, s, 0, 1, 0, ZERO, F2(0, 0), 0, 0);
 }
 Surface HookScene_lightSurfaceAt_0(Hit h, V p, uint32_t s, V, uint32_t, float) {
     return sceneSurfaceAt(h, p, s);
@@ -149,6 +149,7 @@ bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
 bool fcptShadowlessUsed() { return false; }
 uint32_t HookScene_shadowless_0(Hit, Hit) { return 0; }
+bool fcptPathTold() { return false; }
 bool fcptManifoldUsed() { return false; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
 Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit, float) { return Matrix<float, 4, 4>(0.0f); }

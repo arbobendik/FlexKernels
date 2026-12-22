@@ -27,6 +27,11 @@ static const float BDPT_SUN = 1.0e4f;
 #ifndef FK_BDPT_NEAR
 #define FK_BDPT_NEAR 0.25f
 #endif
+// walk.slang's of the same names, as an import brings no macros
+#define PASSED_CLEAR (scene.pathTold() ? extractBits(counts, BOUNCE_TRANSPARENT, 5u) : 0u)
+#define TOLD_DEPTH(b) (scene.pathTold() ? b - PASSED_CLEAR : b)
+#define MEDIUM_DEPTH(b) (scene.pathTold() ? b + 1u - PASSED_CLEAR : select(b, 0u, b == UINT_MAX))
+#define TOLD_LENGTH(from, p, along) (scene.pathTold() ? distance(from, p) : along)
 static const float BDPT_NEAR = FK_BDPT_NEAR;
 static const float BDPT_CORE = 0.01f;
 static const float BDPT_CORE_SHARE = 0.086231913f;
@@ -120,7 +125,7 @@ struct BdptStart {
 // tell where both round to one, its colours RGB
 func bdptShade<S: IScene>(scene: S, vertex: BdptVertex, origin: float3, in_dir: float3) -> Surface {
     return scene.surfaceAtPath(vertex.hit, origin, vertex.state, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT, in_dir,
-        float2(-1.0f));
+        float2(-1.0f), 0u, 0.0f);
 }
 
 // The surface faced as the ray arriving along in_dir faces it, and its eta
@@ -528,7 +533,7 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, out filling: uint
         }
         if (!(scene.lampsUsed() && hit.is_point_light == 1u)) {
             let surface: Surface = scene.surfaceAtPath(hit, probe.origin, 0u, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
-                probe.unit_direction, float2(-1.0f));
+                probe.unit_direction, float2(-1.0f), 0u, 0.0f);
             if (surfaceEncloses(surface)) {
                 if (arrivesBehind(probe.unit_direction, surface.geometry_n)) {
                     let sides: MediumSides = mediumSides(scene, surface, surface.geometry_n, medium, filling,
@@ -1022,7 +1027,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
             continue;
         }
         var surface: Surface = scene.surfaceAtPath(hit, prev_p, state, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
-            ray.unit_direction, float2(-1.0f));
+            ray.unit_direction, float2(-1.0f), 0u, 0.0f);
         if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
             uncovered(surface, draw(state, NOISE_COVERAGE).value);
         }
@@ -1214,7 +1219,7 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
                 * select(nee.smooth_n, - nee.smooth_n, inside), !medium), dir), POW32,
                 select(extinction, select(context.extinction_behind, context.extinction_front, front), !medium),
                 select(filling, select(context.fillings.xy, context.fillings.zw, front), !medium), address,
-                select(b, context.depth, !medium), select(lobe, context.lobe, !medium),
+                context.depth, select(lobe, context.lobe, !medium),
                 !medium && context.surface && !context.fiber, context.length, select(0.0f, context.width, !medium),
                 noHit(), noHit());
             // The world shaded only where its light gets through
@@ -1391,8 +1396,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (hit.instance_index != UINT_MAX) collision = bdptFlight(scene, ray, hit.distance, medium, filling,
             3.0f * draw(noiseAddress(seed, b - 1u), NOISE_FLIGHT).value,
             stream(seed, select(b - 1u + STREAM_MEDIUM, STREAM_CAMERA, b == 0u)),
-            MediumRay(prev_lobe == LOBE_NONE, prev_lobe, select(b - 1u, 0u, b == 0u), hit.distance,
-            0.0f), weight, glowed);
+            MediumRay(prev_lobe == LOBE_NONE, prev_lobe, MEDIUM_DEPTH((b - 1u)), TOLD_LENGTH(select(
+            prev.p, dom.x0, t == 1u), ray.origin + hit.distance * in_dir, hit.distance), 0.0f), weight, glowed);
         if (t + 1u <= last) color += bdptColor(beta * glowed, wavelength, spectral_weight);
         if (scene.passUsed() && viewed && t + 1u <= last) {
             scene.viewedLight(bdptColor(beta * glowed, wavelength, spectral_weight) / float(scene.samples()));
@@ -1412,7 +1417,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             dvcm *= dot(p - prev.p, p - prev.p);
             let nee: BdptNee = BdptNee(p, float3(0.0f), float3(0.0f), 0.0f, true);
             let context: ShadowContext = ShadowContext(medium.extinction, medium.extinction, uint4(filling, filling),
-                in_dir, b, lobe, false, collision, 0.0f, noHit(), false);
+                in_dir, TOLD_DEPTH(b), lobe, false, TOLD_LENGTH(select(prev.p, dom.x0, t == 1u), p,
+                collision), 0.0f, noHit(), false);
             joining = BdptJoining(emptySurface(), true, medium.g, nee, in_dir, context, address, b, lobe, beta, dvcm,
                 dvc, wavelength, false, filling, medium.extinction, counts, t);
             pending = true;
@@ -1445,7 +1451,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 if (!prev_delta && environmentMapped(scene)) {
                     w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
                 }
-                color += bdptColor(beta * environment(scene, in_dir, b, prev_lobe
+                color += bdptColor(beta * environment(scene, in_dir, TOLD_DEPTH(b), prev_lobe
                     | select(0u, LOBE_ESCAPE, scene.flagsEscapes())), wavelength, spectral_weight)
                     * bdptStrategy(1.0f / (1.0f + w_camera), 1u);
             }
@@ -1456,9 +1462,11 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         // direction (Backfacing, Fresnel) through it
         let from: float3 = ray.origin;
         ray.origin += hit.distance * in_dir;
+        let along: float = TOLD_LENGTH(select(prev.p, dom.x0, t == 1u), ray.origin, hit.distance);
         if (scene.lampsUsed() && hit.is_point_light == 1u) {
             // A lamp met, emitting and passed through as the path tracer's
-            let emission: float3 = scene.calculatePointLightContrib(hit.instance_index, in_dir, b, lobe, hit.distance);
+            let emission: float3 = scene.calculatePointLightContrib(hit.instance_index, in_dir,
+                TOLD_DEPTH(b), lobe, along);
             if (any(emission > float3(0.0f))) {
                 if (scene.passUsed() && viewed) {
                     scene.viewedLight(bdptColor(beta * emission, wavelength, spectral_weight) / float(scene.samples()));
@@ -1475,7 +1483,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             continue;
         }
         var surface: Surface = scene.surfaceAtPath(hit, from, address, 0.0f, b, lobe, in_dir,
-            select(float2(-1.0f), dom.raster, b == 0u));
+            select(float2(-1.0f), dom.raster, b == 0u), PASSED_CLEAR, along);
         if (coverageUsed() && surfaceCoverage(surface) < 1.0f) {
             uncovered(surface, draw(address, NOISE_COVERAGE).value);
         }
@@ -1554,8 +1562,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let nee: BdptNee = BdptNee(p, faced.smooth_n, faced.geometry_n, faced.geometry_offset,
             bdptSided(surface));
         if (t + 1u <= last) {
-            let context: ShadowContext = shadowContext(scene, faced, turned, medium.extinction, filling, in_dir, b,
-                lobe, hit.distance, 0.0f, hit, false);
+            let context: ShadowContext = shadowContext(scene, faced, turned, medium.extinction, filling, in_dir,
+                TOLD_DEPTH(b), lobe, along, 0.0f, hit, false);
             // By its own smooth normal, which each direction toward it turns anew
             var seen: Surface = faced;
             seen.smooth_n = select(surface.smooth_n, - surface.smooth_n, turned);
