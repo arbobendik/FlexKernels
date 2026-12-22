@@ -1547,10 +1547,23 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
         return;
     }
     BSDF(in_dir, dir, surface.smooth_n, surface.material, eta.x, eta.y, refracted, facets,
-        terms, pdfs);
+        surface.random_state, terms, pdfs);
     if (skip_slot < 6u) pdfs[skip_slot] = 0.0f;
     mis = pdfs;
     for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) terms[i] *= pdfs[i];
+}
+
+// What rough glass's facets bounce on toward a light sample of PDF density, over it, weighed as glassToward does
+func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float, eta: float2, refracted: bool,
+    HELD facets: Facets, density: float, competing: bool, sky: bool) -> float3 {
+    if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
+        return closuresToward(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
+            wavelength, refracted, surface.random_state, density, competing, sky);
+    }
+    let material: Material = surface.material;
+    if (!roughGlass(material, eta.x, eta.y)) return float3(0.0f);
+    return glassToward(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets, surface.random_state,
+        density, competing, sky);
 }
 
 // A light sample by the surface's lobes, those that don't reach it left out, each weighed against its density where
@@ -2126,7 +2139,8 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out passes: bool, out
         return f_mixed;
     }
     var throughputs: float3[6]; var pdfs: float[6];
-    BSDF(v.in_dir, wi_x, v.surface.smooth_n, v.material, v.eta.x, v.eta.y, passes, v.facets, throughputs, pdfs);
+    BSDF(v.in_dir, wi_x, v.surface.smooth_n, v.material, v.eta.x, v.eta.y, passes, v.facets, v.surface.random_state,
+        throughputs, pdfs);
     var f_x: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) { if (pdfs[i] > 0.0f && (slots >> i & 1u) != 0u) f_x += throughputs[i] * pdfs[i]; }
     return f_x;
@@ -3368,7 +3382,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     let crossing: bool = lobe_index == LOBE_REFRACT || (lobe_index == LOBE_DIFFUSE
                         && isTranslucent(material) && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
                     BSDF(ray.unit_direction, dir, surface.smooth_n, material, eta.x, eta.y, crossing, facets,
-                        throughputs, pdfs);
+                        surface.random_state, throughputs, pdfs);
                     let slot: uint = lobe_index - select(0u, 1u, lobe_index == LOBE_SHEEN_VELVET)
                         - select(0u, 2u, lobe_index == LOBE_TOON) - select(0u, 7u, lobe_index == LOBE_METAL);
                     // Directions the lobe can't sample carry no throughput
