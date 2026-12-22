@@ -2391,18 +2391,6 @@ public func closureWeight(offset: uint, k: uint) -> float {
     }
 }
 
-[noinline] [CudaDeviceExport] public func closuresBSDF(in_dir: float3, out_dir: float3, n: float3, offset: uint,
-    count: uint, wavelength: float, refracted: bool, random_state: uint, out density: float) -> float3 {
-    var terms: float3[6];
-    var pdfs: float[6];
-    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, refracted, random_state, terms, pdfs, density);
-    var f: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < 6u; i++) {
-        f += terms[i];
-    }
-    return f;
-}
-
 // Mixture density of a surface's closures toward out_dir for MIS, out of line for walk_0
 [noinline] func closuresDensity(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
     wavelength: float, refracted: bool, random_state: uint) -> float {
