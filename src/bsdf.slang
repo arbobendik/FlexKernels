@@ -1108,11 +1108,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return float2(fresnel(c, 1.0f - r, 1.0f + r) * clamp(1.0f - masked, 0.0f, 1.0f), c);
 }
 // Its cosine mean, 2 * integral_0^1 mu * E(mu) dmu, of the fit, not of the integral it stands for: only then is an even
-// sky returned whole. Within 0.0012 for r from 0.07 to 0.43
-[ForceInline] func glossMean(r: float, a: float) -> float {
-    return clamp((0.00839f + r * (0.38094f - 0.34247f * r) + a * (- 0.08315f + r * (0.00065f + 2.64851f * r)
-        + a * (0.08274f - r * (0.33346f + 0.58610f * r)))) / (1.0f - 1.18564f * r + a * (1.18445f + 2.18221f * a + 1.83207f * r)),
-        0.0f, 1.0f);
+// sky returned whole, by a gloss of roughness q = sqrt(alpha). A white under it keeps 1 within 0.0003 for indices of 1.33 to
+// 1.8, 0.0021 for 1.05 to 2.4
+[ForceInline] func glossMean(r: float, q: float) -> float {
+    return clamp((q * (0.0307f - 0.0513f * q) - 0.0046f + r * (0.6951f + q * (1.3664f * q - 1.5254f)
+        + r * (2.8266f + q * (2.3823f - 4.1427f * q)))) / (1.0f + q * (8.8369f * q - 2.8549f)
+        + r * (10.5543f - 13.9370f * q * q + r * (8.9356f * q - 10.2094f))), 0.0f, 1.0f);
 }
 
 // The alpha of the round gloss that returns of light at cosine mu and an azimuth, cos2 the square of its cosine from the
@@ -1236,7 +1237,8 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
         if (row.on && coat_frame.ior > 0.0f) coat = coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame);
         return layersLeave(w.over, coat, mu, r, toward, row, material, coat_frame) / w.mean;
     }
-    let even: float2 = evenAlphas(frame, alpha);
+    var even: float2 = float2(material.roughness);
+    if (frame.alphas.x > 0.0f) even = sqrt(evenAlphas(frame, alpha));
     return float3((1.0f - glossReturn(r, toward, mu).x)
         / (1.0f - 0.5f * (glossMean(r, even.x) + glossMean(r, even.y))));
 }
