@@ -480,6 +480,8 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
         Reservoir path = {};
         path.seed = hash(3 * i + 2);
+        // PATH_STRATIFIED: begun with a wavelength to draw, its stratum's
+        path.path = 1u << 24 | (i * 79u % 128) << 25;
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
