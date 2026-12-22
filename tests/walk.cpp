@@ -18,6 +18,7 @@ static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
 static bool mesh_encloses = false, manifold_on = false;
+static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
@@ -135,6 +136,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
         const V ns = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
         Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
         if (hit.triangle_index == mesh_light) surface.material.emissive = scaled(ONE, 5);
         return surface;
     }
@@ -158,7 +160,10 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
 Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
     return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, ZERO, Vector<float, 2>(-1, -1));
 }
-Surface HookScene_manifoldSurfaceAt_0(Hit hit, V origin, uint32_t state) { return sceneSurfaceAt(hit, origin, state); }
+Surface HookScene_manifoldSurfaceAt_0(Hit hit, V origin, uint32_t state, V dir, float length) {
+    hit.distance = length;
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, dir, Vector<float, 2>(-1, -1));
+}
 // Hair as an isotropic fiber: f = albedo * tint / (4 * PI), PDF = 1 / (4 * PI)
 static int hair_connects = 0, light_connects = 0;
 static bool hair_sampling = false;
@@ -2054,7 +2059,7 @@ int main() {
         {
             sun_rad = 0, cdf = false;
             const V x(0.05f, 0.03f, 0), under(0.05f, 0.03f, 0.04f), down(0, 0, -1), up(0, 0, 1);
-            auto exact = [&](std::initializer_list<double> faces) {
+            auto exact = [&](std::initializer_list<double> faces, bool tinted = false) {
                 const V *q = mesh[mesh_light].p;
                 double sum = 0;
                 const int n = 2048;
@@ -2064,6 +2069,7 @@ int main() {
                     for (const double face : faces) {
                         const double st = s * in / out, ct = sqrt(1 - st * st), rs = (in * c - out * ct) / (in * c + out * ct),
                             rp = (out * c - in * ct) / (out * c + in * ct);
+                        if (tinted) T *= sqrt(exp(-(face - z) / c) * (in > out ? 0.5 : 1));  // Either face by its colour's root
                         r += (face - z) * s / c, z = face, T *= 1 - 0.5 * (rs * rs + rp * rp), s = st, c = ct, std::swap(in, out);
                     }
                     r += (q[0].z - z) * s / c;
@@ -2094,6 +2100,11 @@ int main() {
                 check(clears ? "half clear veil in a pane" : "half covering veil in a pane", under, down, 1, 1 << 14, false, false,
                     0.5 * exact({1, 2}));
             }
+            // The pane coloured by each ray's length to it and by its side, as glass reading Ray Length and Backfacing
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            mesh_tinted = true;
+            check("pane coloured by the ray's length and side", under, down, 1, 1 << 14, false, false, exact({1, 2}, true));
+            mesh_tinted = false;
             refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
