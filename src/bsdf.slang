@@ -966,6 +966,15 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     F_metal: float3) -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
+    // Schlick's rise toward grazing with Hoffman's F82 edge tint, as Blender's Principled metal: mu_82 = 1 / 7, the
+    // cosine of about 82 degrees where mu * (1 - mu)^6 peaks, so the tint sets F there exactly
+    // F_s(mu) = albedo + (1 - albedo) * (1 - mu)^5, mu = |v.h|
+    // g(mu) = mu * (1 - mu)^6 / (mu_82 * (1 - mu_82)^6), 1 at mu_82
+    // F_metal(mu) = F_s(mu) - (1 - specular_tint) * F_s(mu_82) * g(mu)
+    // => F_metal(mu_82) = specular_tint * edge, edge = F_s(mu_82) = albedo + (1 - albedo) * 6^5 / 7^5
+    // Clamped: the dip takes a dark metal of a low tint below 0 past mu_82, a tint above 1 above 1
+    // => F_metal = clamp(albedo + (1 - albedo) * (1 - mu)^5 - (1 - specular_tint) * edge * 7^7 / 6^6 * mu * (1 - mu)^6,
+    //    0, 1)
     // A dielectric's under what lies above it: out and below of layerAgain, r = F_dielectric * G1_l, glass's own r
     // F_dielectric, as what its facets stop bounces on (bounceOn), times coat_tint^2 of a coat, which what comes back
     // crosses twice
@@ -2031,7 +2040,18 @@ struct Toward {
     float3 lit;
 }
 
-// A ray off a facet of rough glass that another one stops from height by the number stopped, bounced on until it leaves.
+// What a facet of glass, or METAL, mirrors or passes, and glass's chance to draw it
+[ForceInline] func facetFresnel<let METAL: bool>(material: Material, half: HalfTerms, passes: bool) -> float3 {
+    if (METAL) return metalFresnel(material, half.v_dot_h);
+    return select(half.F_dielectric, 1.0f - half.F_dielectric, passes);
+}
+[ForceInline] func facetShare<let METAL: bool>(F: float3) -> float {
+    if (METAL) return 1.0f;
+    return rgb_to_greyscale(F);
+}
+
+// A ray off a facet of rough glass, or METAL, that another one stops from height by the number stopped, bounced on until it
+// leaves.
 // Its pdf is minus the last bounce's density, for its weight against a light sample alone: BSDF() holds the first bounce
 [noinline] func bounceOn(first: SampleBSDF, start: float, stopped: Random, n_i: float3, alpha: float,
     frame: AnisotropicFrame, material: Material, eta_i: float, eta_o: float, inout toward: Toward) -> SampleBSDF {
