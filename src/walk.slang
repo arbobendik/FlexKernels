@@ -76,6 +76,9 @@ public static const uint SHIFT_DEPTHS = 8u;
 public static const uint SHIFT_BINS = 40u;
 
 public static const float POW32 = 4294967296.0;
+// n.v under which a smooth normal n leaning away from the view v is turned. Bumps of slope 0.3 seen at 7 degrees miss their
+// relief's light by a mean factor of e^0.14 at 0.05 and up to half of the face's g.v alike, unturned by e^0.24
+static const float LEAN_WIDTH = 0.05f;
 #endif
 
 // Single-vertex roughness threshold (Sec. 4.2)
@@ -696,11 +699,48 @@ func uncovered(inout surface: Surface, u: float) {
     surface.material = material;
 }
 
-// Opaque surfaces face the ray with both normals
+// A smooth normal's turn t to the view, 1 where it stays, and its gradients by the normal and by the view
+struct Lean {
+    float turn;
+    float3 by_n, by_v;
+}
+
+// A bump's normal n = a g + b, a = n.g > 0, b along the face g, that leans from a flat view v, which sees no such facet:
+// taken as a g + t b (leaned), t = 2 c / w - 1 from 1 at c = w to -1 at c <= 0, c = n.v on the face's side of v, there
+// n's mirror image about g, in between the face itself. w <= a g.v / 2 keeps it above v's horizon and a flat face's as it
+// is. The same for n and g both turned round
+func leanOf(n: float3, g: float3, v: float3) -> Lean {
+    let side: float = select(-1.0f, 1.0f, dot(g, v) >= 0.0f);
+    let a: float = dot(n, g);
+    let g_v: float = side * dot(g, v);
+    let c: float = side * dot(n, v);
+    let w: float = min(LEAN_WIDTH, 0.5f * a * g_v);
+    if (!(w > 0.0f && c < w)) return Lean(1.0f, float3(0.0f), float3(0.0f));
+    if (c <= 0.0f) return Lean(-1.0f, float3(0.0f), float3(0.0f));
+    // dt = 2 / w (dc - c / w dw), dw = 0 at the full width
+    let narrowed: float = select(0.0f, 0.5f * c / w, w < LEAN_WIDTH);
+    return Lean(2.0f * c / w - 1.0f, 2.0f / w * (side * v - narrowed * g_v * g),
+        2.0f / w * side * (n - narrowed * a * g));
+}
+
+// a g + t b of x = a g + b, linear in x
+func leaned(x: float3, g: float3, turn: float) -> float3 {
+    return turn * x + (1.0f - turn) * dot(x, g) * g;
+}
+
+// Opaque surfaces face the ray with both normals; a smooth normal leaning from it is turned, but where light passes
+// straight at IOR 1: shadow rays pass there about the surface's own. An opaque face's one into the face and from the ray
+// becomes its opposite, by which the BSDF shades, so that lamps are sampled by it too; the lift keeps its side
 func facingRay(inout surface: Surface, dir: float3) {
     let facing: float = facingSign(surface.material.transmission, surface.geometry_n, dir);
     surface.smooth_n *= facing;
     surface.geometry_n *= facing;
+    let turn: float = leanOf(surface.smooth_n, surface.geometry_n, - dir).turn;
+    if (turn < 1.0f && !(surface.material.transmission > 0.0f && surface.material.ior == 1.0f))
+        surface.smooth_n = normalize(leaned(surface.smooth_n, surface.geometry_n, turn));
+    let into: float = select(1.0f, -1.0f, !(surface.material.transmission > 0.0f) && dot(surface.smooth_n, dir) > 0.0f);
+    surface.smooth_n *= into;
+    surface.geometry_offset *= into;
 }
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
@@ -1666,7 +1706,8 @@ func unitDeriv(u: float3, d_raw: float3, inv_l: float) -> float3 {
     return inv_l * (d_raw - u * dot(u, d_raw));
 }
 
-// Half-vector constraint C(p) = (s.h - m.x, t.h - m.y) and exact 2x2 Jacobian dC/d(u, v) on a triangle hit
+// Half-vector constraint C(p) = (s.h - m.x, t.h - m.y) and exact 2x2 Jacobian dC/d(u, v) on a triangle hit, about the
+// smooth normal as facingRay turns it to v
 func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_distant: bool, refracting: bool,
     ior: float, ref: float3, m_local: float3) -> ManifoldStep {
     var r: ManifoldStep = {};
@@ -1687,12 +1728,19 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     let to_x: float3 = x - r.p; let d1_2: float = dot(to_x, to_x);
     if (!(d1_2 > 1e-12f)) return r;
     r.d1 = sqrt(d1_2); let inv_d1: float = 1.0f / r.d1; r.v_p = to_x * inv_d1;
-    let n_dot_v: float = dot(r.n_s, r.v_p); let side: float = select(-1.0f, 1.0f, n_dot_v >= 0.0f);
-    r.n_i = r.n_s * side;
-    r.eta = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
-    let dni_du: float3 = unitDeriv(r.n_s, dn_raw_du, inv_nl) * side;
-    let dni_dv: float3 = unitDeriv(r.n_s, dn_raw_dv, inv_nl) * side;
     let dv_du: float3 = unitDeriv(r.v_p, -r.dp_du, inv_d1); let dv_dv: float3 = unitDeriv(r.v_p, -r.dp_dv, inv_d1);
+    var n: float3 = r.n_s; var dn_du: float3 = unitDeriv(n, dn_raw_du, inv_nl); var dn_dv: float3 = unitDeriv(n, dn_raw_dv, inv_nl);
+    let lean: Lean = leanOf(r.n_s, r.n_g, r.v_p); var dn_dt: float3 = float3(0.0f);
+    if (lean.turn < 1.0f) {
+        let turned: float3 = leaned(r.n_s, r.n_g, lean.turn); let inv_t: float = rsqrt(dot(turned, turned));
+        n = turned * inv_t; dn_dt = unitDeriv(n, r.n_s - dot(r.n_s, r.n_g) * r.n_g, inv_t);
+        dn_du = unitDeriv(n, leaned(dn_du, r.n_g, lean.turn), inv_t) + (dot(lean.by_n, dn_du) + dot(lean.by_v, dv_du)) * dn_dt;
+        dn_dv = unitDeriv(n, leaned(dn_dv, r.n_g, lean.turn), inv_t) + (dot(lean.by_n, dn_dv) + dot(lean.by_v, dv_dv)) * dn_dt;
+    }
+    let n_dot_v: float = dot(n, r.v_p); let side: float = select(-1.0f, 1.0f, n_dot_v >= 0.0f);
+    r.n_i = n * side;
+    r.eta = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
+    let dni_du: float3 = dn_du * side; let dni_dv: float3 = dn_dv * side; let dni_dt: float3 = dn_dt * side;
     var dwo_du: float3 = float3(0.0f); var dwo_dv: float3 = float3(0.0f);
     if (is_distant) {
         r.wo_p = L_vec;
@@ -1733,7 +1781,11 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     // d/dL alike by wo, d2, eta.y
     let c_v: float = select(1.0f, sgn * r.eta.x, refracting); let c_w: float = select(1.0f, sgn * r.eta.y, refracting);
     let a_s: float3 = (s - r.h * dot(r.h, s)) * inv_hl; let a_t: float3 = (t - r.h * dot(r.h, t)) * inv_hl;
-    r.gx_s = c_v * inv_d1 * (a_s - r.v_p * dot(r.v_p, a_s)); r.gx_t = c_v * inv_d1 * (a_t - r.v_p * dot(r.v_p, a_t));
+    // And by the turn, which moves with v
+    let ds_dt: float3 = unitDeriv(s, -dni_dt * r_dot_n - r.n_i * dot(ref_t, dni_dt), inv_sl);
+    let x_s: float3 = c_v * a_s + dot(ds_dt, r.h) * lean.by_v;
+    let x_t: float3 = c_v * a_t + dot(cross(dni_dt, s) + cross(r.n_i, ds_dt), r.h) * lean.by_v;
+    r.gx_s = inv_d1 * (x_s - r.v_p * dot(r.v_p, x_s)); r.gx_t = inv_d1 * (x_t - r.v_p * dot(r.v_p, x_t));
     if (!is_distant) {
         r.gl_s = c_w / r.d2 * (a_s - r.wo_p * dot(r.wo_p, a_s)); r.gl_t = c_w / r.d2 * (a_t - r.wo_p * dot(r.wo_p, a_t));
     }
@@ -1992,9 +2044,12 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
         // wo by the offset normal m in manifoldEval's frame at p: h(v, wo) = m
         let p: float3 = manifoldPoint(scene, hit);
         let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
-        let n_s: float3 = normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]));
-        let v_p: float3 = normalize(prev - p); let n_dot_v: float = dot(n_s, v_p);
-        let n_i: float3 = select(-n_s, n_s, n_dot_v >= 0.0f);
+        let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
+        let n_g: float3 = normalize(cross(tri[1] - tri[0], tri[2] - tri[0])); let v_p: float3 = normalize(prev - p);
+        var n_s: float3 = normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]));
+        let turn: float = leanOf(n_s, n_g, v_p).turn;
+        if (turn < 1.0f) n_s = normalize(leaned(n_s, n_g, turn));
+        let n_dot_v: float = dot(n_s, v_p); let n_i: float3 = select(-n_s, n_s, n_dot_v >= 0.0f);
         let ref_t: float3 = manifoldFrameRef(ref, vn);
         let s: float3 = normalize(ref_t - n_i * dot(ref_t, n_i));
         let m: float3 = c.m[i].x * s + c.m[i].y * cross(n_i, s) + c.m[i].z * n_i;

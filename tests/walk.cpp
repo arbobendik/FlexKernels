@@ -147,7 +147,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
-    Surface surface = {smooth, n, 1e-4f, s.material, false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
+    Surface surface = {smooth, n, copysignf(1e-4f, dotv(smooth, n)), s.material, false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     if (hit.instance_index == 0) surface.closure_offset = 0, surface.closure_count = closure_count;
     return surface;
@@ -1854,15 +1854,15 @@ int main() {
                 [](float, float) { return Vector<float, 2>(-5.67f, 0); });
             const float steep = atanf(1 / 5.67f), up = asinf(sinf(steep + 0.3375f) / 1.5f) - steep;
             sun = slot_leaf = true, cdf = false, sun_rad = 0, sun_pos = V(-5 * cosf(up), 0, 1 + 5 * sinf(up));
-            double m[3][3], se[3], sd[3];
-            for (int k = 0; k < 3; k++) {
-                mesh_lift = k == 0 ? 0 : k == 1 ? 1e-4f : -1e-4f;
+            double m[4][3], se[3], sd[3];
+            for (int k = 0; k < 4; k++) {
+                mesh_lift = k % 3 == 0 ? 0 : k == 1 ? 1e-4f : -1e-4f;
                 if (k == 2) for (Tri& tr : mesh) std::swap(tr.p[1], tr.p[2]), std::swap(tr.n[1], tr.n[2]);
                 runRay3(V(2.85f, 0, 0.5f), V(0, 0, -1), 1 << 12, m[k], se, sd);
             }
             mesh_lift = 0, sun = slot_leaf = false, cdf = true, sun_rad = 50, sun_pos = SUN;
             const bool ok = m[0][0] > 0 && fabs(m[1][0] - m[0][0]) <= 1e-3 * m[0][0]
-                && fabs(m[2][0] - m[0][0]) <= 1e-3 * m[0][0];
+                && m[3][0] > 0 && fabs(m[2][0] - m[3][0]) <= 1e-3 * m[3][0];
             failed += !ok;
             printf("smooth normal far off the caster's face: %.5f, lifted %.5f, turned %.5f%s\n", m[0][0], m[1][0],
                 m[2][0], ok ? "" : "  FAILED");
@@ -1874,6 +1874,12 @@ int main() {
             [](float, float) { return Vector<float, 2>(3.0f, 0.0f); });
         mesh_mat.roughness = 0.05f;
         check("smooth normal tilted 72 degrees off the face", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17);
+        // Under a low sun a wide smooth sheet's normals, tilted 81 degrees, lean away from most rays up to them: SMS alone
+        // brings that light, about the normals the path tracer turns
+        buildSheet(4, 4, -3.0f, 3.0f, -3.0f, 3.0f, [](float, float) { return 1.0f; },
+            [](float, float) { return Vector<float, 2>(6.0f, 0.0f); });
+        mesh_mat.roughness = 0, sun_row = 3, sun_col = 8;
+        check("smooth sheet's normal tilted 81 degrees off its face", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17), mesh_mat.roughness = 0.05f;
         // And the floor's own under a wide untilted sheet, near half its rays drawn past its face and mirrored toward the
         // low sun: taken from both, SMS read 0.41112 +- 0.00506 against 0.63848 +- 0.00732 here, z = 25.55
         buildSheet(4, 4, -3.0f, 3.0f, -3.0f, 3.0f, [](float, float) { return 1.0f; },
@@ -2174,6 +2180,51 @@ int main() {
         }
         occluder_rule = false;
         lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = lamp_sampled = summing = false;
+    }
+    {
+        // Bumps on a flat face, a normal of Gaussian slopes each, turned to a flat view it leans from. due: the relief as
+        // triangles, by rays; off: the largest |log(value / due)|, less than unturned ones'. Grey (0.3, roughness 0.4, slopes
+        // 0.21 an axis) at 7 degrees, lit by 1 in all; smooth clear glass (slopes 0.2) at 5, the share sent back
+        struct Bumped { const char* name; float azimuth, height, wide; double due, off; } rows[] = {
+            {"lamp beyond, 20 high", 180, 20, 5, 0.6586, 0.40}, {"lamp beyond, 30 high", 180, 30, 5, 0.4741, 0.25},
+            {"sun behind, 20 high", 0, 20, 0, 0.0448, 0.30}, {"sun beside, 30 high", 90, 30, 0, 0.0382, 0.15},
+            {"glass, from the air", 0, 5, -1, 0.256, 0.65}, {"glass, from within", 0, -5, -1, 1, 0.01}};
+        const V g(0, 0, 1); const float to_radians = 0.017453293f;
+        camera_fog = none, varying = seen = false, bounces = 1;
+        for (const Bumped& row : rows) for (const bool kept : {false, true}) {
+            const bool glass = row.wide < 0;
+            const float h = row.height * to_radians, view = glass ? h : 7 * to_radians, half = fmaxf(row.wide, 0) / 2 * to_radians;
+            Material m = glass ? dielectric(1.5f) : lambert(0.3f, 0); m.ior = 1.5f, m.roughness = glass ? 0 : 0.4f;
+            resampled = kept, summing = !kept, sun = row.wide == 0, sky = glass, sun_intensity = 1e8f;
+            cdf = lamp_soft = lamp_sampled = row.wide > 0, lamp_radius = 10 * tanf(half);
+            lamp_glow = half > 0 ? 1 / (2 * M_PI * (1 - cosf(half))) : 0, below = row.height < 0 ? g : scaled(g, -1);
+            double sum = 0;
+            for (int i = 0, N = 1 << 16; i < N; i++) {
+                const Random u = pcg(hash(4 * i + 1)), v = pcg(u.state);
+                // The smooth normal tilts to +x: the view and the lamp turn about it instead
+                const float at = 6.2831853f * v.value, to = at + row.azimuth * to_radians;
+                const V l(cosf(h) * cosf(to), cosf(h) * sinf(to), sinf(h)), p = LAMP - scaled(l, 10);
+                const V dir(-cosf(view) * cosf(at), -cosf(view) * sinf(at), -sinf(view));
+                sun_pos = p + scaled(l, 1e4f), scene = {{p - scaled(g, 1000), 1000, false, m, 1, false, none}};
+                scene[0].axis = g, scene[0].cap = 0.999f;
+                scene[0].tilt = atanf((glass ? 0.2f : 0.21f) * sqrtf(-2 * logf(1 - u.value)));
+                const V camera = segment_start = p - scaled(dir, 5);
+                const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
+                const Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
+                Reservoir path = {}; Selection sel = {};
+                path.seed = hash(4 * i + 2), sel.random_state = hash(4 * i + 3), sel.sums = !kept;
+                walk_hook(dom, path, false, 1, &sel);
+                const Reservoir r = finalize(sel, 1); sum += (kept ? r.f[0] * r.w : sel.color[0]) / N;
+            }
+            const bool bad = !(fabs(log(sum / row.due)) < row.off) && ++failed;
+            printf("bumps, %s%s: %.4f of %.4f%s\n", row.name, kept ? ", resampled" : "", sum, row.due, bad ? "  FAILED" : "");
+        }
+        // And a white face of a normal into it and from the view, lit about its opposite, (-0.866, 0, 0.5); from behind not
+        lamp_radius = lamp_glow = 0, sky = 0, sun = summing = true, lamp_soft = lamp_sampled = resampled = cdf = false;
+        scene = {{scaled(g, -1), 1, false, lambert(1, 0), 1, false, none}}, scene[0].tilt = 120 * to_radians;
+        for (const float side : {6000.0f, -6000.0f}) sun_pos = V(-8000, 0, side), furnace("sun on a normal into its face",
+            V(-3, 0, 4), ZERO, 0, side > 0 ? 0.99282 / M_PI : 0, failed);
+        sky = 1, summing = sun = false, below = ZERO, bounces = 0, sun_pos = SUN;
     }
     return failed;
 }
