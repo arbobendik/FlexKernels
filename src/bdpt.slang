@@ -184,7 +184,8 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted), material.coat > 0.0f);
     var throughputs: float3[6];
     var pdfs: float[6];
-    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), throughputs, pdfs);
+    let metal: float4 = metalReturn(material, anisotropicFrame(material, n_i), dot(n_i, - in_dir));
+    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h, metal.xyz, metal.w), throughputs, pdfs);
     var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += pdfs[i];
@@ -826,9 +827,9 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
             let n_i: float3 = faced.smooth_n * sign(dot(faced.smooth_n, v));
             let facets: Facets = drawFacets(in_dir, faced.smooth_n, material, state);
             let coat_frame: CoatFrame = coatFrame(material, n_i);
-            passing += weight * lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
+            passing += weight * facetLobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
                 anisotropicFrame(material, n_i), sheenProfile(v, n_i, material), coat_frame,
-                coatSeries(coat_frame, material), material, 1.0f, 1.0f).p_refract;
+                coatSeries(coat_frame, material), material, 1.0f, 1.0f, facets.rebound, facets.loss).p_refract;
         }
     }
     // Exactly 1 where none passes, under fast math too
