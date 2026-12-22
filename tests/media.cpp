@@ -48,7 +48,7 @@ int main() {
                 {ZERO, ZERO}, NONE};
             const V in(cosf(a), 0, sinf(a));
             const bool turned = facingSign(s.material.transmission, s.geometry_n, in) < 0;
-            facingRay_0(&s, in);
+            facingRay(&s, in);
             const V g = s.geometry_n, back = turned ? V(-g.x, -g.y, -g.z) : g;
             turns += back.z != up.z;
         }
