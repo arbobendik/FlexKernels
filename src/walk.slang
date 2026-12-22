@@ -67,6 +67,7 @@ static const uint SUBSURFACE_TURNS = 524288u;
 // Steps a path takes in subsurface scattering in one launch, a face met within counting for some
 static const uint SUBSURFACE_SLICE = 256u;
 static const uint SUBSURFACE_FACE = 8u;
+static const uint SUBSURFACE_PATH = 64u;
 static const uint MANIFOLD_MAX_ITER = 20u;
 // Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M / t, w_t = t / M
 static const uint MANIFOLD_SURE_TRIALS = 64u;
@@ -1010,6 +1011,11 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XC(void, waveSaveRestir, (uint path, WaveRestir s), "fcptWaveSaveRestir($0, $1)") \
     XC(void, waveLoadRestir, (uint path, out WaveRestir s), "fcptWaveLoadRestir($0, $1)") \
     XC(uint, waveKey, (Hit hit), "fcptWaveKey($0)")
+#define SCENE_POOL(XC) \
+    /* The path a slot holds, whether it holds one; and the pixel of the path it goes on with */ \
+    XC(bool, poolLoad, (uint slot, out HeldPath held), "fcptPoolLoad($0, $1)") \
+    XC(void, poolSave, (uint slot, HeldPath held, bool on), "fcptPoolSave($0, $1, $2)") \
+    XC(void, poolPixel, (uint slot, uint pixel), "fcptPoolPixel($0, $1)")
 #define SCENE_LIST_5(X) \
     X(uint, queueCountAdd, (uint bin, uint jobs), "atomicAdd(&shift_queue.counts[$0], $1)", \
         "fcptQueueCountAdd($0, $1)") \
@@ -1087,6 +1093,9 @@ public interface IScene {
 #ifdef FK_WAVE
     SCENE_WAVE(SCENE_DECL_CUDA)
 #endif
+#ifdef FK_POOL
+    SCENE_POOL(SCENE_DECL_CUDA)
+#endif
     SCENE_LIST_5(SCENE_DECL)
 #ifdef FK_BDPT
     SCENE_BDPT(SCENE_DECL)
@@ -1130,6 +1139,9 @@ public struct HookScene : IScene {
     override public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
 #ifdef FK_WAVE
     SCENE_WAVE(SCENE_CUDA)
+#endif
+#ifdef FK_POOL
+    SCENE_POOL(SCENE_CUDA)
 #endif
     SCENE_LIST_5(SCENE_HOOK)
 #ifdef FK_BDPT
@@ -4693,6 +4705,88 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     scene.waveSave(path, wave.s, UINT_MAX);
 }
 HOOK_EXPORT(wave, (path: uint, resume: bool, stop: uint), void, path, resume, stop)
+#endif
+#ifdef FK_POOL
+// A path of the pool as its slot keeps it between two launches: its pixel and its sample of it
+public struct HeldPath { public WaveState s; public Stay stay; public uint pixel; public uint k; };
+// Slot's share of a launch in a scene of subsurface scattering, in place of the initial pass: on with the path it holds,
+// else with the next of the launch's items, until it has taken SUBSURFACE_SLICE steps, whose walk then stays held here
+// for another launch: no launch lasts longer than its slots' steps, however long a walk. A path counts for some steps
+// itself. Each item's sample counts as it starts, its light as it ends; a resampled one's reservoir is stored when its
+// walk is first held or ended, past which its light is summed
+public func pool<S: IScene>(scene: S, slot: uint) {
+    let size: uint2 = scene.renderSize();
+    let scale: float = 1.0f / float(scene.samples());
+    var held: HeldPath;
+    var on: bool = scene.poolLoad(slot, held);
+    var again: bool = false;  // The same sample's next part
+    var others: bool = false;  // A pixel's paths past its sample's first, summed
+    var spent: uint = 0u;
+    var sel: Selection = emptySelection();
+    var r: Reservoir = emptyReservoir();
+    while (on || again || spent < SUBSURFACE_SLICE) {
+        var dom: Domain = {};
+        var wave: WaveWalk = noWave();
+        if (on) {
+            wave.s = held.s;
+            wave.stay = held.stay;
+            wave.x.chain.path = 0u;  // Held paths resample no more
+            wave.resume = true;
+            sel.sums = true;
+            sel.color = held.s.color; sel.glow = held.s.glow;
+            r.seed = held.s.seed; r.path = held.s.rpath;
+        } else if (!again) {
+            let item: uint = scene.takeItem();
+            if (item == UINT_MAX) break;
+            held.pixel = item % (size.x * size.y);
+            held.k = scene.frame() * scene.samples() + item / (size.x * size.y);
+            others = item >= size.x * size.y;
+        }
+        let p: int2 = int2(int(held.pixel % size.x), int(held.pixel / size.x));
+        scene.poolPixel(slot, held.pixel);
+        if (again) {
+            scene.currentDomain(p, dom);
+            seedDomain(scene, p, r.seed, dom);
+        } else if (!on) {
+            // As restir_initial starts it
+            let pixel_seed: uint = stream(hash(held.k), held.pixel);
+            sel = emptySelection();
+            sel.sums = !scene.restirUsed() || others;
+            sel.random_state = stream(pixel_seed, STREAM_SELECT);
+            sel.r.seed = stream(pixel_seed, 0u);
+            var seen: float3 = float3(0.0f);
+            let any_seen: bool = scene.currentDomain(p, dom);
+            let begun: bool = any_seen && beginPath(scene, p, held.pixel, held.k, dom, scale, r, dom, seen);
+            if (any_seen) scene.addColor(p, float4(seen, select(1.0f, 0.0f, others)));
+            spent += SUBSURFACE_PATH;
+            if (!begun) {
+                if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), dom.hit);
+                continue;
+            }
+        }
+        wave.stay.left = SUBSURFACE_SLICE;
+        // By walk's own instance, summing or not, so that a scene without a pool compiles no walk for one
+        let ended: Shift = walkPaths<S, false>(scene, dom, r, false, scale, sel, wave);
+        spent += SUBSURFACE_SLICE - wave.stay.left;
+        if (!sel.sums) {
+            scene.storeReservoirInitial(p, finalize(sel, 1.0f), dom.hit);
+            sel.sums = true;
+            sel.color = float3(0.0f);
+        }
+        on = wave.suspended;
+        if (on) {
+            held.s = wave.s;
+            held.stay = wave.stay;
+            held.s.color = sel.color; held.s.glow = sel.glow;
+            held.s.seed = r.seed; held.s.rpath = r.path;
+            break;
+        }
+        again = scene.dispersionUsed() && nextPart(sel, r, ended.jac, held.pixel, held.k, false, 1u);
+        if (!again) scene.addColor(p, float4(sel.color + sel.glow / float(scene.samples()), 0.0f));
+    }
+    scene.poolSave(slot, held, on);
+}
+HOOK_EXPORT(pool, (slot: uint), void, slot)
 #endif
 #if defined(FK_RESTIR_PASSES) && !defined(FK_REGEN_ALONE)
 HOOK_EXPORT(restir_initial, (global_invocation_id: uint3), void, global_invocation_id)
