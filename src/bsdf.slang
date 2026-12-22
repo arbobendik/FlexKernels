@@ -714,12 +714,19 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let n_dot_v: float = dot(n, v);
     let n_i: float3 = facing(n, v);
     let n_i_dot_l: float = dot(n_i, out_dir);
+    let translucent: bool = translucencyUsed() && rgb_to_greyscale(material.translucent) > 0.0f;
+    let through: bool = dot(n, out_dir) * n_dot_v < 0.0f;
+    // Directions a lobe can't sample carry no throughput
+    throughputs = {};
+    pdfs = {};
+    // Refracted, the refraction and the diffuse of a translucent surface alone leave
+    if (refracted && !(translucent && through) && !(material.transmission > 0.0f)) {
+        return;
+    }
     let alpha: float = material.roughness * material.roughness;
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let sheen_profile: SheenProfile = sheenProfile(v, n_i, material);
     let coat_frame: CoatFrame = coatFrame(material, n_i);
-    let translucent: bool = translucencyUsed() && rgb_to_greyscale(material.translucent) > 0.0f;
-    let through: bool = dot(n, out_dir) * n_dot_v < 0.0f;
 #ifdef FK_TOON
     let toon: bool = isToon(material);
 #else
@@ -742,9 +749,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let coat_n: float3 = select(float3(0.0f), ggx_n, coat_on);
     let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, ggx_n, coat_n, frame, sheen_profile,
         coat_frame, material, eta_i, eta_o);
-    // Directions a lobe can't sample carry no throughput
-    throughputs = {};
-    pdfs = {};
     // Diffuse
     if (diffuse_on && w.p_diffuse > 0.0f) {
         pdfs[0] = diffusePDF(n_i_dot_l, abs(n_dot_v), material, w);
