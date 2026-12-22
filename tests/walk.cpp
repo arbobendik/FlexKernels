@@ -22,7 +22,8 @@ static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ra
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2;
-    bool unshadowed = false; };  // Hidden from shadow rays alone
+    bool unshadowed = false; float opens = 0; };  // Hidden from shadow rays alone; clear to rays longer than opens
+static float covers(const Shape& s, float length) { return s.opens > 0 ? !(length > s.opens) : s.coverage; }
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static Medium camera_fog = {ZERO, ZERO};
@@ -153,7 +154,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
-    Surface surface = {smooth, n, 1e-4f, s.material, false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
+    Surface surface = {smooth, n, 1e-4f, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     if (hit.instance_index == 0) surface.closure_offset = 0, surface.closure_count = closure_count;
     return surface;
@@ -248,7 +249,7 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
             // The share its refraction carries straight on, about the smooth normal as surfaceAtPath tilts it
             share *= normalWeights(ray.unit_direction, smooth, m, 1, 1).refract_weight.x;
         } else if (!(m.transmission == 1 && m.ior == 1))
-            share *= 1 - s.coverage;
+            share *= 1 - covers(s, hit.distance);
         if (!(share > 0)) return ZERO;
         along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
     }
@@ -387,7 +388,7 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
         if (hit.instance_index == 0xFFFFFFFFu) return tr;
         if (hit.instance_index == MESH_INST) return ZERO;
         const Shape& s = scene[hit.instance_index]; const Material& m = s.material;
-        if (!(m.transmission == 1 && m.ior == 1)) { tr = scaled(tr, refracted_share && m.ior == 1 ? m.transmission : 1 - s.coverage); if (!(tr.x > 0 || tr.y > 0 || tr.z > 0)) return ZERO; }
+        if (!(m.transmission == 1 && m.ior == 1)) { tr = scaled(tr, refracted_share && m.ior == 1 ? m.transmission : 1 - covers(s, hit.distance)); if (!(tr.x > 0 || tr.y > 0 || tr.z > 0)) return ZERO; }
         else if (s.encloses) {
             const V n = scaled(ray.origin + scaled(ray.unit_direction, hit.distance) - s.center, (s.inward ? -1 : 1) / s.radius);
             *ext = dotv(ray.unit_direction, n) > 0 ? world.extinction : s.volume.extinction; *fill = Vector<uint32_t, 2>(0xFFFFFFFFu, 0xFFFFFFFFu);
@@ -2142,6 +2143,11 @@ int main() {
             scene.push_back({V(0, 0, 102.5f), 100, false, lambert(0, 0), 1, false, none});
             scene[1].unshadowed = true;
             check("card hidden from shadow rays past a pane", under, down, 1, 1 << 14, true);
+            scene.resize(1);
+            // A layer between the pane's faces, clear to rays longer than 0.1, as every one that comes to it
+            scene.push_back({V(0, 0, 101.5f), 100, false, lambert(0, 0), 1, false, none});
+            scene[1].opens = 0.1f;
+            check("layer clear by the ray's length in a pane", under, down, 1, 1 << 14, false, false, exact({1, 2}));
             scene.resize(1);
             refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
