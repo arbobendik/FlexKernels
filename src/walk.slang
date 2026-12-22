@@ -382,15 +382,13 @@ func glassExtinction(material: Material) -> float3 {
 }
 
 func shadowContext<S: IScene>(scene: S, surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, own: Hit, fiber: bool) -> ShadowContext {
-    var context: ShadowContext = ShadowContext(extinction, extinction, uint4(filling, filling), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
-    if (surfaceEncloses(surface)) {
-        let sides: MediumSides = mediumSides(scene, surface, select(surface.geometry_n, - surface.geometry_n, turned),
-            Medium(float3(0.0f), extinction, 0.0f), filling, dir, own);
-        context = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
-        if (turned) {
-            context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.zwxy, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
-        }
-    }
+    // A surface without a volume has the ray's own medium on both sides
+    let sides: MediumSides = mediumSides(scene, surface, select(surface.geometry_n, - surface.geometry_n, turned),
+        Medium(float3(0.0f), extinction, 0.0f), filling, dir, own);
+    var context: ShadowContext = ShadowContext(select(sides.behind.extinction, sides.front.extinction, turned),
+        select(sides.front.extinction, sides.behind.extinction, turned),
+        uint4(select(sides.fillings.xy, sides.fillings.zw, turned), select(sides.fillings.zw, sides.fillings.xy, turned)),
+        surface.geometry_n, depth, lobe, true, length, width, own, fiber);
     if (absorbs(scene, surface)) {
         context.extinction_behind = glassExtinction(surface.material);
         if (dot(dir, surface.geometry_n) > 0.0f) context.extinction_front = float3(0.0f);
