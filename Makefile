@@ -244,7 +244,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
 	# surfaces scattering and passing rays straight on
-	build/bdpt-cpu scene=lnopqrstuvwxyz1238 spp=128 out=
+	build/bdpt-cpu scene=lnopqrstuvwxyz1238A spp=128 out=
 	# Media 4000 off the origin, where light scatters within a rounding of its start: every pixel finite
 	build/bdpt-cpu scene=pq mode=bdpt rows=default at=4000 spp=256 out=
 	build/bdpt-s1-cpu scene=a spp=256 out=
