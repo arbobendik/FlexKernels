@@ -47,22 +47,25 @@ build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR_PASSES=1
 build/restir-passes/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1
 
 # Prelude included by name, Matrix renamed SlangMatrix
+# FK_ONCE: the largest functions every closure's callers take, copied into each where a renderer compiles for one scene
+# alone (NATIVE) or never does (BDPT_MODULE), called where its module serves any scene until then, whose first compile
+# their copies lengthen
 # turnToSide: called everywhere, as few bounces come there, but copied it is a quarter of a walk's steps in Cornell
 build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
 		build/cuda-restir/wave.cuh build/cuda-restir/bdpt.cuh: \
 		$(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) $< -target cuda -o $@
-	sed -i 's|^#include ".*/slang-cuda-prelude.h"|#pragma once\n#define Matrix SlangMatrix\n#include "slang-cuda-prelude.h"|' $@
+	sed -i 's|^#include ".*/slang-cuda-prelude.h"|#pragma once\n#define Matrix SlangMatrix\n#include "slang-cuda-prelude.h"\n#if defined(NATIVE) \|\| defined(BDPT_MODULE)\n#define FK_ONCE __forceinline__\n#else\n#define FK_ONCE __noinline__\n#endif|' $@
 	sed -i -E 's/^__device__ (float3  (reflected|refracted|coat)Half)\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (Weights lobeWeights)\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (Weights lobeWeights)\(/__device__ FK_ONCE \1(/' $@
 	sed -i -E 's/^__device__ (Facets drawFacets)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (ToonProfile toonProfile|SheenProfile sheenProfile)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (CoatFrame coatFrame|float3  coatSeries)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float (toonP|toonIntegral|coatFresnel))\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  (diffuse|refract|reflect|sheenVelvet|toon|coat)BSDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (SampleBSDF [a-zA-Z]+Sample|float [a-zA-Z]+PDF)\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF)\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF)\(/__device__ FK_ONCE \1(/' $@
 	sed -i -E 's/^__device__ (float3  (sampleHalfVector|lobeSum))\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E '/ (skyColor|skyLit|closures[A-Za-z]+|manifold[A-Za-z]+)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@
 	sed -i -E 's/^static __device__ (void turnToSide_0)\(/static __device__ __noinline__ \1(/' $@
