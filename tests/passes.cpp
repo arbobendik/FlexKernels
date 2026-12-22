@@ -113,6 +113,7 @@ Vector<float, 3> HookScene_missed_0(Vector<int32_t, 2>, Domain, float scale) {
 static int add_calls = 0;
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) { add_calls++, added[p.y * W + p.x] = color; }
 bool fcptRegenerates() { return false; }
+bool fcptDispersionUsed() { return false; }
 uint32_t HookScene_takeItem_0() { return 0xFFFFFFFFu; }
 void HookScene_storePathColor_0(uint32_t, Vector<float, 4>) {}
 void HookScene_waveSave_0(uint32_t, WaveState_0, uint32_t) {}
