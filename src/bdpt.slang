@@ -122,6 +122,13 @@ func bdptFaced(surface: Surface, in_dir: float3, wavelength: float, out eta: flo
     return faced;
 }
 
+// Whether either end of a mirror's or smooth glass's bounce sees the smooth normal turned, the other end then another one:
+// the camera subpath's alone, whose normal it is
+func bdptLeans(surface: Surface, in_dir: float3, out_dir: float3) -> bool {
+    return leanOf(surface.smooth_n, surface.geometry_n, - in_dir).turn < 1.0f
+        || leanOf(surface.smooth_n, surface.geometry_n, out_dir).turn < 1.0f;
+}
+
 // Light sampled all around the surface
 func bdptSided(surface: Surface) -> bool {
     return isTranslucent(surface.material) || surface.material.transmission > 0.0f;
@@ -249,9 +256,11 @@ func bdptNeePdf<S: IScene>(scene: S, nee: BdptNee, j: uint, light_point: float3)
     return lightPdf<S, false>(scene, nee.p, select(n, float3(0.0f), nee.sided), start, j, light_point);
 }
 
-// A surface vertex's light sampling
-func bdptSurfaceNee(surface: Surface, p: float3) -> BdptNee {
-    return BdptNee(p, surface.smooth_n, surface.geometry_n, surface.geometry_offset, bdptSided(surface));
+// A surface vertex's light sampling as the ray arriving along in_dir faces it
+func bdptSurfaceNee(surface: Surface, p: float3, in_dir: float3) -> BdptNee {
+    var faced: Surface = surface;
+    facingRay(faced, in_dir);
+    return BdptNee(p, faced.smooth_n, faced.geometry_n, faced.geometry_offset, bdptSided(surface));
 }
 
 // The share of light subpaths starting from slot j of the light tree, its leaf out, 0 where none: of the starts past
@@ -421,7 +430,7 @@ func bdptLightTerms<S: IScene>(scene: S, vertex: BdptVertex, origin: float3, in_
     let surface: Surface = bdptShade(scene, vertex, origin, in_dir);
     forward = bdptDensity(surface, - vertex.l, - in_dir, hero);
     reverse = bdptDensity(surface, in_dir, vertex.l, hero);
-    nee = bdptSurfaceNee(surface, vertex.p);
+    nee = bdptSurfaceNee(surface, vertex.p, in_dir);
     return bdptTerms(surface, in_dir, vertex.l, wavelength) / abs(dot(surface.geometry_n, vertex.l));
 }
 
@@ -890,7 +899,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
                     }
                     // dVC = Mis(cos_out / PDF_forward) * (dVC * Mis(PDF_reverse) + dVCM), dVCM = Mis(1 / PDF_forward)
                     dvc = cos_out / forward * bdptRoot(dvc * bdptDensity(surface, - o, y.l, hero)[kind],
-                        bdptFirst(scene, y, bdptSurfaceNee(surface, y.p), start));
+                        bdptFirst(scene, y, bdptSurfaceNee(surface, y.p, - o), start));
                     dvcm = 1.0f / forward;
                 } else {
                     // Its pick's density taken as the same from either side, the delta's cancelling: dVC *= Mis(cos_out)
@@ -1059,14 +1068,15 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         vertex.index = count;
         lights[count - 1u] = vertex;
         let out_dir: float3 = sampled.unit_direction;
-        if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
+        if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)
+            || (!(sampled.pdf > 0.0f) && bdptLeans(surface, in_dir, out_dir))) {
             break;
         }
         delta_eta = select(float2(1.0f), eta, sampled.lobe == LOBE_REFRACT);
         pending = true;
         prev_p = p;
         bdptCross(scene, surface, hit, in_dir, out_dir, 0.0f, medium, filling);
-        ray = Ray(p + surface.geometry_offset * faced.smooth_n * sign(dot(out_dir, faced.geometry_n)), out_dir);
+        ray = Ray(p + faced.geometry_offset * faced.smooth_n * sign(dot(out_dir, faced.geometry_n)), out_dir);
         left = noHit();
         on_surface = true;
     }
@@ -1165,8 +1175,8 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
         if (pdf > 0.0f && (any(f[0] != float3(0.0f)) || any(f[1] != float3(0.0f)) || any(f[2] != float3(0.0f)))) {
             let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
             let front: bool = dot(context.side, dir) > 0.0f;
-            radiance = scene.shadowTransmittanceIn(Ray(select(p, p + surface.geometry_offset
-                * select(surface.smooth_n, - surface.smooth_n, inside), !medium), dir), POW32,
+            radiance = scene.shadowTransmittanceIn(Ray(select(p, p + nee.offset
+                * select(nee.smooth_n, - nee.smooth_n, inside), !medium), dir), POW32,
                 select(extinction, select(context.extinction_behind, context.extinction_front, front), !medium),
                 select(filling, select(context.fillings.xy, context.fillings.zw, front), !medium), address,
                 select(b, context.depth, !medium), select(lobe, context.lobe, !medium),
@@ -1518,7 +1528,11 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (t + 1u <= last) {
             let context: ShadowContext = shadowContext(scene, faced, turned, medium.extinction, filling, in_dir, b,
                 lobe, hit.distance, 0.0f, hit, false);
-            joining = BdptJoining(faced, false, 0.0f, nee, in_dir, context, address, b, lobe,
+            // By its own smooth normal, which each direction toward it turns anew
+            var seen: Surface = faced;
+            seen.smooth_n = select(surface.smooth_n, - surface.smooth_n, turned);
+            seen.geometry_offset = surface.geometry_offset;
+            joining = BdptJoining(seen, false, 0.0f, nee, in_dir, context, address, b, lobe,
                 beta * bdptScattered(faced, in_dir, wavelength, faced.random_state), dvcm, dvc, wavelength, is_inside,
                 filling, medium.extinction, counts, t);
             pending = true;
@@ -1532,6 +1546,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (wrongSide(is_inside, sampled.refracted, sampled.unit_direction, faced.geometry_n)) {
             turnToSide(sampled, faced.geometry_n, material, eta);
             sampled.pdf = 0.0f;
+            dvc = 0.0f;
+        } else if (!(sampled.pdf > 0.0f) && bdptLeans(surface, in_dir, sampled.unit_direction)) {
             dvc = 0.0f;
         }
         let out_dir: float3 = sampled.unit_direction;
