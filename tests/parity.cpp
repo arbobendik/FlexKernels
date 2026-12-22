@@ -95,7 +95,7 @@ __device__ Result evaluate(const Case& c) {
     const float p_lobe[] = {r.lobes.p_diffuse, r.lobes.p_refract, r.lobes.p_reflect};
     for (unsigned lobe = 0; lobe < 3; lobe++) {
         const bool side = lobe == 1 ? dot3(vec(n_i), out_dir) < 0 : dot3(vec(n_i), out_dir) > 0;
-        const Vec throughput = lobe == 0 ? diffuseBSDF(out_dir, vec(n_i), material, r.lobes)
+        const Vec throughput = lobe == 0 ? diffuseBSDF(out_dir, v, vec(n_i), material, r.lobes)
             : lobe == 1 ? refractBSDF(maskingG1(out_dir, vec(n_i), -1.0f, alpha, frame), material, r.lobes)
             : reflectBSDF(maskingG1(out_dir, vec(n_i), 1.0f, alpha, frame), r.lobes);
         r.lobe_throughput[lobe] = p_lobe[lobe] > 1e-6f && side ? throughput : vec(zero);
