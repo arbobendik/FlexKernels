@@ -872,6 +872,11 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
     /* constant where it compiles */ \
     XB(bool, flagsEscapes, (), false, "fcptFlagsEscapes()") \
+    /* Whether the film is transparent: a ray still the camera's (VERTEX_VIEWED) escaping meets no sky, but hands on */ \
+    /* what came straight through all it met, its share of the pixel's sum, once a path and never by a replay: alpha */ \
+    /* is 1 less that sum */ \
+    XB(bool, filmClear, (), false, "fcptFilmClear()") \
+    X(void, viewedSky, (float3 through), "", "fcptViewedSky($0)") \
     XB(bool, manifoldUsed, (), false, "fcptManifoldUsed()") \
     /* A surface as SMS's walks read it: without a path's side effects (denoising guides, closure slots) */ \
     /* as a ray arriving along dir over length sees it, 0 where its constants alone are read */ \
@@ -2656,9 +2661,14 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
             true, noHit(), noHit()) != MET_BY_BOTH) {
         weight = 0.0f;
     }
-    let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
-        , b, prev.lobe | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
-        ), spectral_weight, wavelength);
+    var f: float3 = float3(0.0f);
+    if (scene.filmClear() && nee_vertex.has(VERTEX_VIEWED)) {
+        if (!replay) scene.viewedSky(pathColor(throughput, spectral_weight, wavelength) * scale / density);
+    } else {
+        f = pathColor(throughput * environment(scene, ray.unit_direction
+            , b, prev.lobe | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
+            ), spectral_weight, wavelength);
+    }
     if (replay) {
         if (b == stop && rc == RC_ENV) {
             return Shift(f * weight / r.jac, density / r.jac);
@@ -3471,7 +3481,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
         var last: bool = (live && b >= last_b && (nee || !scatter)) || (!live && !passing);
         if (live && last && scatter && (hair || !environmentMapped(scene))) {
-            last = !skyLit(scene, ray.unit_direction, b, prev.lobe);
+            last = !skyLit(scene, ray.unit_direction, b, prev.lobe)
+                && !(scene.filmClear() && nee_vertex.has(VERTEX_VIEWED));
         }
         if (replay && last) {
             return fail;
