@@ -1942,9 +1942,9 @@ func unitDeriv(u: float3, d_raw: float3, inv_l: float) -> float3 {
 }
 
 // Half-vector constraint C(p) = (s.h - m.x, t.h - m.y) and exact 2x2 Jacobian dC/d(u, v) on a triangle hit, about the
-// smooth normal as facingRay turns it to v
+// smooth normal as facingRay turns it to v; outward: ManifoldChain's
 func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_distant: bool, refracting: bool,
-    ior: float, ref: float3, m_local: float3) -> ManifoldStep {
+    ior: float, outward: float, ref: float3, m_local: float3) -> ManifoldStep {
     var r: ManifoldStep = {};
     let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
     let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
@@ -1953,7 +1953,7 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     let area2: float = dot(ng_raw, ng_raw);
     if (!(area2 > 1e-20f)) return r;
     let area_scale: float = sqrt(area2);
-    r.n_g = ng_raw / area_scale;
+    r.n_g = ng_raw * (outward / area_scale);
     r.p = tri[0] + hit.uv.x * r.dp_du + hit.uv.y * r.dp_dv;
     let to_x: float3 = x - r.p; let d1_2: float = dot(to_x, to_x);
     if (!(d1_2 > 1e-12f)) return r;
@@ -2078,6 +2078,9 @@ struct ManifoldChain {
     Hit hits[MANIFOLD_CHAIN];
     float3 m[MANIFOLD_CHAIN]; float ior[MANIFOLD_CHAIN]; float alpha[MANIFOLD_CHAIN]; bool refracting[MANIFOLD_CHAIN];
     uint material[MANIFOLD_CHAIN];
+    // 1 where the host's face normal is its corners' cross product, -1 where mirrored: one for all of an instance's
+    // triangles, from a geometry_n the host doesn't turn to the ray
+    float outward[MANIFOLD_CHAIN];
     uint k, drawn; float wavelength; float3 spectral_weight;
 }
 
@@ -2095,7 +2098,7 @@ func manifoldPoint<S: IScene>(scene: S, hit: Hit) -> float3 {
         var prev: float3 = x; if (i > 0u) prev = steps[i - 1u].p;
         var next: float3 = L_vec; if (!last) next = manifoldPoint(scene, c.hits[i + 1u]);
         let st: ManifoldStep = manifoldEval(scene, prev, c.hits[i], next, is_distant && last, c.refracting[i], c.ior[i],
-            ref, c.m[i]);
+            c.outward[i], ref, c.m[i]);
         if (!((c.k == 1u && st.ok) || (c.k > 1u && st.area > 0.0f))) return false;
         err2 += dot(st.C, st.C); facing = facing && dot(st.n_i, st.h) > 0.0f;
         steps[i] = st;
@@ -2284,6 +2287,7 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
             if (!first && (i >= c.k || hit.instance_index != c.hits[i].instance_index)) return false;
         }
         if (!first && scene.manifoldMaterial(hit) != c.material[i]) return false;
+        let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
         if (first) {
             c.material[i] = scene.manifoldMaterial(hit);
             let surf: Surface = scene.manifoldSurfaceAt(hit, manifoldPoint(scene, hit), rng,
@@ -2296,14 +2300,14 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
             c.ior[i] = select(surf.material.ior, dispersedIor(surf.material.ior, surf.material.dispersion,
                 c.wavelength), c.wavelength > 0.0f);
             c.alpha[i] = surf.material.roughness * surf.material.roughness;
+            c.outward[i] = select(-1.0f, 1.0f, dot(surf.geometry_n, cross(tri[1] - tri[0], tri[2] - tri[0])) >= 0.0f);
             c.m[i] = sampleManifoldFacet(c.alpha[i], float2(random(rng), random(rng)));
         }
         c.hits[i] = hit;
         // wo by the offset normal m in manifoldEval's frame at p: h(v, wo) = m
         let p: float3 = manifoldPoint(scene, hit);
         let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
-        let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
-        let n_g: float3 = normalize(cross(tri[1] - tri[0], tri[2] - tri[0])); let v_p: float3 = normalize(prev - p);
+        let n_g: float3 = c.outward[i] * normalize(cross(tri[1] - tri[0], tri[2] - tri[0])); let v_p: float3 = normalize(prev - p);
         let mapped: float3 = scene.manifoldNormal(hit, length(prev - p))[0].xyz;
         var n_s: float3 = select(normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0])), mapped,
             dot(mapped, mapped) > 0.0f);

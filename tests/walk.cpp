@@ -21,6 +21,7 @@ static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
 static bool mesh_encloses = false, manifold_on = false;
+static bool mesh_mirrored = false;  // The mesh's faces against its corners' order, as an object's mirrored by its transform
 static bool mesh_halved = false;  // The mesh of IOR 1.2 where its first corner lies at x < 0, a material of its own
 static bool path_told = false;  // Surfaces, lamps and media are told Ray Depth and Ray Length without clear surfaces
 static int told = 0, told_misfits = 0; static V told_from;  // Checked past them, the white sphere's point left last
@@ -175,7 +176,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     Vector<float, 2>, uint32_t passed, float length) {
     if (hit.instance_index == MESH_INST) {
         const Tri& tr = mesh[hit.triangle_index];
-        const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
+        const V ng = scaled(normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0])), mesh_mirrored ? -1 : 1);
         const Vector<float, 4> mapped = HookScene_manifoldNormal_0(hit, hit.distance).rows[0];
         const V ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z)
             : normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
@@ -2111,9 +2112,17 @@ int main() {
             const bool ok = v_z <= 2.0 && s_sd < 0.5 * p_sd && v_sms_lo > 0.3 * v_pt;
             failed += !ok; printf("manifold %s: PT %.5f +- %.5f (sd %.3f, 64spp %.4f), SMS %.5f +- %.5f (sd %.3f, z=%.2f, 64spp %.4f)%s\n",
                 tag, v_pt, p_se, p_sd, v_pt_lo, v_sms, s_se, s_sd, v_z, v_sms_lo, ok ? "" : "  FAILED");
+            return v_sms;
         };
         mesh_encloses = true, mesh_vol = seawater; scene = {{V(0, 4, 0), 1, false, lambert(0, 0), 1, false, none}};
-        runVol("rough water vol");
+        const double unmirrored = runVol("rough water vol");
+        // The same water of corners in the other order reads the same, sample for sample but for rounding
+        mesh_mirrored = true;
+        for (Tri& tr : mesh) std::swap(tr.p[1], tr.p[2]), std::swap(tr.n[1], tr.n[2]);
+        const double apart = fabs(runVol("rough water vol, mirrored") / unmirrored - 1);
+        failed += !(apart < 0.01); printf("manifold rough water vol, mirrored: %.1e apart%s\n", apart, apart < 0.01 ? "" : "  FAILED");
+        for (Tri& tr : mesh) std::swap(tr.p[1], tr.p[2]), std::swap(tr.n[1], tr.n[2]);
+        mesh_mirrored = false;
         mesh_encloses = false, mesh_vol = none;
         scene = {{V(0, 4, 0), 1, false, lambert(0, 0), 1, false, none}, {V(0, 2, -10), 10.85f, false, dielectric(1.0f), 1, true, seawater}};
         runVol("separate vol boundary");
