@@ -18,6 +18,7 @@ static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
 static bool mesh_encloses = false, manifold_on = false;
+static int kind_glowing = -1;  // The sphere that glows by the ray meeting it: 1 a camera's, 0.5 a diffuse, else 0
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
 static std::vector<Shape> scene;
@@ -123,7 +124,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
 static V handed_direction;
 static int shaded_misfits = 0;
 static bool unit_normals = true;
-Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t, V dir,
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t lobe, V dir,
     Vector<float, 2>) {
     if (hit.instance_index == MESH_INST) {
         const Tri& tr = mesh[hit.triangle_index];
@@ -145,6 +146,8 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
     Surface surface = {smooth, n, 1e-4f, s.material, false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
+    if (int(hit.instance_index) == kind_glowing)
+        surface.material.emissive = scaled(ONE, lobe == 3 ? 1 : lobe == 0 ? 0.5f : 0);
     if (hit.instance_index == 0) surface.closure_offset = 0, surface.closure_count = closure_count;
     return surface;
 }
@@ -1428,6 +1431,23 @@ int main() {
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on", &mixed);
     regen_restir = false;
+    {
+        // A ray passed straight stays of its kind: through a clear shell a camera's meets the wall as one, and a white
+        // sphere's in the shell as diffuse
+        const std::vector<Shape> veiled = {{center, 2, false, lambert(0, 0), 0, false, none},
+            {center, 4, true, lambert(0, 0), 1, false, none}, {center, 1, false, lambert(1, 0), 1, false, none}};
+        kind_glowing = 1;
+        scene = {veiled[0], veiled[1]};
+        furnace("wall past a clear shell", camera, center, 0.3f, 1, failed);
+        scene = veiled;
+        furnace("  lighting a white sphere", camera, center, 0.3f, 0.5f, failed);
+        failed += regenerated(center, none, " past a clear shell", &veiled);
+        failed += waved(center, none, " past a clear shell", &veiled);
+        regen_restir = true;
+        failed += waved(center, none, " with ReSTIR on past a clear shell", &veiled);
+        regen_restir = false;
+        kind_glowing = -1;
+    }
     {
         // FlexKernels' ratio tracking through a fog of extinction 0.5 glowing 1 over d = 2, its majorant the
         // extinction, 2^18 seeds: it passes T = exp(-0.5 d) and gathers the glow g (1 - T) / sigma (the walk's furnaces

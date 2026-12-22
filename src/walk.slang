@@ -2540,7 +2540,7 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     // Light sampling at the vertex the ray left, none at the camera
     nee_vertex = NEEVertex(VERTEX_VIEWED, 0.0f, float3(0.0f), float3(0.0f), 0.0f);
     threshold = 0.0f;
-    prev = {};
+    prev = Vertex(LOBE_NONE, 0.0f, 0.0f, false);
     // Template for generated paths reconnecting at the first vertex meeting both footprint criteria
     chain = emptyReservoir();
     chain.seed = r.seed;
@@ -3156,7 +3156,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 chain_throughput = throughput;
                 chain.bounces = counts & ~BOUNCE_GUARDS;
             }
-            prev = Vertex(lobe_index, select(0.0f, lobe.pdf, rough), abs(dot(surface.geometry_n, dir)), is_inside);
+            // Past a straight pass the ray stays of the kind it arrived as
+            prev = Vertex(select(lobe_index, prev.lobe, straight), select(0.0f, lobe.pdf, rough), abs(dot(surface.geometry_n, dir)), is_inside);
             // Its bounce by kind, a transparent pass's apart
             if (!straight) {
                 counts = taken(counts, bounceKind(lobe_index, through));
