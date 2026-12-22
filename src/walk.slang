@@ -3089,8 +3089,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 path_done = true;
                 continue;
             }
-            // Translucent surfaces are thin, as in the path tracer
-            let through: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(dir, surface.geometry_n) < 0.0f;
+            // Translucent surfaces are thin, as in the path tracer: through is across the face, from inside toward its
+            // normal, behind against it from either side
+            let thin: bool = isTranslucent(material) && lobe_index == LOBE_DIFFUSE;
+            let behind: bool = thin && dot(dir, surface.geometry_n) < 0.0f;
+            let through: bool = thin && wrongSide(is_inside, false, dir, surface.geometry_n);
             // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
             let inverse_footprint: bool = lobe.pdf > 0.0f
                 && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
@@ -3112,7 +3115,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (nee && !delta && !wrong_side) {
                 nee_vertex = NEEVertex(VERTEX_LIT | select(0u, VERTEX_AROUND, sided) | select(0u, VERTEX_LAST, b >= last_b)
                     | select(VERTEX_SKY, 0u, hair), mis_pdf, ray.origin,
-                    surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, through));
+                    surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, behind));
             } else if (wrong_side || !unbent) {
                 nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent);
             }
