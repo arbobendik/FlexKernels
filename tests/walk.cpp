@@ -333,6 +333,14 @@ bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
+// Spheres shadow rays pass by: a light past one is its light sample's alone, past its own glow the paths'
+static bool shadowless = false;
+bool fcptShadowlessUsed() { return shadowless; }
+uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
+    if (!shadowless || !scene[hit.instance_index].unshadowed) return 0;
+    return !light.is_point_light && light.instance_index == hit.instance_index
+        && scene[hit.instance_index].material.emissive.x > 0 ? 2 : 1;
+}
 bool fcptManifoldUsed() { return manifold_on; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
@@ -2468,6 +2476,32 @@ int main() {
             cdf = true;
         }
         occluder_rule = false;
+        // A grey room about a lamp within a black globe shadow rays pass by: its wall lit alike all over, by the lamp,
+        // 1, and by itself but for the globe's 0.5^2 / 5^2; and a grey ball under an even sky within a black shell of
+        // that kind, contributions summed and resampled
+        shadowless = lamp_sampled = true, lamp_radius = 0.2f, lamp_glow = 625, sky = 0;
+        for (const bool kept : {false, true}) {
+            resampled = kept, summing = !kept;
+            scene = {{LAMP, 5, true, lambert(0.6f, 0), 1, false, none},
+                {LAMP, 0.5f, false, lambert(0, 0), 1, false, none}};
+            scene[1].unshadowed = true, lamp_sampled = true, lamp_radius = 0.2f, lamp_glow = 625, sky = 0;
+            furnace(kept ? "lamp in a globe, resampled" : "lamp in a globe, summed", LAMP + V(0, 0, 3),
+                LAMP + V(1, 0, 4), 0.3f, 0.6 / (1 - 0.6 * 0.99), failed);
+            scene = {{ZERO, 1, false, lambert(0.6f, 0), 1, false, none},
+                {ZERO, 5, false, lambert(0, 0), 1, false, none}};
+            scene[1].unshadowed = true, lamp_sampled = false, lamp_radius = lamp_glow = 0, sky = 1;
+            furnace(kept ? "ball in a shell, resampled" : "ball in a shell, summed", V(0, 0, 3), ZERO, 0.3f, 0.6,
+                failed);
+        }
+        // Such a globe about a lamp within 2 white mean free paths, seen whole from 30 away, where the lamp's distance
+        // still rounds behind its globe's: as bright as photons counted apart from FlexKernels, which pass the globe
+        // from the lamp once and end at it after, the fog within it left out
+        resampled = false, summing = lamp_sampled = true, sky = 0, bounces = 30;
+        lamp_radius = 0.3f, lamp_glow = 1 / 0.09f;
+        scene = {{LAMP, 1, false, clear, 1, true, fog}, {LAMP, 0.31f, false, lambert(0, 0), 1, false, none}};
+        scene[1].unshadowed = true;
+        furnace("lamp in a globe in a volume", LAMP + V(0, 0, 30), LAMP, asinf(1.0f / 30), 0.62075, failed);
+        shadowless = false;
         lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = lamp_sampled = summing = false;
     }
     {

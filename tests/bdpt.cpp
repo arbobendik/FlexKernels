@@ -14,6 +14,8 @@
 // floor of normals leaning from the camera, 4's right wall's into it, 6 c's block of ones 40 degrees off it; 7
 // wide water under a sheet of glass, the camera in it, lit by a sky and a sun of 6 degrees in radius; 8 two sheets of
 // glowing glass so near that a ray leaving one starts on the other, meeting it no distance from there.
+// G a room about a lamp within a globe, J of one object with it, H a ball within a shell under a sky, all hidden from
+// shadow rays, their images known.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -80,6 +82,7 @@ struct Tri {
     uint32_t closure_offset = 0;  // Its first closure in fkClosureMaterial's
     bool encloses = false;
     Medium volume = Medium{ZERO, ZERO};
+    bool unshadowed = false;  // Passed by shadow rays, met by paths
 };
 static std::vector<Tri> tris;
 static std::vector<uint32_t> offsets;  // First global triangle of each instance
@@ -89,6 +92,7 @@ static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is i
 static float at = 0;                // The scene's triangles and its camera moved by this along each axis
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
+static bool shadowless = false;     // Whether some object casts no shadow (G, H, J)
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
@@ -222,7 +226,7 @@ static void buildScene(char id) {
     margin = 1e-4;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q' || id == '7', dispersion_on = id == 'r';
-    backfacing_black = id == 't';
+    backfacing_black = id == 't', shadowless = id == 'G' || id == 'H' || id == 'J';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -443,6 +447,21 @@ static void buildScene(char id) {
             for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = water;
             camera_medium = water;
         }
+        if (id == 'G' || id == 'J') {
+            // A room, a grey ball about the camera, a lamp at its centre within a black globe casting no shadow, G's
+            // glowing, J's of one object with its lamp, a glowing ball
+            tris.clear(), addBall(2, V(2.5f, 0, 3), 5, 3, lambert(V(0.6f, 0.6f, 0.6f)));
+            addBall(3, V(2.5f, 0, 3), 0.5f, 2, lambert(ZERO, id == 'G' ? 4 : 0));
+            if (id == 'J') addBall(3, V(2.5f, 0, 3), 0.2f, 2, lambert(ZERO, 100));
+            else lamps.push_back({V(2.5f, 0, 3), ZERO, ZERO, 0.2f, 0, V(100, 100, 100)});
+        }
+        if (id == 'H') {
+            // A grey ball filling the view, it and the camera within a black shell casting no shadow, under an even sky
+            tris.clear(), addBall(2, V(0, 0, -1), 3, 3, lambert(V(0.6f, 0.6f, 0.6f)));
+            addBall(3, ZERO, 8, 2, lambert(ZERO));
+            setSky(16, 8, ONE), sky_texels.assign(sky_texels.size(), ONE), p_sky = 1;
+        }
+        if (shadowless) for (Tri& t : tris) t.unshadowed = t.instance == 3;
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
             addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
@@ -699,6 +718,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t
         for (uint32_t i = offsets[instance]; i < end; i++) {
             double along, u, v;
             if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v) || !(along > near) || !(along < l)) continue;
+            if (tris[i].unshadowed) continue;
             const V t = occluder(tris[i]);
             if (t.x == 0 && t.y == 0 && t.z == 0) return ZERO;
             crossed.push_back({along, i});
@@ -814,6 +834,12 @@ bool fcptHairUsed() { return false; }
 bool fcptDispersionUsed() { return dispersion_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
 bool fcptShadowFirst() { return true; }
+bool fcptShadowlessUsed() { return shadowless; }
+uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
+    if (!tris[hit.triangle_index].unshadowed) return 0;
+    return !light.is_point_light && light.instance_index == hit.instance_index && emissive(tris[hit.triangle_index]) ? 2
+        : 1;
+}
 bool fcptWorldReadsPath() { return false; }
 bool fcptFlagsEscapes() { return false; }
 bool fcptSceneUnchanged() { return false; }
@@ -1244,7 +1270,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678GHJ" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1268,7 +1294,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12345678", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12345678GHJ", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1296,6 +1322,22 @@ int main(int argc, char** argv) {
             std::string stem = out + "/" + scene + tag + "-";
             std::replace(stem.begin(), stem.end(), ' ', '-');
             Image pt, bd;
+            if (shadowless) {
+                // The path tracer alone: a light subpath meets what a shadow ray passes by. G: the wall lit alike all
+                // over by the lamp, once by the globe and by itself but for the globe, whose mean area seen is a fourth
+                // of its own, bounces past the walk's last left out; H: the ball by the whole sky
+                double seen = 0, bulb = 0;
+                for (const Tri& t : tris) if (t.instance == 3)
+                    (scene == 'J' && emissive(t) ? bulb : seen) += lengthv(crossv(t.b - t.a, t.c - t.a)) / (200 * M_PI);
+                const double again = 0.6 * (1 - seen);
+                const double lit = 0.6 * (scene == 'J' ? 100 * bulb : 100 * 0.04 / 25 + 4 * seen);
+                const double truth = scene == 'H' ? 0.6 : lit * (1 - pow(again, bounces + 1)) / (1 - again);
+                pt = render(0, spp);
+                const double mean = pt.whole[0].mean(), error = pt.whole[0].se();
+                failed += line((std::string("pt ") + scene + " of its closed form").c_str(), mean, error, truth,
+                    fabs(mean - truth) < 0.01 * truth + 3 * error);
+                continue;
+            }
             if (mode == "trace") {
                 // PT and BDPT's camera subpath (BDPT_DEBUG=1) meet the same surfaces with the same random numbers
                 int differ = 0;
