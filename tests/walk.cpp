@@ -478,21 +478,30 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
         Reservoir path = {};
         path.seed = hash(3 * i + 2);
-        // PATH_STRATIFIED: begun with a wavelength to draw, its stratum's
-        path.path = 1u << 24 | (i * 79u % 128) << 25;
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
         segment_start = camera;
-        walk_hook(dom, path, false, 1, &sel);
+        const float end = walk_hook(dom, path, false, 1, &sel).jac;
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
             || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;
+        // Past dispersive glass the path at a wavelength less the one at its flat index, as nextPart joins them
+        double apart = 0;
+        for (const uint32_t bits : {2u, 3u}) {
+            if (!(end == 2 || (end == 1 && i / 128 % 4 == 0))) break;
+            Reservoir part = path;
+            part.path = bits << 23 | (i * 79u % 128) << 25;
+            Selection at = {};
+            at.sums = true;
+            walk_hook(dom, part, false, 1, &at);
+            apart += (bits == 2 ? 1 : -1) * (end == 2 ? 1 : 4) * (at.color[furnace_channel] + at.glow[furnace_channel]);
+        }
         const Reservoir kept = finalize(sel, 1);
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
-        const double y = resampled ? kept.f[furnace_channel] * kept.w
-            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0);
+        const double y = apart + (resampled ? kept.f[furnace_channel] * kept.w
+            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0));
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
         if (furnace_ys) furnace_ys->push_back(y);
