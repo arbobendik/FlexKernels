@@ -659,9 +659,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let edge3: float3 = t2 - t1;
     let min_edge_length: float = min(length(edge1), min(length(edge2), length(edge3)));
     let diffs: float3 = float3(distance(position, t0), distance(position, t1), distance(position, t2));
-    let angles: float3 = acos(cosines);
-    // Limit angles to 45 degrees
-    let angle_tan: float3 = clamp(tan(angles), float3(0.0f), float3(PI * 0.25f));
+    // tan(acos(c)) = sqrt((1 - c) * (1 + c)) / c, limited to 45 degrees' angle
+    let angle_tan: float3 = clamp(sqrt((1.0f - cosines) * (1.0f + cosines)) / max(cosines, float3(BIAS)), float3(0.0f),
+        float3(PI * 0.25f));
     // Keep geometry offset within reasonable range
     return clamp(dot(diffs * angle_tan, uvw), 0.0f, min_edge_length * 0.125f);
 }
