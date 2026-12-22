@@ -91,7 +91,7 @@ int main() {
             prism.dispersion, sum[0] / weight[0], sum[1] / weight[1], sum[2] / weight[2], worst,
             worst < 0.01 ? "" : "  FAILED");
     }
-    // Energy per wavelength: smooth glass reflects and refracts all, R + T = 1 at n(λ); rough glass keeps at most 1
+    // Energy per wavelength: smooth glass reflects and refracts all, R + T = 1 at n(λ), smooth or rough, as nothing absorbs
     const float CUTS[] = {0.4f, 0.48f, 0.56f, 0.64f, 0.72f}, COSINES[] = {1, 0.5f, 0.2f};
     double smooth = 0, rough = 0;
     for (float wavelength : CUTS) for (float c : COSINES) for (float roughness : {0.0f, 0.3f}) {
@@ -103,15 +103,17 @@ int main() {
         Material refractive = glass;
         refractive.ior = dispersedIor(glass.ior, glass.dispersion, wavelength);
         const Vector<float, 2> eta = vertexEta(refractive, c);
-        double sum = 0;
-        for (unsigned i = 0; i < 1u << 16; i++)
-            sum += sampleBSDF(in_dir, n, glass, eta.x, eta.y, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 16);
+        double sum = 0, squares = 0;
+        for (unsigned i = 0; i < 1u << 16; i++) {
+            const double x = sampleBSDF(in_dir, n, glass, eta.x, eta.y, hash(i), Vector<float, 2>(0, 0)).throughput.x;
+            sum += x / (1 << 16), squares += x * x / (1 << 16);
+        }
         if (roughness == 0) smooth = fmax(smooth, fabs(sum - 1));
-        else rough = fmax(rough, sum - 1);
+        else rough = fmax(rough, fabs(sum - 1) / sqrt(fmax(squares - sum * sum, 1e-12) / (1 << 16)));
     }
-    const bool kept = smooth < 1e-5 && rough < 0.005;
+    const bool kept = smooth < 1e-5 && rough < 5;
     ok = ok && kept;
-    printf("energy per wavelength: smooth glass off 1 by %.1e, rough glass at most %+.4f over 1%s\n", smooth, rough,
+    printf("energy per wavelength: smooth glass off 1 by %.1e, rough glass by %.1f standard errors%s\n", smooth, rough,
         kept ? "" : "  FAILED");
     return !ok;
 }

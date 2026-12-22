@@ -477,8 +477,8 @@ int main() {
             }
         }
         const double error = 3 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18));
-        // White metal absorbs nothing: 1 at every view
-        bool bad = (m < 2 ? fabs(albedo - 1) : albedo - 1) > error || fabs(sum - albedo) > error || worst > 1e-4;
+        // White metal and white glass absorb nothing: 1 at every view
+        bool bad = fabs(albedo - 1) > error || fabs(sum - albedo) > error || worst > 1e-4;
         for (int r = 0; m < 2 && r < 2; r++) for (int ch = 0; ch < 3; ch++)  // Each color's sampled, its integrated
             bad |= fabs(colored[r][ch] - integrated[r][ch]) > error;
         printf("anisotropic %s %g along %c at cosine %g: albedo %.4f, sampled %.4f +- %.4f", m < 2 ? "metal" : "glass",
@@ -712,6 +712,8 @@ int main() {
                 metal.anisotropy = a;
                 failed |= lightRow("white brushed metal", metal, r, c, TAU * turns, true);
             }
+            for (const bool inside : {false, true})
+                failed |= lightRow("white rough glass", {WHITE, BLACK, r, 0, 1, 1.5f, BLACK, WHITE, 1}, r, c, 0, true, true, inside);
             half.metallic = 0.5f, sheen.sheen = WHITE, sheen.sheen_roughness = r;
             coat.coat = 1, coat.coat_roughness = r, coat.coat_ior = 1.5f, coat.coat_tint = WHITE;
             failed |= lightRow("white half metal, half diffuse", half, r, c, 0, true, false, false, METAL_REST);
