@@ -430,8 +430,6 @@ FEATURE(anisotropyUsed, ON_GLSL("(ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
 FEATURE(translucencyUsed, ON_GLSL("(TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
 FEATURE(coatUsed, ON_GLSL("(COAT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
-// Whether any surface is both rough and clear
-FEATURE(roughClearUsed, , ON_WGSL("(ROUGH_GLASS)"))
 // Whether some surface is rough and clear: a walk's consumer without any leaves out what its facets bounce on
 #ifdef FK_NOISE_LINKED
 extern public bool fkRoughGlassUsed();
@@ -1038,22 +1036,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         sheenProfile(v, n_i, material), coat_frame, material, eta_i, eta_o);
 }
 
-// A ray of sampleBSDF's that the facets stop, reflected or refracted: the chance that it meets them again, of a reflection
-// onward's share of F, and its throughput then, unmasked, (throughput, chance), else the factor rest of its own
-[noinline] public func meetAgain(in_dir: float3, n: float3, material: Material, eta: float2, facets: Facets,
-    refracted: bool, out rest: float3) -> float4 {
-    let v: float3 = negate(in_dir);
-    let n_i: float3 = n * sign(dot(n, v));
-    let coat_frame: CoatFrame = coatFrame(material, n_i);
-    let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
-        anisotropicFrame(material, n_i), sheenProfile(v, n_i, material), coat_frame,
-        material, eta.x, eta.y);
-    rest = float3(0.0f);
-    if (refracted) return float4(refractBSDF(1.0f, material, w), 1.0f);
-    let chance: float = min(rgb_to_greyscale(w.onward) / max(rgb_to_greyscale(w.F), LEAST_NORMAL), 1.0f);
-    rest = select(1.0f - w.onward / w.F, float3(1.0f), w.F == float3(0.0f)) / max(1.0f - chance, LEAST_NORMAL);
-    return float4(select(float3(0.0f), w.onward / (w.p_reflect * chance), w.p_reflect * chance > 0.0f), chance);
-}
 // What a gloss or a coat of sqrt(F0) r and alpha a returns of the light at cosine mu, from either side as its lobe is
 // reciprocal, F * G1 averaged over the visible normals, and the cosine c its facets meet that light at, at which a layer
 // above it sees what it returns: E = F(c) * G
@@ -1079,6 +1061,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         + a * (0.08274f - r * (0.33346f + 0.58610f * r)))) / (1.0f - 1.18564f * r + a * (1.18445f + 2.18221f * a + 1.83207f * r)),
         0.0f, 1.0f);
 }
+
 // The alpha of the round gloss that returns of light at cosine mu and an azimuth, cos2 the square of its cosine from the
 // first axis, what a stretched one does: G1's there, a = sqrt(alpha_x^2 * cos2 + alpha_y^2 * (1 - cos2)), toward the
 // mean m of both axes the more the rougher the gloss and the steeper the light, as its facets then turn it off that
