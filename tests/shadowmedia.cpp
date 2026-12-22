@@ -2,6 +2,7 @@
 #include <math.h>
 #include <initializer_list>
 #include "pathtracer.cpp"
+#include "terms.h"
 
 using V = Vector<float, 3>;
 static V got_extinction(0, 0, 0);
@@ -53,11 +54,11 @@ int main() {
                         V ext[2] = {carried, carried};
                         unsigned fill[2] = {AIR, AIR};
                         if (encloses) {
-                            const bool back = dot_0(g, f) < 0, ahead = dot_0(g, f) > 0;
+                            const bool back = dot3(g, f) < 0, ahead = dot3(g, f) > 0;
                             ext[back] = extinct, fill[back] = FILLS;
-                            if (dot_0(in, f) > 0) ext[ahead] = outside.extinction, fill[ahead] = NONE;
+                            if (dot3(in, f) > 0) ext[ahead] = outside.extinction, fill[ahead] = NONE;
                         }
-                        const unsigned i = dot_0(g, light) > 0;
+                        const unsigned i = dot3(g, light) > 0;
                         cases++, differ += got_extinction.x != ext[i].x || got_extinction.z != ext[i].z
                             || got_filling != fill[i] || got_state != 77 || got_depth != 5 || got_lobe != 2
                             || !got_surface || got_length != 0.75f || got_width != 0.125f;

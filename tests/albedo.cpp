@@ -806,7 +806,7 @@ int main() {
                 const Vector<float, 3> f = faceBSDF(-v, l, up, up, rough, 1, 1, 0) / Vector<float, 3>(z * INV_PI);
                 const Vector<float, 3> b = faceBSDF(-l, v, up, up, rough, 1, 1, 0) / Vector<float, 3>(mu * INV_PI);
                 const Vector<float, 3> d = sampleBSDF(-v, up, rough, 1, 1, hash(i), Vector<float, 2>(0, 0)).throughput;
-                const double t = dot_0(v, l) - (double)mu * z, one = a * (1 + r * (t > 0 ? t / fmaxf(mu, z) : t));
+                const double t = dot(v, l) - (double)mu * z, one = a * (1 + r * (t > 0 ? t / fmaxf(mu, z) : t));
                 for (int c = 0; c < 3; c++) {
                     const double p = (&COLOR.x)[c], again = r > 0 ? p * mean / (1 - p * (1 - mean))
                         * (1 - single(mu)) * (1 - single(z)) / (1 - mean) : 0, due = p * (one + again);

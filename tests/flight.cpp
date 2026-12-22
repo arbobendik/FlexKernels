@@ -2,6 +2,7 @@
 #include <math.h>
 #include <initializer_list>
 #include "pathtracer.cpp"
+#include "terms.h"
 
 int main() {
     using V = Vector<float, 3>;
@@ -49,11 +50,11 @@ int main() {
         for (int j = 0; j < M; j++)
             integral += 2 * 3.14159265358979 * phaseHG_0(g, -1 + (j + 0.5f) * 2.0f / M) * 2.0 / M;
         int misfits = 0;
-        const V axis = normalize_0(V(0.3f, -0.4f, 0.8f));
+        const V along(0.3f, -0.4f, 0.8f), axis = along * splat(1 / sqrtf(dot3(along, along)));
         for (int i = 0; i < K; i++) {
             float density;
             const V dir = samplePhase_0(g, axis, hash(i), &density);
-            const float mu = dot_0(dir, axis);
+            const float mu = dot3(dir, axis);
             misfits += fabsf(density - phaseHG_0(g, mu)) > 1e-3f * density;
             mu1 += mu, mu2 += double(mu) * mu;
         }

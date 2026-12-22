@@ -61,7 +61,7 @@ int main() {
     const auto refracted = [](Vector<float, 3> d, Vector<float, 3> n, Material m, float wavelength) {
         Material refractive = m;
         refractive.ior = wavelength > 0 ? dispersedIor(m.ior, m.dispersion, wavelength) : m.ior;
-        const Vector<float, 2> eta = vertexEta(refractive, dot_0(n, -d));
+        const Vector<float, 2> eta = vertexEta(refractive, dot3(n, -d));
         for (unsigned k = 0; k < 64; k++) {
             const SampleBSDF s = sampleBSDF(d, n, m, eta.x, eta.y, hash(k), Vector<float, 2>(0, 0));
             if (s.lobe == 1) return s.unit_direction;
@@ -80,7 +80,7 @@ int main() {
         for (int i = 0; i < 1 << 16; i++) {
             const Vector<float, 2> drawn = sampleWavelength((i + 0.5f) / (1 << 16));
             const Vector<float, 3> out = refracted(refracted(in_dir, n1, glass, drawn.x), n2, glass, drawn.x);
-            const double deviation = acos(fmin(1.0, dot_0(in_dir, out))) * 180 / M_PI;
+            const double deviation = acos(fmin(1.0, dot3(in_dir, out))) * 180 / M_PI;
             const Vector<float, 3> w = wavelengthWeights(drawn.x);
             const double c[3] = {w.x / drawn.y, w.y / drawn.y, w.z / drawn.y};
             for (int k = 0; k < 3; k++) sum[k] += c[k] * deviation, weight[k] += c[k];

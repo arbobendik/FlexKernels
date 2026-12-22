@@ -15,6 +15,8 @@ using TermsV2 = Vector<float, 2>;
 using TermsM = Material;
 TERMS TermsV splat(float x) { return TermsV(x); }
 #endif
+// The tests' own: Slang numbers its dot of two and of three components by which comes first, and C++ takes either
+TERMS float dot3(TermsV a, TermsV b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 // sampleBSDF with its facets drawn from random_init, as the walk draws a vertex's
 TERMS SampleBSDF sampleBSDF(TermsV in_dir, TermsV n, TermsM m, float eta_i, float eta_o, unsigned random_init,
     TermsV2 screen_space) {
@@ -22,10 +24,10 @@ TERMS SampleBSDF sampleBSDF(TermsV in_dir, TermsV n, TermsM m, float eta_i, floa
 }
 TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, float eta_i, float eta_o,
     unsigned lobe, unsigned random_init) {
-    const TermsV v = negate_0(in_dir);
-    const float n_dot_v = dot_0(n, v), alpha = m.roughness * m.roughness;
+    const TermsV v = -in_dir;
+    const float n_dot_v = dot3(n, v), alpha = m.roughness * m.roughness;
     const TermsV n_i = n * splat(float((n_dot_v > 0) - (n_dot_v < 0)));
-    const float n_i_dot_l = dot_0(n_i, out_dir), n_i_dot_v = fabsf(n_dot_v);
+    const float n_i_dot_l = dot3(n_i, out_dir), n_i_dot_v = fabsf(n_dot_v);
     const AnisotropicFrame frame = anisotropicFrame(m, n_i);
     const SheenProfile sheen_profile = sheenProfile(v, n_i, m);
     const CoatFrame coat_frame = coatFrame(m, n_i);
@@ -34,7 +36,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     if (lobe == 1) h = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
     const Facets facets = drawFacets(in_dir, n, m, random_init);
     // The coat's own microfacet out_dir's reflective one, over the vertex's half vector
-    const TermsV coat_n = dot_0(facets.coat_h, facets.coat_h) > 0 ? reflectedHalf(in_dir, out_dir) : TermsV{};
+    const TermsV coat_n = dot3(facets.coat_h, facets.coat_h) > 0 ? reflectedHalf(in_dir, out_dir) : TermsV{};
     const Weights w = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, h, coat_n, frame, sheen_profile, coat_frame,
         coat_series, m, eta_i, eta_o);
     float pdf;
@@ -43,7 +45,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
         pdf = diffusePDF(n_i_dot_l, n_i_dot_v, m, w);
         throughput = diffuseBSDF(out_dir, v, n_i, m, w);
     } else if (lobe == 1) {
-        pdf = refractPDF(dot_0(out_dir, h), vndfPDF(v, h, n_i, n_i_dot_v, alpha, frame, w.v_dot_h), w, eta_i, eta_o);
+        pdf = refractPDF(dot3(out_dir, h), vndfPDF(v, h, n_i, n_i_dot_v, alpha, frame, w.v_dot_h), w, eta_i, eta_o);
         throughput = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), m, w);
     } else if (lobe == 5) {
         pdf = coatPDF(v, coat_n, coat_frame, w);
@@ -77,7 +79,7 @@ TERMS TermsV faceBSDF(TermsV in_dir, TermsV out_dir, TermsV n, TermsV g_n, Terms
     unsigned random_state) {
     FixedArray<TermsV, 6> throughputs;
     FixedArray<float, 6> pdfs;
-    BSDF(in_dir, out_dir, n, m, eta_i, eta_o, dot_0(g_n, negate_0(in_dir)) * dot_0(g_n, out_dir) <= 0,
+    BSDF(in_dir, out_dir, n, m, eta_i, eta_o, dot3(g_n, -in_dir) * dot3(g_n, out_dir) <= 0,
         drawFacets(in_dir, n, m, random_state), &throughputs, &pdfs);
     TermsV f = {};
     for (unsigned i = 0; i < 6; i++) {

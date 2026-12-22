@@ -176,7 +176,7 @@ static Vector<float, 3> dir(float a, float b) {
 // in phi, each's expected count N times its density's mean over 16 points times 4 pi / 512, every bin expecting over
 // 400 within five standard deviations of its count
 static bool histogram(const char* name, unsigned count) {
-    const Vector<float, 3> n(0, 0, 1), in_dir = negate_0(dir(acosf(0.5f), 0));
+    const Vector<float, 3> n(0, 0, 1), in_dir = -dir(acosf(0.5f), 0);
     const int N = 4000000, Z = 32, P = 16;
     static double seen[Z * P];
     for (int b = 0; b < Z * P; b++) seen[b] = 0;
@@ -209,7 +209,7 @@ static int single() {
     int differ = 0;
     const Vector<float, 3> n(0, 0, 1);
     for (unsigned s = 0; s < 4096; s++) {
-        const Vector<float, 3> in_dir = negate_0(dir(1.4f * (s % 64) / 64, 0.1f * s));
+        const Vector<float, 3> in_dir = -dir(1.4f * (s % 64) / 64, 0.1f * s);
         const SampleBSDF a = sampleClosures(in_dir, n, 0, 1, 0, s);
         const SampleBSDF b = sampleBSDF(in_dir, n, MIX[0], 1, 1.5f, drawFacets(in_dir, n, MIX[0], s), s,
             Vector<float, 2>(0, 0));
@@ -224,7 +224,7 @@ static int single() {
 // Albedo at a cosine of 0.5: the mix's sampled throughputs against each closure sampled alone, weighted, every
 // channel within three standard errors
 static bool albedo(const char* name, unsigned count) {
-    const Vector<float, 3> n(0, 0, 1), in_dir = negate_0(dir(acosf(0.5f), 0));
+    const Vector<float, 3> n(0, 0, 1), in_dir = -dir(acosf(0.5f), 0);
     const int N = 400000;
     double mix[3] = {}, mix2[3] = {}, ref[3] = {}, ref2[3] = {};
     for (int s = 0; s < N; s++) {
@@ -288,7 +288,7 @@ static bool glassTransparent() {
     MIX[0] = Material{ONE, ZERO, 0, 0, 1, 1.45f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
     MIX[1] = Material{ONE, ZERO, 0, 0, 1, 1, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
     WEIGHTS[0] = 0.2f, WEIGHTS[1] = 0.8f;
-    const V n(0, 0, 1), in_dir = negate_0(dir(float(M_PI / 4), 0));
+    const V n(0, 0, 1), in_dir = -dir(float(M_PI / 4), 0);
     const double c = sqrt(0.5), t = sqrt(1 - 0.5 / (1.45 * 1.45)), rs = (c - 1.45 * t) / (c + 1.45 * t),
         rp = (1.45 * c - t) / (1.45 * c + t), fresnel = (rs * rs + rp * rp) / 2;
     const double due[3] = {0.2 * fresnel, 0.2 * (1 - fresnel), 0.8};  // Reflected, bent, straight
@@ -480,7 +480,7 @@ int main() {
     MIX[0] = material(Vector<float, 3>(1, 0.78f, 0.34f), 0.3f, 1, 0), WEIGHTS[0] = 0.5f;
     double worst = 0;
     for (unsigned s = 0; s < 4096; s++) {
-        const Vector<float, 3> in_dir = negate_0(dir(1.4f * (s % 64) / 64, 0.1f * s));
+        const Vector<float, 3> in_dir = -dir(1.4f * (s % 64) / 64, 0.1f * s);
         const Vector<float, 3> out = dir(1.5f * (s / 64) / 64, 2.3f * s);
         float density;
         const Vector<float, 3> f = closuresBSDF(in_dir, out, n, 0, 3, 0, false, s, &density);

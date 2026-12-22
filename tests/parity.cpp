@@ -46,7 +46,6 @@ struct Result {
     Vec2 temporal; float neighbor, canonical, geometry_offset; Vec lift; float shadow_length; Vec transmittance;
 };
 
-__device__ float dot3(Vec a, Vec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
 __device__ Result evaluate(const Case& c) {
     const Vec in_dir = vec(c.in), out_dir = vec(c.in + 3), n = vec(c.in + 6), albedo = vec(c.in + 12);
@@ -113,7 +112,7 @@ __device__ Result evaluate(const Case& c) {
         r.connected_pdf[lobe] = s.pdf;
     }
     r.bsdf = faceBSDF(in_dir, out_dir, n, vec(c.in + 9), material, c.in[18], c.in[19], c.random_state);
-    r.nee = neeDecision(material, dot_0(n, -in_dir), c.in[18], c.in[19]);
+    r.nee = neeDecision(material, dot3(n, -in_dir), c.in[18], c.in[19]);
     Reservoir a = {}, b = {};
     const float turned[] = {c.in[13], c.in[14], c.in[12]};
     a.seed = c.random_state; a.f = albedo; a.w = 0.5f + c.in[15]; a.jac = 2;
