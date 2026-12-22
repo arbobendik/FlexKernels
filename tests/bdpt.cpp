@@ -11,7 +11,8 @@
 // to 0 and 1 and with 3 transparent passes (fkBounceLimits); r f's glass dispersive; 1 and 2 c's block and the back
 // wall scattering and passing rays straight on, 1 a mix of Lambert, Transparent (0.27) and rough metal, 2 half
 // transmitting at IOR 1; 3 a ball of that and translucent about a lamp, its image known; 8 two sheets of
-// glowing glass so near that a ray leaving one starts on the other, meeting it no distance from there; A a wall alone
+// glowing glass so near that a ray leaving one starts on the other, meeting it no distance from there; 9 a's right wall with normals
+// painted into it; A a wall alone
 // under a pane of clear glass and a sun of 0.001 degrees, its image known;
 // K two hollow balls of glass as good as smooth, of roughness 0.003 and 0.01.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
@@ -440,6 +441,7 @@ static void buildScene(char id) {
                 V(1e10f, 1e10f, 1e10f)});
             sun = 0, p_sun = 1;
         }
+        if (id == '9') for (Tri& t : tris) if (t.instance == 0 && t.n.x < -0.5f) t.na = t.nb = t.nc = V(0.5f, 0, -0.8660254f);
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
             addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
@@ -1246,7 +1248,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz1238AK" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389AK" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1270,7 +1272,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("1238AK", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12389AK", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
