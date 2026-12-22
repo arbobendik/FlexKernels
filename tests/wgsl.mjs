@@ -86,7 +86,7 @@ fn parity_toward(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, material: 
     // Off rough glass the chance to leave, in the density
     var leaves = 1.0;
     var carried = vec3<f32>(1.0);
-    if (lobe != 0u && roughGlass(material, eta_i, eta_o)) {
+    if (lobe != 0u && bouncesOn(material, eta_i, eta_o)) {
         leaves = glassLeaving(lobes, random_state, v, out_dir, n_i, alpha, frame, lobe == 1u, &carried);
         carried /= maskingG1(out_dir, n_i, select(1.0, -1.0, lobe == 1u), alpha, frame);
     }
