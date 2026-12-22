@@ -1298,17 +1298,13 @@ struct BdptJoining {
     uint t;
 };
 
-// One camera sample: its light subpath, then its camera subpath from the domain met, segment by segment through the
-// media, RGB up to its first dispersive vertex and at the sample's wavelength hero past it as the path tracer's, every
-// strategy's contribution to color (the glow of emission seen directly apart), splats to the film
-func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, share: float, paired: bool, hero: float,
-    spectral_weight: float3, inout color: float3, inout glow: float3) {
-    let last: uint = min(scene.maxBounces() + 2u, BDPT_VERTICES + 1u);
-    var lights: BdptVertex[BDPT_VERTICES];
-    var start: BdptStart;
-    var count: uint = 0u;
-    if (FK_BDPT_STRATEGY != 1 && paired) count = bdptLightPath(scene, seed, last, scale, share, hero, spectral_weight,
-        lights, start);
+// One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
+// by segment through the media, RGB up to its first dispersive vertex and at the sample's wavelength hero past it as
+// the path tracer's, every strategy's contribution to color (the glow of emission seen directly apart), splats to the
+// film
+func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
+    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, spectral_weight: float3,
+    inout color: float3, inout glow: float3) {
     // The camera: dVCM = Mis(1 / PDF_camera), dVC = 0, its segment from the near plane in the camera's medium
     var ray: Ray = Ray(dom.x0, normalize(dom.x1 - dom.x0));
     let camera: CameraPdf = scene.cameraPdf(dom.x0, ray.unit_direction);
@@ -1666,15 +1662,18 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
             spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
         }
         let paired: bool = light_paths >= pixels || bdptRank(pixel, pixels, pcg(k ^ 0x9E3779B9u).state) < light_paths;
+        // The light subpath, from this one place, whose code and stack every call would add again: also of a camera
+        // sample that meets nothing
+        var lights: BdptVertex[BDPT_VERTICES];
+        var start: BdptStart;
+        var count: uint = 0u;
+        if (FK_BDPT_STRATEGY != 1 && paired) count = bdptLightPath(scene, seed, last, scale, share, hero,
+            spectral_weight, lights, start);
         var path: Domain = dom;
         if (seedDomain(scene, p, seed, path)) {
-            bdptSample(scene, path, seed, scale, share, paired, hero, spectral_weight, color, glow);
+            bdptSample(scene, path, seed, last, share, count, lights, start, hero, spectral_weight, color, glow);
         } else {
             seen += scene.missed(p, path, scale);
-            // The light subpath of a camera sample that met nothing traced all the same
-            var lights: BdptVertex[BDPT_VERTICES];
-            var start: BdptStart;
-            if (paired) bdptLightPath(scene, seed, last, scale, share, hero, spectral_weight, lights, start);
         }
     }
     scene.addColor(p, float4(seen + (color + glow) * scale, 1.0f));
