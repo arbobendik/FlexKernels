@@ -1345,15 +1345,28 @@ func sceneSize<S: IScene>(scene: S) -> float {
     return transmitted;
 }
 
+// A light tree leaf's emitter: a lamp, else a triangle, whose index a lamp has none of; its shape: 0 a triangle or a
+// sphere, 1 a rectangle, 2 an ellipse, 3 a soft lamp
+struct Emitter {
+    bool lamp;
+    uint shape;
+    uint triangle_index;
+}
+[ForceInline] func leafEmitter<S: IScene>(scene: S, leaf: uint4) -> Emitter {
+    var emitter: Emitter = Emitter(scene.lampsUsed() && leaf.x == 2u, select(0u, leaf.w, scene.lampsUsed()), UINT_MAX);
+    if (!emitter.lamp) emitter.triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
+    return emitter;
+}
+
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
 // its disk facing p, sampled and weighed as an ellipse: emitting its radiance toward p, the pdf alone carrying the
 // disk's cosine, as Cycles' (Ng = -D)
-func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: uint, p: float3) -> float3x3 {
-    if (shape == 3u) {
+func lightShape<S: IScene>(scene: S, leaf: uint4, emitter: Emitter, p: float3) -> float3x3 {
+    if (emitter.shape == 3u) {
         let light: Light = scene.light(leaf.y);
         return softDisk(light.position, light.variance, p);
     }
-    return scene.worldTriangle(leaf.y, triangle_index);
+    return scene.worldTriangle(leaf.y, emitter.triangle_index);
 }
 
 // A light shape's point t[0] + uv.x * (t[1] - t[0]) + uv.y * (t[2] - t[0]) of random_uv, uv out: uniform on a
@@ -1367,6 +1380,35 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
     }
     return select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
+}
+
+// A node's bounds; UNFACED: cos_theta_o = -1, no cone culling, casters bend light from any side
+[ForceInline] func pickBounds<S: IScene, let UNFACED: bool>(scene: S, n: uint) -> LightBounds {
+    var bounds: LightBounds = scene.lightBounds(n);
+    if (UNFACED) bounds.cos_theta_o = -1.0f;
+    return bounds;
+}
+// A leaf of the light tree by its lights' share at origin about normal; its probability out, 0 where none lights it
+[ForceInline] func pickLight<S: IScene, let UNFACED: bool>(scene: S, origin: float3, normal: float3, random_pick: float,
+    out probability: float) -> uint4 {
+    var pick: float = random_pick;
+    probability = 1.0f;
+    var n: uint = 0u;
+    var leaf: uint4 = scene.lightNode(0u);
+    while (leaf.x == 0u) {
+        let second: uint = scene.lightSecond(n);
+        let child: uint = pickChild(pickBounds<S, UNFACED>(scene, n + 1u), pickBounds<S, UNFACED>(scene, second), origin,
+            normal, pick, probability);
+        // Left by its one end, not returned from: a GPU's threads, which leave after different steps, run on together
+        if (child > 1u) {
+            probability = 0.0f;
+            break;
+        }
+        n = select(n + 1u, second, child == 1u);
+        leaf = scene.lightNode(n);
+    }
+    if (n == 0u && !(importance(pickBounds<S, UNFACED>(scene, 0u), origin, normal) > 0.0f)) probability = 0.0f;
+    return leaf;
 }
 
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
@@ -1383,30 +1425,16 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     let normal: float3 = select(smooth_n, float3(0.0f), sided);
     var lift_n: float3 = smooth_n;
     var start: float3 = origin + geometry_offset * lift_n;
-    var pick: float = random_pick.value;
-    var probability: float = 1.0f;
-    var n: uint = 0u;
-    var leaf: uint4 = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        let second: uint = scene.lightSecond(n);
-        let child: uint = pickChild(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, normal, pick, probability);
-        // Left by its one end, not returned from: a GPU's threads, which leave after different steps, run on together
-        if (child > 1u) {
-            probability = 0.0f;
-            break;
-        }
-        n = select(n + 1u, second, child == 1u);
-        leaf = scene.lightNode(n);
-    }
-    if (probability == 0.0f || (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f))) {
+    var probability: float;
+    let leaf: uint4 = pickLight<S, false>(scene, origin, normal, random_pick.value, probability);
+    if (probability == 0.0f) {
         return sample;
     }
-    let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
-    let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+    let light_leaf: Emitter = leafEmitter(scene, leaf);
     var shadow: float3;
     var emitter: Hit = noHit();
     var emitter_point: float3 = float3(0.0f);
-    if (lamp && shape == 0u) {
+    if (light_leaf.lamp && light_leaf.shape == 0u) {
         let light: Light = scene.light(leaf.y);
         // A sphere, which the face's plane may cut, drawn from the unlifted point and lifted to the side drawn
         if (sided) {
@@ -1430,18 +1458,14 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
             if (sided) lift_n = smooth_n * sign(dot(geometry_n, sample.dir));
         }
     } else {
-        var triangle_index: uint = UINT_MAX;
-        if (!lamp) {
-            triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-        }
-        let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
+        let t: float3x3 = lightShape(scene, leaf, light_leaf, start);
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v); about t[0] on a rectangle at
         // (2 * u - 1, 2 * v - 1), on an ellipse at sqrt(u) (cos, sin)(2 * PI * v)
         let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
         var uv: float2;
-        let point: float3 = shapePoint(t, shape, random_uv, uv);
+        let point: float3 = shapePoint(t, light_leaf.shape, random_uv, uv);
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
-        if (lamp && !(dot(normal, point - origin) > 0.0f)) {
+        if (light_leaf.lamp && !(dot(normal, point - origin) > 0.0f)) {
             return sample;
         }
         if (sided) {
@@ -1450,13 +1474,13 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
             return sample;
         }
-        emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
+        emitter = Hit(uv, leaf.y, light_leaf.triangle_index, uint(light_leaf.lamp), 0.0f);
         emitter_point = point;
         sample.dir = normalize(point - start);
-        sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
+        sample.density = solidAngle(probability, normal * areaOver(light_leaf.shape), point - start);
         // A flat lamp may lie on a wall, whose hits err by its size, at most the scene's; where that isn't told, short of
         // it by a margin
-        let size: float = select(largest(t), sceneSize(scene), lamp);
+        let size: float = select(largest(t), sceneSize(scene), light_leaf.lamp);
         if (size > 0.0f) shadow = offFace(point, normalize(normal) * sign(dot(normal, start - point)),
             size + length(point - start)) - start;
         else shadow = sample.dir * shadowLength(point - start);
@@ -1473,7 +1497,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     // takes out again
     if (scene.veiledUsed()) {
         var own: Hit = emitter;
-        if (lamp) own = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);  // One without size has no hit
+        if (light_leaf.lamp) own = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);  // One without size has no hit
         sample.density = asfloat((asuint(sample.density) & ~15u) | scene.lightHidden(own));
     }
 #ifdef FK_BDPT
@@ -1530,18 +1554,13 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     if (!scene.slotLeaf(n, j, trail_texel) || !(importance(scene.lightBounds(n), origin, smooth_n) > 0.0f) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
         return 0.0f;
     }
-    let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
-    let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-    if (lamp && shape == 0u) {
+    let emitter: Emitter = leafEmitter(scene, leaf);
+    if (emitter.lamp && emitter.shape == 0u) {
         let light: Light = scene.light(leaf.y);
         return probability * sphereDensity(light.position, light.variance, start);
     }
-    var triangle_index: uint = UINT_MAX;
-    if (!lamp) {
-        triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-    }
-    let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
-    return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
+    let t: float3x3 = lightShape(scene, leaf, emitter, start);
+    return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(emitter.shape), light_point - start);
 }
 
 // Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
@@ -2658,13 +2677,6 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
     return contrib * (1.0f + min(n, m) + max(n * (n * n - 1.0f) - m * (m * m - 1.0f), 0.0f) / (3.0f * m * (m - 1.0f)));
 }
 
-// cos_theta_o = -1: no cone culling, casters bend light from any side
-func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
-    var bounds: LightBounds = scene.lightBounds(n);
-    bounds.cos_theta_o = -1.0f;
-    return bounds;
-}
-
 // Sample one light-tree emitter and one HDRI sky direction, connecting each via unbiased SMS
 [noinline] public func manifoldSample<S: IScene>(scene: S, v: ManifoldVertex, rng_seed: uint, throughput: float3,
     spectral_weight: float3) -> float3 {
@@ -2678,25 +2690,13 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         var soft: bool = false; var radius: float = 0.0f;
         var hidden: uint = 0u;  // From the ray of its last caster, by its kind
         if (pass == 0u && scene.lightBounds(0u).phi > 0.0f) {
-            var pick: float = random(rng); var prob: float = 1.0f; var n: uint = 0u;
-            var leaf: uint4 = scene.lightNode(0u);
-            while (leaf.x == 0u) {
-                let second: uint = scene.lightSecond(n);
-                let child: uint = pickChild(manifoldBounds(scene, n + 1u), manifoldBounds(scene, second), v.x,
-                    float3(0.0f), pick, prob);
-                if (child > 1u) { prob = 0.0f; break; }
-                n = select(n + 1u, second, child == 1u); leaf = scene.lightNode(n);
-            }
-            if (prob > 0.0f && (n > 0u || importance(manifoldBounds(scene, 0u), v.x, float3(0.0f)) > 0.0f)) {
-                let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
-                let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-                if (scene.veiledUsed()) {
-                    var own: Hit = Hit(float2(0.0f), leaf.y, 0u, uint(lamp), 0.0f);
-                    if (!lamp) own.triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-                    hidden = scene.lightHidden(own);
-                }
+            var prob: float; let leaf: uint4 = pickLight<S, true>(scene, v.x, float3(0.0f), random(rng), prob);
+            if (prob > 0.0f) {
+                let emitter: Emitter = leafEmitter(scene, leaf); let shape: uint = emitter.shape;
+                if (scene.veiledUsed()) hidden = scene.lightHidden(Hit(float2(0.0f), leaf.y,
+                    select(emitter.triangle_index, 0u, emitter.lamp), uint(emitter.lamp), 0.0f));
                 // Soft lamp (3): y ~ its sphere, kept iff rayLight(p_k, wo_k) meets its disk
-                if (lamp && (shape == 0u || shape == 3u)) {
+                if (emitter.lamp && (shape == 0u || shape == 3u)) {
                     let light: Light = scene.light(leaf.y);
                     soft = shape == 3u && light.variance > 0.0f;
                     if (light.variance == 0.0f) {
@@ -2708,14 +2708,12 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                         L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
                     }
                 } else {
-                    var tri_idx: uint = UINT_MAX;
-                    if (!lamp) tri_idx = scene.triangleOffset(leaf.y) + leaf.z;
-                    let t: float3x3 = lightShape(scene, leaf, tri_idx, shape, v.x);
+                    let t: float3x3 = lightShape(scene, leaf, emitter, v.x);
                     var uv: float2; L_vec = shapePoint(t, shape, float2(random(rng), random(rng)), uv);
                     let nm: float3 = cross(t[1] - t[0], t[2] - t[0]); let nlen: float = length(nm);
                     if (nlen > 0.0f) {
                         L_rad = float3(0.5f * nlen * areaOver(shape) / prob); L_n = nm / nlen;
-                        L_hit = Hit(uv, leaf.y, tri_idx, uint(lamp), 0.0f); one_sided = lamp; ok = true;
+                        L_hit = Hit(uv, leaf.y, emitter.triangle_index, uint(emitter.lamp), 0.0f); one_sided = emitter.lamp; ok = true;
                     }
                 }
             }
