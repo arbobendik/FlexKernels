@@ -19,7 +19,9 @@ struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
 static bool mesh_encloses = false, manifold_on = false;
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
-    Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
+    Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2;
+    bool unshadowed = false;  // Hidden from shadow rays alone
+    uint32_t veiled = 0; };  // By bit, the lobes whose rays it is hidden from
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static Medium camera_fog = {ZERO, ZERO};
@@ -123,7 +125,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
 static V handed_direction;
 static int shaded_misfits = 0;
 static bool unit_normals = true;
-Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t, V dir,
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t lobe, V dir,
     Vector<float, 2>) {
     if (hit.instance_index == MESH_INST) {
         const Tri& tr = mesh[hit.triangle_index];
@@ -145,6 +147,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
     Surface surface = {smooth, n, 1e-4f, s.material, false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
+    if (s.veiled >> lobe & 1) surface.coverage = 0;
     if (hit.instance_index == 0) surface.closure_offset = 0, surface.closure_count = closure_count;
     return surface;
 }
@@ -218,6 +221,10 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
         if (hit.instance_index == MESH_INST) return ZERO;
         const Shape& s = scene[hit.instance_index];
         const Material& m = s.material;
+        if (s.unshadowed) {
+            along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
+            continue;
+        }
         // The normal HookScene_surfaceAtPath_0 shades it by
         const V o = ray.origin + scaled(ray.unit_direction, hit.distance) - s.center;
         const V n = scaled(o, (s.inward ? -1 : 1) / s.radius), x = V(1, 0, 0) - scaled(n, n.x);
@@ -604,7 +611,42 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     return !ok;
 }
 
-int main() {
+// Objects hidden from shadow rays, which light samples pass and paths meet, and from diffuse rays, the other way round
+static void hiddenObjects(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    for (const bool kept : {false, true}) {
+        const auto row = [&](const char* name, bool lamp, double due) {
+            furnace((std::string(name) + (kept ? ", resampled" : ", summed")).c_str(), lamp ? LAMP + V(0, 0, 3)
+                : V(0, 0, 3), lamp ? LAMP + V(1, 0, 4) : ZERO, 0.3f, due, failed);
+        };
+        resampled = kept, summing = !kept;
+        // A grey room of radius 5 about a lamp within a black globe shadow rays pass by: its wall lit alike all over, by
+        // the lamp, 625 * 0.2^2 / 5^2 = 1, and by itself but for the globe's 0.5^2 / 5^2
+        // L = 0.6 * (1 + 0.99 * L)
+        lamp_sampled = true, lamp_radius = 0.2f, lamp_glow = 625, sky = 0;
+        scene = {{LAMP, 5, true, lambert(0.6f, 0), 1, false, none}, {LAMP, 0.5f, false, lambert(0, 0), 1, false, none}};
+        scene[1].unshadowed = true;
+        row("lamp in a globe", true, 0.6 / (1 - 0.6 * 0.99));
+        // Such a globe hidden from diffuse rays, which casts shadows
+        scene[1].unshadowed = false, scene[1].veiled = 1;
+        row("lamp in a veil", true, 0.6 / (1 - 0.6));
+        // A grey ball under an even sky within a black shell shadow rays pass by, then one hidden from diffuse rays
+        lamp_sampled = false, lamp_radius = lamp_glow = 0, sky = 1;
+        scene = {{ZERO, 1, false, lambert(0.6f, 0), 1, false, none}, {ZERO, 5, false, lambert(0, 0), 1, false, none}};
+        scene[1].unshadowed = true;
+        row("ball in a shell", false, 0.6);
+        scene[1].unshadowed = false, scene[1].veiled = 1;
+        row("ball in a veil", false, 0.6);
+    }
+    resampled = summing = false;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "hidden") {
+        int failed = 0;
+        hiddenObjects(failed);
+        return failed;
+    }
     int failed = 0;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
