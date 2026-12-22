@@ -2153,6 +2153,23 @@ int main() {
             bounces = 0;
             furnace((lamp + ", last").c_str(), V(2, 0, 3), V(2, 0, 0), 0, due, failed);
         }
+        // A ball half transmitting at IOR 1 and translucent, about a lamp and under an even sky, seen past the lamp:
+        // lit alike all over, 0.5 scatters, of it 0.5 back and 0.25 through, T = 0.5 * sqrt(0.5) crosses. Its inside
+        // is lit by 1 from the lamp and none crossing, or by T of the sky's
+        leaf.transmission = 0.5f, leaf.ior = 1, leaf.translucent = scaled(ONE, 0.25f);
+        scene = {{LAMP, 1, false, leaf, 1, false, none}};
+        const double T = 0.5 * sqrt(0.5), lamp_inside = 0.25 / 0.75, sky_inside = (T + 0.125) / 0.75;
+        lamp_soft = false, occluder_rule = true, bounces = 60;
+        for (const bool sampled : {false, true}) {
+            lamp_sampled = sampled, lamp_radius = 0.3f, lamp_glow = 1 / 0.09f, sky = 0;
+            furnace(sampled ? "ball about a lamp, sampled" : "ball about a lamp, bounces", LAMP + V(0, 0, 3),
+                LAMP + V(0.9f, 0, 0), 0, 0.125 * (1 + lamp_inside) + T * lamp_inside, failed);
+            lamp_radius = lamp_glow = 0, sky = 1, cdf = sampled, lamp_sampled = false;
+            furnace(sampled ? "ball under a sky, sampled" : "ball under a sky, bounces", LAMP + V(0, 0, 3),
+                LAMP + V(0.9f, 0, 0), 0, 0.25 + 0.125 * sky_inside + T * sky_inside, failed);
+            cdf = true;
+        }
+        occluder_rule = false;
         lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = lamp_sampled = summing = false;
     }
     return failed;
