@@ -4086,31 +4086,23 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
     var dom: Domain = {};
     let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     if (!scene.currentDomain(p, dom)) {
-        scene.storeReservoirInitial(p, emptyReservoir(), dom.hit);
         scene.storePathColor(pixel, float4(0.0f));
         return;
     }
-    let pixel_seed: uint = stream(hash(scene.frame()), pixel);
     var initial: Selection = emptySelection();
     initial.random_state = pixel;
     initial.sums = true;
-    initial.r.seed = stream(pixel_seed, 0u);
-    var hit: Hit = dom.hit;
     let scale: float = 1.0f / float(scene.samples());
     var seen: float3 = float3(0.0f);
     var r: Reservoir;
     var path: Domain;
-    let begun: bool = beginPath(scene, p, pixel, scene.frame(), dom, scale, r, path, seen);
-    if (begun && initial.r.seed == r.seed) {
-        hit = path.hit;
-    }
-    if (begun || nextPath(scene, initial, scale, seen, 0.0f, r, path)) {
+    if (beginPath(scene, p, pixel, scene.frame(), dom, scale, r, path, seen)
+        || nextPath(scene, initial, scale, seen, 0.0f, r, path)) {
         __target_switch {
         case cuda: case cpp: scene.walkRegenCallable(path, r, scale, initial); break;
         default: walk<S, false, true>(scene, path, r, false, scale, initial);
         }
     }
-    scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
 func roundShift<S: IScene>(scene: S, p: int2, q: int2, t: uint, queued: bool) -> float4 {
