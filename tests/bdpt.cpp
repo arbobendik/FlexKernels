@@ -10,10 +10,11 @@
 // the box and the camera, q one of coloured extinction and g -0.5, each also run with Cycles' volume bounces limited
 // to 0 and 1 and with 3 transparent passes (fkBounceLimits); r f's glass dispersive; 1 and 2 c's block and the back
 // wall scattering and passing rays straight on, 1 a mix of Lambert, Transparent (0.27) and rough metal, 2 half
-// transmitting at IOR 1. Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the
-// walk through walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the
-// splats landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard
-// errors, splats' correlations between pixels included.
+// transmitting at IOR 1; 3 a ball of that and translucent about a lamp, its image known.
+// Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
+// walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
+// landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
+// splats' correlations between pixels included.
 // Built with -DBDPT_STRATEGY=1, 2 or 3 beside the walk's FK_BDPT_STRATEGY, BDPT is s = 0, s = 1 or t = 1 alone,
 // unweighted: each alone complete on the diffuse scene a. mode=ref (scenes a..i) checks both against a tracer of the test's own
 #include <stdio.h>
@@ -393,6 +394,13 @@ static void buildScene(char id) {
             for (Tri& t : tris)
                 if (t.instance == 2 || (t.instance == 0 && t.n.z > 0.5f))
                     t.m = m, t.closures = id == '1' ? 3 : 0, t.closure_offset = 4;
+        }
+        if (id == '3') {
+            // A ball alone, 0.3 transmitting at IOR 1 and translucent, filling the view, a lamp at its centre beside it
+            Material leaf = lambert(V(0.7f, 0.7f, 0.7f));
+            leaf.transmission = 0.3f, leaf.ior = 1, leaf.translucent = V(0.3f, 0.3f, 0.3f);
+            tris.clear(), addBall(2, V(1.9f, 0, 0), 3.3f, 3, leaf);
+            lamps.push_back({V(1.9f, 0, 0), ZERO, ZERO, 0.3f, 0, V(121, 121, 121)});
         }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
@@ -1186,7 +1194,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1210,7 +1218,10 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && scene != '1' && scene != '2') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
+        if ((scene < 'a' || scene > 'z') && strchr("123", scene) == nullptr) {
+            printf("no scene %c  FAILED\n", scene), failed++;
+            continue;
+        }
         buildScene(scene);
         printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
             lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);
@@ -1283,6 +1294,16 @@ int main(int argc, char** argv) {
                 failed += report(BDPT_NAME, scene, bd);
                 if (mode == "bdpt") ascii(bd);
                 if (!out.empty()) writePFM(stem + "bdpt.pfm", bd), writePFM(stem + "bdpt-splat.pfm", bd, true);
+            }
+            if (scene == '3') {
+                // Its wall lit alike all over, by the lamp's 121 * 0.3^2 / 3.3^2 = 1 and its inside's own radiance: of
+                // the 0.7 scattered 0.7 stays in and 0.3 leaves, of the rest sqrt(0.7) crosses, by its tint
+                const double inside = 0.49 / (1 - 0.49), truth = 0.21 * (1 + inside) + 0.3 * sqrt(0.7) * inside;
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = image->whole[0].se();
+                    failed += line(image == &pt ? "pt 3 of its closed form" : "bdpt 3 of its closed form", mean, error,
+                        truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
+                }
             }
             if (mode == "compare")
                 failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);
