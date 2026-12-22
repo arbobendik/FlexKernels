@@ -481,6 +481,22 @@ static void escapesReplayed(const char* name, const std::vector<std::pair<Domain
         replayed == 0 || bad > 0 ? "  FAILED" : "");
 }
 
+// The kept paths of a furnace, each replayed onto its own domain: those of another f; and those reconnected at a surface
+static int misreplayed(const std::vector<std::pair<Domain, Reservoir>>& paths) {
+    int bad = 0;
+    for (const auto& [dom, r] : paths) {
+        Selection sel = {};
+        const Shift shift = walk_hook(dom, r, true, 1, &sel);
+        bad += !(fabsf((shift.jac > 0 ? shift.f[0] / shift.jac : 0) - r.f[0]) <= 1e-4f * r.f[0]);
+    }
+    return bad;
+}
+static int reconnected(const std::vector<std::pair<Domain, Reservoir>>& paths) {
+    int surfaces = 0;
+    for (const auto& [dom, r] : paths) surfaces += (r.path >> 10 & 3) == 1;
+    return surfaces;
+}
+
 // Path regeneration: restir_initial over an RW x RH image at one path per pixel, ReSTIR off, each pixel's samples in
 // frames of their own against one launch whose walks take the further samples' work items; colours by item
 static const unsigned RW = 6, RH = 4, RP = RW * RH, RS = 3, RF = 5;
@@ -706,14 +722,7 @@ int main() {
         scene.push_back({center, 2, false, dielectric(1), 1, false, none});
         furnace("white sphere behind a clear shell", camera, center, 0.3f, 1, failed);
         keeping = nullptr;
-        int bad = 0;
-        for (const auto& [dom, r] : paths) {
-            Selection sel = {};
-            const Shift shift = walk_hook(dom, r, true, 1, &sel);
-            float f = 0;
-            if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-        }
+        int bad = misreplayed(paths);
         failed += bad > 0;
         printf("clear shell, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
         // A hole in a covering shell passes alike
@@ -745,16 +754,8 @@ int main() {
             {camera, 0.5f, false, dielectric(1), 1, false, none}};
         furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
         keeping = nullptr;
-        int surfaces = 0;
-        bad = 0;
-        for (const auto& [dom, r] : paths) {
-            surfaces += (r.path >> 10 & 3) == 1;
-            Selection sel = {};
-            const Shift shift = walk_hook(dom, r, true, 1, &sel);
-            float f = 0;
-            if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-        }
+        const int surfaces = reconnected(paths);
+        bad = misreplayed(paths);
         failed += surfaces == 0 || bad > 0;
         printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ%s\n", surfaces, bad,
             surfaces == 0 || bad > 0 ? "  FAILED" : "");
@@ -770,18 +771,8 @@ int main() {
         fkBounceLimits = 0x1F7DF7C1u;
         furnace("diffuse limit 1", camera, center, 0.3f, 0.75, failed);
         keeping = nullptr;
-        int bad = 0;
-        for (const auto& [dom, r] : paths) {
-            Selection sel = {};
-            const Shift shift = walk_hook(dom, r, true, 1, &sel);
-            float f = 0;
-            if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-        }
-        int surfaces = 0;
-        for (const auto& [dom, r] : paths) {
-            surfaces += (r.path >> 10 & 3) == 1;
-        }
+        const int bad = misreplayed(paths);
+        const int surfaces = reconnected(paths);
         failed += bad > 0 || surfaces == 0;
         printf("diffuse limit 1, replayed: %d of %zu differ, %d reconnected at a surface%s\n", bad, paths.size(),
             surfaces, bad > 0 || surfaces == 0 ? "  FAILED" : "");
