@@ -143,7 +143,6 @@ bool fcptVaryingUsed() { return false; }                  bool fcptHairUsed() { 
 bool fcptLampsUsed() { return false; }                    bool fcptDispersionUsed() { return false; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }                   float HookScene_majorant_0(uint32_t) { return 0.0f; }
 bool fcptManifoldUsed() { return false; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }

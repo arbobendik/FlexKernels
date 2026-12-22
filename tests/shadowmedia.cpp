@@ -24,7 +24,6 @@ Light HookScene_light_0(uint32_t) { return Light{lamp_at, 0, V(1, 1, 1), 1, 0}; 
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 static Medium outside = {V(0, 0, 0), V(0.7f, 0.8f, 0.9f)};  // Medium outside all volumes
 Medium HookScene_outsideMedium_0(Hit) { return outside; }

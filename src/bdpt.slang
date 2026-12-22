@@ -1478,8 +1478,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         // Continue: the path tracer's BSDF sample. What it turns back from the wrong side of the face no density nor
         // evaluation reaches: the camera subpath's alone, of no density and with no strategy up to here to share it
         if (wrongSide(is_inside, sampled.refracted, sampled.unit_direction, faced.geometry_n)) {
-            turnToSide(sampled, in_dir, faced.smooth_n, faced.geometry_n, material, eta, facets,
-                scene.roughGlassUsed());
+            sampled.unit_direction -= 2.0f * dot(sampled.unit_direction, faced.geometry_n) * faced.geometry_n;
             sampled.pdf = -1.0f;
         }
         if (sampled.pdf < 0.0f) {

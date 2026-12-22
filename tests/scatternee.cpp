@@ -35,7 +35,6 @@ bool fcptWorldReadsPath() { return false; }
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
 V HookScene_shadowTransmittanceIn_0(Ray, float, V, Vector<uint32_t, 2> filling, uint32_t, uint32_t, uint32_t, bool, float, float,
     Hit, Hit) {
     hook_filling = filling.x;

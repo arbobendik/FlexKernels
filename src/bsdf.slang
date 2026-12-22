@@ -1006,23 +1006,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material), material, eta_i, eta_o);
 }
 
-// A ray of sampleBSDF's that the facets stop, reflected or refracted: the chance that it meets them again, of a reflection
-// onward's share of F, and its throughput then, unmasked, (throughput, chance), else the factor rest of its own
-[noinline] public func meetAgain(in_dir: float3, n: float3, material: Material, eta: float2, facets: Facets,
-    refracted: bool, out rest: float3) -> float4 {
-    let v: float3 = negate(in_dir);
-    let n_i: float3 = n * sign(dot(n, v));
-    let coat_frame: CoatFrame = coatFrame(material, n_i);
-    let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
-        anisotropicFrame(material, n_i), sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material),
-        material, eta.x, eta.y);
-    rest = float3(0.0f);
-    if (refracted) return float4(refractBSDF(1.0f, material, w), 1.0f);
-    let chance: float = min(rgb_to_greyscale(w.onward) / max(rgb_to_greyscale(w.F), LEAST_NORMAL), 1.0f);
-    rest = select(1.0f - w.onward / w.F, float3(1.0f), w.F == float3(0.0f)) / max(1.0f - chance, LEAST_NORMAL);
-    return float4(select(float3(0.0f), w.onward / (w.p_reflect * chance), w.p_reflect * chance > 0.0f), chance);
-}
-
 // The weights and shares of the lobes at a vertex, each by the facets reaching out_dir through it
 // h, coat_h: sampleBSDF's half vector and coat microfacet, the diffuse's, the sheen's and the toon's
 // ggx_n: out_dir's half vector under coat_h, the refraction's and the reflection's
