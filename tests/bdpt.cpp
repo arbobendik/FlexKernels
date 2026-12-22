@@ -12,7 +12,9 @@
 // wall scattering and passing rays straight on, 1 a mix of Lambert, Transparent (0.27) and rough metal, 2 half
 // transmitting at IOR 1; 3 a ball of that and translucent about a lamp, its image known; 4 and 5 a glossy and a mirror
 // floor of normals leaning from the camera, 4's right wall's into it, 6 c's block of ones 40 degrees off it; 7
-// wide water under a sheet of glass, the camera in it, lit by a sky and a sun of 6 degrees in radius.
+// wide water under a sheet of glass, the camera in it, lit by a sky and a sun of 6 degrees in radius; 8 two sheets of
+// glowing glass so near that a ray leaving one starts on the other, meeting it no distance from there; A a wall alone
+// under a sun of 0.001 degrees, its image known.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -215,7 +217,12 @@ static Material mixMaterial(uint32_t offset, uint32_t k) { return closure_materi
 static float mixWeight(uint32_t offset, uint32_t k) { return closure_weights[offset + k]; }
 // The box [-1, 1]^3 open toward +z, the light a square of side `side` just below the ceiling facing down; scenes
 // past i open the ceiling to a sky (j, l), add lamps (k), mix closures (m), smooth normals (n) or alpha passes (o)
+// A surface's margin, rays leaving it start past; below 0 they meet what lies at their start too, as FCPT's, 8's what
+// rounding put just behind it as well
+static double margin = 1e-4;
+static float lift = 1e-4f;  // Of a ray's start off its surface
 static void buildScene(char id) {
+    margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q' || id == '7', dispersion_on = id == 'r';
     backfacing_black = id == 't';
@@ -283,8 +290,8 @@ static void buildScene(char id) {
         addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
         const float side = id == 'd' ? 0.05f : id == '5' ? 1.8f : 0.5f, emits = id == 'd' ? 1500 : id == '5' ? 1.2f : 15,
             s = side / 2, y = 0.995f;
-        if (!open && id != 's' && id != 'y') addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s),
-            lambert(ZERO, emits), V(0, -1, 0));
+        if (!open && id != 's' && id != 'y' && id != '8')
+            addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits), V(0, -1, 0));
         if (id == 's') {
             // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
             lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.25f), V(0.25f, 0, 0), 0, 1, V(15, 15, 15)});
@@ -415,6 +422,25 @@ static void buildScene(char id) {
             addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
             for (Tri& t : tris) if (t.instance == 2) t.na = t.nb = t.nc = scaled(t.n, 0.76604444f)
                 + scaled(fabsf(t.n.y) > 0.5f ? V(0, 0, -1) : V(0, 1, 0), 0.64278761f);
+        }
+        if (id == '8') {
+            Material skin = glass(1.02f);
+            skin.roughness = 0.15f, skin.emissive = V(0.3f, 0.1f, 0.2f);
+            // A lift apart, both exact; more than the last 1e-4 of a shadow ray, which it doesn't look at
+            margin = -1e-6, lift = 1 / 512.0f;
+            for (const float y : {-0.5f, -0.5f + lift})
+                addQuad(2, V(-0.9f, y, -0.9f), V(0.9f, y, -0.9f), V(0.9f, y, 0.9f), V(-0.9f, y, 0.9f), skin,
+                    V(0, 1, 0));
+        }
+        if (id == 'A') {
+            const V toward = unit(V(0.2f, 0.5f, 1));
+            const float far = 1e9f;
+            tris.clear(), offsets.clear();
+            addQuad(0, V(-20, -20, -1), V(20, -20, -1), V(20, 20, -1), V(-20, 20, -1), lambert(V(0.7f, 0.7f, 0.7f)),
+                V(0, 0, 1));
+            lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.001f * PI_F / 180), 0,
+                V(1e10f, 1e10f, 1e10f)});
+            sun = 0, p_sun = 1;
         }
         if (id == '7') {
             // Forty units wide about a view of two, so that few of the light paths spread over it pass what is seen
@@ -613,7 +639,7 @@ static bool leftTri(Hit left, uint32_t i) {
 }
 static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_lamps = true) {
     Hit hit = {V2(0, 0), NONE, 0, 0, max_len};
-    const double near = surface ? 1e-4 : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
+    const double near = surface ? margin : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
         d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
     double best = max_len;
     for (uint32_t instance = 0; instance < offsets.size(); instance++) {
@@ -661,6 +687,7 @@ static V occluder(const Tri& t) {
 static std::vector<uint32_t> trace_log;
 static bool trace_on = false;
 static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which the walks never should
+static long crooked_surfaces = 0;  // Asked along no unit direction, as one of two points rounding to one is
 static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
     const Hit hit = intersect(ray, max_len, surface, left);
@@ -678,7 +705,7 @@ static V attenuated(V through, V extinction, double d) {
 }
 V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t, uint32_t, uint32_t, bool surface,
     float, float, Hit left, Hit) {
-    const double near = surface ? 1e-4 : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
+    const double near = surface ? margin : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
         d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
     static std::vector<std::pair<double, uint32_t>> crossed;
     crossed.clear();
@@ -706,6 +733,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t
     return attenuated(through, extinction, l - before);
 }
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t, V dir, V2) {
+    crooked_surfaces += dotv(dir, dir) != 0 && !(fabsf(lengthv(dir) - 1) < 1e-3f);
     if (hit.is_point_light) {
         lamp_surfaces++;
         Surface none = {};
@@ -715,7 +743,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const Tri& t = tris[hit.triangle_index];
     const float u = hit.uv.x, v = hit.uv.y;
     const V smooth = unit(scaled(t.na, 1 - u - v) + scaled(t.nb, u) + scaled(t.nc, v));
-    Surface s = Surface{smooth, t.n, copysignf(1e-4f, dotv(smooth, t.n)), t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
+    Surface s = Surface{smooth, t.n, copysignf(lift, dotv(smooth, t.n)), t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
     // Scene t's light, Blender's Mix Shader by Backfacing: its back no closure, black and not emitting. Seen along
     // dir as FCPT's surfaceAtPath, else (sceneSurfaceAt, no dir) from origin; where neither tells, as at the hit
     // itself, its view the ray just traced
@@ -1116,7 +1144,9 @@ static int report(const char* what, char scene, const Image& image) {
     printf("%s %c%s: %ld frames of %u paths at %ux%u in %.2f s, %ld non-finite, %ld splats (%ld off the image)\n", what,
         scene, row.c_str(), image.frames, paths, W, H, image.seconds, image.nonfinite, splats, splats_off);
     if (lamp_surfaces) printf("%s %c: surfaceAtPath asked of a lamp's hit %ld times\n", what, scene, lamp_surfaces);
-    lamp_surfaces = 0;
+    failed += line((std::string(what) + " surfaces shaded along no unit direction").c_str(), double(crooked_surfaces),
+        0, 0, crooked_surfaces == 0);
+    lamp_surfaces = crooked_surfaces = 0;
     return failed;
 }
 // Differences b - a in combined standard errors: the image's by channel past 4, blocks' and pixels' past 3
@@ -1226,7 +1256,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz1234567" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678A" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1250,7 +1280,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("1234567", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12345678A", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1327,6 +1357,15 @@ int main(int argc, char** argv) {
                 if (mode == "bdpt") ascii(bd);
                 if (!out.empty()) writePFM(stem + "bdpt.pfm", bd), writePFM(stem + "bdpt-splat.pfm", bd, true);
             }
+            if (scene == 'A') {
+                // The wall lit alike all over by the sun's irradiance, PI sin^2 L cos: 0.7 of it over PI
+                const double sine = sin(0.001 * M_PI / 180), truth = 0.7 * 1e10 * sine * sine / sqrt(1.29);
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = image->whole[0].se();
+                    failed += line(image == &pt ? "pt A of its closed form" : "bdpt A of its closed form", mean, error,
+                        truth, fabs(mean - truth) < 1e-4 * truth + 4 * error);
+                }
+            }
             if (scene == '3') {
                 // Its wall lit alike all over, by the lamp's 121 * 0.3^2 / 3.3^2 = 1 and its inside's own radiance: of
                 // the 0.7 scattered 0.7 stays in and 0.3 leaves, of the rest sqrt(0.7) crosses, by its tint
@@ -1337,7 +1376,8 @@ int main(int argc, char** argv) {
                         truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
                 }
             }
-            if (mode == "compare")
+            // A's image is known; the path tracer finds it without noise, the splats' rare ones no measure of their error
+            if (mode == "compare" && scene != 'A')
                 failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);
         }
         row = "", fkBounceLimits = 0x1F7DF7DFu;
