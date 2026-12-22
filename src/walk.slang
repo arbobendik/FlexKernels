@@ -167,8 +167,8 @@ __extern_cpp public struct Domain {
 }
 
 __extern_cpp public struct Vertex {
-    __extern_cpp public bool rough;
     __extern_cpp public uint lobe;
+    // 0 where too smooth to reconnect through
     __extern_cpp public float pdf;
     __extern_cpp public float cos;
     __extern_cpp public bool inside;
@@ -2267,7 +2267,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     if (replay && b == stop && rc == RC_SURFACE && collides) {
         return true;
     }
-    prev.rough = prev.rough && !collides;
+    if (collides) prev.pdf = 0.0f;
     // Tracking weight and emission up to the next collision
     weight = float3(1.0f);
     glowed = float3(0.0f);
@@ -2370,7 +2370,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         counts = taken(counts, BOUNCE_VOLUME);
         nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND, select(phase_pdf, 0.0f, b >= last_b), ray.origin, float3(0.0f), 0.0f);
         // Scattering vertex: never reconnected, PDF 0 against the sky
-        prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
+        prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         sky_pdf = prev.pdf;
         if (b >= last_b && !skyLit(scene, ray.unit_direction, b, prev.lobe)) {
             return true;
@@ -2447,7 +2447,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
         if (b == stop && rc == RC_ENV) {
             return Shift(f * weight / r.jac, density / r.jac);
         }
-        if (rc == RC_NONE && end_type == END_ENV && b == end && !prev.rough) {
+        if (rc == RC_NONE && end_type == END_ENV && b == end && !(prev.pdf > 0.0f)) {
             return Shift(f * weight, 1.0f);
         }
         return fail;
@@ -2457,7 +2457,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
         // Escaping right after x_k, the shift evaluates the weight with the new incoming direction
         candidate.radiance = safeDivide(f * select(weight, 1.0f, extractBits(chain.path, PATH_K, 5u) == b), chain_throughput);
         candidate.bounces = suffixBounces(counts, chain.bounces, true);
-    } else if (RESAMPLE && prev.rough) {
+    } else if (RESAMPLE && prev.pdf > 0.0f) {
         // Reconnection to the environment direction, guarded by the roughness threshold only (Sec. 4.2)
         candidate.path = insertBits(insertBits(insertBits(insertBits(strata, b + 1u, PATH_K, 5u), RC_ENV, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
         candidate.jac = prev.pdf;
@@ -2700,7 +2700,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             wave.s.last_b = select(last_b, last_b | (manifold_state << 29u), scene.manifoldUsed());
             wave.s.counts = counts;
             // Read for reconnections alone: without resampling none kept across the walk to be stored
-            if (!RESAMPLE) { wave.s.prev = Vertex(false, prev.lobe, 0.0f, 0.0f, false); wave.s.camera_b = 0u; }
+            if (!RESAMPLE) { wave.s.prev = Vertex(prev.lobe, 0.0f, 0.0f, false); wave.s.camera_b = 0u; }
             wave.suspended = true;
             return fail;
         }
@@ -2746,7 +2746,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 threshold = RESTIR_FOOTPRINT / geometry_density;
             }
         }
-        let footprint: bool = scatter && prev.rough && prev.pdf * geometry_density * threshold <= 1.0f
+        let footprint: bool = scatter && prev.pdf > 0.0f && prev.pdf * geometry_density * threshold <= 1.0f
             && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
         // First dispersive hit: λ from the seed and the path's stratum, which every replay draws again
@@ -3127,7 +3127,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 chain_throughput = throughput;
                 chain.bounces = counts & ~BOUNCE_GUARDS;
             }
-            prev = Vertex(rough, lobe_index, lobe.pdf, abs(dot(surface.geometry_n, dir)), is_inside);
+            prev = Vertex(lobe_index, select(0.0f, lobe.pdf, rough), abs(dot(surface.geometry_n, dir)), is_inside);
             // Its bounce by kind, a transparent pass's apart
             if (!straight) {
                 counts = taken(counts, bounceKind(lobe_index, through));
@@ -3166,7 +3166,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     && ((mixed && !delta) || (!mixed && (spread_out || roughness >= MANIFOLD_ROUGH))));
             }
         } else {
-            prev.rough = false;
             // Environment next event estimation never passes texels, escapes through them take the full weight; it passes
             // lamps, past which escapes keep theirs
             prev.pdf = 0.0f;
