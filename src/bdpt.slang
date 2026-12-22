@@ -308,14 +308,6 @@ func bdptSkyEmission<S: IScene>(scene: S, omega: float3) -> float {
     return share * environmentPdf(scene, omega) / (PI * radius * radius);
 }
 
-// An emitter's shape: a lamp's (c, c + a, c + b), a triangle's corners
-func bdptShape<S: IScene>(scene: S, leaf: uint4, lamp: bool) -> float3x3 {
-    if (lamp) {
-        return scene.worldTriangle(leaf.y, UINT_MAX);
-    }
-    return scene.worldTriangle(leaf.y, scene.triangleOffset(leaf.y) + leaf.z);
-}
-
 // Density of a light subpath starting at the light point of the emitter hit leaving along out_dir: PDF_area *
 // PDF_direction, cosine-distributed about the emitting side's normal, either side of a two-sided triangle by half, a
 // soft lamp's its beam's through the light point; cos_light out, the emitting normal's, 1 at infinity and for a soft
@@ -334,9 +326,8 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: f
     if (!(probability > 0.0f)) {
         return 0.0f;
     }
-    let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
-    let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-    if (lamp && shape == 0u) {
+    let emitting: Emitter = leafEmitter(scene, leaf);
+    if (emitting.lamp && emitting.shape == 0u) {
         let light: Light = scene.light(leaf.y);
         if (!(light.variance > 0.0f && light.variance < BDPT_SUN)) {
             return 0.0f;
@@ -345,7 +336,7 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: f
         return select(0.0f, probability / (4.0f * PI * light.variance * light.variance) * cos_light * INV_PI,
             cos_light > 0.0f);
     }
-    if (lamp && shape == 3u) {
+    if (emitting.lamp && emitting.shape == 3u) {
         // The beam's: the ray's point across out_dir at the centre within the radius
         let light: Light = scene.light(leaf.y);
         let across: float3 = light_point + dot(light.position - light_point, out_dir) * out_dir - light.position;
@@ -353,18 +344,18 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: f
         return select(0.0f, probability / (PI * light.variance * light.variance) * 0.25f * INV_PI,
             dot(across, across) <= light.variance * light.variance);
     }
-    let t: float3x3 = bdptShape(scene, leaf, lamp);
+    let t: float3x3 = lightShape(scene, leaf, emitting, float3(0.0f));
     let face: float3 = cross(t[1] - t[0], t[2] - t[0]);
     cos_light = dot(normalize(face), out_dir);
     // Lamps emit toward -(a x b), triangles about their face, both sides by half where two-sided
     var side: float = 1.0f;
-    if (lamp) {
+    if (emitting.lamp) {
         cos_light = - cos_light;
     } else if (scene.twoSided()) {
         cos_light = abs(cos_light);
         side = 0.5f;
     }
-    return select(0.0f, probability / (length(face) * areaOver(shape) * 0.5f) * cos_light * INV_PI * side,
+    return select(0.0f, probability / (length(face) * areaOver(emitting.shape) * 0.5f) * cos_light * INV_PI * side,
         cos_light > 0.0f);
 }
 
@@ -659,8 +650,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
     if (!(probability > 0.0f)) {
         return false;
     }
-    let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
-    let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+    let emitting: Emitter = leafEmitter(scene, leaf);
     // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / PI
     let cos_light: float = sqrt(1.0f - random_dir.x);
     let local: float3 = float3(sqrt(random_dir.x) * cos(2.0f * PI * random_dir.y), cos_light,
@@ -668,10 +658,11 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
     pdf_dir = cos_light * INV_PI;
     var normal: float3;
     // The lamps bdptEmission gives no density, the sun's, start none
-    if (lamp && shape == 0u && !(scene.light(leaf.y).variance > 0.0f && scene.light(leaf.y).variance < BDPT_SUN)) {
+    if (emitting.lamp && emitting.shape == 0u && !(scene.light(leaf.y).variance > 0.0f
+        && scene.light(leaf.y).variance < BDPT_SUN)) {
         return false;
     }
-    if (lamp && shape == 3u) {
+    if (emitting.lamp && emitting.shape == 3u) {
         // A soft lamp (Cycles' soft falloff): its emitter is the disk facing each receiver, of its radius r about its
         // centre c, so no surface. A beam instead: omega uniform on the sphere (PDF 1 / (4 PI)) from a uniform point of
         // the disk across it at c (PDF_area 1 / (PI r^2), cos 1), as the sun's but near; its first vertex keeps it only
@@ -693,28 +684,26 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
         span = 1.0f;
         return light.variance > 0.0f && pdf_area > 0.0f;
     }
-    if (lamp && shape == 0u) {
+    if (emitting.lamp && emitting.shape == 0u) {
         let light: Light = scene.light(leaf.y);
         normal = onSphere(random_uv);
         start.p = light.position + light.variance * normal;
         pdf_area = probability / (4.0f * PI * light.variance * light.variance);
         emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
     } else {
-        let t: float3x3 = bdptShape(scene, leaf, lamp);
+        let t: float3x3 = lightShape(scene, leaf, emitting, float3(0.0f));
         var uv: float2;
-        start.p = shapePoint(t, shape, random_uv, uv);
+        start.p = shapePoint(t, emitting.shape, random_uv, uv);
         let face: float3 = cross(t[1] - t[0], t[2] - t[0]);
-        pdf_area = probability / (length(face) * areaOver(shape) * 0.5f);
+        pdf_area = probability / (length(face) * areaOver(emitting.shape) * 0.5f);
         normal = normalize(face);
-        if (lamp) {
+        if (emitting.lamp) {
             normal = - normal;
         } else if (scene.twoSided()) {
             normal = select(normal, - normal, draw(address, NOISE_LOBE).value < 0.5f);
             pdf_dir *= 0.5f;
         }
-        var triangle_index: uint = UINT_MAX;
-        if (!lamp) triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-        emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
+        emitter = Hit(uv, leaf.y, emitting.triangle_index, uint(emitting.lamp), 0.0f);
     }
     dir = tangentToWorld(local, normal);
     start.slot = j;
