@@ -845,9 +845,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let v_dot_h: float = dot(ggx_n, v);
     // F_dielectric = specular_tint * F0 + (1 - specular_tint * F0) * (F(eta_level) - F0) / (1 - F0)
     // F_dielectric = 1 past total internal reflection: eta_i^2 * (1 - v_dot_h^2) >= eta_o^2
-    let F_level: float = fresnel(abs(v_dot_h), select(1.0f, eta_level, eta_i > eta_o),
-        select(eta_level, 1.0f, eta_i > eta_o));
     let total: bool = eta_i * eta_i * (1.0f - v_dot_h * v_dot_h) >= eta_o * eta_o;
+    // From the denser side by the angle the light has outside, as F is the same both ways along a path:
+    // cos_outside = sqrt(1 - (eta_i / eta_o)^2 * (1 - v_dot_h^2))
+    var cosine: float = abs(v_dot_h);
+    if (eta_i > eta_o) cosine = sqrt(max(1.0f - eta_i * eta_i / (eta_o * eta_o) * (1.0f - v_dot_h * v_dot_h), 0.0f));
+    let F_level: float = fresnel(cosine, 1.0f, eta_level);
     let F_dielectric: float3 = select(material.specular_tint * f0 + (1.0f - material.specular_tint * f0)
         * (F_level - f0) / (1.0f - f0), float3(1.0f), total);
     // Try refraction through the properly oriented half vector, where the material transmits short of total internal
