@@ -1361,7 +1361,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Under a coat: * what it passes of a light from l, 1 - what it returns of it: about a normal n_c tilted from n_i
     // (n_c.l) / (n_i.l) of its return about n_c, as the area it shows l is to the surface's, at most all of it
     // Under a sheen: * what it passes toward l
-    if ((coatUsed() || sheenUsed()) && !behind) {
+    if (((coatUsed() && material.coat > 0.0f) || (sheenUsed() && any(material.sheen > float3(0.0f)))) && !behind) {
         var pass: float3 = w.bare;
         if (coatUsed() && any(w.crossed > float3(0.0f))) {
             let mu_c: float = max(dot(coatFrame(material, n_i).normal, l), 0.0f);
