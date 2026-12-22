@@ -1,7 +1,7 @@
 // Bidirectional path tracing against the unidirectional walk on a small Cornell box of triangles, on the CPU
 // build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8]
 //     [rows=all|default] [at=X] [out=DIR]
-// Scenes: a the empty box, b a rough metal block in it, c a smooth glass block, d the light 10 times smaller across at
+// Scenes: a the empty box, b a brushed metal block in it, c a smooth glass block, d the light 10 times smaller across at
 // 100 times the emission, e a smooth glass ball of flat triangles, f..i a block of smooth glass, mirror, rough glass
 // and glass of IOR 1.0001; j the ceiling open to a mapped sky alone, bright above; k lamps besides the ceiling's light:
 // a sphere, a rectangle facing down and an ellipse facing the camera; l the ceiling open to the sun 1e9 away under a
@@ -281,7 +281,11 @@ static void buildScene(char id) {
             lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.25f), V(0.25f, 0, 0), 0, 1, V(15, 15, 15)});
             addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, wall(V(0.7f, 0.7f, 0.7f)));
         }
-        if (id == 'b') addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, metal(V(0.9f, 0.7f, 0.5f), 0.3f));
+        if (id == 'b') {
+            Material brushed = metal(V(0.9f, 0.7f, 0.5f), 0.6f);
+            brushed.anisotropy = 0.8f, brushed.tangent = V(0.8f, 0.6f, 0);
+            addBox(2, V(-0.3f, -0.4f, -0.3f), V(0.3f, 0.6f, 0.3f), 0.35f, brushed);
+        }
         if (id == 'c') addBox(2, V(0.3f, -0.65f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.5f));
         if (id == 'r') {
             Material m = glass(1.5f);
