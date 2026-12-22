@@ -45,6 +45,7 @@ struct TestScene : IScene {
     bool dispersionUsed() { return true; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
+    bool shadowsApart() { return false; }
     bool flagsEscapes() { return true; }
     bool manifoldUsed() { return false; }
     Surface manifoldSurfaceAt(Hit hit, float3 origin, uint init_random_state) {
