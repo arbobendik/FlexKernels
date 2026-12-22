@@ -16,7 +16,7 @@ static V crossv(V a, V b) { return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.
 static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
-static bool mesh_encloses = false, manifold_on = false;
+static bool mesh_encloses = false, manifold_on = false, subsurface = false;
 static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
@@ -301,6 +301,7 @@ bool fcptRoughGlassUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
+bool fcptSubsurfaceUsed() { return subsurface; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instance_index == MESH_INST; }
 // FCPT's seeding (adapter.cuh's fcptSampleManifoldCaster): a direction from origin in a cone about axis, of cosine
