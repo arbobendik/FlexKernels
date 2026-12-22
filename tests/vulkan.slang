@@ -54,6 +54,7 @@ struct TestScene : IScene {
     bool passUsed() { return true; }
     void viewedLight(float3 light) {}
     bool manifoldUsed() { return false; }
+    bool subsurfaceUsed() { return false; }
     Surface manifoldSurfaceAt(Hit hit, float3 origin, uint init_random_state, float3 dir, float length) {
         return surfaceAt(hit, origin, init_random_state);
     }
