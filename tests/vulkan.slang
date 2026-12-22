@@ -44,6 +44,8 @@ struct TestScene : IScene {
     bool mediaUsed() { return true; }
     bool dispersionUsed() { return true; }
     bool shadowFirst() { return true; }
+    bool shadowlessUsed() { return true; }
+    uint shadowless(Hit hit, Hit light) { return hit.instance_index == light.instance_index ? 2u : 1u; }
     bool worldReadsPath() { return false; }
     bool flagsEscapes() { return true; }
     bool manifoldUsed() { return false; }
