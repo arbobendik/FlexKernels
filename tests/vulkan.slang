@@ -33,7 +33,7 @@ struct TestScene : IScene {
     }
     float3 lightEmission(uint light, float2 uv, bool back) { return float3(uv, back ? 1.0f : 0.0f); }
     Surface surfaceAtPath(Hit hit, float3 origin, uint init_random_state, float width, uint depth, uint lobe,
-        float3 dir, float2 raster) {
+        float3 dir, float2 raster, uint passed, float length) {
         return surfaceAt(hit, origin + width + dir, init_random_state + depth * 4u + lobe);
     }
     float majorant(uint filling) { return float(filling) * 0.5f; }
