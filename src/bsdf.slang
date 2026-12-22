@@ -2471,14 +2471,21 @@ public func closureWeight(offset: uint, k: uint) -> float {
     }
 }
 
+// Whether the walk mirrors in front of the face what the material's bounces send behind it: rough glass meets the
+// facets again there, and light crosses a translucent face
+func mirrorsBack(material: Material) -> bool {
+    return !(material.transmission > 0.0f) && !(rgb_to_greyscale(material.translucent) > 0.0f);
+}
+
 // Every closure's BSDF toward out_dir, weighted, as Cycles evaluates its closures at a light sample, and the density
 // MIS weighs sampleClosures' directions by, the same toward a light and toward a sampled direction: each closure's
 // lobes as BSDF weighs them by the microfacets sampleBSDF draws for it from random_state, as a material's light sample
 // weighs its own, so a light sample's terms match what sampling the closure reaches
 // => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
-[ForceInline] func closuresLobes<let TERMS: bool = true>(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
-    wavelength: float, refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6],
-    out density: float) {
+// MIRRORED: of the closures that mirrorsBack
+[ForceInline] func closuresLobes<let TERMS: bool = true, let MIRRORED: bool = false>(in_dir: float3, out_dir: float3,
+    n: float3, offset: uint, count: uint, wavelength: float, refracted: bool, random_state: uint, out terms: float3[6],
+    out pdfs: float[6], out density: float) {
     terms = {};
     pdfs = {};
     density = 0.0f;
@@ -2492,6 +2499,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
     for (var k: uint = 0u; k < count; k++) {
         let closure: Material = closureMaterial(offset, k);
         let material: Material = pathMaterial(closure, wavelength);
+        if (MIRRORED && !mirrorsBack(material)) continue;
         let eta: float2 = wavelengthEta(closure, dot(n, negate(in_dir)), wavelength); // Its own IOR's
         float3 throughputs[6];
         float lp[6];

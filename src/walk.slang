@@ -60,6 +60,8 @@ public static const uint STREAM_CAMERA = 384u;
 public static const uint STREAM_MANIFOLD = 448u;
 // Whether a reflection the facets stop meets them again
 public static const uint STREAM_ONWARD = 576u;
+// A bump's matte bounce into the face, for a light sample
+public static const uint STREAM_BEHIND = 704u;
 // Walks of subsurface scattering, whose medium this asymmetry marks, none a phase function's
 public static const uint STREAM_SUBSURFACE = 512u;
 public static const float PHASE_SUBSURFACE = 2.0f;
@@ -311,6 +313,8 @@ public static const uint VERTEX_SKY = 8u;
 public static const uint VERTEX_VIEWED = 16u;
 // The ray passed a surface straight since, where some let shadow rays alone by (shadowlessUsed)
 public static const uint VERTEX_PASSED = 32u;
+// The ray mirrored in front of the face, its light in a light sample only where that competes (mirroredLobes)
+public static const uint VERTEX_MIRRORED = 64u;
 // Which rays bring a light that a shadow ray reached, by what stands between that shadow rays pass by and paths meet:
 // both, where nothing does; shadow rays alone; or, past a glowing face of the light's own object, paths alone
 static const uint MET_BY_BOTH = 0u;
@@ -1628,6 +1632,71 @@ func lightBSDF(in_dir: float3, light: TreeSample, smooth_n: float3, geometry_n: 
     return f * light.radiance;
 }
 
+// The BSDF of the material, or of its closures, that mirrorsBack: f = throughput * PDF per lobe, and the PDFs
+func turningLobes(in_dir: float3, toward: float3, surface: Surface, material: Material, eta: float2, wavelength: float,
+    facets: Facets, out terms: float3[6], out pdfs: float[6]) {
+    terms = {};
+    pdfs = {};
+    if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
+        var density: float;
+        closuresLobes<true, true>(in_dir, toward, surface.smooth_n, surfaceClosureOffset(surface),
+            surfaceClosureCount(surface), wavelength, false, surface.random_state, terms, pdfs, density);
+    } else if (mirrorsBack(material)) {
+        BSDF(in_dir, toward, surface.smooth_n, material, eta.x, eta.y, false, facets, terms, pdfs);
+        for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
+    }
+}
+
+// What bounces sent behind an opaque face and turned in front of it bring from dir, f = throughput * PDF, per lobe, and
+// the density each is weighed by, a mix's one for all: mirrored ones by dir's mirror image, a bump's matte ones evenly
+// about the face (scatterBack), the (1 - n.g) / 2 of them that go behind, whose throughput is that of one drawn there
+[noinline] func mirroredLobes(in_dir: float3, dir: float3, surface: Surface, material: Material, eta: float2,
+    wavelength: float, facets: Facets, out terms: float3[6], out pdfs: float[6]) {
+    let n: float3 = surface.smooth_n;
+    let g: float3 = surface.geometry_n;
+    terms = {};
+    pdfs = {};
+    if (!(dot(g, in_dir) * dot(g, dir) < 0.0f)) return;
+    let behind: float3 = reflect(dir, g);
+    if (dot(n, in_dir) * dot(n, behind) < 0.0f) {
+        turningLobes(in_dir, behind, surface, material, eta, wavelength, facets, terms, pdfs);
+    }
+    let along: float = dot(n, g);
+    if (fullTarget() && bumped(surface) && along < 1.0f - 1e-6f) {
+        // Cosine-weighted about n and behind g: a disk's points moved along g's tilt to between its rim and g's horizon
+        let u: Random = pcg(stream(surface.random_state, STREAM_BEHIND));
+        let disk: float3 = sampleCosWeightedHemisphere(u.value, pcg(u.state).value);
+        let tilt: float3 = normalize(g - along * n);
+        let rim: float = sqrt(max(1.0f - disk.z * disk.z, 0.0f));
+        let x: float = -0.5f * ((1.0f + along) * rim + (1.0f - along) * disk.x);
+        let drawn: float3 = x * tilt + disk.z * cross(n, tilt) + sqrt(max(rim * rim - x * x, 0.0f)) * n;
+        var matte: float3[6]; var matte_pdfs: float[6];
+        turningLobes(in_dir, drawn, surface, material, eta, wavelength, facets, matte, matte_pdfs);
+        let turned: float = 0.5f * (1.0f - along) * abs(dot(g, dir)) / max(dot(n, drawn), LEAST_NORMAL);
+        terms[0] = matte[0] * turned;
+        pdfs[0] = matte_pdfs[0] * turned;
+    }
+    if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
+        let density: float = pdfs[0] + pdfs[1] + pdfs[2] + pdfs[3] + pdfs[4] + pdfs[5];
+        for (var i: uint = 0u; i < 6u; i++) pdfs[i] = select(0.0f, density, pdfs[i] > 0.0f);
+    }
+}
+
+// A light sample's share, weighed as lightBSDF's, of the light mirroredLobes' bounces bring: only of a light of some
+// size, which they meet
+func mirroredLight(in_dir: float3, light: TreeSample, surface: Surface, material: Material, eta: float2,
+    wavelength: float, facets: Facets) -> float3 {
+    var f: float3 = float3(0.0f);
+    if (!(light.density > 0.0f)) return f;
+    var terms: float3[6]; var pdfs: float[6];
+    mirroredLobes(in_dir, light.dir, surface, material, eta, wavelength, facets, terms, pdfs);
+    for (var i: uint = 0u; i < 6u; i++) {
+        let ratio: float = pdfs[i] / light.density;
+        if (pdfs[i] > 0.0f) f += terms[i] / (1.0f + ratio * ratio);
+    }
+    return f * light.radiance;
+}
+
 func environmentMapped<S: IScene>(scene: S) -> bool {
     return all(scene.environmentCdfSize() > 1u) && all(scene.environmentMapSize() > 1u);
 }
@@ -1732,6 +1801,9 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     if (pdf > 0.0f) {
         seen = skySeenPast(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
             context.depth, skip_slot);
+        if (competing) {
+            seen += mirroredSky(scene, ray.unit_direction, dir, surface, wavelength, eta, facets, pdf, context.depth);
+        }
     }
     if (all(seen == float3(0.0f))) {
         return SkySample(dir, float3(0.0f), float3(0.0f), init_random_state);
@@ -1825,6 +1897,20 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
         }
     }
     return color;
+}
+
+// The sky's light sample of PDF pdf toward dir's share of the light mirroredLobes' bounces bring, weighed as skyLobes'
+func mirroredSky<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
+    facets: Facets, pdf: float, depth: uint) -> float3 {
+    var terms: float3[6]; var pdfs: float[6]; var f: float3 = float3(0.0f);
+    mirroredLobes(in_dir, dir, surface, pathMaterial(surface.material, wavelength), eta, wavelength, facets, terms,
+        pdfs);
+    for (var i: uint = 0u; i < 6u; i++) {
+        if (pdfs[i] > 0.0f) terms[i] /= pdfs[i] + pdf;
+        f += terms[i];
+    }
+    if (scene.worldReadsPath() && !all(f == float3(0.0f))) return skyColor(scene, dir, terms, pdfs, depth);
+    return f;
 }
 
 // w = PDF_lobe / (PDF_lobe + PDF_env), 1 for delta lobes and without environment sampling
@@ -2961,7 +3047,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
     if (scene.shadowlessUsed() && weight < 1.0f && nee_vertex.has(VERTEX_PASSED)
         && metBy(scene, Ray(nee_vertex.origin + nee_vertex.offset * nee_vertex.smooth_n, ray.unit_direction), POW32,
             true, noHit(), noHit()) != MET_BY_BOTH) {
-        weight = 0.0f;
+        weight = select(0.0f, 1.0f, nee_vertex.has(VERTEX_MIRRORED));
     }
     var f: float3 = float3(0.0f);
     if (scene.filmClear() && nee_vertex.has(VERTEX_VIEWED)) {
@@ -3451,7 +3537,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 && density > 0.0f) {
                 let met: uint = metBy(scene, Ray(start, ray.unit_direction), shadowLength(ray.origin - start),
                     any(nee_vertex.smooth_n != float3(0.0f)), noHit(), hit);
-                if (met != MET_BY_BOTH) share = select(1.0f, 0.0f, met == MET_BY_SHADOWS);
+                if (met != MET_BY_BOTH) share = select(1.0f, 0.0f, met == MET_BY_SHADOWS
+                    && !nee_vertex.has(VERTEX_MIRRORED));
             }
             emission *= share;
         }
@@ -3498,6 +3585,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (mixed) lit = closuresLight(ray.unit_direction, light, surface, wavelength, competing);
                 else lit = lightBSDF(ray.unit_direction, light, surface.smooth_n, surface.geometry_n, material, eta.x, eta.y,
                     competing, facets, surface.random_state, skip_slot);
+                if (!hair && competing) lit += mirroredLight(ray.unit_direction, light, surface, material, eta,
+                    wavelength, facets);
             }
         }
         if (arrived) {
@@ -3524,8 +3613,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
                 let competing: bool = b < last_b && !(scene.shadowlessUsed()
                     && skyPassed(scene, ray.origin, surface, is_inside, r.dir));
-                let sky_f: float3 = skySeenPast(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
+                var sky_f: float3 = skySeenPast(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
                     facets, environmentPdf(scene, r.dir), competing, b, sky_skip);
+                if (!hair && competing) sky_f += mirroredSky(scene, ray.unit_direction, r.dir, surface, wavelength, eta,
+                    facets, environmentPdf(scene, r.dir), b);
                 return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
                     density / r.jac);
             }
@@ -3733,9 +3824,18 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
                     surfaceClosureCount(surface), wavelength, mis_refracted, surface.random_state);
             }
-            if (nee && !delta && !wrong_side) {
+            // Turned in front of the face, the density mirroredLobes weighs a light sample against it by
+            var mirrored_pdf: float = 0.0f;
+            if (nee && !delta && wrong_side && b < last_b && mirrorsBack(material)) {
+                var terms: float3[6]; var pdfs: float[6];
+                mirroredLobes(ray.unit_direction, dir, surface, material, eta, wavelength, facets, terms, pdfs);
+                mirrored_pdf = pdfs[lobe_index - select(0u, 1u, lobe_index == LOBE_SHEEN_VELVET)
+                    - select(0u, 2u, lobe_index == LOBE_TOON)];
+            }
+            if (nee && !delta && (!wrong_side || mirrored_pdf > 0.0f)) {
                 nee_vertex = NEEVertex(VERTEX_LIT | select(0u, VERTEX_AROUND, sided) | select(0u, VERTEX_LAST, b >= last_b)
-                    | select(VERTEX_SKY, 0u, hair), mis_pdf, ray.origin,
+                    | select(VERTEX_SKY, 0u, hair) | select(0u, VERTEX_MIRRORED, wrong_side),
+                    select(mis_pdf, mirrored_pdf, wrong_side), ray.origin,
                     surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, behind));
             } else if (wrong_side || !unbent) {
                 nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent);

@@ -2817,12 +2817,15 @@ int main() {
         // the view 30 degrees off the latter. due: the relief of real triangles, all its bounces; off: the largest
         // |log(value / due)|, less than the turned normal's alone. Without due, a lamp 40 degrees wide or an even sky (0
         // high), which light samples and bounces alone find alike, and of which a white face never returns more than all.
+        // Bounces turned in front of the face meet the lamp behind roughness 0.8, dots of 167 where no light sample counts
+        // that way in: an error of 1.4 percent
         // Metal's under a sun of no size, from 0.11 on, as no light sample is taken below: the first bounce off ten random
         // reliefs, whose light differs by 7, 3, 1, 33 and 17 %
         struct Relief { const char* name; float view, azimuth, height, slope, rough, albedo; double due, off; bool metal; } reliefs[] = {
             {"bricks, lamp behind, 45 high", 45, 0, 45, 2, 1, 0.5f, 0.11447, 0.05},
             {"rough, lamp beyond, 10 high", 7, 180, 10, 0.21f, 0.4f, 0.3f, 0.57273, 0.60},
             {"matte, lamp beyond, 10 high", 10, 180, 10, 0.3f, 1, 0.5f, 0.00539, 0.55},
+            {"rough 0.8, lamp behind, 20 high", 20, 0, 20, 0.3f, 0.8f, 0.3f, 0.04969, 0.053},
             {"matte, wide lamp beyond, light samples against bounces", 10, 180, 30, 0.3f, 1, 0.5f, 0, 0},
             {"rough, wide lamp behind, light samples against bounces", 20, 0, 30, 0.3f, 0.4f, 0.3f, 0, 0},
             {"metal 0.11, sun beyond, 10 high", 45, 180, 10, 0.3f, 0.11f, 1, 0.33886, 0.4, true},
