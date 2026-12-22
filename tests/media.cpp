@@ -4,9 +4,6 @@
 
 static Medium outside = {Vector<float, 3>(0.3f, 0.3f, 0.3f), Vector<float, 3>(0.7f, 0.7f, 0.7f)};  // Medium outside all volumes
 Medium HookScene_outsideMedium_0(Hit) { return outside; }
-uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
-bool fcptVaryingUsed() { return false; }
-uint32_t HookScene_outsideFills_0(Hit) { return 0xFFFFFFFFu; }
 
 int main() {
     using V = Vector<float, 3>;
