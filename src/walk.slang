@@ -2321,7 +2321,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
         var f: float3 = float3(0.0f);
         if (sampled) {
-            light = sampleLightTree(scene, ray.origin, ray.unit_direction, ray.unit_direction, 0.0f, true, noiseAddress(r.seed, b)
+            light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b)
                 , ShadowContext(extinction_in, extinction_in, uint4(filling, filling), ray.unit_direction, b,
                     arrivalLobe(b, prev.lobe), false, along, width,
                 noHit(), false)

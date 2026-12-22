@@ -1082,8 +1082,8 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
     let p: float3 = nee.p;
     let kinds: uint = select(3u, 1u, medium);
     // The light tree's sample
-    let light: TreeSample = sampleLightTree(scene, p, select(nee.smooth_n, in_dir, medium),
-        select(nee.geometry_n, in_dir, medium), nee.offset, nee.sided, address, context);
+    let light: TreeSample = sampleLightTree(scene, p, select(nee.smooth_n, float3(0.0f), medium),
+        select(nee.geometry_n, float3(0.0f), medium), nee.offset, nee.sided, address, context);
     if (any(light.radiance > float3(0.0f))) {
         let f: float3x3 = bdptVertexTerms(surface, medium, g, in_dir, light.dir, wavelength);
         if (!(light.density > 0.0f)) {
