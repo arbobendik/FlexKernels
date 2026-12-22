@@ -1690,6 +1690,14 @@ uint extractBits(uint e, uint offset, uint count) {
         && (left & BOUNCE_GUARDS) == BOUNCE_GUARDS;
 }
 
+// The last vertex that samples light: the bounces' last, pushed back by each transparent pass up to LAST_VERTEX, which
+// resampled paths never pass
+func lastVertex<S: IScene>(scene: S, counts: uint, resampled: bool) -> uint {
+    let most: uint = scene.maxBounces();
+    return select(min(min(most, LAST_VERTEX) + extractBits(counts, BOUNCE_TRANSPARENT, 5u), LAST_VERTEX), most,
+        most > LAST_VERTEX && !resampled);
+}
+
 // Kind of a sampled lobe's bounce: diffuse and sheen reflection, transmission through the surface, else glossy
 [CudaDeviceExport] public func bounceKind(lobe: uint, through: bool) -> uint {
     let spread_out: bool = lobe == LOBE_DIFFUSE || lobe == LOBE_SHEEN_VELVET || lobe == LOBE_TOON;
@@ -2603,7 +2611,7 @@ public struct WaveState {
     float2 raster;  // First, its 8-byte alignment leaving no tail padding: room for a second media slot in 256 bytes
     WAVE_LOCALS(WAVE_FIELD)
     bool viewed; uint camera_b; uint b; float3 color; float3 glow; uint seed; uint rpath;
-    uint last_b; uint counts;
+    uint manifold_state; uint counts;
 };
 // What ReSTIR keeps of a path beside its state: its reconnection, its selection and the hits its reservoir is stored at
 public struct WaveRestir { WAVE_RESTIR(WAVE_FIELD) float sel_w_sum; Reservoir sel_r; Hit dom_hit; Hit path_hit; uint sel_random_state; };
@@ -2721,8 +2729,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         strata, chain_throughput);
     var viewed: bool = true;
     var camera_b: uint = UINT_MAX;
-    var last_b: uint = scene.maxBounces();
-    if (RESAMPLE && !sel.sums) last_b = min(last_b, LAST_VERTEX);
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
     var counts: uint = 0u;
@@ -2735,9 +2741,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var camera_pending: bool = fullTarget();
 #ifdef FK_WAVE
     if (wave.resume) {
-        last_b = wave.s.last_b; counts = wave.s.counts;
+        counts = wave.s.counts;
         camera_pending = false;
-        if (scene.manifoldUsed()) { manifold_state = last_b >> 29u; last_b &= 0x1FFFFFFFu; }
+        if (scene.manifoldUsed()) manifold_state = wave.s.manifold_state;
     }
 #endif
     var raster: float2 = dom.raster;
@@ -2768,8 +2774,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             camera_pending = fullTarget();
             raster = dom.raster;
             b = 0u;
-            last_b = scene.maxBounces();
-            if (RESAMPLE && !sel.sums) last_b = min(last_b, LAST_VERTEX);
             counts = 0u;
             manifold_state = 0u;
             path_done = false;
@@ -2795,8 +2799,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
             if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
-                width, spread, prev, nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts,
-                manifold_state, ended)) {
+                width, spread, prev, nee_vertex, sky_pdf, sel, wavelength, spectral_weight,
+                lastVertex(scene, counts, RESAMPLE && !sel.sums), limits, counts, manifold_state, ended)) {
                 if (!REGEN || replay) {
                     return ended;
                 }
@@ -2825,8 +2829,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #define WAVE_KEPT(T, n) if (RESAMPLE) wave.x.n = n;
             WAVE_LOCALS(WAVE_SAVE) WAVE_RESTIR(WAVE_KEPT)
             wave.s.viewed = viewed; wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
-            wave.s.last_b = select(last_b, last_b | (manifold_state << 29u), scene.manifoldUsed());
-            wave.s.counts = counts;
+            wave.s.manifold_state = manifold_state; wave.s.counts = counts;
             // Read for reconnections alone: without resampling none kept across the walk to be stored
             if (!RESAMPLE) { wave.s.prev = Vertex(prev.lobe, 0.0f, 0.0f, false); wave.s.camera_b = 0u; }
             wave.suspended = true;
@@ -2835,7 +2838,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #endif
         let at_raster: float2 = raster; raster = float2(-1.0f);
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
-        if (replay && b == end && end > last_b + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT)) {
+        if (replay && b == end && end > lastVertex(scene, counts, RESAMPLE && !sel.sums)
+            + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT)) {
             return fail;
         }
         // A reconnection ray meeting another surface first is not in the image of the shift
@@ -2875,6 +2879,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 threshold = RESTIR_FOOTPRINT / geometry_density;
             }
         }
+        // Formed again past the hit's shading and past the trace, not kept across them
+        var last_b: uint = lastVertex(scene, counts, RESAMPLE && !sel.sums);
         let footprint: bool = scatter && prev.pdf > 0.0f && prev.pdf * geometry_density * threshold <= 1.0f
             && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
@@ -3299,11 +3305,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             prev.pdf = 0.0f;
             if (!point_light_lighting) sky_pdf = 0.0f;
         }
-        if ((!scatter || straight) && last_b < LAST_VERTEX) {
-            last_b++;
-        }
         if (!scatter || straight) {
             counts = counted(counts, BOUNCE_TRANSPARENT);
+            last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums);
         }
         // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
         // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
@@ -3345,6 +3349,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             hit.uv = rc_hit.uv;
             hit.distance = distance(reconnection, ray.origin);
         }
+        last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums);
         // The connection to the environment direction has to escape the scene
         if (replay && b == stop && rc == RC_ENV && hit.instance_index != UINT_MAX) {
             return fail;
