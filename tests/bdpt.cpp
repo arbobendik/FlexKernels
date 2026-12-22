@@ -14,7 +14,8 @@
 // floor of normals leaning from the camera, 4's right wall's into it, 6 c's block of ones 40 degrees off it; 7
 // wide water under a sheet of glass, the camera in it, lit by a sky and a sun of 6 degrees in radius; 8 two sheets of
 // glowing glass so near that a ray leaving one starts on the other, meeting it no distance from there; A a wall alone
-// under a sun of 0.001 degrees, its image known.
+// under a sun of 0.001 degrees, its image known; K two hollow balls of glass as good as
+// smooth, of roughness 0.003 and 0.01.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -317,6 +318,14 @@ static void buildScene(char id) {
         }
         if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
         if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
+        // Two hollow balls of glass: a light path through one meets four faces, each multiplying the last one's error
+        if (id == 'K') for (int i = 0; i < 4; i++) {
+            Material m = glass(1.185f);
+            m.roughness = i < 2 ? 0.003f : 0.01f;
+            addBall(2 + i, V(i < 2 ? -0.42f : 0.42f, -0.55f, 0.1f), i % 2 ? 0.36f : 0.4f, 1, m);
+            if (i % 2) for (Tri& t : tris) if (t.instance == uint32_t(2 + i))
+                std::swap(t.b, t.c), t.n = t.na = t.nb = t.nc = scaled(t.n, -1);
+        }
         if (id == 'j') {
             // The sky alone, bright about +y above the open ceiling
             setSky(16, 8, V(0.25f, 0.3f, 0.45f));
@@ -1001,7 +1010,7 @@ struct Image {
     Stat whole[4];  // Mean channel, r, g, b
     std::vector<double> rgb, splat;
     long nonfinite = 0, frames = 0;
-    double seconds = 0;
+    double seconds = 0, most = 0;  // most: a pixel's largest value in one frame
     Image() : pixel(W * H), block(((W + BLOCK - 1) / BLOCK) * ((H + BLOCK - 1) / BLOCK)), rgb(3 * W * H), splat(3 * W * H) {}
     void addFrame() {
         std::vector<double> blocks(block.size(), 0), sums(4, 0);
@@ -1014,7 +1023,7 @@ struct Image {
                 rgb[3 * i + c] += v[c], splat[3 * i + c] += frame_splat[3 * i + c], sums[1 + c] += v[c];
             }
             const double y = (v[0] + v[1] + v[2]) / 3;
-            pixel[i].add(y), sums[0] += y, blocks[(i / W / BLOCK) * bw + i % W / BLOCK] += y / (BLOCK * BLOCK);
+            most = fmax(most, y), pixel[i].add(y), sums[0] += y, blocks[(i / W / BLOCK) * bw + i % W / BLOCK] += y / (BLOCK * BLOCK);
         }
         for (size_t b = 0; b < block.size(); b++) block[b].add(blocks[b]);
         for (int c = 0; c < 4; c++) whole[c].add(sums[c] / (W * H));
@@ -1273,7 +1282,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678A9" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12345678AK9" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1297,7 +1306,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12345678A9", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12345678AK9", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1392,6 +1401,15 @@ int main(int argc, char** argv) {
                     failed += line(image == &pt ? "pt 3 of its closed form" : "bdpt 3 of its closed form", mean, error,
                         truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
                 }
+            }
+            if (scene == 'K' && mode == "compare") {
+                // Rare bright paths leave its pixels' errors too small, and one wrong factor makes the image's too large to
+                // tell: no sample far above the lamp's radiance of 15, and the image's mean
+                failed += line("bdpt K largest sample", bd.most, 0, NAN, bd.most < 150);
+                const double error = hypot(pt.whole[0].se(), bd.whole[0].se());
+                failed += line("bdpt vs pt K", bd.whole[0].mean(), error, pt.whole[0].mean(),
+                    fabs(bd.whole[0].mean() - pt.whole[0].mean()) < 4 * error);
+                continue;
             }
             // A's image is known; the path tracer finds it without noise, the splats' rare ones no measure of their error
             if (mode == "compare" && scene != 'A')
