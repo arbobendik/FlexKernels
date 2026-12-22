@@ -2031,12 +2031,12 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
 }
 
 // Seed: wo_i = refract(v_i, m_i), reflect(v_i, m_i) where not refracting, traced to p_i+1 while a caster, TIR => k = i + 1,
-// k <= MANIFOLD_CHAIN; first: m_i ~ D, ior_i(λ), alpha_i, lobe_i, λ ~ p(λ) at an RGB path's dispersive caster;
+// k <= most; first: m_i ~ D, ior_i(λ), alpha_i, lobe_i, λ ~ p(λ) at an RGB path's dispersive caster;
 // trial: same k, same instances
-[noinline] func manifoldContinue<S: IScene>(scene: S, x: float3, ref: float3, light: Hit, first: bool, inout c: ManifoldChain,
-    inout rng: uint) -> bool {
+[noinline] func manifoldContinue<S: IScene>(scene: S, x: float3, ref: float3, light: Hit, first: bool, most: uint,
+    inout c: ManifoldChain, inout rng: uint) -> bool {
     var hit: Hit = c.hits[0]; var prev: float3 = x;
-    for (var i: uint = 0u; i < MANIFOLD_CHAIN; i++) {
+    for (var i: uint = 0u; i < most; i++) {
         if (i > 0u) {
             if (hit.instance_index == UINT_MAX) {
                 if (first) c.k = i;
@@ -2079,8 +2079,8 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
         if (!(c.refracting[i] && sin2_t >= 1.0f)) hit = manifoldTraceCaster(scene, p, normalize(wo), POW32, true, c.hits[i], light,
             rng);
     }
-    if (first && hit.instance_index == UINT_MAX) c.k = MANIFOLD_CHAIN;
-    return hit.instance_index == UINT_MAX && c.k == MANIFOLD_CHAIN;
+    if (first && hit.instance_index == UINT_MAX) c.k = most;
+    return hit.instance_index == UINT_MAX && c.k == most;
 }
 
 // live: b + k <= last_b, counts past x's kind and c_1..c_k-1 within limits
@@ -2117,6 +2117,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
     let x_back: float3 = 2.0f * v.x - x_proj;
     let sided: bool = v.is_surface && (v.material.transmission > 0.0f || isTranslucent(v.material));
     let ref: float3 = manifoldRef(axis);
+    let most: uint = select(MANIFOLD_CHAIN, 1u, is_distant); // Sky past two or more casters: the path tracer's
     var sky_rad: float3 = L_rad; var contrib: float3 = float3(0.0f);
     var dup_tol2: float[MANIFOLD_CHAIN] = {}; var star: float3[MANIFOLD_CHAIN] = {};
     var steps: ManifoldStep[MANIFOLD_CHAIN] = {};
@@ -2130,7 +2131,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
         if (t == 0u && seed_hit.instance_index == UINT_MAX) return float3(0.0f);
         var trial: ManifoldChain = c; trial.hits[0] = seed_hit;
         var walked: bool = (t == 0u || seed_hit.instance_index == c.hits[0].instance_index)
-            && manifoldContinue(scene, v.x, ref, L_hit, t == 0u, trial, rng);
+            && manifoldContinue(scene, v.x, ref, L_hit, t == 0u, most, trial, rng);
         if (t == 0u) {
             c = trial;
             let kinds: uint3 = uint3(uint(manifoldLive(v, c, BOUNCE_DIFFUSE)), uint(manifoldLive(v, c, BOUNCE_TRANSMISSION)),
@@ -2142,7 +2143,6 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             if (!(walked && ((v.is_surface && slots != 0u) || (!v.is_surface && manifoldLive(v, c, BOUNCE_VOLUME)))))
                 return float3(0.0f);
             if (is_distant) {
-                if (c.k > 1u) return float3(0.0f); // Sky past two or more casters: the path tracer's
                 let lobe_0: uint = select(LOBE_REFLECT, LOBE_REFRACT, c.refracting[c.k - 1u]);
                 sky_rad = scene.env_map_sample(L_vec, v.b + c.k, lobe_0 | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)) * L_rad;
                 if (all(sky_rad == float3(0.0f))) return float3(0.0f);
