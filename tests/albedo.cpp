@@ -437,12 +437,17 @@ int main() {
             sum, bad ? " FAILED" : "");
         failed |= bad;
     }
-    // A gloss over a white diffuse conserves energy: of one light all of the 1 received leaves, and toward a view as much of an
+    // Layers over a white diffuse conserve energy: of one light all of the 1 received leaves, and toward a view as much of an
     // even sky; each to the bound measured for the fit of what a layer returns, 0.02 at an index of 1.05, whose reflection is a
-    // spike at grazing, 0.04, and across a brushed gloss 0.03
+    // spike at grazing, 0.04, and across a brushed gloss 0.03. Grey 0.2 under a coat: E + (1 - E) * 0.2 * (1 - R_i) / (1 - 0.2 * R_i),
+    // E of Fresnel's and Smith's formulas integrated apart from this code
     const struct { const char* name; float rough, ior, coat, coat_rough, coat_ior, sheen, velvet, aniso; double within; float albedo; double due; } LAYERS[] = {
         {"gloss", 0.1f, 1.5f}, {"gloss", 0.3f, 1.5f}, {"gloss", 0.6f, 1.5f}, {"gloss", 0.3f, 2}, {"gloss", 0.3f, 1.05f, 0, 0, 1.5f, 0, 0, 0, 0.04},
-        {"brushed gloss, along", 0.6f, 1.5f, 0, 0, 1.5f, 0, 0, 1}, {"brushed gloss, across", 0.6f, 1.5f, 0, 0, 1.5f, 0, 0, -1, 0.03}};
+        {"brushed gloss, along", 0.6f, 1.5f, 0, 0, 1.5f, 0, 0, 1}, {"brushed gloss, across", 0.6f, 1.5f, 0, 0, 1.5f, 0, 0, -1, 0.03},
+        {"coat", 0.3f, 1, 1, 0.1f, 1.5f}, {"coat", 0.3f, 1, 1, 0.3f, 1.5f}, {"coat over gloss", 0.3f, 1.5f, 1, 0.3f, 1.5f}, {"half coat over gloss", 0.3f, 1.5f, 0.5f, 0.3f, 1.5f},
+        {"sheen", 0.3f, 1, 0, 0, 1.5f, 0.3f}, {"velvet", 0.3f, 1, 0, 0, 1.5f, 0.3f, 1}, {"sheen over gloss", 0.3f, 1.5f, 0, 0, 1.5f, 0.3f},
+        {"sheen over coat", 0.3f, 1, 1, 0.3f, 1.5f, 0.3f}, {"sheen, coat, gloss", 0.3f, 1.5f, 1, 0.3f, 1.5f, 0.3f}, {"velvet, coat, gloss", 0.3f, 1.5f, 1, 0.3f, 1.5f, 0.3f, 1},
+        {"coat over grey", 0.3f, 1, 1, 0.3f, 1.5f, 0, 0, 0, 0.02, 0.2f, 0.4179}};
     const unsigned SLOTS[] = {0, 1, 2, 2, 3, 5};
     for (const auto& c : LAYERS) for (const float mu : {0.05f, 0.2f, 0.9f}) {
         if (c.due > 0 && mu != 0.05f) continue;
