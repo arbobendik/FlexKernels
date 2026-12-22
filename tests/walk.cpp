@@ -2,6 +2,7 @@
 #include <math.h>
 #include <string.h>
 #include <vector>
+#include <string>
 #include <initializer_list>
 #include <time.h>
 #include <algorithm>
@@ -54,7 +55,8 @@ static int sides = 0, side_misfits = 0;
 // A lamp of this radius and radiance no light sample picks, which rays pass, shadow rays without meeting it
 static float lamp_radius = 0, lamp_glow = 0;
 static const V LAMP(3, 0, 0);
-static bool lamp_soft = false;  // Or a soft one, a disk facing the ray's origin, which light samples pick
+static bool lamp_soft = false;  // Or a soft one, a disk facing the ray's origin
+static bool lamp_sampled = false;  // Light samples pick it
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed) {
     if (sides_checked && last_shaded.instance_index != 0xFFFFFFFFu) {
         const Shape& s = scene[last_shaded.instance_index];
@@ -174,7 +176,7 @@ SampleBSDF HookScene_sampleHair_0(V hair, V albedo, V tint, V in_dir, uint32_t s
     return sampled;
 }
 Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V, uint32_t, float) {
-    if (lamp_soft) {
+    if (lamp_sampled) {
         Surface lamp = {};
         lamp.material.emissive = scaled(ONE, lamp_glow);
         return lamp;
@@ -185,19 +187,19 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V, uint32_t
 static bool sun = false; static const V SUN(1e4f, 0, 0); static V sun_pos = SUN; static float sun_intensity = 1e8f;
 static int light_reads = 0;
 Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
-    return light_reads++, Vector<uint32_t, 4>(sun || lamp_soft ? 2 : 1, 0, 0, lamp_soft ? 3 : 0);
+    return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, 0, 0, lamp_soft ? 3 : 0);
 }
 uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
-    return lamp_soft ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
+    return lamp_sampled ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
 Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit) { return 0; }
 static bool slot_leaf = false;
-bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf || lamp_soft; }
+bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf || lamp_sampled; }
 Light HookScene_light_0(uint32_t) {
-    return lamp_soft ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
+    return lamp_sampled ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
@@ -2124,12 +2126,36 @@ int main() {
     {
         // A soft lamp of radius 0.3 within 2 white mean free paths, seen whole from afar: as bright as a walk apart from
         // FlexKernels returned it, its light samples counting whichever side of the arriving ray they lie on
-        camera_fog = none, sun = varying = resampled = seen = false, cdf = summing = lamp_soft = true, sky = 0;
-        bounces = 30, furnace_channel = 0, lamp_radius = 0.3f, lamp_glow = 1 / 0.09f;
+        camera_fog = none, sun = varying = resampled = seen = false, cdf = summing = true, sky = 0;
+        lamp_soft = lamp_sampled = true, bounces = 30, furnace_channel = 0, lamp_radius = 0.3f, lamp_glow = 1 / 0.09f;
         Material clear = dielectric(1);
         scene = {{LAMP, 1, false, clear, 1, true, fog}};
         furnace("soft lamp within a volume", LAMP + V(0, 0, 100), LAMP, 0.01f, 0.5221, failed);
-        lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = summing = false;
+        // A translucent face whose plane cuts a lamp of radius 0.5, 1 away along it, 0.1 below its centre: a sphere's
+        // light and a soft lamp's from both sides of the face, by bounces alone, by light samples too, and by them
+        // alone past the last bounce. The lamp fills a cone of cosine cos_max about its centre:
+        // L = 0.5 / PI * glow * integral |n.l| dl
+        Material leaf = lambert(0.5f, 0);
+        leaf.translucent = scaled(ONE, 0.5f);
+        scene = {{V(2, 0, -1000.1f), 1000, false, leaf, 1, false, none}};
+        lamp_radius = 0.5f, lamp_glow = 10;
+        for (const bool soft : {false, true}) {
+            const double d2 = 1.01, cos_max = soft ? sqrt(d2 / (d2 + 0.25)) : sqrt(1 - 0.25 / d2);
+            double due = 0;
+            for (int i = 0; i < 1000; i++) for (int j = 0; j < 1000; j++) {
+                const double c = 1 - (i + 0.5) / 1000 * (1 - cos_max), phi = 2 * M_PI * (j + 0.5) / 1000;
+                due += fabs(c * 0.1 + sqrt(1 - c * c) * cos(phi)) / sqrt(d2) * (1 - cos_max) * 1e-6 * lamp_glow;
+            }
+            lamp_soft = soft;
+            const std::string lamp = soft ? "soft lamp cut by a face" : "lamp cut by a face";
+            bounces = 1, lamp_sampled = false;
+            furnace((lamp + ", bounces").c_str(), V(2, 0, 3), V(2, 0, 0), 0, due, failed);
+            lamp_sampled = true;
+            furnace((lamp + ", sampled").c_str(), V(2, 0, 3), V(2, 0, 0), 0, due, failed);
+            bounces = 0;
+            furnace((lamp + ", last").c_str(), V(2, 0, 3), V(2, 0, 0), 0, due, failed);
+        }
+        lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = lamp_sampled = summing = false;
     }
     return failed;
 }
