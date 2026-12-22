@@ -121,6 +121,9 @@ void HookScene_waveLoad_0(uint32_t, WaveState_0*) {}
 void HookScene_waveSaveRestir_0(uint32_t, WaveRestir_0) {}
 void HookScene_waveLoadRestir_0(uint32_t, WaveRestir_0*) {}
 uint32_t HookScene_waveKey_0(Hit) { return 0; }
+bool HookScene_poolLoad_0(uint32_t, HeldPath_0*) { return false; }
+void HookScene_poolSave_0(uint32_t, HeldPath_0, bool) {}
+void HookScene_poolPixel_0(uint32_t, uint32_t) {}
 Shift HookScene_walkRegenCallable_0(Domain, Reservoir, float, Selection*) { return Shift{}; }
 void HookScene_storeReservoirInitial_0(Vector<int32_t, 2> p, Reservoir r, Hit hit) {
     stored[p.y * W + p.x] = r, stored_hit[p.y * W + p.x] = hit;

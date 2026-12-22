@@ -169,6 +169,22 @@ struct TestScene : IScene {
 }
 #endif
 
+#ifdef FK_POOL
+RWStructuredBuffer<HeldPath> held_paths;
+
+extension TestScene {
+    bool poolLoad(uint slot, out HeldPath held) {
+        held = held_paths[slot];
+        return queue[slot] != 0u;
+    }
+    void poolSave(uint slot, HeldPath held, bool on) {
+        held_paths[slot] = held;
+        queue[slot] = uint(on);
+    }
+    void poolPixel(uint slot, uint pixel) { queue[slot] = pixel; }
+}
+#endif
+
 #ifdef FK_RESTIR
 float walkOver(Domain dom, Reservoir r) {
     TestScene scene;
@@ -214,6 +230,10 @@ void queueRound(uint3 id, uint local, uint3 group, uint3 local3) {
 void main(uint3 id: SV_DispatchThreadID, uint local: SV_GroupIndex, uint3 group: SV_GroupID, uint3 local3: SV_GroupThreadID) {
 #ifdef FK_RESTIR_PASSES
     queueRound(id, local, group, local3);
+#endif
+#ifdef FK_POOL
+    TestScene scene;
+    pool(scene, id.x);
 #endif
     const Reservoir r = reservoirs[id.x];
     const float3 n = normalize(mix(r.dir, r.radiance, sign(r.w)));
