@@ -28,6 +28,9 @@ static float handed_distance;
 static V segment_start;
 static bool checking = false;
 static int segments = 0, misfits = 0;
+// The mesh's geometry offset, and SMS's shadow rays that leave it, those not ending at the lamp's point apart
+static float mesh_lift = 0;
+static int aimed = 0, strayed = 0;
 static Material lambert(float albedo, float emits) {
     return Material{scaled(ONE, albedo), scaled(ONE, emits), 1, 0, 0, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
 }
@@ -118,7 +121,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const Tri& tr = mesh[hit.triangle_index];
         const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
         const V ns = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
-        return Surface{ns, ng, 0.0f, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        return Surface{ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
     }
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].material.ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
@@ -221,6 +224,10 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint3
     bool surface, float length, float, Hit left, Hit) {
     const V from = ray.origin - segment_start;
     if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
+    if (mesh_lift > 0 && left.instance_index == MESH_INST && l < 4294967296.0f) {
+        const V past = ray.origin + scaled(ray.unit_direction, l / (1 - 1e-4f)) - sun_pos;
+        aimed++, strayed += dotv(past, past) > 1e-6f;
+    }
     if (one_cell && !(l < 4294967296.0f)) {
         // s = atan2(-y, x) / (2 * PI) + 0.5 in [0.25, 0.5), t = acos(z) / PI < 0.5
         const float s = atan2f(-ray.unit_direction.y, ray.unit_direction.x) / 6.2831853f + 0.5f;
@@ -1802,6 +1809,17 @@ int main() {
                 "SMS 2^15 %.5f +- %.5f (sd %.3f, z=%.2f), SD ratio %.3f [%.1f s]%s\n", pm[0], pse[0], psd[0], am[0],
                 ase[0], asd[0], za, bm[0], bse[0], bsd[0], zb, ratio, double(clock() - t0) / CLOCKS_PER_SEC,
                 ok ? "" : "  FAILED");
+        }
+        // 5b1. A caster lifting the rays that leave it: SMS's shadow ray ends at the light's point all the same. Beside it
+        // a glowing triangle blocked its own light, 2 % of it past a flat sheet lifting by 1e-4
+        {
+            double m[3], se[3], sd[3];
+            mesh_lift = 1e-2f, sun = slot_leaf = true, cdf = false, sun_rad = 0, sun_pos = V(0.1f, 0, 2.2f);
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 12, m, se, sd);
+            mesh_lift = 0, sun = slot_leaf = false, cdf = true, sun_rad = 50, sun_pos = SUN;
+            failed += aimed == 0 || strayed > 0;
+            printf("shadow rays off a lifting caster: %d of %d past the light's point%s\n", strayed, aimed,
+                aimed == 0 || strayed > 0 ? "  FAILED" : "");
         }
         // 5b'. A smooth normal tilted so far off a rough flat sheet's face that most rays go past the face and are drawn
         // again: the path tracer's, no SMS solution one of them. Taken from both, SMS read 0.07515 +- 0.00019 against the

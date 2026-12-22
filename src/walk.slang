@@ -2155,7 +2155,9 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
         if (L_soft) disk = rayLight(scene.light(L_hit.instance_index), float4(0.0f, 0.0f, 0.0f, 1.0f), float4(0.0f),
             Ray(p_start, last.wo_p), POW32);
         if (L_soft && !(disk < POW32)) return float3(0.0f);
-        let t2: float3 = scene.shadowTransmittanceIn(Ray(p_start, last.wo_p), select(seg2_len, shadowLength(last.wo_p * disk),
+        // Toward y from its lifted start: along wo_p it would meet the light's own face short of y
+        let aim: float3 = select(normalize(L_vec - p_start), last.wo_p, is_distant || L_soft);
+        let t2: float3 = scene.shadowTransmittanceIn(Ray(p_start, aim), select(seg2_len, shadowLength(last.wo_p * disk),
             L_soft), ext_1, fill_1, hash(shading ^ 0x27d4eb2fu),
             v.b + c.k, lobe_p, true, seg1_len, v.context.width, left, L_hit);
         if (all(t2 == float3(0.0f))) return float3(0.0f);
