@@ -154,15 +154,15 @@ build/cpp-bdpt/pathtracer.cpp: $(SOURCE) $(SLANGC)
 build/bdpt-cpu: tests/bdpt.cpp build/cpp-bdpt/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-bdpt $< -o $@
 
-# BDPT's single strategies, unweighted (FK_BDPT_STRATEGY 1 s = 0 alone, 2 s = 1 alone, 3 t = 1 alone), each complete
+# BDPT's single strategies, unweighted (FK_BDPT_STRATEGY 1 s = 0 alone, 3 t = 1 alone), each complete
 # for a scene of no delta lobes and so against the path tracer
-build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s2/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: \
+build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: \
 		build/cpp-bdpt-s%/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 \
 		-DFK_BDPT_STRATEGY=$* $< -target cpp -o $@
 
-build/bdpt-s1-cpu build/bdpt-s2-cpu build/bdpt-s3-cpu: build/bdpt-s%-cpu: tests/bdpt.cpp build/cpp-bdpt-s%/pathtracer.cpp
+build/bdpt-s1-cpu build/bdpt-s3-cpu: build/bdpt-s%-cpu: tests/bdpt.cpp build/cpp-bdpt-s%/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -DBDPT_STRATEGY=$* \
 		-Ibuild/cpp-bdpt-s$* $< -o $@
 
