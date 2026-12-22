@@ -822,7 +822,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
 func turnToSide(inout sampled: SampleBSDF, in_dir: float3, smooth_n: float3, geometry_n: float3, material: Material,
     eta: float2, facets: Facets) {
     let far: bool = sampled.refracted;
-    if (material.transmission > 0.0f && material.roughness > 0.0f && (far || sampled.lobe == LOBE_REFLECT)) {
+    if (material.transmission > 0.0f && material.roughness > 0.0f && (sampled.lobe == LOBE_REFRACT
+        || sampled.lobe == LOBE_REFLECT)) {
         var rest: float3;
         // One that rough glass's facets bounced on (bounceOn) is glass's as it is
         var onward: float4 = float4(sampled.throughput, 1.0f);

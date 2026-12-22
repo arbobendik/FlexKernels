@@ -2850,6 +2850,14 @@ int main() {
             }
         }
         furnace_channel = 0, furnace_paths = 1 << 17, resampled = seen = false, summing = true;
+        // And under a normal tilted by 72 degrees, what leaves diffusely to the face's wrong side mirrored back whole
+        face.roughness = 1, face.ior = 1.4f, cdf = false;
+        Medium tilted = {scaled(ONE, 5), scaled(ONE, 5)};
+        tilted.g = 2;
+        scene = {{center, 1, false, face, 1, true, tilted}};
+        scene[0].tilt = 1.2566371f;
+        furnace("white subsurface, normal tilted", camera, center, 0.3f, 1, failed);
+        cdf = true;
         // Seen whole, from afar: black behind a face of ior 1 returns what crosses it unscattered, 2 (path / 2)^2 = 0.005,
         // and 0.00025 of the sky past its rim, where the rays' angles, rounded to 840, send 1 in 1,700; a
         // colour of 0.8 and 0.5, of the albedos Chiang et al.'s inversion gives them, behind one of 1.4, what a walk
