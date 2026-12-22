@@ -9,10 +9,9 @@ int main() {
     const Vector<float, 3> ZERO(0, 0, 0), ONE(1, 1, 1);
     const Material MATERIALS[] = {{ONE, ZERO, 0.5f, 1, 0, 1.5f, ZERO, ONE, 1}, {ONE, ZERO, 0.2f, 0, 0, 1.5f, ZERO, ONE, 1},
         {ONE, ZERO, 1, 0, 0, 1.5f, ZERO, ONE, 1}, {Vector<float, 3>(0.5f, 0.5f, 0.5f), ZERO, 0.2f, 1, 1, 1.5f, ZERO, ONE, 1}};
-    // White metal at r 0.5: GGX's single scattering (0.9158, 0.8551, 0.8315) by its rebounces, 1 / Ebar = 1.1369,
-    // limited to 1 / E_up at normal view; grey metal at r 0.2: the mean of F_s(v.h) * G1(l) over GGX's visible
-    // normals by its rebounces, rising toward grazing
-    const float ALBEDOS[][3] = {{0.9945f, 0.9722f, 0.9453f}, {1, 1, 1}, {1, 1, 1},
+    // White returns 1, a metal's bounce by what it loses, too; grey metal at r 0.2: the mean of F_s(v.h) * G1(l) over
+    // GGX's visible normals with its rebounces, rising toward grazing
+    const float ALBEDOS[][3] = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1},
         {0.4992f, 0.5139f, 0.6379f}};
     int failed = 0;
     for (int m = 0; m < 4; m++) for (int k = 0; k < 3; k++) {
@@ -401,9 +400,10 @@ int main() {
             steep, fitted, mean, bad ? " FAILED" : "");
         failed |= bad;
     }
-    // White metal balls in a white world of 1 by roughness and anisotropy: at most the 1 they receive, at least a bit
-    // less than a single bounce's return, integrated apart from this code, with the kernel's rebounces
-    const float LEAST[3][4] = {{0.982f, 0.979f, 0.974f, 0.961f}, {0.983f, 0.948f, 0.956f, 0.967f}, {0.927f, 0.968f, 0.955f, 0.935f}};
+    // White metal balls in a white world of 1 by roughness and anisotropy: the 1 they receive within the round loss' fit,
+    // stretched at least a bit less, as theirs is fitted from below
+    const float LEAST[3][4] = {{0.99f, 0.979f, 0.974f, 0.961f}, {0.99f, 0.948f, 0.956f, 0.967f},
+        {0.99f, 0.968f, 0.955f, 0.935f}};
     for (int k = 0; k < 12; k++) {
         const float r[] = {0.3f, 0.6f, 1}, a[] = {0, 0.5f, 0.8f, 1};
         const Material ball = {ONE, ZERO, r[k / 4], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, a[k % 4], 0, X};
@@ -413,14 +413,16 @@ int main() {
             sum += sampleBSDF(Vector<float, 3>(s * cosf(phi), s * sinf(phi), -mu), n, ball, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x;
         }
         const double seen = sum / (1 << 20);
-        const bool bad = !(seen > LEAST[k / 4][k % 4] && seen < 1.001);
+        const bool bad = !(seen > LEAST[k / 4][k % 4] && seen < 1.005);
         printf("white metal ball, roughness %g, anisotropy %g: %.4f of 1, at least %.3f%s\n", r[k / 4], a[k % 4], seen, LEAST[k / 4][k % 4],
             bad ? " FAILED" : "");
         failed |= bad;
     }
-    // White metal in flat light: all that leaves it for each light from one direction, at most the 1 received, by its
-    // roughness and anisotropy, the light's cosine and its azimuth from the rougher axis
-    const float FLAT[][4] = {{0.6f, 1, 0.05f, 0.4f}, {0.6f, 0.5f, 0.05f, 0}, {1, 0.8f, 0.05f, 0}, {1, 0.8f, 0.05f, PI / 2}, {1, 0.5f, 0.2f, 0}};
+    // White metal in flat light: all that leaves it for each light from one direction, the 1 received within the fit,
+    // stretched at most that, toward a view at the same cosine alike, by its roughness and anisotropy, the light's cosine
+    // and its azimuth from the rougher axis
+    const float FLAT[][4] = {{0.6f, 1, 0.05f, 0.4f}, {0.6f, 0.5f, 0.05f, 0}, {1, 0.8f, 0.05f, 0}, {1, 0.8f, 0.05f, PI / 2}, {1, 0.5f, 0.2f, 0},
+        {0.3f, 0, 0.1f}, {0.4f, 0, 0.3f}, {0.5f, 0, 0.05f}, {0.8f, 0, 0.05f}, {0.8f, 0, 1}, {1, 0, 0.05f}, {1, 0, 0.7f}, {1, 0, 1}};
     for (const auto &b : FLAT) {
         const Material metal = {ONE, ZERO, b[0], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, b[1], 0, X};
         const float s = sqrtf(1 - b[2] * b[2]);
@@ -430,9 +432,11 @@ int main() {
             const float mu = (i + 0.5f) / 1024, phi = (j + 0.5f) / 2048 * 2 * PI, across = sqrtf(1 - mu * mu);
             sum += faceBSDF(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, n, metal, 1, 1.5f, 0u).x / l.z * mu * 2 * PI / 1024 / 2048;
         }
-        const bool bad = !(sum < 1.001 && sum > 0.8);
-        printf("white metal in flat light, roughness %g, anisotropy %g, cosine %g, azimuth %.2f: %.4f leaves, at most 1%s\n", b[0], b[1], b[2], b[3],
-            sum, bad ? " FAILED" : "");
+        double seen = 0;
+        for (unsigned i = 0; i < 1u << 18; i++) seen += sampleBSDF(Vector<float, 3>(-l.x, -l.y, -l.z), n, metal, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        const bool bad = !(sum < (b[1] > 0 ? 1.001 : 1.01) && sum > (b[1] > 0 ? 0.8 : 0.985) && fabs(seen - sum) < 0.006);
+        printf("white metal in flat light, roughness %g, anisotropy %g, cosine %g, azimuth %.2f: %.4f leaves of 1; toward that view %.4f%s\n", b[0], b[1], b[2], b[3],
+            sum, seen, bad ? " FAILED" : "");
         failed |= bad;
     }
     // White plastic, gloss over a diffuse, in flat light: all that leaves it for light from one direction, the 1 received
