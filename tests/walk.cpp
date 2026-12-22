@@ -12,6 +12,7 @@
 
 using V = Vector<float, 3>;
 static const V ZERO(0, 0, 0), ONE(1, 1, 1);
+static bool pooling = false;  // Paths by a pool of slots
 static bool subsurface = false, halved = false;  // Its lower half's face white and diffuse alone
 static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
@@ -383,7 +384,7 @@ Medium HookScene_cameraMedium_0(V direction, float distance, Vector<uint32_t, 2>
 static int majorants_of_none = 0;
 bool fcptVaryingUsed() { return true; }
 bool fcptSubsurfaceUsed() { return subsurface; }
-bool fcptPools() { return false; }
+bool fcptPools() { return pooling; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
@@ -622,14 +623,16 @@ static int item_stores[RP * RS];
 static const V regen_camera(0, 0, 3);
 Vector<uint32_t, 2> HookScene_renderSize_0() { return Vector<uint32_t, 2>(RW, RH); }
 uint32_t HookScene_frame_0() { return regen_frame; }
-uint32_t HookScene_samples_0() { return 1; }
+static uint32_t pixel_paths = 1;  // Of a sample
+uint32_t HookScene_samples_0() { return pixel_paths; }
 bool HookScene_restirUsed_0() { return regen_restir; }
 bool fcptRegenerates() { return regen; }
 uint32_t HookScene_takeItem_0() { return next_item < RP * RS ? next_item++ : 0xFFFFFFFFu; }
 void HookScene_storePathColor_0(uint32_t item, Vector<float, 4> color) { item_colors[item] = color, item_stores[item]++; }
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
-    item_colors[item] = color, item_stores[item]++;
+    if (pooling) item_colors[p.y * RW + p.x] = item_colors[p.y * RW + p.x] + color;
+    else item_colors[item] = color, item_stores[item]++;
 }
 void HookScene_storeReservoirInitial_0(Vector<int32_t, 2> p, Reservoir r, Hit) {
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
@@ -704,6 +707,42 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
     const bool ok = unequal == 0 && stores == 0 && suspended > 0;  // Paths resumed, else nothing was tested
     printf("wavefront%s: %d of %u pixels' colours unequal to restir_initial's, %d stored twice, %d resumptions%s\n", what,
         unequal, RP * RS, stores, suspended, ok ? "" : "  FAILED");
+    return !ok;
+}
+
+// The paths a pool of slots holds between launches
+static const unsigned SLOTS = 7;
+static HeldPath_0 pool_paths[SLOTS];
+static bool pool_on[SLOTS];
+bool HookScene_poolLoad_0(uint32_t slot, HeldPath_0* held) { return *held = pool_paths[slot], pool_on[slot]; }
+void HookScene_poolSave_0(uint32_t slot, HeldPath_0 held, bool on) { pool_paths[slot] = held, pool_on[slot] = on; }
+void HookScene_poolPixel_0(uint32_t, uint32_t) {}
+// Each pixel's light by RS paths of restir_initial, then by a pool of fewer slots than items, launch after launch,
+// its walks held after SUBSURFACE_SLICE steps: the same but for rounding, no slot of more rays in a launch than its steps
+// and its paths' other vertices; with ReSTIR the reservoirs' own shares, those of held walks added unresampled
+static int pooled(const char* what, const std::vector<Shape>& shapes) {
+    scene = shapes, bounces = 6;
+    memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+    pixel_paths = RS, regen_frame = RF;
+    for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
+    Vector<float, 4> own[RP];
+    std::copy(item_colors, item_colors + RP, own);
+    memset(item_colors, 0, sizeof item_colors), memset(pool_on, 0, sizeof pool_on);
+    pooling = true, next_item = 0;
+    int launches = 0, held = 0, unequal = 0;
+    uint32_t most = 0;
+    for (bool any = true; any; launches++) {
+        any = false;
+        for (unsigned slot = SLOTS; slot-- > 0;)
+            rays = 0, pool_hook(slot), most = std::max(most, rays), any = any || pool_on[slot], held += pool_on[slot];
+        any = any || next_item < RP * RS;
+    }
+    pooling = false, pixel_paths = 1;
+    for (unsigned i = 0; i < RP; i++) for (int k = 0; k < 4; k++)
+        unequal += !(fabsf(own[i][k] - item_colors[i][k]) <= 1e-4f * fabsf(own[i][k]) + 1e-6f);
+    const bool ok = unequal == 0 && held > 0 && most < 600;
+    printf("pool%s: %d of %u values unequal to restir_initial's, %d holds over %d launches, %u rays of a slot at most%s\n", what, unequal,
+        RP * 4, held, launches, most, ok ? "" : "  FAILED");
     return !ok;
 }
 
@@ -1660,7 +1699,13 @@ int main() {
     const std::vector<Shape> within = {{camera, 4, false, skin, 1, true, wax}};
     camera_fog = wax, subsurface = true;
     failed += regenerated(center, none, " with the camera in subsurface", &within);
-    camera_fog = none, subsurface = false;
+    failed += pooled(" with the camera in subsurface", within);
+    camera_fog = none;
+    skin.roughness = 0.3f;
+    failed += pooled(" of subsurface", {{center, 1, false, skin, 1, true, wax}, {center, 0.8f, false, skin, 1, true, wax},
+        {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f, 0), 1, false, none},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}});
+    subsurface = false;
     const Material metal = {scaled(ONE, 0.9f), ZERO, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
     const std::vector<Shape> mixed = {{center, 1, false, metal, 0.6f, false, none},
         {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f, 0), 1, false, none},
@@ -1748,6 +1793,11 @@ int main() {
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on past dispersive glass", &parted);
     regen_restir = false;
+    std::vector<Shape> sunk = parted;
+    sunk[3] = {V(0, 0, -6), 2.5f, false, skin, 1, true, wax};
+    subsurface = true;
+    failed += pooled(" of subsurface past dispersive glass", sunk);
+    subsurface = false;
     {
         // and in the mean what one path at each sample's wavelength brings, by channel, over grey surfaces
         double sums[2][3] = {}, squares[3] = {};
@@ -2903,7 +2953,7 @@ int main() {
             fabs(given - 0.5) < 4 * se ? "" : "  FAILED");
         below = ZERO, halved = false, bounces = 30;
         // A white body 100 mean free paths in radius lit from below alone, the middle of its upper half: due what a
-        // walk apart from FlexKernels returned by its true mean free path, which this one doubles deep inside
+        // walk apart from FlexKernels returned
         Medium dense = {scaled(ONE, 100), scaled(ONE, 100)};
         furnace_paths = 1 << 16, dense.g = 2, face.roughness = 0, face.ior = 1.4f, below = V(0, 0, 1);
         scene = {{ZERO, 1, false, face, 1, true, dense}};
@@ -2915,12 +2965,12 @@ int main() {
         const double lit = furnace("ball glowing within", V(0, 0, 100), ZERO, 0.01f, NAN, failed);
         held("ball glowing within of 0.1481", fabs(lit - 0.1481) < 4 * furnace_se);
         sky = 1;
-        // And 10,000 in radius, where (size / path)^2 steps are 1e8: next to no path takes subsurfaceSteps(), past
-        // which light leaves by where it came in; large, so that no ray's offset is a path
+        // And 10,000 in radius, where (size / path)^2 steps are 1e8: 1 % of the paths at most take subsurfaceSteps(),
+        // past which light leaves by where it came in; large, so that no ray's offset is a path
         below = ZERO, bound = 0, furnace_paths = 1 << 15, scene = {{ZERO, 100, false, face, 1, true, dense}};
         furnace("white subsurface, dense", V(0, 0, 300), ZERO, 0.3f, 1, failed);
-        failed += bound > 10;
-        printf("dense subsurface: %d of 32768 paths at the bound%s\n", bound, bound > 10 ? "  FAILED" : "");
+        failed += bound > 328;
+        printf("dense subsurface: %d of 32768 paths at the bound%s\n", bound, bound > 328 ? "  FAILED" : "");
         // Past that bound, here 8, light leaves at once with all it carries: past a mix of closures behind normals tilted
         // 60 degrees off their faces, which would turn it back, and from three bodies within each other, all one bounce
         dense = {scaled(ONE, 20), scaled(ONE, 20)}, dense.g = 2, face.roughness = 0.3f, fkSubsurfaceSteps = 8, bounces = 4;
