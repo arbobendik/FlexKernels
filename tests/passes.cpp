@@ -134,6 +134,7 @@ Vector<float, 2> HookScene_pixelOf_0(Vector<float, 3> x, bool previous) {
 bool HookScene_currentDomain_0(Vector<int32_t, 2> p, Domain* dom) { return *dom = domainOf(p, 0), inside(p); }
 bool fcptSceneUnchanged() { return unchanged; }
 bool fcptPreviousScenes() { return scenes; }
+bool fcptDispersionUsed() { return false; }
 // Slots written this frame, their shifts, and reads of slots not written
 static bool written[2][W * H];
 static Vector<uint32_t, 4> slots[2][W * H];
