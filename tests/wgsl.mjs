@@ -50,10 +50,10 @@ fn parity_importance(node: LightBounds, p: vec3<f32>, normal: vec3<f32>) -> f32 
 `;
 // FK's lobes by their BSDF and PDF functions, toward a given out_dir as the walk's replay takes them
 const LOBES = /* wgsl */ `
-fn parity_throughput(l: vec3<f32>, n_i: vec3<f32>, alpha: f32, material: Material, lobes: Weights, lobe: u32)
-    -> vec3<f32> {
+fn parity_throughput(l: vec3<f32>, v: vec3<f32>, n_i: vec3<f32>, alpha: f32, material: Material, lobes: Weights,
+    lobe: u32) -> vec3<f32> {
     let frame = anisotropicFrame(material, n_i);
-    if (lobe == 0u) { return diffuseBSDF(l, n_i, material, lobes); }
+    if (lobe == 0u) { return diffuseBSDF(l, v, n_i, material, lobes); }
     if (lobe == 1u) { return refractBSDF(maskingG1(l, n_i, -1.0, alpha, frame), material, lobes); }
     return reflectBSDF(maskingG1(l, n_i, 1.0, alpha, frame), lobes);
 }
@@ -86,7 +86,7 @@ fn parity_toward(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, material: 
     if (!(pdf > 0.0)) {
         return SampleBSDF();
     }
-    return SampleBSDF(out_dir, parity_throughput(out_dir, n_i, alpha, material, lobes, lobe), random_state,
+    return SampleBSDF(out_dir, parity_throughput(out_dir, v, n_i, alpha, material, lobes, lobe), random_state,
         lobe == 1u, lobe, pdf);
 }
 // BSDF toward out_dir, across the face where in_dir and out_dir lie on opposite sides of g_n
@@ -207,7 +207,7 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
         let side = select(dot(n_i, out_dir) > 0.0, dot(n_i, out_dir) < 0.0, lobe == 1u);
         var throughput = vec3<f32>(0.0);
         if (p_lobe[lobe] > 1e-6 && side) {
-            throughput = ${THROUGHPUT}(out_dir, n_i, alpha, material, lobes, lobe);
+            throughput = ${THROUGHPUT}(out_dir, ${FLEXLIGHT ? "" : "- in_dir, "}n_i, alpha, material, lobes, lobe);
         }
         parity_put(&r, 56u + 4u * lobe, throughput);
         r[59u + 4u * lobe] = bitcast<u32>(${DENSITY}(dot(n_i, out_dir), dot(out_dir, ggx_n), abs(dot(n, in_dir)), alpha,
