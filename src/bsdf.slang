@@ -59,6 +59,8 @@ __extern_cpp public struct Material {
 #ifdef FK_TOON
     // Blender's roughness of the diffuse, in [0, 1], Lambert's at 0
     __extern_cpp public float diffuse_roughness = 0.0f;
+    // 1 where light crosses its face untinted, as the medium behind carries its color (crossingTint)
+    __extern_cpp public float untinted = 0.0f;
 #endif
 };
 
@@ -1747,6 +1749,15 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         / (4.0f * n_dot_v));
 }
 
+// One crossing's tint: sqrt(albedo), none of an untinted face
+[ForceInline] public func crossingTint(material: Material) -> float3 {
+#ifdef FK_TOON
+    return select(sqrt(material.albedo), float3(1.0f), material.untinted > 0.0f);
+#else
+    return sqrt(material.albedo);
+#endif
+}
+
 [CudaDeviceExport] public func refractBSDF(G1_l: float, material: Material, w: Weights) -> float3 {
     // Microfacet term
     // BSDF = refract_weight * v_dot_h / n_dot_v / n_dot_l * D * G * JACOBIAN * sqrt(albedo), refract_weight holding
@@ -1761,7 +1772,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // G = G1_v * G1_l
     // => throughput = refract_weight * G1_l * sqrt(albedo)
     // ior = 1 => G1_l = 1
-    return w.refract_weight * select(G1_l, 1.0f, material.ior == 1.0f) * sqrt(material.albedo) / w.p_refract;
+    return w.refract_weight * select(G1_l, 1.0f, material.ior == 1.0f) * crossingTint(material) / w.p_refract;
 }
 
 // Refractive case of sampleBSDF, through its half vector ggx_n
@@ -1930,7 +1941,7 @@ func facetToward(v: float3, l: float3, n: float3, alpha: float, frame: Anisotrop
     let pdf: float = pdf_h * maskingG1(l, n, select(1.0f, -1.0f, beyond), alpha, frame)
         * select(0.25f / half.v_dot_h, eta_b * eta_b * abs(l_dot_h) / max(denom * denom, LEAST_NORMAL), beyond);
     let F: float3 = select(half.F_dielectric, 1.0f - half.F_dielectric, beyond);
-    return pdf * float4(F * select(float3(1.0f), sqrt(material.albedo), beyond), rgb_to_greyscale(F));
+    return pdf * float4(F * select(float3(1.0f), crossingTint(material), beyond), rgb_to_greyscale(F));
 }
 
 // A bounce off rough glass that another facet stops, bounced on until it leaves, each bounce's masking drawn anew. Its
@@ -1963,7 +1974,7 @@ func facetToward(v: float3, l: float3, n: float3, alpha: float, frame: Anisotrop
         let half: HalfTerms = halfTerms(ray.unit_direction, v, n, h, frame, material, eta_a, eta_b, r * r, eta_level);
         let F: float = rgb_to_greyscale(half.F_dielectric);
         let passes: bool = random_f.value >= F;
-        ray.throughput *= select(half.F_dielectric / F, sqrt(material.albedo) * (1.0f - half.F_dielectric) / (1.0f - F),
+        ray.throughput *= select(half.F_dielectric / F, crossingTint(material) * (1.0f - half.F_dielectric) / (1.0f - F),
             passes);
         ray.unit_direction = select(normalize(reflect(ray.unit_direction, h)), half.refracted, passes);
         ray.refracted = ray.refracted != passes;
@@ -1990,7 +2001,7 @@ func facetToward(v: float3, l: float3, n: float3, alpha: float, frame: Anisotrop
     let coat_frame: CoatFrame = coatFrame(material, n_i);
     let w: Weights = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h, frame,
         sheenProfile(v, n_i, material), coat_frame, coatSeries(coat_frame, material), material, eta_i, eta_o);
-    let through: float3 = w.refract_weight * sqrt(material.albedo) * sign(length(w.refracted));
+    let through: float3 = w.refract_weight * crossingTint(material) * sign(length(w.refracted));
     let reflects: float = rgb_to_greyscale(w.onward);
     let both: float = reflects + rgb_to_greyscale(through);
     let random_f: Random = pcg(stream(random_init, STREAM_FACETS + 1u));
@@ -2184,7 +2195,7 @@ public static const uint STREAM_WAVELENGTH = 512u;
 // eta_i = eta_o => F = 0, l = -v, G1_l = 1
 // => throughput = transmission * (1 - metallic) * sqrt(albedo), a pane's two crossings tinted by the albedo once
 [CudaDeviceExport] public func straightThrough(material: Material) -> float3 {
-    return material.transmission * (1.0f - material.metallic) * sqrt(material.albedo);
+    return material.transmission * (1.0f - material.metallic) * crossingTint(material);
 }
 
 #ifdef FK_HAIR
