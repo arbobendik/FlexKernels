@@ -327,24 +327,18 @@ int main() {
     const auto stretched = [&](int m, Vector<float, 3> albedo) {
         return Material{albedo, ZERO, ROUGHNESS, float(m < 2), float(m == 2), 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, ANISOTROPIES[m], 0.1f, X};
     };
-    // Metal's rebounces as FK takes them: 1 / (1 - F (1 - Ebar)) limited to 1 / E_up(mu, r), r of the smoother axis
-    const auto rebounce = [&](float F, float mu, float r) {
-        const float a = r * r, lost = powf(a, 1.81585f) * (2.15372f - 0.73285f * a) / (1 + 1.28095f * a);
-        const float up = fminf(1.000645f - r * (0.003755f + mu * (-0.041334f + mu * (-0.909385f + mu * 0.352754f)))
-            - r * r * (0.276028f + mu * (1.270234f + mu * 0.0474f)) - r * r * r * (0.314529f - mu * 0.348307f)
-            + r * r * r * r * 0.272297f, 1);
-        return fminf(1 / (1 - F * lost), 1 / up);
-    };
     const auto unit = [&](Vector<float, 3> a) { const float l = sqrtf(dot(a, a)); return Vector<float, 3>(a.x / l, a.y / l, a.z / l); };
     const Vector<float, 3> T(cosf(0.2f * PI), sinf(0.2f * PI), 0), B(-T.y, T.x, 0);
     for (int m = 0; m < 3; m++) for (int k = 0; k < 6; k++) {
         const Material M = stretched(m, ONE);
         const float aspect = sqrtf(1 - 0.9f * fabsf(ANISOTROPIES[m])), ax = ANISOTROPIES[m] < 0 ? ALPHA * aspect : ALPHA / aspect,
             ay = ALPHA * ALPHA / ax, sine = sqrtf(1 - COSINES[k / 2] * COSINES[k / 2]);
-        // The factor at this view, of the smoother axis
-        const auto factor = [&](float F) { return rebounce(F, COSINES[k / 2], sqrtf(fminf(ax, ay))); };
         const auto D = [&](Vector<float, 3> h) { const float x = dot(h, T) / ax, y = dot(h, B) / ay; return 1 / (PI * ax * ay * powf(x * x + y * y + h.z * h.z, 2)); };
         const auto G1 = [&](Vector<float, 3> w) { return 2 * w.z / (w.z + sqrtf(powf(ax * dot(w, T), 2) + powf(ay * dot(w, B), 2) + w.z * w.z)); };
+        // White metal's one bounce, and the rebounces' term beside it, per cosine
+        const auto once = [&](Vector<float, 3> v, Vector<float, 3> l) { return D(unit(v + l)) * G1(v) * G1(l) / (4 * v.z * l.z); };
+        const auto f = [&](Vector<float, 3> v, Vector<float, 3> l) { return faceBSDF(Vector<float, 3>(-v.x, -v.y, -v.z), l, n, n, M, 1, 1.5f, 0u).x / l.z; };
+        const auto rebound = [&](Vector<float, 3> v, Vector<float, 3> l) { return f(v, l) - once(v, l); };
         const Vector<float, 3> in_dir(k % 2 ? 0 : sine, k % 2 ? sine : 0, -COSINES[k / 2]), v(-in_dir.x, -in_dir.y, -in_dir.z);
         double albedo = 0, sum = 0, squares = 0, colored[2][3] = {}, worst = 0, integrated[2][3] = {};
         for (int i = 0; i < 1024; i++) for (int j = 0; j < 1024; j++) {
@@ -361,14 +355,13 @@ int main() {
             const SampleBSDF s = sampleBSDF(in_dir, n, M, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
             const SampleBSDF c = towardLobe(in_dir, s.unit_direction, n, M, 1, 1.5f, s.lobe, hash(i));
             const Vector<float, 3> l = s.unit_direction;
-            const float f = faceBSDF(in_dir, l, n, n, M, 1, 1.5f, hash(i)).x;
+            const float seen = faceBSDF(in_dir, l, n, n, M, 1, 1.5f, hash(i)).x;
             sum += s.throughput.x / (1 << 18), squares += s.throughput.x * s.throughput.x / (1 << 18);
-            if (s.pdf > 0 && s.throughput.x > 0) worst = fmax(worst, fmax(fabs(c.pdf / s.pdf - 1), fabs(f / (s.throughput.x * s.pdf) - 1)));
-            if (m < 2 && s.throughput.x > 0) worst = fmax(worst, fmax(fabs(f / (factor(1) * D(unit(v + l)) * G1(v)
-                * G1(l) / (4 * v.z)) - 1),
-                // Reciprocal but for the factor, which takes each direction's own view
-                fabs(f / factor(1) / l.z / (faceBSDF(Vector<float, 3>(-l.x, -l.y, -l.z), v, n, n, M, 1, 1.5f, 0u).x
-                / rebounce(1, l.z, sqrtf(fminf(ax, ay))) / v.z) - 1)));
+            if (s.pdf > 0 && s.throughput.x > 0) worst = fmax(worst, fmax(fabs(c.pdf / s.pdf - 1),
+                fabs((m < 2 ? c.throughput.x * c.pdf : seen) / (s.throughput.x * s.pdf) - 1)));
+            // Alike from both sides, and the rebounds' term a product of one function of each
+            if (m < 2 && s.throughput.x > 0) worst = fmax(worst, fmax(fabs(f(v, l) / f(l, v) - 1),
+                fabs(rebound(v, l) - rebound(v, n) * rebound(n, l) / rebound(n, n)) / f(v, l)));
             for (int r = 0; m < 2 && r < 2; r++) {
                 const Vector<float, 3> t = sampleBSDF(in_dir, n, stretched(m, COLORS[r]), 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput;
                 colored[r][0] += t.x / (1 << 18), colored[r][1] += t.y / (1 << 18), colored[r][2] += t.z / (1 << 18);
@@ -383,6 +376,40 @@ int main() {
             ANISOTROPIES[m], k % 2 ? 'y' : 'x', COSINES[k / 2], albedo, sum, error);
         if (m < 2) printf(", red %.4f, blue %.4f", colored[0][0], colored[1][2]);
         printf(", worst mismatch %.2g%s\n", worst, bad ? " FAILED" : "");
+        failed |= bad;
+    }
+    // White metal balls in a white world of 1 by roughness and anisotropy: at most the 1 they receive, at least a bit
+    // less than a single bounce's return, integrated apart from this code, with the kernel's rebounces
+    const float LEAST[3][4] = {{0.982f, 0.979f, 0.974f, 0.961f}, {0.983f, 0.948f, 0.956f, 0.967f}, {0.927f, 0.968f, 0.955f, 0.935f}};
+    for (int k = 0; k < 12; k++) {
+        const float r[] = {0.3f, 0.6f, 1}, a[] = {0, 0.5f, 0.8f, 1};
+        const Material ball = {ONE, ZERO, r[k / 4], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, a[k % 4], 0, X};
+        double sum = 0;
+        for (unsigned i = 0; i < 1u << 20; i++) {
+            const float mu = sqrtf(((i & 1023) + 0.5f) / 1024), phi = 2 * PI * ((i >> 10) + 0.5f) / 1024, s = sqrtf(1 - mu * mu);
+            sum += sampleBSDF(Vector<float, 3>(s * cosf(phi), s * sinf(phi), -mu), n, ball, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x;
+        }
+        const double seen = sum / (1 << 20);
+        const bool bad = !(seen > LEAST[k / 4][k % 4] && seen < 1.001);
+        printf("white metal ball, roughness %g, anisotropy %g: %.4f of 1, at least %.3f%s\n", r[k / 4], a[k % 4], seen, LEAST[k / 4][k % 4],
+            bad ? " FAILED" : "");
+        failed |= bad;
+    }
+    // White metal in flat light: all that leaves it for each light from one direction, at most the 1 received, by its
+    // roughness and anisotropy, the light's cosine and its azimuth from the rougher axis
+    const float FLAT[][4] = {{0.6f, 1, 0.05f, 0.4f}, {0.6f, 0.5f, 0.05f, 0}, {1, 0.8f, 0.05f, 0}, {1, 0.8f, 0.05f, PI / 2}, {1, 0.5f, 0.2f, 0}};
+    for (const auto &b : FLAT) {
+        const Material metal = {ONE, ZERO, b[0], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, b[1], 0, X};
+        const float s = sqrtf(1 - b[2] * b[2]);
+        const Vector<float, 3> l(s * cosf(b[3]), s * sinf(b[3]), b[2]);
+        double sum = 0;
+        for (int i = 0; i < 1024; i++) for (int j = 0; j < 2048; j++) {
+            const float mu = (i + 0.5f) / 1024, phi = (j + 0.5f) / 2048 * 2 * PI, across = sqrtf(1 - mu * mu);
+            sum += faceBSDF(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, n, metal, 1, 1.5f, 0u).x / l.z * mu * 2 * PI / 1024 / 2048;
+        }
+        const bool bad = !(sum < 1.001 && sum > 0.8);
+        printf("white metal in flat light, roughness %g, anisotropy %g, cosine %g, azimuth %.2f: %.4f leaves, at most 1%s\n", b[0], b[1], b[2], b[3],
+            sum, bad ? " FAILED" : "");
         failed |= bad;
     }
     const Vector<float, 3> oblique(0.866f * cosf(0.3f), 0.866f * sinf(0.3f), -0.5f);
@@ -411,7 +438,7 @@ int main() {
             for (unsigned j = 0; j < 4096; j++) {
                 const float z = (b / 8 + (j % 64 + 0.5f) / 64) / 4 - 1, phi = (b % 8 + (j / 64 + 0.5f) / 64) / 8 * 2 * PI - PI;
                 const Vector<float, 3> d(sqrtf(1 - z * z) * cosf(phi), sqrtf(1 - z * z) * sinf(phi), z);
-                for (unsigned lobe = 1; lobe < 3; lobe++)
+                for (unsigned lobe = 0; lobe < 3; lobe++)
                     expect += towardLobe(oblique, d, n, M, 1, 1.5f, lobe, hash(j)).pdf * PI / 16 / 4096;
             }
             worst_bin = fmax(worst_bin, fabs(share[b] - expect) / (0.0005 + sqrt(expect / (1 << 22))));
