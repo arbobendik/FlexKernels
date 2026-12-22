@@ -288,13 +288,20 @@ __extern_cpp public struct TreeSample {
 #endif
 }
 
-// Light sampling at the vertex the ray left, for MIS of the emission the ray meets
+// Light sampling at the vertex the ray left, for MIS of the emission the ray meets: its light sampled over its normal's
+// side or all around
+public static const uint VERTEX_LIT = 1u;
+public static const uint VERTEX_AROUND = 2u;
+// The ray went past a lamp since
+public static const uint VERTEX_LAMPS = 32u;
 __extern_cpp public struct NEEVertex {
-    __extern_cpp public bool none;
+    __extern_cpp public uint flags;
     __extern_cpp public float pdf;
     __extern_cpp public float3 origin;
     __extern_cpp public float3 smooth_n;
-    __extern_cpp public float3 start;
+    // Its shadow rays start at origin + offset * smooth_n, offset negative through a translucent face
+    __extern_cpp public float offset;
+    public func has(flag: uint) -> bool { return (flags & flag) != 0u; }
 }
 
 __extern_cpp public struct SkySample {
@@ -2605,7 +2612,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             scatter_in *= 0.5f * albedo * albedo * albedo;
             extinction_in *= 0.5f;
         }
-        nee_vertex = NEEVertex(false, select(phase_pdf, 0.0f, b >= last_b), ray.origin, float3(0.0f), ray.origin);
+        nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND, select(phase_pdf, 0.0f, b >= last_b), ray.origin, float3(0.0f), 0.0f);
         // Scattering vertex: never reconnected, its sky weighed by sky_pdf alone
         prev = Vertex(false, LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         sky_pdf = select(0.0f, phase_pdf, scene.fogSkyUsed());
@@ -2687,7 +2694,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     counts: uint, spared: uint, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     // BSDF sampled escapes share the environment with its next event estimation
-    let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, !nee_vertex.none), ray.unit_direction);
+    let weight: float = escapeWeight(scene, select(0.0f, sky_pdf, nee_vertex.has(VERTEX_LIT)), ray.unit_direction);
     let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
         , seenDepth(scene, b, spared, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
         ), spectral_weight, wavelength);
@@ -2762,7 +2769,7 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     wavelength = 0.0f;
     spectral_weight = float3(1.0f);
     // Light sampling at the vertex the ray left, none at the camera
-    nee_vertex = NEEVertex(true, 0.0f, dom.x0, float3(0.0f), float3(0.0f));
+    nee_vertex = NEEVertex(0u, 0.0f, dom.x0, float3(0.0f), 0.0f);
     threshold = 0.0f;
     prev = Vertex(false, LOBE_NONE, 0.0f, 0.0f, false);
     sky_pdf = 0.0f;
@@ -3062,7 +3069,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             emission = scene.calculatePointLightContrib(hit.instance_index, ray.unit_direction, seen_b,
                 arrivalLobe(b, prev.lobe), seen_length);
             // A ball the ray leaves, met where it entered, no second time
-            if (lampLeft(scene, hit, ray.origin, ray.unit_direction, nee_vertex.origin)) emission = float3(0.0f);
+            if (nee_vertex.has(VERTEX_LAMPS)
+                && lampLeft(scene, hit, ray.origin, ray.unit_direction, nee_vertex.origin)) emission = float3(0.0f);
+            nee_vertex.flags |= VERTEX_LAMPS;
         }
         if (scene.manifoldUsed() && manifold_state >= 2u && (point_light_lighting || scene.lightSlot(hit) != UINT_MAX)) {
             emission = float3(0.0f);
@@ -3071,9 +3080,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let used: bool = !replay || b >= stop;
         // Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met; 0 past a
         // last vertex, whose light sample took all light at weight 1, its PDF 0
-        if (used && !nee_vertex.none && rgb_to_greyscale(emission) > 0.0f) {
+        if (used && nee_vertex.has(VERTEX_LIT) && rgb_to_greyscale(emission) > 0.0f) {
             emission *= select(powerHeuristic(nee_vertex.pdf, lightPdf<S, REGEN>(scene, nee_vertex.origin,
-                nee_vertex.smooth_n, nee_vertex.start, scene.lightSlot(hit), ray.origin)), 0.0f,
+                select(nee_vertex.smooth_n, float3(0.0f), nee_vertex.has(VERTEX_AROUND)),
+                nee_vertex.origin + nee_vertex.offset * nee_vertex.smooth_n, scene.lightSlot(hit), ray.origin)), 0.0f,
                 nee_vertex.pdf == 0.0f);
         }
         // Replaying the suffix after the reconnection vertex up to the emission it ends at
@@ -3349,11 +3359,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     surfaceClosureCount(surface), wavelength, mis_refracted, surface.random_state);
             }
             if (nee && !delta && !wrong_side) {
-                let offset_n: float3 = select(surface.smooth_n, - surface.smooth_n, behind);
-                nee_vertex = NEEVertex(false, select(mis_pdf, 0.0f, b >= last_b), ray.origin,
-                    select(surface.smooth_n, float3(0.0f), sided), ray.origin + surface.geometry_offset * offset_n);
+                nee_vertex = NEEVertex(VERTEX_LIT | select(0u, VERTEX_AROUND, sided), select(mis_pdf, 0.0f, b >= last_b), ray.origin,
+                    surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, behind));
             } else if (hair || wrong_side || lobe_index != LOBE_REFRACT || eta.x != eta.y) {
-                nee_vertex.none = true;
+                nee_vertex.flags = 0u;
                 if (!straight) nee_vertex.origin = ray.origin;
             }
             if (arrived) {
@@ -3487,7 +3496,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // Past a lamp from no margin, as a wall may stand right behind it
         hit = scene.traverseInstanceBVH(ray, true, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
             !(hair || point_light_lighting), hit, viewed, select(0.0f,
-                distance(nee_vertex.start, ray.origin), scene.lampsUsed())
+                distance(nee_vertex.origin + nee_vertex.offset * nee_vertex.smooth_n, ray.origin), scene.lampsUsed())
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
