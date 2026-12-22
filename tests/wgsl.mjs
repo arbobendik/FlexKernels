@@ -1,4 +1,7 @@
 // Usage: node wgsl.mjs shader.wgsl [--flexlight] < golden.txt
+// node wgsl.mjs --slang prints the kernel as Slang over the module pathtracer, whose SPIR-V
+// node wgsl.mjs kernel.spv build/parity-vulkan < golden.txt runs by tests/vulkan.cpp
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { create, globals } from "webgpu";
 
@@ -207,7 +210,7 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     r[55] = bitcast<u32>(lobes.p_refract);
     var p_lobe = array<f32, 3>(lobes.p_diffuse, lobes.p_refract, lobes.p_reflect);
     for (var lobe = 0u; lobe < 3u; lobe++) {
-        let side = select(dot(n_i, out_dir) > 0.0, dot(n_i, out_dir) < 0.0, lobe == 1u);
+        let side = (lobe == 1u && dot(n_i, out_dir) < 0.0) || (lobe != 1u && dot(n_i, out_dir) > 0.0);
         var throughput = vec3<f32>(0.0);
         if (p_lobe[lobe] > 1e-6 && side) {
             throughput = ${THROUGHPUT}(out_dir, ${FLEXLIGHT ? "" : "- in_dir, "}n_i, alpha, material, lobes, lobe);
@@ -364,7 +367,7 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     let t = mat3x3<f32>(in_dir, out_dir, g_n);
     let normals = mat3x3<f32>(n, n + 0.2 * v[16] * in_dir, n * (1.0 + v[17]) + 0.1 * g_n);
     let geometry_uvw = vec3<f32>(1.0 - 0.5 * albedo.x - 0.5 * albedo.y, 0.5 * albedo.x, 0.5 * albedo.y);
-    let offset_ray_target = t * geometry_uvw + 0.05 * albedo.z * n;
+    let offset_ray_target = t[0] * geometry_uvw.x + t[1] * geometry_uvw.y + t[2] * geometry_uvw.z + 0.05 * albedo.z * n;
     let geometry_n: vec3<f32> = normalize(cross(t[1] - t[0], t[2] - t[0]));
     ${FLEXLIGHT ? `let edge1: vec3<f32> = t[1] - t[0];
     let edge2: vec3<f32> = t[2] - t[0];
@@ -392,19 +395,84 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     parity_put(&r, 153u, occluderTransmittance(in_dir, n, material, albedo.z));`}
     parity_results[id.x] = r;
 }`;
+// The renderer's module, whose material has a toon lobe, no blue-noise tensor bound and no surface of two closures
+const MODULE = `import pathtracer;
+export public uint fkBlueNoise(uint x, uint y, uint t) { return NOISE_UNBOUND; }
+export public uint fkBlueNoiseSize() { return 512u; }
+export public bool fkRoughGlassUsed() { return true; }
+export public bool fkRoughDiffuseUsed() { return true; }
+export public bool fkThinUsed() { return true; }
+export public Material fkClosureMaterial(uint offset, uint k) { Material material = {}; return material; }
+export public float fkClosureWeight(uint offset, uint k) { return 0.0f; }
+`;
+// The kernel's WGSL as Slang: what each of its forms is there, every one of which it has
+const SLANG = [
+  [/const ROUGH_GLASS.*/, ""],
+  [/@group.*parity_cases.*\n@group.*parity_results.*/, `struct ParityResult { uint r[${OUTPUTS}]; }
+[[vk::push_constant]] cbuffer Parity { ParityCase* parity_cases; ParityResult* parity_results; uint parity_count; }`],
+  [/struct ParityCase .*/, "struct ParityCase { float v[20]; uint random_state; }"],
+  [/@compute @workgroup_size\(64\)/, '[shader("compute")] [numthreads(64, 1, 1)]'],
+  [/@builtin\(global_invocation_id\) id: vec3<u32>/, "id: uint3 : SV_DispatchThreadID"],
+  [/arrayLength\(&parity_cases\)/, "parity_count"],
+  [/parity_results\[id.x\] = r/, "parity_results[id.x].r = r"],
+  [/0\.0, 0\.0, 0\.0, 0\.03, 1\.5/, "0.0, float3(0.0), 0.0, 0.0, 0.03, 1.5"],
+  [/(\w+): ptr<function, (.*)>,/, "inout $1: $2,"],
+  [/\(\*r\)/g, "r"],
+  [/([(,]\s*)&(\w)/g, "$1$2"],
+  [/bitcast<u32>/g, "asuint"],
+  [/\bf32\b/g, "float"],
+  [/\bu32\b/g, "uint"],
+  [/\b(?:vec|mat3x)([23])<float>/g, (form, n) => form.startsWith("mat") ? "float3x3" : `float${n}`],
+  [/= array<float, 3>\((.*)\);/, ": float[3] = { $1 };"],
+  [/array<(\w+), (\d+)>/g, "$1[$2]"],
+  [/var (\w+) = (\w+)\(\);/g, "var $1: $2 = {};"],
+  [/return SampleBSDF\(\);/, "return {};"],
+  [/\bfn /g, "func "]
+];
+if (process.argv[2] === "--slang") {
+  console.log(SLANG.reduce((code, [form, slang]) => {
+    if (code.search(form) < 0) throw new Error(`the kernel has no ${form}`);
+    return code.replace(form, slang);
+  }, MODULE + LOBES + KERNEL));
+  process.exit();
+}
+
 // Unsigned columns of the outputs, the others are floats
 const UNSIGNED = [0, 1, 2, 8, 27, 29, 33, 74, 75, 76, 93, 94, 105, 106, 124, 139, 140, 141];
 
-Object.assign(globalThis, globals);
-// Kept referenced: the device is torn down with the GPU object
-const gpu = create([]);
-const device = await (await gpu.requestAdapter({ powerPreference: "high-performance" })).requestDevice();
 const lines = readFileSync(0, "utf8").trim().split("\n").map((line) => line.trim().split(/\s+/));
 const inputs = new ArrayBuffer(lines.length * 21 * 4);
 lines.forEach((line, i) => {
   new Float32Array(inputs, i * 84, 20).set(line.slice(0, 20).map(Number));
   new Uint32Array(inputs, i * 84 + 80, 1)[0] = Number(line[20]);
 });
+function print(results) {
+  const words = new Uint32Array(results);
+  const floats = new Float32Array(words.buffer);
+  lines.forEach((line, i) => {
+    if (!FLEXLIGHT) {
+      // Radiance over a diffuse sphere integrates to its power, 4 * PI * intensity
+      const radius = Math.fround(1 + Number(line[16])), area = 4 * Math.PI * radius ** 2;
+      for (let channel = 0; channel < 3; channel++) {
+        const power = 4 * Math.PI * Number(line[18]) * Number(line[12 + channel]);
+        const emitted = floats[i * OUTPUTS + 110 + channel] * Math.PI * area;
+        if (!(Math.abs(emitted - power) <= 1e-5 * Math.max(1, power))) throw new Error(`case ${i}: point light power mismatch`);
+      }
+    }
+    const outputs = Array.from({ length: OUTPUTS }, (_, j) => j).filter((j) => j < 110 || j >= 113)
+      .map((j) => (UNSIGNED.includes(j) ? words : floats)[i * OUTPUTS + j]);
+    console.log(line.slice(0, 21).concat(outputs).join(" "));
+  });
+}
+if (process.argv[2].endsWith(".spv")) {
+  print(new Uint8Array(execFileSync(process.argv[3], [process.argv[2]], { input: new Uint8Array(inputs) })).buffer);
+  process.exit();
+}
+
+Object.assign(globalThis, globals);
+// Kept referenced: the device is torn down with the GPU object
+const gpu = create([]);
+const device = await (await gpu.requestAdapter({ powerPreference: "high-performance" })).requestDevice();
 const buffer = (size, usage) => device.createBuffer({ size, usage });
 const cases = buffer(inputs.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
 const results = buffer(lines.length * OUTPUTS * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
@@ -447,19 +515,4 @@ pass.end();
 encoder.copyBufferToBuffer(results, 0, readback, 0, results.size);
 device.queue.submit([encoder.finish()]);
 await readback.mapAsync(GPUMapMode.READ);
-const words = new Uint32Array(readback.getMappedRange());
-const floats = new Float32Array(words.buffer);
-lines.forEach((line, i) => {
-  if (!FLEXLIGHT) {
-    // Radiance over a diffuse sphere integrates to its power, 4 * PI * intensity
-    const radius = Math.fround(1 + Number(line[16])), area = 4 * Math.PI * radius ** 2;
-    for (let channel = 0; channel < 3; channel++) {
-      const power = 4 * Math.PI * Number(line[18]) * Number(line[12 + channel]);
-      const emitted = floats[i * OUTPUTS + 110 + channel] * Math.PI * area;
-      if (!(Math.abs(emitted - power) <= 1e-5 * Math.max(1, power))) throw new Error(`case ${i}: point light power mismatch`);
-    }
-  }
-  const outputs = Array.from({ length: OUTPUTS }, (_, j) => j).filter((j) => j < 110 || j >= 113)
-    .map((j) => (UNSIGNED.includes(j) ? words : floats)[i * OUTPUTS + j]);
-  console.log(line.slice(0, 21).concat(outputs).join(" "));
-});
+print(readback.getMappedRange());
