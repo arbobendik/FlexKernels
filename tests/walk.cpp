@@ -207,13 +207,11 @@ Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return Vector<uint32_t, 4>(1, MESH_INST, mesh_light, 0);
     return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, 0, 0, lamp_soft ? 3 : 0);
 }
-uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), 1, -1};
     return lamp_sampled ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
-Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit hit) {
     return mesh_light == 0xFFFFFFFFu || (hit.instance_index == MESH_INST && hit.triangle_index == mesh_light) ? 0 : 0xFFFFFFFFu;
 }
@@ -222,7 +220,6 @@ bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot
 Light HookScene_light_0(uint32_t) {
     return lamp_sampled ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
-uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
 V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return scaled(ONE, lamp_glow); }
@@ -331,13 +328,11 @@ static int majorants_of_none = 0;
 bool fcptVaryingUsed() { return true; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
-bool fcptCameraMediaUsed() { return true; }
 static bool media = true;  // Else glass absorbs by its material alone
 bool fcptMediaUsed() { return media; }
 static bool rough_glass = true;  // As a consumer without any may deny
 bool fcptRoughGlassUsed() { return rough_glass; }
 bool fcptDispersionUsed() { return true; }
-bool fcptShadowFirst() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
 bool fcptSubsurfaceUsed() { return subsurface; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
@@ -412,7 +407,6 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
 }
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
-uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_outsideMedium_0(Hit hit) {
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return world;
