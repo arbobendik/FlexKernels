@@ -1806,7 +1806,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // n_F - n_C = B (1 / λ_F^2 - 1 / λ_C^2) = (n_d - 1) dispersion
 // => n(λ) = n_d + (n_d - 1) dispersion (1 / λ^2 - 1 / λ_d^2) / (1 / λ_F^2 - 1 / λ_C^2)
 [CudaDeviceExport] public func dispersedIor(ior: float, dispersion: float, wavelength: float) -> float {
-    if (!(dispersion > 0.0f)) {
+    // From 1 on flat: the colour of its part past the point, met by every index as at the d line (DISPERSION_EVERY)
+    if (!(dispersion > 0.0f) || wavelength >= 1.0f) {
         return ior;
     }
     let b: float = (ior - 1.0f) * dispersion / (1.0f / (LINE_F * LINE_F) - 1.0f / (LINE_C * LINE_C));
@@ -1858,7 +1859,7 @@ public static const uint STREAM_WAVELENGTH = 512u;
 // integral w_c(λ) r(λ) dλ = rgb_c, 0 <= r(λ) <= max(rgb) for rgb >= 0
 // r(λ) = dot(rgb, S_i + (S_i+1 - S_i) * (x - i)), x = (λ - 0.38) / 0.005
 [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float) -> float {
-    let x: float = clamp((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f, 80.0f);
+    let x: float = clamp((frac(wavelength) - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f, 80.0f);
     let i: uint = min(uint(x), 79u);
     let k: uint = 3u * i;
     let a: float3 = float3(SPECTRAL_PRIMARIES[k], SPECTRAL_PRIMARIES[k + 1u], SPECTRAL_PRIMARIES[k + 2u]);
