@@ -1041,6 +1041,21 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         if (a.w > 0) enter = max(0.0f, max(min(lo.x, hi.x), max(min(lo.y, hi.y), min(lo.z, hi.z))));
         if (a.w > 0) leave = max(enter, min(max(lo.x, hi.x), min(max(lo.y, hi.y), max(lo.z, hi.z))));
     }
+    // passing a constant volume alone: weight *= exp(-extinction * its length in the box), by channel, its majorant but
+    // the largest of them (a volume's around, stored negative, is gray); exact at once where the medium around is
+    // constant too, else that one tracked without it
+    if (passing && alone && !varies && !absorbing) {
+        const float from = min(enter, distance), to = min(leave, distance);
+        float3 lone;
+        weight = weight * exp(scene.mediumAt(materials.y, origin + direction * ((from + to) / 2), direction, ray,
+            lone).extinction * (from - to));
+        if (material == UINT_MAX || stored < 0) {
+            weight = weight * exp(distance
+                * select(float3(1, 1, 1) * stored, -medium.extinction, material == UINT_MAX));
+            return distance;
+        }
+        enter = 0, leave = 0;
+    }
     float along = 0;
     for (float depth = -log(1 - random(state));;) {
         const bool within = n > 0 && all(cell >= 0) && all(cell < n), adds = along >= enter && along < leave;
