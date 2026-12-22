@@ -66,7 +66,10 @@ static float lamp_radius = 0, lamp_glow = 0;
 static const V LAMP(3, 0, 0);
 static bool lamp_soft = false;  // Or a soft one, a disk facing the ray's origin
 static bool lamp_sampled = false;  // Light samples pick it
+// Every ray but the camera's goes past all to the sky: one meeting with a surface
+static bool met_once = false;
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed) {
+    if (met_once) return NO_HIT;
     if (sides_checked && last_shaded.instance_index != 0xFFFFFFFFu) {
         const Shape& s = scene[last_shaded.instance_index];
         const V o = ray.origin - s.center;
@@ -329,7 +332,8 @@ bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
+static bool rough_glass = true;  // As a consumer without any may deny
+bool fcptRoughGlassUsed() { return rough_glass; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
@@ -1086,6 +1090,59 @@ int main() {
         furnace("rough coat 2.0 over glass 1.5", camera, center, 0.3f, 1, failed);
         summing = false;
         bounces = 64;
+    }
+    {
+        // A rough face of metal, glass and plastic met once under an even sky, all that leaves it either way: Principled
+        // blends the three linearly, so it returns their shares of what each returns alone, and white metal set to
+        // transmit, still opaque, no more than the 1 it is lit by
+        const int N = 1 << 15;
+        const auto once = [&](float metal, float clear, float rough, float mu, float ior = 1.5f, float through = 0,
+            float tilt = 0) {
+            scene = {{ZERO, 1, false, Material{ONE, ZERO, rough, metal, clear, ior, ONE, ONE, 1,
+                scaled(ONE, through), ZERO, 0.5f, 0, 0, ZERO}, 1, false, none}};
+            scene[0].tilt = tilt;
+            const V dir(sqrtf(1 - mu * mu), 0, -mu), from = V(0, 0, 1) + scaled(dir, -2);
+            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
+            const Domain dom = {from, from + scaled(dir, hit.distance), hit};
+            met_once = true;
+            double sum = 0;
+            for (int i = 0; i < N; i++) {
+                Reservoir r = {};
+                r.seed = hash(2 * i + 1);
+                Selection sel = {};
+                sel.sums = true;
+                walk_hook(dom, r, false, 1, &sel);
+                sum += sel.color[0];
+            }
+            met_once = false;
+            return sum / N;
+        };
+        const uint32_t before = bounces;
+        bounces = 1, summing = true;
+        for (const float rough : {0.62f, 1.0f}) {
+            const double metal = once(1, 0, rough, 0.5f), glass = once(0, 1, rough, 0.5f), plastic = once(0, 0, rough, 0.5f),
+                both = once(1, 1, rough, 0.5f), half = once(0.5f, 1, rough, 0.5f) - (metal + glass) / 2,
+                third = once(0.5f, 0.5f, rough, 0.5f) - (metal / 2 + (glass + plastic) / 4);
+            const bool ok = both < 1.015 && both == metal && fabs(half) < 0.01 && fabs(third) < 0.01;
+            failed += !ok;
+            printf("rough %.2f met once: white metal that transmits %.4f of 1, opaque %.4f; half metal, half glass off their"
+                " blend by %+.4f, with plastic %+.4f%s\n", rough, both, metal, half, third, ok ? "" : "  FAILED");
+        }
+        // A white translucent face, 0.3 of it clear at IOR 1, sends on 2 * 0.7 + 0.3 under a normal however tilted, its
+        // diffuse rays through the face to the wrong side mirrored whole, not weighed as refractions
+        const double across = once(0, 0.3f, 1, 0.95f, 1, 1, 1.2566371f);
+        failed += fabs(across - 1.7) >= 0.01;
+        printf("translucent, 0.3 clear, normal tilted by 72 degrees, met once: %.4f of 1.7%s\n", across,
+            fabs(across - 1.7) < 0.01 ? "" : "  FAILED");
+        // Where no surface is said to be rough and clear, rough metal and smooth glass under a tilted normal stay the same,
+        // rough glass doesn't
+        const auto tilted = [&](float clear, float rough) { return once(1 - clear, clear, rough, 0.5f, 1.5f, 0, 1.2566371f); };
+        const double metal = tilted(0, 1), smooth = tilted(1, 0), frosted = tilted(1, 1);
+        rough_glass = false;
+        const bool right = tilted(0, 1) == metal && tilted(1, 0) == smooth && tilted(1, 1) != frosted;
+        failed += !right, rough_glass = true;
+        printf("met once, no surface said to be rough and clear: %s\n", right ? "only rough glass differs" : "FAILED");
+        bounces = before, summing = false;
     }
     // Each wavelength's weights integrate to white: a dispersive glass in the white sky keeps 1 in red, the channel
     // with the most negative weight
