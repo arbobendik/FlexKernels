@@ -1098,6 +1098,56 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return float4(select(float3(0.0f), w.onward / (w.p_reflect * chance), w.p_reflect * chance > 0.0f), chance);
 }
 
+// What one bounce off a round white metal of this alpha loses of light at cosine mu, to facets below the face or behind
+// others: the mean of 1 - G1_l over its visible normals, a fit within 0.011 of the integral for roughness 0.05 to 1 and
+// mu from 0.01, within 0.003 of it from mu 0.25
+[CudaDeviceExport] public func metalLoss(a: float, mu_n: float) -> float {
+    let mu: float = clamp(mu_n, 0.0f, 1.0f);
+    let lost: float = a * (0.05741f + a * (0.16204f + 0.17291f * a))
+        + mu * (0.02035f + a * (a * (1.4588f + 0.21018f * a) - 0.09537f
+        + mu * (a * (7.9598f * a - 2.813f - 3.9864f * a * a) + 0.26629f)));
+    let of: float = a * a + mu * (a * (a * (1.9299f + 1.3754f * a) - 0.75926f)
+        + mu * (0.39908f + a * (a * (1.3393f + 0.22375f * a) - 0.56363f)));
+    return a * lost / max(of, LEAST_NORMAL);
+}
+// Its cosine mean, 2 * integral_0^1 mu * metalLoss dmu, a fit within 0.7 %
+[CudaDeviceExport] public func metalLossMean(a: float) -> float {
+    return a * (0.1093f + a * (2.1361f - 0.2141f * a)) / (1.0f + a * (0.9593f + 1.3096f * a));
+}
+[ForceInline] func metalAlphas(material: Material, frame: AnisotropicFrame) -> float2 {
+    return select(float2(material.roughness * material.roughness), frame.alphas, frame.alphas.x > 0.0f);
+}
+// Of a stretched metal: the share it takes of its own fit below, from none to all over the first fifth of difference
+// between the axes, a transition, not physics
+[ForceInline] func metalStretch(alphas: float2) -> float {
+    return clamp(5.0f - 5.0f * min(alphas.x, alphas.y) / max(max(alphas.x, alphas.y), LEAST_NORMAL), 0.0f, 1.0f);
+}
+// Its loss(mu) = loss.x + mu * (loss.y + mu * loss.z)
+// z = 1 - 1 / sqrt((1 + alpha_x^2) * (1 + alpha_y^2)), a = min(alpha_x, alpha_y), p = z / (0.04 + z)
+// loss(mu) = z * (0.8276 - 0.2227 a + mu * (1.6401 p + z * (0.3554 a - 1.0135)) - mu^2 * 0.47 p): a fit of 1 - E from
+// below for r in [0.02, 1] and aspect in [0.01, 1], 0.8276 a margin below the fit's 0.828 => white returns
+// E + loss(mu) <= 1 from either side, a white ball at least 0.93
+[ForceInline] func stretchedLoss(alphas: float2) -> float3 {
+    let a: float = min(alphas.x, alphas.y);
+    let z: float = 1.0f - 1.0f / sqrt((1.0f + alphas.x * alphas.x) * (1.0f + alphas.y * alphas.y));
+    let p: float = z / (0.04f + z);
+    return z * float3(0.8276f - 0.2227f * a, 1.6401f * p + z * (0.3554f * a - 1.0135f), - 0.47f * p);
+}
+// Either's toward mu and its cosine mean, 2 * integral_0^1 mu * loss(mu) dmu = loss.x + 2 / 3 * loss.y + loss.z / 2
+[ForceInline] func lossToward(alphas: float2, mu: float) -> float {
+    let round: float = metalLoss(sqrt(alphas.x * alphas.y), mu);
+    let stretch: float = metalStretch(alphas);
+    if (!(stretch > 0.0f)) return round;
+    let loss: float3 = stretchedLoss(alphas);
+    let m: float = clamp(mu, 0.0f, 1.0f);
+    return round + (loss.x + m * (loss.y + m * loss.z) - round) * stretch;
+}
+[ForceInline] func lossMean(alphas: float2) -> float {
+    let round: float = metalLossMean(sqrt(alphas.x * alphas.y));
+    let loss: float3 = stretchedLoss(alphas);
+    return round + (loss.x + loss.y * (2.0f / 3.0f) + loss.z * 0.5f - round) * metalStretch(alphas);
+}
+
 // The weights and shares of the lobes at a vertex, each by the facets reaching out_dir through it
 // h, coat_h: sampleBSDF's half vector and coat microfacet, the diffuse's, the sheen's and the toon's
 // ggx_n: out_dir's half vector under coat_h, the refraction's and the reflection's

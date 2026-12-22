@@ -381,6 +381,26 @@ int main() {
         printf(", worst mismatch %.2g%s\n", worst, bad ? " FAILED" : "");
         failed |= bad;
     }
+    // What a bounce off a round white metal loses, against the integral of 1 - G1_l over Smith's visible normals,
+    // computed apart from this code, by roughness and cosine, and its cosine mean against that of metalLoss itself
+    const float LOSSES[8][5] = {{0.0562f, 0.0058f, 0.0006f, 0.0000f, 0.0000f}, {0.1175f, 0.0723f, 0.0115f, 0.0032f, 0.0015f},
+        {0.1005f, 0.1246f, 0.0547f, 0.0188f, 0.0094f}, {0.0999f, 0.1331f, 0.1168f, 0.0598f, 0.0323f},
+        {0.1161f, 0.1457f, 0.1702f, 0.1294f, 0.0842f}, {0.1480f, 0.1757f, 0.2207f, 0.2166f, 0.1755f},
+        {0.2559f, 0.2872f, 0.3552f, 0.4144f, 0.4448f}, {0.4042f, 0.4421f, 0.5279f, 0.6164f, 0.6931f}};
+    for (int k = 0; k < 8; k++) {
+        const float r[] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.8f, 1}, mu[] = {0.03f, 0.1f, 0.3f, 0.6f, 1};
+        double off = 0, steep = 0, mean = 0;
+        for (int i = 0; i < 5; i++) {
+            double& worst = i < 2 ? off : steep;
+            worst = fmax(worst, fabs(metalLoss(r[k] * r[k], mu[i]) - LOSSES[k][i]));
+        }
+        for (int i = 0; i < 4096; i++) mean += metalLoss(r[k] * r[k], sqrtf((i + 0.5f) / 4096)) / 4096;
+        const double fitted = metalLossMean(r[k] * r[k]);
+        const bool bad = !(off < 0.012 && steep < 0.004 && fabs(fitted - mean) < 0.007 * mean + 1e-4);
+        printf("white metal's loss at roughness %g: off by %.4f flat, %.4f steep, mean %.5f of %.5f%s\n", r[k], off,
+            steep, fitted, mean, bad ? " FAILED" : "");
+        failed |= bad;
+    }
     // White metal balls in a white world of 1 by roughness and anisotropy: at most the 1 they receive, at least a bit
     // less than a single bounce's return, integrated apart from this code, with the kernel's rebounces
     const float LEAST[3][4] = {{0.982f, 0.979f, 0.974f, 0.961f}, {0.983f, 0.948f, 0.956f, 0.967f}, {0.927f, 0.968f, 0.955f, 0.935f}};
