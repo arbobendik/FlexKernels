@@ -772,16 +772,7 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
     // Seen along dir: from in front where dir runs against the face
     return sceneSurfaceAt(hit, point - dir, state);
 }
-SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return SampleBSDF{}; }
-SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return SampleBSDF{}; }
-float HookScene_majorant_0(uint32_t) { return 0; }
-Vector<float, 4> HookScene_majorantCells_0(uint32_t, V) { return Vector<float, 4>(0, 0, 0, 0); }
-float HookScene_majorantCell_0(uint32_t, uint32_t) { return 0; }
-Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
-uint32_t HookScene_outsideAlone_0(Hit) { return NONE; }
 Medium HookScene_cameraMedium_0(V, float, U2* filling) { *filling = U2(NONE, NONE); return camera_medium; }
-Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }
-void HookScene_scattered_0(V, V) {}
 V HookScene_hitPosition_0(Hit hit) {
     const Tri& t = tris[hit.triangle_index];
     return scaled(t.a, 1 - hit.uv.x - hit.uv.y) + scaled(t.b, hit.uv.x) + scaled(t.c, hit.uv.y);
@@ -821,30 +812,9 @@ U2 HookScene_environmentMapSize_0() { return sky_w ? U2(sky_w, sky_h) : U2(1, 1)
 V HookScene_ambient_0() { return environment_color; }
 static uint32_t bounces = 8;
 uint32_t HookScene_maxBounces_0() { return bounces; }
-bool fcptVaryingUsed() { return false; }
-bool fcptHairUsed() { return false; }
 bool fcptDispersionUsed() { return dispersion_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
-bool fcptShadowFirst() { return true; }
-bool fcptWorldReadsPath() { return false; }
-bool fcptFlagsEscapes() { return false; }
-bool fcptSceneUnchanged() { return false; }
-bool fcptPreviousScenes() { return false; }
-bool fcptReservoirsKept() { return true; }
-bool fcptCameraMediaUsed() { return true; }
-bool fcptMediaUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
 // SMS's hooks, none of which a bidirectional path takes
-bool fcptManifoldUsed() { return false; }
-Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
-Surface HookScene_manifoldSurfaceAt_0(Hit, V, uint32_t, V, float) { return Surface{}; }
-bool HookScene_isManifoldCaster_0(Hit) { return false; }
-uint32_t HookScene_manifoldMaterial_0(Hit) { return 0; }
-Hit HookScene_sampleManifoldCaster_0(V, V, V) { return NO_HIT; }
-V HookScene_manifoldSegment_0(Ray, float, V*, U2*, uint32_t, uint32_t, uint32_t, bool, float, float, Hit, Hit) { return ONE; }
-V HookScene_manifoldCallable_0(ManifoldVertex_0, uint32_t, V, V) { return ZERO; }
-bool fcptTemporalQueued() { return false; }
-bool fcptRegenerates() { return false; }
 
 // ---- Camera: FCPT's pinhole, plane = x (2u / W - 1) + y (1 - 2v / H) + z, looking down -z into the box
 struct Camera { V origin, x, y, z; };
@@ -882,7 +852,6 @@ static Domain primary(V2 raster) {
 U2 HookScene_renderSize_0() { return U2(W, H); }
 uint32_t HookScene_frame_0() { return frame_index; }
 uint32_t HookScene_samples_0() { return paths; }
-bool HookScene_restirUsed_0() { return false; }
 // Every pixel is live; the passes draw its domain from the seed
 bool HookScene_currentDomain_0(I2 p, Domain* dom) {
     *dom = {};
