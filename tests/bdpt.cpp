@@ -11,7 +11,8 @@
 // to 0 and 1 and with 3 transparent passes (fkBounceLimits); r f's glass dispersive; 1 and 2 c's block and the back
 // wall scattering and passing rays straight on, 1 a mix of Lambert, Transparent (0.27) and rough metal, 2 half
 // transmitting at IOR 1; 3 a ball of that and translucent about a lamp, its image known; 8 two sheets of
-// glowing glass so near that a ray leaving one starts on the other, meeting it no distance from there.
+// glowing glass so near that a ray leaving one starts on the other, meeting it no distance from there; A a wall alone
+// under a pane of clear glass and a sun of 0.01 degrees, its image known.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -417,6 +418,19 @@ static void buildScene(char id) {
             for (const float y : {-0.5f, -0.5f + lift})
                 addQuad(2, V(-0.9f, y, -0.9f), V(0.9f, y, -0.9f), V(0.9f, y, 0.9f), V(-0.9f, y, 0.9f), skin,
                     V(0, 1, 0));
+        }
+        if (id == 'A') {
+            const V toward = unit(V(0.2f, 0.5f, 1));
+            const float far = 1e9f;
+            tris.clear(), offsets.clear();
+            addQuad(0, V(-2.5f, -2.5f, -1), V(2.5f, -2.5f, -1), V(2.5f, 2.5f, -1), V(-2.5f, 2.5f, -1), lambert(V(0.7f, 0.7f, 0.7f)),
+                V(0, 0, 1));
+            // Behind the camera, where the sun's way to all that is seen crosses it
+            for (const float z : {9.0f, 9.1f}) addQuad(1, V(-0.6f, 2.4f, z), V(4.6f, 2.4f, z), V(4.6f, 7.6f, z), V(-0.6f, 7.6f, z),
+                glass(1.5f), V(0, 0, z > 9 ? 1 : -1));
+            lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.01f * PI_F / 180), 0,
+                V(1e8f, 1e8f, 1e8f)});
+            sun = 0, p_sun = 1;
         }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
@@ -1092,10 +1106,11 @@ static int report(const char* what, char scene, const Image& image) {
     char name[64];
     int failed = 0;
     const char* channel[4] = {"", " r", " g", " b"};
+    const bool dark = scene == 'A' && strcmp(what, "pt") == 0;  // By the path tracer A, whose sun it never finds
     for (int c = 0; c < 4; c++) {
         snprintf(name, sizeof name, "%s %c%s mean%s", what, scene, row.c_str(), channel[c]);
         failed += line(name, image.whole[c].mean(), image.whole[c].se(), NAN,
-            c > 0 || (image.whole[0].mean() > 0 && image.nonfinite == 0));
+            c > 0 || ((image.whole[0].mean() > 0) != dark && image.nonfinite == 0));
     }
     printf("%s %c%s: %ld frames of %u paths at %ux%u in %.2f s, %ld non-finite, %ld splats (%ld off the image)\n", what,
         scene, row.c_str(), image.frames, paths, W, H, image.seconds, image.nonfinite, splats, splats_off);
@@ -1210,7 +1225,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz1238" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz1238A" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1234,7 +1249,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("1238", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("1238A", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1311,6 +1326,17 @@ int main(int argc, char** argv) {
                 if (mode == "bdpt") ascii(bd);
                 if (!out.empty()) writePFM(stem + "bdpt.pfm", bd), writePFM(stem + "bdpt-splat.pfm", bd, true);
             }
+            if (scene == 'A') {
+                // Only light paths bring a sun so small through glass. The wall is lit alike all over by its irradiance, PI sin^2 L cos,
+                // past the pane, (1 - F) / (1 + F) of it by Fresnel's F at each face: 0.7 of that over PI
+                const double sine = sin(0.01 * M_PI / 180), c = 1 / sqrt(1.29), t = sqrt(1 - (1 - c * c) / 2.25),
+                    rs = (c - 1.5 * t) / (c + 1.5 * t), rp = (t - 1.5 * c) / (t + 1.5 * c), F = (rs * rs + rp * rp) / 2,
+                    truth = 0.7 * 1e8 * sine * sine * c * (1 - F) / (1 + F);
+                if (bd.frames) {
+                    const double mean = bd.whole[0].mean(), error = bd.whole[0].se();
+                    failed += line("bdpt A of its closed form", mean, error, truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
+                }
+            }
             if (scene == '3') {
                 // Its wall lit alike all over, by the lamp's 121 * 0.3^2 / 3.3^2 = 1 and its inside's own radiance: of
                 // the 0.7 scattered 0.7 stays in and 0.3 leaves, of the rest sqrt(0.7) crosses, by its tint
@@ -1321,7 +1347,8 @@ int main(int argc, char** argv) {
                         truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
                 }
             }
-            if (mode == "compare")
+            // A's image is known, and the path tracer never finds it
+            if (mode == "compare" && scene != 'A')
                 failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);
         }
         row = "", fkBounceLimits = 0x1F7DF7DFu;
