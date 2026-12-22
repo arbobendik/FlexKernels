@@ -758,6 +758,10 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptSurfaceAt($0, $1, $2)") \
     X(float3x3, worldNormals, (uint instance_index, uint triangle_index), "mat3x3<f32>()", \
         "fcptWorldNormals($0, $1)") \
+    /* A caster's shading normal where its material maps or bumps it, shaded as a path arriving along a segment of */ \
+    /* the length: its unit normal, then its derivatives along the hit's uv and the length; zero where unmapped, w not */ \
+    /* read. Without the rounding of a bump's height differences: walks to one solution must end at one point */ \
+    X(float4x4, manifoldNormal, (Hit hit, float length), "mat4x4<f32>()", "fcptManifoldNormal($0, $1)") \
     X(bool, isManifoldCaster, (Hit hit), "false", "fcptIsManifoldCaster($0)") \
     X(Hit, sampleManifoldCaster, (float3 origin, float3 axis, float3 u), "Hit()", \
         "fcptSampleManifoldCaster($0, $1, $2)") \
@@ -1679,19 +1683,25 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     let area_scale: float = sqrt(area2);
     r.n_g = ng_raw / area_scale;
     r.p = tri[0] + hit.uv.x * r.dp_du + hit.uv.y * r.dp_dv;
-    let dn_raw_du: float3 = vn[1] - vn[0]; let dn_raw_dv: float3 = vn[2] - vn[0];
-    let n_raw: float3 = vn[0] + hit.uv.x * dn_raw_du + hit.uv.y * dn_raw_dv;
-    let n_len2: float = dot(n_raw, n_raw);
-    if (!(n_len2 > 1e-12f)) return r;
-    let inv_nl: float = rsqrt(n_len2); r.n_s = n_raw * inv_nl;
     let to_x: float3 = x - r.p; let d1_2: float = dot(to_x, to_x);
     if (!(d1_2 > 1e-12f)) return r;
     r.d1 = sqrt(d1_2); let inv_d1: float = 1.0f / r.d1; r.v_p = to_x * inv_d1;
+    // A mapped normal shaded at the length d1 = |x - p|, d d1 / du = -v_p . dp/du: its derivatives along u, v and d1
+    let mapped4: float4x4 = scene.manifoldNormal(hit, r.d1);
+    let mapped: float4x3 = float4x3(mapped4[0].xyz, mapped4[1].xyz, mapped4[2].xyz, mapped4[3].xyz);
+    let is_mapped: bool = dot(mapped[0], mapped[0]) > 0.0f;
+    let dn_raw_du: float3 = select(vn[1] - vn[0], mapped[1] - mapped[3] * dot(r.v_p, r.dp_du), is_mapped);
+    let dn_raw_dv: float3 = select(vn[2] - vn[0], mapped[2] - mapped[3] * dot(r.v_p, r.dp_dv), is_mapped);
+    let n_raw: float3 = select(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]), mapped[0], is_mapped);
+    let n_len2: float = dot(n_raw, n_raw);
+    if (!(n_len2 > 1e-12f)) return r;
+    let inv_nl: float = rsqrt(n_len2); r.n_s = n_raw * inv_nl;
     let n_dot_v: float = dot(r.n_s, r.v_p); let side: float = select(-1.0f, 1.0f, n_dot_v >= 0.0f);
     r.n_i = r.n_s * side;
     r.eta = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
     let dni_du: float3 = unitDeriv(r.n_s, dn_raw_du, inv_nl) * side;
     let dni_dv: float3 = unitDeriv(r.n_s, dn_raw_dv, inv_nl) * side;
+    let dni_dl: float3 = unitDeriv(r.n_s, mapped[3], inv_nl) * side;
     let dv_du: float3 = unitDeriv(r.v_p, -r.dp_du, inv_d1); let dv_dv: float3 = unitDeriv(r.v_p, -r.dp_dv, inv_d1);
     var dwo_du: float3 = float3(0.0f); var dwo_dv: float3 = float3(0.0f);
     if (is_distant) {
@@ -1719,6 +1729,8 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     let ds_dv: float3 = unitDeriv(s, -dni_dv * r_dot_n - r.n_i * dot(ref_t, dni_dv), inv_sl);
     let dt_du: float3 = cross(dni_du, s) + cross(r.n_i, ds_du);
     let dt_dv: float3 = cross(dni_dv, s) + cross(r.n_i, ds_dv);
+    let ds_dl: float3 = unitDeriv(s, -dni_dl * r_dot_n - r.n_i * dot(ref_t, dni_dl), inv_sl);
+    let dC_dl: float2 = float2(dot(ds_dl, r.h), dot(cross(dni_dl, s) + cross(r.n_i, ds_dl), r.h));
     r.C = float2(dot(s, r.h) - m_local.x, dot(t, r.h) - m_local.y);
     let dC_du: float2 = float2(dot(ds_du, r.h) + dot(s, dh_du), dot(dt_du, r.h) + dot(t, dh_du));
     let dC_dv: float2 = float2(dot(ds_dv, r.h) + dot(s, dh_dv), dot(dt_dv, r.h) + dot(t, dh_dv));
@@ -1733,7 +1745,9 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     // d/dL alike by wo, d2, eta.y
     let c_v: float = select(1.0f, sgn * r.eta.x, refracting); let c_w: float = select(1.0f, sgn * r.eta.y, refracting);
     let a_s: float3 = (s - r.h * dot(r.h, s)) * inv_hl; let a_t: float3 = (t - r.h * dot(r.h, t)) * inv_hl;
-    r.gx_s = c_v * inv_d1 * (a_s - r.v_p * dot(r.v_p, a_s)); r.gx_t = c_v * inv_d1 * (a_t - r.v_p * dot(r.v_p, a_t));
+    // and by the normal's length d1, d d1 / dx = v_p
+    r.gx_s = c_v * inv_d1 * (a_s - r.v_p * dot(r.v_p, a_s)) + dC_dl.x * r.v_p;
+    r.gx_t = c_v * inv_d1 * (a_t - r.v_p * dot(r.v_p, a_t)) + dC_dl.y * r.v_p;
     if (!is_distant) {
         r.gl_s = c_w / r.d2 * (a_s - r.wo_p * dot(r.wo_p, a_s)); r.gl_t = c_w / r.d2 * (a_t - r.wo_p * dot(r.wo_p, a_t));
     }
@@ -1992,7 +2006,9 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
         // wo by the offset normal m in manifoldEval's frame at p: h(v, wo) = m
         let p: float3 = manifoldPoint(scene, hit);
         let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
-        let n_s: float3 = normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]));
+        let mapped: float3 = scene.manifoldNormal(hit, length(prev - p))[0].xyz;
+        let n_s: float3 = select(normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0])), mapped,
+            dot(mapped, mapped) > 0.0f);
         let v_p: float3 = normalize(prev - p); let n_dot_v: float = dot(n_s, v_p);
         let n_i: float3 = select(-n_s, n_s, n_dot_v >= 0.0f);
         let ref_t: float3 = manifoldFrameRef(ref, vn);
