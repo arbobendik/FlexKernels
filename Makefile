@@ -28,7 +28,7 @@ build/cuda-bdpt/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_HAIR=1
 
 # ReSTIR variants
 build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl: SLANGFLAGS += -DFK_RESTIR=1
-build/cuda-restir/pathtracer.cuh: SLANGFLAGS += -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1
+build/cuda-restir/pathtracer.cuh: SLANGFLAGS += -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1 -DFK_POOL=1
 # The regenerating walk and initial pass alone, a module of their own
 build/cuda-restir/regen.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1 \
 	-DFK_REGEN=1 -DFK_REGEN_ALONE=1 -DFK_HAIR=1 -DFK_TOON=1
@@ -37,7 +37,7 @@ build/cuda-restir/wave.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DF
 	-DFK_REGEN=1 -DFK_REGEN_ALONE=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_WAVE=1 -DFK_WAVE_ALONE=1
 build/cuda-restir/passes.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_PASS_KERNELS=1
 build/cuda-restir/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_HAIR=1 \
-	-DFK_TOON=1 -DFK_RESTIR_PASSES=1
+	-DFK_TOON=1 -DFK_RESTIR_PASSES=1 -DFK_POOL=1
 build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cpp/pathtracer.cpp build/cpp-restir/pathtracer.cpp \
 		build/cpp-passes/pathtracer.cpp: SLANGFLAGS += -DFK_HAIR=1
 build/cuda/pathtracer.slang-module: MODULEFLAGS = -DFK_HAIR=1
@@ -150,7 +150,7 @@ build/cpp-restir/pathtracer.cpp: $(SOURCE) $(SLANGC)
 
 build/cpp-passes/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-passes
-	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_REGEN=1 -DFK_WAVE=1 $< -target cpp -o $@
+	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_REGEN=1 -DFK_WAVE=1 -DFK_POOL=1 $< -target cpp -o $@
 
 build/cpp-bdpt/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-bdpt
@@ -268,7 +268,7 @@ test-vulkan: tests/vulkan.slang build/cuda/pathtracer.slang-module build/cuda-re
 		build/restir-passes/pathtracer.slang-module  # Compile and validate only
 	$(SLANGC) -Ibuild/cuda -warnings-as-errors 30081 $< -target spirv -o build/vulkan.spv
 	spirv-val --target-env vulkan1.3 build/vulkan.spv
-	$(SLANGC) -Ibuild/cuda-restir -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -warnings-as-errors 30081 $< \
+	$(SLANGC) -Ibuild/cuda-restir -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_POOL=1 -warnings-as-errors 30081 $< \
 		-target spirv -o build/vulkan-restir.spv
 	spirv-val --target-env vulkan1.3 build/vulkan-restir.spv
 	$(SLANGC) -Ibuild/restir-passes -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -warnings-as-errors 30081 $< -target spirv \
