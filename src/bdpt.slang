@@ -174,7 +174,7 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
     } else {
         let material: Material = faced.material;
         BSDF(in_dir, out_dir, faced.smooth_n, material, eta.x, eta.y, refracted,
-            drawFacets(in_dir, faced.smooth_n, material, faced.random_state), terms, pdfs);
+            drawFacets(in_dir, faced.smooth_n, material, faced.random_state), faced.random_state, terms, pdfs);
         for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
         metalGlossy(material, terms, pdfs);
     }
@@ -207,13 +207,25 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
         dot(coatFrame(material, n_i).normal, in_dir) < 0.0f);
     var throughputs: float3[6];
     var pdfs: float[6];
-    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), throughputs, pdfs);
+    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), 0u, throughputs, pdfs);
     metalGlossy(material, throughputs, pdfs);
     var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += pdfs[i];
     }
     return density;
+}
+
+// What rough glass's and brushed metal's facets bounce on toward out_dir, which bdptTerms leaves out as two strategies
+// alone hold it: the camera's ray, s = 0, and the light sample of PDF direct, s = 1, 0 where no ray competes with it. By
+// the one density p of the last bounce, w = 1 / (1 + Mis(p / direct)), the ray's 1 / (1 + Mis(direct / p))
+func bdptOnward(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float, direct: float) -> float3 {
+    var eta: float2;
+    let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
+    let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
+    return facetsToward(in_dir, out_dir, faced, wavelength, eta, refracted,
+        drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state),
+        select(1.0f, direct, direct > 0.0f), direct > 0.0f, false);
 }
 
 // The MIS densities of sampling out_dir from v = -in_dir by the kind of bounce, closures by their weights' shares, at
@@ -794,7 +806,7 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
     var pdfs: float[6];
     BSDF(- o, y.l, camera.smooth_n, material, eta.x, eta.y,
         dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l) <= 0.0f,
-        drawFacets(- o, camera.smooth_n, material, camera.random_state), throughputs, pdfs);
+        drawFacets(- o, camera.smooth_n, material, camera.random_state), camera.random_state, throughputs, pdfs);
     let slot: uint = sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
         - select(0u, 2u, sampled.lobe == LOBE_TOON) - select(0u, 7u, sampled.lobe == LOBE_METAL);
     return select(float3(0.0f), throughputs[slot] * pdfs[slot], pdfs[slot] > 0.0f) * total * reweigh / sampled.pdf
@@ -1386,7 +1398,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     // The t of the last lamp gone past
     var lamps_t: uint = 0u;
     // Whether the vertex left is hair, which no light subpath joins
-    var haired: bool = false;
+    var apart: bool = false;  // No strategy but the light sample there shares what the ray off the last vertex meets
     var prev_lobe: uint = LOBE_NONE;
     var t: uint = 1u;
     // The bounces by kind up to z_t-1 and the passes up to here (counts), those but z_t-1's and the passes past it
@@ -1442,8 +1454,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             }
             viewed = false;
             let p: float3 = ray.origin + collision * in_dir;
-            dvcm *= select(dot(p - prev.p, p - prev.p), 0.0f, haired);
-            haired = false;
+            dvcm *= select(dot(p - prev.p, p - prev.p), 0.0f, apart);
+            apart = false;
             let nee: BdptNee = BdptNee(p, float3(0.0f), float3(0.0f), 0.0f, true);
             let context: ShadowContext = ShadowContext(medium.extinction, medium.extinction, uint4(filling, filling),
                 in_dir, depth, lobe, false, collision, 0.0f, noHit(), false);
@@ -1576,7 +1588,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             beta /= survival;
             // The light sampled at the hair alone against what its ray meets
             dvcm = 1.0f / sampled.pdf;
-            haired = true;
+            apart = true;
             prev = nee;
             prev_delta = false;
             prev_lobe = sampled.lobe;
@@ -1625,8 +1637,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         viewed = false;
         // Vertex z_t: dVCM * Mis(d^2) / Mis(cos), dVC / Mis(cos), from the unlifted vertex left
         let p: float3 = ray.origin;
-        dvcm *= select(dot(p - prev.p, p - prev.p) / cos_in, 0.0f, haired);
-        haired = false;
+        dvcm *= select(dot(p - prev.p, p - prev.p) / cos_in, 0.0f, apart);
+        apart = false;
         dvc /= cos_in;
         let nee: BdptNee = BdptNee(p, faced.smooth_n, faced.geometry_n, faced.geometry_offset,
             bdptSided(surface));
