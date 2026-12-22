@@ -12,7 +12,8 @@ const RETIRED_COLUMNS = [54, 55, 56, 57, 155, 156, 157, 158, 159, 161, 162, 163,
 const RANDOM_COLUMNS = [...Array(14).keys()].map((i) => 89 + i).concat([111, 112, 113, 115, 116, 118, 119, 120, 121, 126]);
 const NEE_COLUMNS = [...Array(6).keys()].map((i) => 131 + i);
 const dot = (v, a, b) => v[a] * v[b] + v[a + 1] * v[b + 1] + v[a + 2] * v[b + 2];
-const draws = (v) => (dot(v, 0, 9) <= 0) === (dot(v, 3, 9) > 0) && (1 - v[17]) * (1 - v[15]) > 0;
+// Where a lobe weighs by the drawn facet, drawn otherwise on the web: beside a diffuse part, and of metal that transmits
+const draws = (v) => (dot(v, 0, 9) <= 0) === (dot(v, 3, 9) > 0) && ((1 - v[17]) * (1 - v[15]) > 0 || v[17] * v[15] > 0);
 const ROUGHNESS_COLUMN = 16;
 const REFRACTED_COLUMNS = [64, 65, 66];
 const FIRST = Number(process.argv[4] ?? 0);

@@ -2985,7 +2985,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let passing: bool = !live && b < LAST_VERTEX
             && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u)
             && (!scatter || (!hair && (mixed || (material.transmission > 0.0f && material.ior == 1.0f))));
-        var facets: Facets = Facets(float3(0.0f), float3(0.0f));
+        var facets: Facets = Facets(float3(0.0f), float3(0.0f), float3(0.0f), 0.0f);
         if (!hair && !mixed && scatter && (live || passing)) facets = drawFacets(ray.unit_direction, surface.smooth_n,
             material, surface.random_state);
         var nee: bool = scatter && live;
