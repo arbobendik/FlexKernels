@@ -1390,7 +1390,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (hit.instance_index != UINT_MAX) collision = bdptFlight(scene, ray, hit.distance, medium, filling,
             3.0f * draw(noiseAddress(seed, b - 1u), NOISE_FLIGHT).value,
             stream(seed, select(b - 1u + STREAM_MEDIUM, STREAM_CAMERA, b == 0u)),
-            MediumRay(b == 0u, select(prev_lobe, LOBE_NONE, b == 0u), select(b - 1u, 0u, b == 0u), hit.distance,
+            MediumRay(prev_lobe == LOBE_NONE, prev_lobe, select(b - 1u, 0u, b == 0u), hit.distance,
             0.0f), weight, glowed);
         if (t + 1u <= last) color += bdptColor(beta * glowed, wavelength, spectral_weight);
         if (wavelength > 0.0f && scene.varyingUsed() && any(filling != UINT_MAX)) {

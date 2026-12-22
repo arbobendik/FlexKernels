@@ -2422,7 +2422,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             var tracking: uint = stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA, b == UINT_MAX));
             var medium: Medium = Medium(scatter_in, extinction_in, g_in);
             along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
-                glowed, MediumRay(b == UINT_MAX, select(prev.lobe, LOBE_NONE, b == UINT_MAX),
+                glowed, MediumRay(prev.lobe == LOBE_NONE, prev.lobe,
                 select(b, 0u, b == UINT_MAX), hit.distance, 0.0f));
             scatter_in = medium.scatter, extinction_in = medium.extinction, g_in = medium.g;
         } else if (collides) {
