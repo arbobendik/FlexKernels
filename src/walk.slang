@@ -1251,13 +1251,15 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     while (leaf.x == 0u) {
         let second: uint = scene.lightSecond(n);
         let child: uint = pickChild(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, normal, pick, probability);
+        // Left by its one end, not returned from: a GPU's threads, which leave after different steps, run on together
         if (child > 1u) {
-            return sample;
+            probability = 0.0f;
+            break;
         }
         n = select(n + 1u, second, child == 1u);
         leaf = scene.lightNode(n);
     }
-    if (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f)) {
+    if (probability == 0.0f || (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f))) {
         return sample;
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
