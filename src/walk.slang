@@ -817,6 +817,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(float3x3, worldNormals, (uint instance_index, uint triangle_index), "mat3x3<f32>()", \
         "fcptWorldNormals($0, $1)") \
     X(bool, isManifoldCaster, (Hit hit), "false", "fcptIsManifoldCaster($0)") \
+    /* A caster's material: a solution is its first guess's alone, each on casters of the materials it met */ \
+    X(uint, manifoldMaterial, (Hit hit), "0u", "fcptManifoldMaterial($0)") \
     X(Hit, sampleManifoldCaster, (float3 origin, float3 axis, float3 u), "Hit()", \
         "fcptSampleManifoldCaster($0, $1, $2)") \
     X(float3, manifoldSegment, (Ray ray, float l, inout float3 extinction, inout uint2 filling, uint random_state, \
@@ -1837,6 +1839,7 @@ func m2Inverse(a: float4) -> float4 { return float4(a.w, -a.y, -a.z, a.x) / m2De
 struct ManifoldChain {
     Hit hits[MANIFOLD_CHAIN];
     float3 m[MANIFOLD_CHAIN]; float ior[MANIFOLD_CHAIN]; float alpha[MANIFOLD_CHAIN]; bool refracting[MANIFOLD_CHAIN];
+    uint material[MANIFOLD_CHAIN];
     // 1 where the host's face normal is its corners' cross product, -1 where mirrored: one for all of an instance's
     // triangles, from a geometry_n the host doesn't turn to the ray
     float outward[MANIFOLD_CHAIN];
@@ -2032,7 +2035,7 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
 
 // Seed: wo_i = refract(v_i, m_i), reflect(v_i, m_i) where not refracting, traced to p_i+1 while a caster, TIR => k = i + 1,
 // k <= most; first: m_i ~ D, ior_i(λ), alpha_i, lobe_i, λ ~ p(λ) at an RGB path's dispersive caster;
-// trial: same k, same instances
+// trial: same k, same instances and materials
 [noinline] func manifoldContinue<S: IScene>(scene: S, x: float3, ref: float3, light: Hit, first: bool, most: uint,
     inout c: ManifoldChain, inout rng: uint) -> bool {
     var hit: Hit = c.hits[0]; var prev: float3 = x;
@@ -2044,7 +2047,9 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
             }
             if (!first && (i >= c.k || hit.instance_index != c.hits[i].instance_index)) return false;
         }
+        if (!first && scene.manifoldMaterial(hit) != c.material[i]) return false;
         if (first) {
+            c.material[i] = scene.manifoldMaterial(hit);
             let surf: Surface = scene.manifoldSurfaceAt(hit, manifoldPoint(scene, hit), rng,
                 normalize(manifoldPoint(scene, hit) - prev), 0.0f);
             if (c.wavelength == 0.0f && scene.dispersionUsed() && dispersive(surf.material)) {
@@ -2168,6 +2173,9 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             continue;
         }
         if (!walked || !(det_area > 0.0f)) return float3(0.0f);
+        for (var i: uint = 0u; i < trial.k; i++) {
+            if (scene.manifoldMaterial(trial.hits[i]) != trial.material[i]) return float3(0.0f);
+        }
         c = trial;
         // Random states apart from the trials': T correlated with N biases E[T N]
         var shading: uint = hash(rng ^ 0x68e31da4u);
