@@ -905,7 +905,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 // The lobes' weights and shares of one half vector's terms under one coat layer, over lobeWeights' terms free of both
 [ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, material: Material, scale: float3,
-    sheen_component: float, toon_component: float, rebounce: float3, rebound: float3, sheen: float3, toon: float3)
+    sheen_component: float, toon_component: float, rebound: float3, sheen: float3, toon: float3)
     -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
@@ -928,7 +928,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             - (1.0f - material.specular_tint) * edge * mu_h * grazing * grazing * grazing * (823543.0f / 46656.0f),
             float3(0.0f), float3(1.0f));
     }
-    var F: float3 = mix(half.F_dielectric, F_metal * rebounce, material.metallic) * scale * layer.up;
+    var F: float3 = mix(half.F_dielectric, F_metal, material.metallic) * scale * layer.up;
     let F_greyscale: float = rgb_to_greyscale(F);
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
@@ -1197,7 +1197,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // color = F^2 * q / (1 - F * (1 - q)): F at the bounce lost and at each after it, which leaves with the chance
     // q = (1 - z) * (1 + z * (1 - z)), z = 1 - 1 / sqrt((1 + alpha_x^2) * (1 + alpha_y^2)): colored balls within 0.04 of
     // light walked between Smith's microfacets for r in [0.3, 1] and aspect in [0.1, 0.85]
-    var rebounce: float3 = float3(1.0f);
     var rebound: float3 = float3(0.0f);
     var loss: float = 0.0f;
     if (material.metallic > 0.0f) {
@@ -1207,21 +1206,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         let q: float = (1.0f - z) * (1.0f + z * (1.0f - z));
         loss = 1.0f / max(lossMean(alphas), BIAS);
         rebound = material.metallic * lossToward(alphas, dot(n_i, v)) * F * F * q / (1.0f - F * (1.0f - q));
-        // Round metal set to transmit alone keeps one factor for all angles
-        if (material.transmission >= 1.0f && !(frame.alphas.x > 0.0f)) {
-            let smoother: float = material.roughness;
-            let alpha: float = smoother * smoother;
-            let lost: float = select(0.0f, pow(alpha, 1.81585f) * (2.15372f - 0.73285f * alpha)
-                / (1.0f + 1.28095f * alpha), alpha > 0.0f);
-            let mu: float = clamp(dot(n_i, v), 0.0f, 1.0f);
-            let return_up: float = min(1.000645f - smoother * (0.003755f + mu * (-0.041334f + mu * (-0.909385f
-                + mu * 0.352754f))) - smoother * smoother * (0.276028f + mu * (1.270234f + mu * 0.0474f))
-                - smoother * smoother * smoother * (0.314529f - mu * 0.348307f)
-                + smoother * smoother * smoother * smoother * 0.272297f, 1.0f);
-            rebounce = min(1.0f / (1.0f - F * lost), float3(1.0f / max(return_up, BIAS)));
-            rebound = float3(0.0f);
-            loss = 0.0f;
-        }
     }
     // Under a coat too: what leaves in front is weighed by what the coat passes of the light from l, as coatLayer's up is
     // by what it passes toward v; behind it crosses none
@@ -1259,17 +1243,17 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level);
     let drawn_layer: CoatLayer = coatLayer(in_dir, v, coat_h, coat_frame, coat_series, material, eta_i, eta_o);
     let drawn: Weights = facetWeights(drawn_half, drawn_layer, material, scale, sheen_component, toon_component,
-        rebounce, rebound, sheen, toon);
+        rebound, sheen, toon);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
     var leaving: Weights = drawn;
     if (any(ggx_n != h)) {
         leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level),
-            drawn_layer, material, scale, sheen_component, toon_component, rebounce, rebound, sheen, toon);
+            drawn_layer, material, scale, sheen_component, toon_component, rebound, sheen, toon);
     }
     var coated: Weights = drawn;
     if (any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
         coated = facetWeights(drawn_half, coatLayer(in_dir, v, coat_n, coat_frame, coat_series, material, eta_i,
-            eta_o), material, scale, sheen_component, toon_component, rebounce, rebound, sheen, toon);
+            eta_o), material, scale, sheen_component, toon_component, rebound, sheen, toon);
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
