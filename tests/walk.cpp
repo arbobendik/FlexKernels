@@ -19,6 +19,8 @@ struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
 static bool mesh_encloses = false, manifold_on = false;
 static bool mesh_halved = false;  // The mesh of IOR 1.2 where its first corner lies at x < 0, a material of its own
+static bool path_told = false;  // Surfaces, lamps and media are told Ray Depth and Ray Length without clear surfaces
+static int told = 0, told_misfits = 0; static V told_from;  // Checked past them, the white sphere's point left last
 static int kind_glowing = -1;  // The sphere that glows by the ray meeting it: 1 a camera's, 0.5 a diffuse, else 0
 static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
@@ -152,11 +154,17 @@ Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit hit, float length) {
     return Matrix<float, 4, 4>(n.x, n.y, n.z, 0, dx.x * e1.x, dx.y * e1.x, dx.z * e1.x, 0, dx.x * e2.x,
         dx.y * e2.x, dx.z * e2.x, 0, dl.x, dl.y, dl.z, 0);
 }
+static bool told_alone = false;  // One path at a time, whose last vertex told_from is
+// A ray's told depth and its length to p, from the camera or the white sphere
+static void toldRay(uint32_t depth, uint32_t lobe, float length, V p) {
+    const V d = p - (lobe == 3 ? V(0, 0, 3) : told_from);
+    told++, told_misfits += depth != (lobe != 3) || (told_alone && fabsf(length - sqrtf(dotv(d, d))) > 2e-3f);
+}
 static V handed_direction;
 static int shaded_misfits = 0;
 static bool unit_normals = true;
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t lobe, V dir,
-    Vector<float, 2>) {
+    Vector<float, 2>, uint32_t passed, float length) {
     if (hit.instance_index == MESH_INST) {
         const Tri& tr = mesh[hit.triangle_index];
         const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
@@ -185,15 +193,22 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     if (int(hit.instance_index) == kind_glowing)
         surface.material.emissive = scaled(ONE, lobe == 3 ? 1 : lobe == 0 ? 0.5f : 0);
+    if (path_told && int(hit.instance_index) == kind_glowing) {
+        // By depth 0 and e^-length a camera's, 1 past the white sphere
+        toldRay(depth - passed, lobe, length, origin);
+        surface.material.emissive = scaled(ONE, expf(-0.1f * length) / (1 + depth - passed));
+    } else if (path_told && surface.coverage > 0) {
+        told_from = origin;
+    }
     if (hit.instance_index == 0) surface.closure_offset = 0, surface.closure_count = closure_count;
     return surface;
 }
 Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
-    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, ZERO, Vector<float, 2>(-1, -1));
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, ZERO, Vector<float, 2>(-1, -1), 0, 0);
 }
 Surface HookScene_manifoldSurfaceAt_0(Hit hit, V origin, uint32_t state, V dir, float length) {
     hit.distance = length;
-    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, dir, Vector<float, 2>(-1, -1));
+    return HookScene_surfaceAtPath_0(hit, origin, state, 0, 1, 0, dir, Vector<float, 2>(-1, -1), 0, 0);
 }
 // Hair as an isotropic fiber: f = albedo * tint / (4 * PI), PDF = 1 / (4 * PI)
 static int hair_connects = 0, light_connects = 0;
@@ -245,7 +260,10 @@ Light HookScene_light_0(uint32_t) {
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
-V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return scaled(ONE, lamp_glow); }
+V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t depth, uint32_t lobe, float) {
+    told_misfits += path_told && lobe == 3 && depth != 0;
+    return scaled(ONE, lamp_glow);
+}
 V HookScene_hitPosition_0(Hit hit) {
     const Shape& s = scene[hit.instance_index];
     const V on(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x));
@@ -372,6 +390,7 @@ uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
     return !light.is_point_light && light.instance_index == hit.instance_index
         && scene[hit.instance_index].material.emissive.x > 0 ? 2 : 1;
 }
+bool fcptPathTold() { return path_told; }
 bool fcptManifoldUsed() { return manifold_on; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
@@ -461,7 +480,7 @@ static int tracked = 0, tracked_misfits = 0;
 // bound 1.25 times its own extinction where celled
 static bool stepped = false, celled = false;
 Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay ray, V* glow) {
-    tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
+    tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u) || (path_told && ray.camera && ray.depth != 0);
     const V step = scaled(ONE, 0.3f * (1 + floorf(p.z) + 2 * floorf(p.x)));
     return *glow = fog_glow, stepped ? Medium{step, step} : camera_fog;
 }
@@ -1680,6 +1699,18 @@ int main() {
         printf("camera segments past a clear shell: %d misfits of %d tracked%s\n", tracked_misfits, tracked,
             tracked_misfits > 0 || tracked == 0 ? "  FAILED" : "");
         varying = false, camera_fog = none;
+        // and of its depth and length, which start at the vertex last scattered at, a lamp passed too
+        path_told = told_alone = true, told = told_misfits = 0, scene = veiled, lamp_radius = 0.5f;
+        furnace("  told depth and length", camera, center, 0.7f, NAN, failed);
+        told_alone = false, lamp_radius = 0;
+        failed += regenerated(center, none, " told depth and length", &veiled);
+        failed += waved(center, none, " told depth and length", &veiled);
+        regen_restir = true;
+        failed += waved(center, none, " with ReSTIR on told depth and length", &veiled);
+        regen_restir = path_told = false;
+        failed += told_misfits > 0 || told == 0;
+        printf("depth and length past a clear shell: %d misfits of %d told%s\n", told_misfits, told,
+            told_misfits > 0 || told == 0 ? "  FAILED" : "");
         kind_glowing = -1;
     }
     // A sample past dispersive glass goes on by parts (DISPERSION_EVERY): the same ones by each of the three, a hollow
