@@ -426,65 +426,23 @@ public float inverseSqrt(float x) {
 [ForceInline] public float2 select(float2 f, float2 t, bool cond) { return select(cond, t, f); }
 // A light's area over its triangle's of the same corners: 1, of a rectangle (w 1) 8, of an ellipse (w 2) 2 PI
 [ForceInline] public float areaOver(uint w) { return select(select(1.0f, 8.0f, w == 1u), 2.0f * PI, w >= 2u); }
-[ForceInline] public bool sheenUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(SHEEN)";
+// Whether any surface of the scene has a feature: a constant a consumer's shader defines, true where it defines none
+#define FEATURE(USED, GLSL, WGSL) [ForceInline] public bool USED() { \
+    __target_switch { GLSL WGSL default: return true; } }
+#define ON_GLSL(NAME) case glsl: __intrinsic_asm NAME;
 #ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(SHEEN)";
+#define ON_WGSL(NAME) case wgsl: __intrinsic_asm NAME;
+#else
+#define ON_WGSL(NAME)
 #endif
-    default: return true;
-    }
-}
-[ForceInline] public bool velvetUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(VELVET)";
-    default: return true;
-    }
-}
-[ForceInline] public bool anisotropyUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(ANISOTROPY)";
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(ANISOTROPY)";
-#endif
-    default: return true;
-    }
-}
-[ForceInline] public bool translucencyUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(TRANSLUCENT)";
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(TRANSLUCENT)";
-#endif
-    default: return true;
-    }
-}
-[ForceInline] public bool coatUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(COAT)";
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(COAT)";
-#endif
-    default: return true;
-    }
-}
-[ForceInline] public bool dispersiveUsed() {
-    __target_switch {
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(DISPERSION)";
-#endif
-    default: return true;
-    }
-}
+FEATURE(sheenUsed, ON_GLSL("(SHEEN)"), ON_WGSL("(SHEEN)"))
+FEATURE(velvetUsed, ON_GLSL("(VELVET)"), )
+FEATURE(anisotropyUsed, ON_GLSL("(ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
+FEATURE(translucencyUsed, ON_GLSL("(TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
+FEATURE(coatUsed, ON_GLSL("(COAT)"), ON_WGSL("(COAT)"))
+FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 // Whether any surface is both rough and clear
-[ForceInline] public bool roughClearUsed() {
-    __target_switch {
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(ROUGH_GLASS)";
-#endif
-    default: return true;
-    }
-}
+FEATURE(roughClearUsed, , ON_WGSL("(ROUGH_GLASS)"))
 // Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
 [ForceInline] public bool absorptiveUsed() {
     __target_switch {
@@ -1265,7 +1223,7 @@ static const float4 METAL_SHEEN = float4(19.01f, 82.555f, 0.7371f, -0.1886f);
 static const float4 METAL_VELVET = float4(0.8138f, 0.01888f, 1.289f, -0.881f);
 static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of each
 [ForceInline] func metalLayered(material: Material, behind: bool) -> bool {
-    return !behind && material.metallic > 0.0f && (material.coat > 0.0f
+    return !behind && material.metallic > 0.0f && ((coatUsed() && material.coat > 0.0f)
         || (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f));
 }
 // p(w) and 1 / sqrt(M(w)) of it, as one product, from outside: with a sheen over a coat p too of what goes back and forth between them
