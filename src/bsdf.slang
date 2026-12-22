@@ -720,13 +720,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         let pdf_h: float = vndfPDF(v, ggx_n, n_i, abs(n_dot_v), alpha, frame, w.v_dot_h);
         let G1_l: float = maskingG1(out_dir, n_i, select(1.0f, -1.0f, refracted), alpha, frame);
         // Off rough glass the chance to leave from the facet's height is in the density, as sampleBSDF draws it
-        let glass: bool = roughGlass(material, eta_i, eta_o);
         var leaves: float = 1.0f;
         var masked: float3 = float3(G1_l);
-        if (glass) {
-            leaves = leavingChance(select(facets.height, 1.0f - facets.height, refracted), out_dir,
-                select(n_i, negate(n_i), refracted), alpha, frame);
-            masked = select(glassMasked(w, maskingG1(v, n_i, 1.0f, alpha, frame), G1_l), float3(1.0f), refracted);
+        if (roughGlass(material, eta_i, eta_o)) {
+            leaves = glassLeaving(w, facets.height, v, out_dir, n_i, alpha, frame, refracted, masked);
         }
         if (refracted) {
             // Refraction
@@ -1628,18 +1625,16 @@ func sampleToward(in_dir: float3, n: float3, material: Material, eta_i: float, e
         sampled = reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
     }
     if (roughGlass(material, eta_i, eta_o)) {
-        let G1_l: float = maskingG1(sampled.unit_direction, n_i, select(1.0f, -1.0f, refracts), alpha, frame);
-        let height: float = select(facets.height, 1.0f - facets.height, refracts);
-        let leaves: float = leavingChance(height, sampled.unit_direction, select(n_i, negate(n_i), refracts), alpha, frame);
+        var carried: float3;
+        let leaves: float = glassLeaving(w, facets.height, v, sampled.unit_direction, n_i, alpha, frame, refracts, carried);
         let random_g: Random = pcg(stream(random_state, STREAM_FACETS));
+        let stopped: bool = random_g.value >= leaves;
         sampled.pdf *= leaves;
-        if (random_g.value < leaves) {
-            sampled.throughput *= select(glassMasked(w, maskingG1(v, n_i, 1.0f, alpha, frame), G1_l), float3(1.0f),
-                refracts) / G1_l;
-        } else {
-            sampled.throughput = select(w.onward / w.p_reflect, refractBSDF(1.0f, material, w), refracts);
-            sampled = bounceOn(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
-        }
+        // Stopped, metal's part ends
+        sampled.throughput = select(select(w.F * carried, w.onward, stopped) / w.p_reflect, refractBSDF(1.0f, material, w),
+            refracts);
+        if (stopped) sampled = bounceOn(sampled, select(facets.height, 1.0f - facets.height, refracts), random_g, n_i,
+            alpha, frame, material, eta_i, eta_o, toward);
     }
     return sampled;
 }
@@ -1671,11 +1666,14 @@ func facetArea(w: float3, n: float3, alpha: float, frame: AnisotropicFrame) -> f
     return select(0.0f, pow(height, facetArea(negate(w), n, alpha, frame) / max(mu, LEAST_NORMAL)), mu > 0.0f);
 }
 
-// What a reflection leaving rough glass carries of F: glass's part whole, metal's masked by G1_l on average over the
-// heights, as its rebounces give back the rest: G1_l / E[C^Lambda] = 1 - (1 - G1_v) * (1 - G1_l)
-[CudaDeviceExport] public func glassMasked(w: Weights, G1_v: float, G1_l: float) -> float3 {
-    let glass: float3 = select(w.onward / w.F, float3(1.0f), w.F == float3(0.0f));
-    return 1.0f - (1.0f - glass) * ((1.0f - G1_v) * (1.0f - G1_l));
+// The chance that light leaves rough glass toward l from its facet, and what it then carries of its lobe: glass's part
+// whole, metal's masked by G1_l on average over the heights, as its rebounces give back the rest:
+// G1_l / E[C^Lambda] = 1 - (1 - G1_v) * (1 - G1_l)
+[CudaDeviceExport] public func glassLeaving(w: Weights, height: float, v: float3, l: float3, n_i: float3, alpha: float,
+    frame: AnisotropicFrame, refracted: bool, out carried: float3) -> float {
+    let metal: float3 = select(1.0f - w.onward / w.F, float3(0.0f), refracted || w.F == float3(0.0f));
+    carried = 1.0f - metal * ((1.0f - maskingG1(v, n_i, 1.0f, alpha, frame)) * (1.0f - maskingG1(l, n_i, 1.0f, alpha, frame)));
+    return leavingChance(select(height, 1.0f - height, refracted), l, select(n_i, negate(n_i), refracted), alpha, frame);
 }
 
 // Density of a way l off the facet h that v sees, reflected or refracted: v_dot_h * D(h) / sigma(v), times 1 / (4 *

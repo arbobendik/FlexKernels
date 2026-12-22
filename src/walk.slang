@@ -1937,9 +1937,9 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool, rando
     // The first bounce off rough glass, as BSDF() holds it
     var leaves: float3 = float3(g1_l);
     if (roughGlass(mat, st.eta.x, st.eta.y)) {
-        let height: float = pow(pcg(stream(random_state, STREAM_FACETS + 2u)).value, g1_v);
-        leaves = leavingChance(select(height, 1.0f - height, refracting), st.wo_p, select(st.n_i, -st.n_i, refracting),
-            alpha, frame) * select(glassMasked(w, g1_v, g1_l), float3(1.0f), refracting);
+        var carried: float3;
+        leaves = glassLeaving(w, pow(pcg(stream(random_state, STREAM_FACETS + 2u)).value, g1_v), st.v_p, st.wo_p, st.n_i,
+            alpha, frame, refracting, carried) * carried;
     }
     if (refracting) {
         let denom: float = st.eta.x * v_dot_h + st.eta.y * l_dot_h;
