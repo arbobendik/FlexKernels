@@ -159,7 +159,7 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     r[3] = bitcast<u32>(p.value);
     r[4] = bitcast<u32>(rgb_to_greyscale(albedo));
     r[5] = bitcast<u32>(smithG1(alpha, abs(dot(n, in_dir))));
-    r[6] = bitcast<u32>(trowbridgeReitz(alpha, abs(dot(n, out_dir))));
+    r[6] = bitcast<u32>(trowbridgeReitz(alpha, ${FLEXLIGHT ? "abs(dot(n, out_dir))" : "n, out_dir"}));
     r[7] = bitcast<u32>(fresnel(abs(dot(n, in_dir)), v[18], v[19]));
     var h_state = random_state;
     let h = sampleHalfVector(- in_dir, n_i, alpha, AnisotropicFrame(vec3<f32>(0.0), vec2<f32>(0.0)),

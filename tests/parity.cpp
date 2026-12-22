@@ -62,7 +62,7 @@ __device__ Result evaluate(const Case& c) {
     const float minus_in[] = {- c.in[0], - c.in[1], - c.in[2]}, n_i[] = {n.x * sign, n.y * sign, n.z * sign};
     const Random p = pcg(c.random_state);
     Result r = {hash(c.random_state), stream(c.random_state, 64u), p.state, p.value, rgb_to_greyscale(albedo),
-        smithG1(alpha, fabsf(n_dot_in)), trowbridgeReitz(alpha, fabsf(dot3(n, out_dir))),
+        smithG1(alpha, fabsf(n_dot_in)), trowbridgeReitz(alpha, n, out_dir),
         fresnel(fabsf(n_dot_in), c.in[18], c.in[19]), c.random_state};
     r.h = sampleHalfVector(vec(minus_in), vec(n_i), alpha, AnisotropicFrame{}, &r.h_state, 0u);
     r.cosine_hemisphere = sampleCosWeightedHemisphere(albedo.x, albedo.y);
