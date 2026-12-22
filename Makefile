@@ -187,6 +187,10 @@ build/coverage-cpu: tests/coverage.cpp build/cpp-restir/pathtracer.cpp
 build/parity-cuda: tests/parity.cpp build/cuda/pathtracer.cuh
 	$(NVCC) -std=c++20 -O2 -DFK_UNTOON=1 -x cu -Ibuild/cuda -I$(SLANG_PATH)/include $< -o $@
 
+build/parity-vulkan: tests/vulkan.cpp
+	mkdir -p $(@D)
+	$(CXX) -std=c++20 -O2 $< -o $@ -lvulkan
+
 $(ACTIONLINT):
 	mkdir -p .deps
 	curl -sSfL https://github.com/rhysd/actionlint/releases/download/v$(ACTIONLINT_VERSION)/actionlint_$(ACTIONLINT_VERSION)_linux_amd64.tar.gz \
