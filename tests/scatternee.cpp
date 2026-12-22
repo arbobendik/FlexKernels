@@ -7,11 +7,9 @@ using V = Vector<float, 3>;
 static const V A(-0.5f, -0.4f, 1), B(0.7f, -0.3f, 1), C(0.1f, 0.6f, 1), DOWN(0, 0, -1);
 static uint32_t hook_filling;
 Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return Vector<uint32_t, 4>(1, 0, 0, 0); }
-uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
     return LightBounds{V(-0.5f, -0.4f, 1), V(0.7f, 0.6f, 1), DOWN, 1, 1};
 }
-uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t, uint32_t) {
     return Matrix<float, 3, 3>(A.x, A.y, A.z, B.x, B.y, B.z, C.x, C.y, C.z);
 }
@@ -31,11 +29,7 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
 }
 static bool shadow_first = true, blocked = false;
 bool fcptShadowFirst() { return shadow_first; }
-bool fcptWorldReadsPath() { return false; }
 bool fcptLampsUsed() { return true; }
-bool fcptCameraMediaUsed() { return true; }
-bool fcptMediaUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
 V HookScene_shadowTransmittanceIn_0(Ray, float, V, Vector<uint32_t, 2> filling, uint32_t, uint32_t, uint32_t, bool, float, float,
     Hit, Hit) {
     hook_filling = filling.x;
