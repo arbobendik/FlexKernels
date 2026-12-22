@@ -1464,7 +1464,7 @@ int main() {
         furnace(tilt == 0 ? "hair under the sun, its normal toward it" : "hair under the sun, its normal away",
             scaled(p, 5), p, 0.001f, 0.25 / 3.14159265, failed);
     }
-    // Rough glass cap lit from behind: its BSDF straight through times 1e8 / d^2
+    // Rough glass cap lit from behind: its BSDF straight through, its further bounces too, times 1e8 / d^2
     {
         Material glass = dielectric(1.5f);
         glass.roughness = 0.6f;
@@ -1472,7 +1472,11 @@ int main() {
         scene[0].axis = V(-1, 0, 0), scene[0].cap = 0.95f;
         const V through(1, 0, 0), face(-1, 0, 0);
         const Vector<float, 2> eta = vertexEta(glass, 1);
-        const double reach = 1e4 + 1 - 1e-4, f = faceBSDF(through, through, face, face, glass, eta.x, eta.y, 0).x;
+        const double reach = 1e4 + 1 - 1e-4;
+        double f = faceBSDF(through, through, face, face, glass, eta.x, eta.y, 0).x;
+        for (uint32_t i = 0; i < 1u << 17; i++)  // and what its facets bounce on
+            f += glassToward(through, through, face, glass, eta.x, eta.y, true, drawFacets(through, face, glass, hash(i)),
+                hash(i), 1, false, false).x / (1 << 17);
         furnace("rough glass lit from behind", V(-5, 0, 0), V(-1, 0, 0), 0, f * 1e8 / (reach * reach), failed);
     }
     bounces = 64, sun = false;

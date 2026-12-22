@@ -62,6 +62,12 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
         throughput = reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w)
             * layersToward(out_dir, n_i, m, w.bare, w.crossed, w.coat_gloss, w.viewed);
     }
+    if ((lobe == 1 || lobe == 2) && roughGlass(m, eta_i, eta_o)) {
+        // The chance to leave, in the density
+        const float leaves = maskingG1(out_dir, n_i, lobe == 1 ? -1.0f : 1.0f, alpha, frame);
+        pdf *= leaves;
+        throughput = leaves > 0 ? throughput / splat(leaves) : TermsV{};
+    }
     if (!(pdf > 0)) return SampleBSDF{};
     return SampleBSDF{out_dir, throughput, random_init, lobe == 1, lobe, pdf};
 }
