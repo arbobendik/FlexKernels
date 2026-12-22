@@ -219,6 +219,7 @@ static float mixWeight(uint32_t offset, uint32_t k) { return closure_weights[off
 // rounding put just behind it as well
 static double margin = 1e-4;
 static float lift = 1e-4f;  // Of a ray's start off its surface
+static int kind = 0, thick = 0, front = 0; static double gap = 0, radius = 0.1;
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
@@ -427,6 +428,19 @@ static void buildScene(char id) {
             lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.001f * PI_F / 180), 0,
                 V(1e10f, 1e10f, 1e10f)});
             sun = 0, p_sun = 1;
+        }
+        if (id == 'B') {
+            // A wall across the box at z = 0, a lamp behind it (front: before it) at gap from it
+            tris.erase(tris.begin() + 10, tris.end()), offsets.resize(1);
+            for (const float z : {0.0f, 0.02f}) if (z == 0 || thick)
+                addQuad(0, V(-1, -1, z), V(1, -1, z), V(1, 1, z), V(-1, 1, z), white, V(0, 0, z == 0 && thick ? -1 : 1));
+            const float side = front ? 1 : -1, z = side * float(gap), c = side * float(radius + gap);
+            const V L = V(12, 12, 12);
+            if (kind == 0) lamps.push_back({V(0.1f, 0.05f, c), ZERO, ZERO, float(radius), 0, L});
+            if (kind == 3) lamps.push_back({V(0.1f, 0.05f, c), ZERO, ZERO, float(radius), 3, L});
+            // 1 facing the wall, 2 facing off it; a x b along the wall's side
+            if (kind == 1 || kind == 2) lamps.push_back({V(0.1f, 0.05f, z), V(0.2f, 0, 0), V(0, (kind == 1) == (front == 1) ? 0.2f : -0.2f, 0), 0, 1, L});
+            if (kind == 4) addQuad(1, V(-0.2f, -0.2f, z), V(0.2f, -0.2f, z), V(0.2f, 0.2f, z), V(-0.2f, 0.2f, z), lambert(ZERO, 12), V(0, 0, side));
         }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
@@ -1236,6 +1250,11 @@ int main(int argc, char** argv) {
         else if (key == "bounces") bounces = uint32_t(atoi(value.c_str()));
         else if (key == "out") out = value;
         else if (key == "rows") rows = value;
+        else if (key == "kind") kind = atoi(value.c_str());
+        else if (key == "gap") gap = atof(value.c_str());
+        else if (key == "radius") radius = atof(value.c_str());
+        else if (key == "thick") thick = atoi(value.c_str());
+        else if (key == "front") front = atoi(value.c_str());
         else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
             "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] [at=X] "
             "[out=DIR]\n", argv[0]); return 1; }
@@ -1248,7 +1267,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("1238A", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("1238AB", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1324,6 +1343,13 @@ int main(int argc, char** argv) {
                 failed += report(BDPT_NAME, scene, bd);
                 if (mode == "bdpt") ascii(bd);
                 if (!out.empty()) writePFM(stem + "bdpt.pfm", bd), writePFM(stem + "bdpt-splat.pfm", bd, true);
+            }
+            {
+                double most[2] = {0, 0}, splat = 0;
+                for (size_t i = 0; i < pt.pixel.size(); i++) most[0] = fmax(most[0], pt.pixel[i].mean()), most[1] = fmax(most[1], bd.pixel[i].mean());
+                for (double x : bd.splat) splat += x / bd.splat.size() / bd.frames;
+                printf("ROW kind %d gap %g thick %d front %d radius %g: pt %.3e +- %.1e most %.2e | bdpt %.3e +- %.1e most %.2e splats %.3e | %.0f s\n", kind, gap, thick, front, radius,
+                    pt.whole[0].mean(), pt.whole[0].se(), most[0], bd.whole[0].mean(), bd.whole[0].se(), most[1], splat, pt.seconds + bd.seconds);
             }
             if (scene == 'A') {
                 // The wall lit alike all over by the sun's irradiance, PI sin^2 L cos: 0.7 of it over PI
