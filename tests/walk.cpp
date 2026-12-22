@@ -317,6 +317,14 @@ bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
+// Whether shadow rays pass a sphere by, 1, and it glows, of the light's object, 2
+static bool shadowless = false;
+bool fcptShadowlessUsed() { return shadowless; }
+uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
+    const Shape& s = scene[hit.instance_index];
+    return !s.unshadowed ? 0 : !light.is_point_light && light.instance_index == hit.instance_index
+        && s.material.emissive.x > 0 ? 2 : 1;
+}
 bool fcptManifoldUsed() { return manifold_on; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instance_index == MESH_INST; }
@@ -619,7 +627,7 @@ static void hiddenObjects(int& failed) {
             furnace((std::string(name) + (kept ? ", resampled" : ", summed")).c_str(), lamp ? LAMP + V(0, 0, 3)
                 : V(0, 0, 3), lamp ? LAMP + V(1, 0, 4) : ZERO, 0.3f, due, failed);
         };
-        resampled = kept, summing = !kept;
+        resampled = kept, summing = !kept, shadowless = true;
         // A grey room of radius 5 about a lamp within a black globe shadow rays pass by: its wall lit alike all over, by
         // the lamp, 625 * 0.2^2 / 5^2 = 1, and by itself but for the globe's 0.5^2 / 5^2
         // L = 0.6 * (1 + 0.99 * L)
@@ -638,7 +646,7 @@ static void hiddenObjects(int& failed) {
         scene[1].unshadowed = false, scene[1].veiled = 1;
         row("ball in a veil", false, 0.6);
     }
-    resampled = summing = false;
+    resampled = summing = shadowless = false;
 }
 
 int main(int argc, char** argv) {
