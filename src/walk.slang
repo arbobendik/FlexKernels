@@ -2729,7 +2729,6 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     X(float3, scatter_in) X(float3, extinction_in) X(float, g_in) X(uint2, filling) X(float3, throughput) \
     X(float, density) X(float, wavelength) X(float3, spectral_weight) X(NEEVertex, nee_vertex) X(Vertex, prev) \
     X(bool, is_inside)
-#define WAVE_RESTIR(X) X(Reservoir, chain) X(float3, chain_throughput) X(float, threshold)
 #define WAVE_FIELD(T, n) T n;
 public struct WaveState {
     float2 raster;  // First, its 8-byte alignment leaving no tail padding: room for a second media slot in 256 bytes
@@ -2737,8 +2736,27 @@ public struct WaveState {
     uint camera_b; uint b; float3 color; float3 glow; uint seed; uint rpath;
     uint manifold_state; uint counts;
 };
-// What ReSTIR keeps of a path beside its state: its reconnection, its selection and the hits its reservoir is stored at
-public struct WaveRestir { WAVE_RESTIR(WAVE_FIELD) float sel_w_sum; Reservoir sel_r; Hit dom_hit; Hit path_hit; uint sel_random_state; };
+// What ReSTIR keeps of a path beside its state, 128 bytes: how to reconnect to it and its selection, of a reservoir what a
+// path's others don't tell: its seed is the path's, and its weight and confidence come with its end
+struct WaveSample { float2 uv; uint instance_index; uint triangle_index; float3 dir; float jac; uint path; uint bounces; };
+public struct WaveRestir {
+    WaveSample chain; WaveSample sel_r; float3 sel_f; float3 sel_radiance; float3 chain_throughput; float threshold;
+    float sel_w_sum; uint sel_random_state;
+};
+func waveSample(r: Reservoir) -> WaveSample {
+    let hit: Hit = reservoirHit(r);
+    return WaveSample(hit.uv, hit.instance_index, hit.triangle_index, r.dir, r.jac, r.path, r.bounces);
+}
+func waveReservoir(s: WaveSample, seed: uint) -> Reservoir {
+    var r: Reservoir = emptyReservoir();
+    r.seed = seed;
+    r.path = s.path;
+    r.jac = s.jac;
+    withReservoirHit(r, Hit(s.uv, s.instance_index, s.triangle_index, 0u, 0.0f));
+    r.dir = s.dir;
+    r.bounces = s.bounces;
+    return r;
+}
 // The launch's walk: the vertex to suspend at, whether resumed, whether suspended, not kept
 public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool suspended; };
 func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false; w.suspended = false; return w; }
@@ -2836,8 +2854,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #ifdef FK_WAVE
     if (wave.resume) {
 #define WAVE_LOAD(T, n) n = wave.s.n;
-#define WAVE_KEEP(T, n) if (RESAMPLE) n = wave.x.n;
-        WAVE_LOCALS(WAVE_LOAD) WAVE_RESTIR(WAVE_KEEP)
+        WAVE_LOCALS(WAVE_LOAD)
+        if (RESAMPLE) {
+            chain = waveReservoir(wave.x.chain, r.seed);
+            chain_throughput = wave.x.chain_throughput;
+            threshold = wave.x.threshold;
+        }
         // Constant where the scene has no volume or dispersion, a resumed path's too
         if (!scene.mediaUsed()) { scatter_in = float3(0.0f); extinction_in = float3(0.0f); g_in = 0.0f; }
         if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
@@ -2951,8 +2973,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #ifdef FK_WAVE
         if (b >= wave.stop) {
 #define WAVE_SAVE(T, n) wave.s.n = n;
-#define WAVE_KEPT(T, n) if (RESAMPLE) wave.x.n = n;
-            WAVE_LOCALS(WAVE_SAVE) WAVE_RESTIR(WAVE_KEPT)
+            WAVE_LOCALS(WAVE_SAVE)
+            if (RESAMPLE) {
+                wave.x.chain = waveSample(chain);
+                wave.x.chain_throughput = chain_throughput;
+                wave.x.threshold = threshold;
+            }
             wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
             wave.s.manifold_state = manifold_state | spared << 8u; wave.s.counts = counts;
             // Read for reconnections alone: without resampling none kept across the walk to be stored
@@ -4220,12 +4246,16 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     var r: Reservoir = emptyReservoir();
     var dom: Domain = {};
     var wave: WaveWalk = noWave();
+    // Seeds the selection, and its reservoir where no path is selected
+    let pixel_seed: uint = stream(hash(scene.frame()), path);
     if (resume) {
         scene.waveLoad(path, wave.s);
         sel.color = wave.s.color; sel.glow = wave.s.glow; r.seed = wave.s.seed; r.path = wave.s.rpath;
         if (!sel.sums) {
             scene.waveLoadRestir(path, wave.x);
-            sel.r = wave.x.sel_r; sel.w_sum = wave.x.sel_w_sum; sel.random_state = wave.x.sel_random_state;
+            sel.w_sum = wave.x.sel_w_sum; sel.random_state = wave.x.sel_random_state;
+            sel.r = waveReservoir(wave.x.sel_r, select(stream(pixel_seed, 0u), r.seed, sel.w_sum > 0.0f));
+            sel.r.f = wave.x.sel_f; sel.r.radiance = wave.x.sel_radiance;
         }
     } else {
         if (!scene.currentDomain(p, dom)) {
@@ -4233,18 +4263,15 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
             scene.waveSave(path, wave.s, UINT_MAX);
             return;
         }
-        let pixel_seed: uint = stream(hash(scene.frame()), path);
         sel.random_state = stream(pixel_seed, STREAM_SELECT);
         sel.r.seed = stream(pixel_seed, 0u);
-        wave.x.dom_hit = dom.hit;
         var seen: float3 = float3(0.0f);
         if (!beginPath(scene, p, path, scene.frame() * scene.samples(), dom, scale, r, dom, seen)) {
             scene.addColor(p, float4(seen, 1.0f));
-            if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), wave.x.dom_hit);
+            if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), dom.hit);
             scene.waveSave(path, wave.s, UINT_MAX);
             return;
         }
-        wave.x.path_hit = dom.hit;
     }
     wave.stop = select(stop, max(stop, wave.s.b + 1u), resume);
     wave.resume = resume;
@@ -4253,7 +4280,8 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     if (wave.suspended) {
         wave.s.color = sel.color; wave.s.glow = sel.glow; wave.s.seed = r.seed; wave.s.rpath = r.path;
         if (!sel.sums) {
-            wave.x.sel_r = sel.r; wave.x.sel_w_sum = sel.w_sum; wave.x.sel_random_state = sel.random_state;
+            wave.x.sel_r = waveSample(sel.r); wave.x.sel_f = sel.r.f; wave.x.sel_radiance = sel.r.radiance;
+            wave.x.sel_w_sum = sel.w_sum; wave.x.sel_random_state = sel.random_state;
             scene.waveSaveRestir(path, wave.x);
         }
         scene.waveSave(path, wave.s, scene.waveKey(wave.s.hit));
@@ -4261,11 +4289,8 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     }
     let seen: float3 = sel.glow / float(scene.samples());
     scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
-    if (!sel.sums) {
-        var hit: Hit = wave.x.dom_hit;
-        if (sel.r.seed == r.seed) hit = wave.x.path_hit;
-        scene.storeReservoirInitial(p, finalize(sel, 1.0f), hit);
-    }
+    // Its hit the path's own, none once resumed: CUDA, which alone has waves, stores none
+    if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), dom.hit);
     scene.waveSave(path, wave.s, UINT_MAX);
 }
 HOOK_EXPORT(wave, (path: uint, resume: bool, stop: uint), void, path, resume, stop)
