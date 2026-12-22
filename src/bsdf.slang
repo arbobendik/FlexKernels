@@ -957,7 +957,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 #endif
     let p_sheen_velvet: float = select(min(sheen_component, 1.0f), 1.0f,
         sheen_component > 0.0f && !(base_component > 0.0f));
-    let base_component_inv: float = (1.0f - p_sheen_velvet) / max(base_component, BIAS);
+    let base_component_inv: float = (1.0f - p_sheen_velvet) / max(base_component, LEAST_NORMAL);
     let p_diffuse: float = diffuse_component * base_component_inv;
     let p_reflect: float = reflect_component * base_component_inv;
     let p_refract: float = refract_component * base_component_inv;
