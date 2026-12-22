@@ -481,26 +481,29 @@ int main() {
     // A coat in flat light over a diffuse and over a plastic: all that leaves for light from one direction, by its
     // roughness, index and share, the base's gloss (index 1 for none) and albedo and the light's cosine. White returns the
     // 1 received, grey E + (1 - E) * albedo * (1 - R_i) / (1 - albedo * R_i), the coat's return E integrated apart
-    // from this code; toward a view at that cosine the same. The last one's normal is tilted aside from the light
+    // from this code; toward a view at that cosine the same. The last ones' normals lean aside from the light and, below 0,
+    // toward it, E then a face of slopes', each as much of it as is lit and seen past the upright risers between them
     const float COATS[][8] = {{0.3f, 1.5f, 1, 1, 1, 0.05f, 1}, {0.3f, 1.5f, 1, 1, 1, 0.2f, 1}, {0.3f, 1.5f, 1, 1, 1, 0.9f, 1}, {0.1f, 1.5f, 1, 1, 1, 0.1f, 1},
         {0.6f, 1.5f, 1, 1, 1, 0.1f, 1}, {0.3f, 2, 1, 1, 1, 0.1f, 1}, {0.3f, 1.5f, 0.5f, 1, 1, 0.1f, 1}, {0.3f, 1.5f, 1, 1.5f, 1, 0.1f, 1},
         {0.3f, 1.5f, 0.5f, 1.5f, 1, 0.05f, 1}, {0.3f, 1.5f, 1, 1, 0.2f, 0.05f, 0.4179f}, {0.3f, 1.5f, 1, 1, 0.2f, 0.9f, 0.1288f},
-        {0.3f, 1.5f, 1, 1, 1, 0.05f, 1, 10}};
+        {0.3f, 1.5f, 1, 1, 1, 0.05f, 1, 10}, {0.3f, 1.5f, 1, 1, 1, 0.05f, 1, -10}, {0.3f, 1.5f, 1, 1, 1, 0.2f, 1, -25},
+        {0.3f, 1.5f, 1, 1, 0, 0.05f, 0.2299f, -10}, {0.3f, 1.5f, 1, 1, 0, 0.05f, 0.0964f, -25}, {0.3f, 1.5f, 1, 1, 0, 0.2f, 0.0651f, -25}};
     for (const auto &b : COATS) {
         Material m = {Vector<float, 3>(b[4], b[4], b[4]), ZERO, 0.3f, 0, 0, b[3], ZERO, ONE, 1, ZERO, ZERO, 0.5f};
         m.coat = b[2], m.coat_roughness = b[0], m.coat_ior = b[1], m.coat_tint = ONE;
-        if (b[7] > 0) m.coat_normal = Vector<float, 3>(0, sinf(b[7] * PI / 180), cosf(b[7] * PI / 180));
+        const float lean = sinf(fabsf(b[7]) * PI / 180);
+        if (lean > 0) m.coat_normal = Vector<float, 3>(b[7] < 0 ? lean : 0, b[7] < 0 ? 0 : lean, cosf(b[7] * PI / 180));
         const Vector<float, 3> l(sqrtf(1 - b[5] * b[5]), 0, b[5]), from(-l.x, -l.y, -l.z);
         double seen = 0, sum = 0;
         // The coat's own return, alike from both sides, by sampling, as no grid of views holds a narrow highlight
         for (unsigned i = 0; i < 1u << 18; i++) {
             const SampleBSDF s = sampleBSDF(from, n, m, 1, b[3], hash(i), Vector<float, 2>(0, 0));
-            seen += s.throughput.x / (1 << 18), sum += (s.lobe == 5u && !(b[7] > 0)) * s.throughput.x / (1 << 18);
+            seen += s.throughput.x / (1 << 18), sum += (s.lobe == 5u && !(lean > 0)) * s.throughput.x / (1 << 18);
         }
         for (int i = 0; i < 512; i++) for (int j = 0; j < 1024; j++) {
             const float mu = (i + 0.5f) / 512, phi = (j + 0.5f) / 1024 * 2 * PI, across = sqrtf(1 - mu * mu);
             for (const unsigned lobe : {0u, 2u, 5u}) {
-                if (lobe == 5u && !(b[7] > 0)) continue;
+                if (lobe == 5u && !(lean > 0)) continue;
                 const SampleBSDF d = towardLobe(Vector<float, 3>(-across * cosf(phi), -across * sinf(phi), -mu), l, n, m, 1, b[3], lobe, hash(1024 * i + j));
                 if (d.pdf > 0) sum += d.throughput.x * d.pdf / l.z * mu * 2 * PI / 512 / 1024;
             }
