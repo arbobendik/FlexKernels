@@ -896,6 +896,7 @@ void HookScene_viewedLight_0(V light) { for (int c = 0; c < 3; c++) light_seen[c
 bool fcptSceneUnchanged() { return false; }
 bool fcptPreviousScenes() { return false; }
 bool fcptReservoirsKept() { return true; }
+bool fcptPools() { return false; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptMediaUsed() { return true; }
 // SMS's hooks, none of which a bidirectional path takes

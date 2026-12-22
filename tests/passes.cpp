@@ -181,6 +181,7 @@ Vector<uint32_t, 4> HookScene_reservoirTemporal_0(Vector<int32_t, 2> q, uint32_t
 }
 static bool kept = true;
 bool fcptReservoirsKept() { return kept; }
+bool fcptPools() { return false; }
 static Reservoir ended[W * H];
 static int ended_stores = 0;
 void HookScene_storeReservoirPrevious_0(Vector<int32_t, 2> p, Reservoir r, Hit) { ended_stores++, ended[p.y * W + p.x] = r; }
