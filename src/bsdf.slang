@@ -1207,8 +1207,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         let q: float = (1.0f - z) * (1.0f + z * (1.0f - z));
         loss = 1.0f / max(lossMean(alphas), BIAS);
         rebound = material.metallic * lossToward(alphas, dot(n_i, v)) * F * F * q / (1.0f - F * (1.0f - q));
-        // Round metal set to transmit keeps one factor for all angles
-        if (material.transmission > 0.0f && !(frame.alphas.x > 0.0f)) {
+        // Round metal set to transmit alone keeps one factor for all angles
+        if (material.transmission >= 1.0f && !(frame.alphas.x > 0.0f)) {
             let smoother: float = material.roughness;
             let alpha: float = smoother * smoother;
             let lost: float = select(0.0f, pow(alpha, 1.81585f) * (2.15372f - 0.73285f * alpha)

@@ -439,6 +439,18 @@ int main() {
             sum, seen, bad ? " FAILED" : "");
         failed |= bad;
     }
+    // White metal set to transmit returns what it does opaque, seen head on and flat
+    for (const float transmission : {0.5f}) for (const float mu : {1.0f, 0.1f}) {
+        const Material metal = {ONE, ZERO, 1, 1, transmission, 1.5f, ONE, ONE, 1};
+        const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, -mu);
+        double seen = 0;
+        for (unsigned i = 0; i < 1u << 18; i++)
+            seen += sampleBSDF(in_dir, n, metal, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+        const bool bad = !(fabs(seen - 1) < 0.01);
+        printf("white metal of roughness 1 set to transmit %g at cosine %g: %.4f of 1%s\n", transmission, mu, seen,
+            bad ? " FAILED" : "");
+        failed |= bad;
+    }
     // White plastic, gloss over a diffuse, in flat light: all that leaves it for light from one direction, the 1 received
     // within the fit, and as much toward a view at the same cosine, by its roughness, index, that cosine and its
     // anisotropy, along x
