@@ -824,6 +824,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptStoredDomainTemporal($0, $1, $2)") \
     XB(bool, sceneUnchanged, (), false, "fcptSceneUnchanged()") \
     XB(bool, previousScenes, (), false, "fcptPreviousScenes()") \
+    /* Whether the reservoirs this frame ends with are read again, by its next frame or another view */ \
+    XB(bool, reservoirsKept, (), true, "fcptReservoirsKept()") \
     XC(Domain, centerDomain, (int2 p, bool previous), "fcptCenterDomain($0, $1)") \
     XC(void, storeTemporalNeighbor, (int2 p, int2 q), "fcptStoreTemporalNeighbor($0, $1)") \
     XC(int2, loadTemporalNeighbor, (int2 p), "fcptLoadTemporalNeighbor($0)") \
@@ -3785,6 +3787,15 @@ public func restir_shift<S: IScene>(scene: S, workgroup_id: uint3, local_invocat
     }
 }
 
+// offerShifted of what the weight and the target need of a reservoir, its place in the pass in the seed's
+[ForceInline] func offerFrom(inout sel: Selection, place: uint, w: float, jac: float, shifted: Shift, mis: float) {
+    var r: Reservoir = emptyReservoir();
+    r.seed = place;
+    r.w = w;
+    r.jac = jac;
+    offerShifted(sel, r, shifted, mis);
+}
+
 // Paired spatial reuse with pairwise MIS (Sec. 3) and shading with vector-valued weights (Sec. 6.3)
 public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
@@ -3794,11 +3805,15 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
         scene.storeReservoirPrevious(p, emptyReservoir(), dom.hit);
         return;
     }
-    let r: Reservoir = scene.loadReservoirTemporal(p);
+    // Of a reservoir its layers 0 and 1 alone, seed, path, w, c, then f and jac
+    let head: float4 = asfloat(scene.reservoirTemporal(p, 0u));
+    let target: float4 = asfloat(scene.reservoirTemporal(p, 1u));
     var count: float = 0.0f;
-    var c_sum: float = r.c;
-    // Each neighbour's partner and whether it has a domain, once for both loops; partner() takes t < 3
-    var partners: int2[3];
+    var c_sum: float = head.w;
+    // Each neighbour's partner and whether it has a domain, once for both loops, then p; partner() takes t < 3
+    var partners: int2[4];
+    partners[3] = p;
+    var w_n: float[3];
     var c_n: float[3];
     var domains: uint = 0u;
     for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
@@ -3808,12 +3823,14 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
         if (scene.currentDomain(q, neighbor)) {
             domains |= 1u << t;
             count += 1.0f;
-            c_n[t] = asfloat(scene.reservoirTemporal(q, 0u).w);
+            let neighbor_head: float4 = asfloat(scene.reservoirTemporal(q, 0u));
+            w_n[t] = neighbor_head.z;
+            c_n[t] = neighbor_head.w;
             c_sum += c_n[t];
         }
     }
-    let c_pair: float = r.c / max(count, 1.0f);
-    let p_c: float = resamplingTarget(r.f);
+    let c_pair: float = head.w / max(count, 1.0f);
+    let p_c: float = resamplingTarget(target.xyz);
     var canonical_mis: float = select(0.0f, 1.0f, count == 0.0f);
     var sel: Selection = emptySelection();
     sel.random_state = stream(stream(hash(scene.frame()), global_invocation_id.x + scene.renderSize().x * global_invocation_id.y), STREAM_SELECT + 2u);
@@ -3828,17 +3845,25 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
             }
             let to_here: float4 = asfloat(scene.shiftData(q, t));
             if (any(to_here.xyz != float3(0.0f)) && c_n[t] > 0.0f) {
-                let neighbor: Reservoir = scene.loadReservoirTemporal(q);
+                let neighbor: float4 = asfloat(scene.reservoirTemporal(q, 1u));
                 // Pairwise MIS weight of the neighbor's sample, g_here its target shifted to the current pixel
-                let p_n: float = resamplingTarget(neighbor.f);
-                offerShifted(sel, neighbor, Shift(to_here.xyz, to_here.w),
+                let p_n: float = resamplingTarget(neighbor.xyz);
+                offerFrom(sel, t, w_n[t], neighbor.w, Shift(to_here.xyz, to_here.w),
                     share * c_n[t] * p_n / (c_n[t] * p_n + c_pair * resamplingTarget(to_here.xyz)));
             }
         }
     }
-    offerShifted(sel, r, Shift(r.f, 1.0f), canonical_mis);
-    scene.storeReservoirPrevious(p, finalize(sel, c_sum), dom.hit);
-    scene.storePreviousLayer(p, 5u, uint4(asuint(dom.hit.uv), 0u, 0u));
+    offerFrom(sel, 3u, head.z, target.w, Shift(target.xyz, 1.0f), canonical_mis);
+    if (scene.reservoirsKept()) {
+        // The rest of the sample selected, none where nothing was offered
+        var kept: Reservoir = emptyReservoir();
+        if (sel.w_sum > 0.0f) kept = scene.loadReservoirTemporal(partners[sel.r.seed]);
+        kept.f = sel.r.f;
+        kept.jac = sel.r.jac;
+        sel.r = kept;
+        scene.storeReservoirPrevious(p, finalize(sel, c_sum), dom.hit);
+        scene.storePreviousLayer(p, 5u, uint4(asuint(dom.hit.uv), 0u, 0u));
+    }
     scene.addColor(p, float4(sel.color, 0.0f));
 }
 
