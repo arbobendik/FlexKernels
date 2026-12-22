@@ -732,14 +732,19 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // The VNDF's density of the half vector for the refraction and the reflection alone, where its lobe has a share
     if (select(w.p_reflect, w.p_refract, refracted) > 0.0f) {
         let pdf_h: float = vndfPDF(v, ggx_n, n_i, abs(n_dot_v), alpha, frame, w.v_dot_h);
+        let G1_l: float = maskingG1(out_dir, n_i, select(1.0f, -1.0f, refracted), alpha, frame);
+        // Off rough glass G1_l is the chance to leave, in the density, as sampleBSDF draws it
+        let glass: bool = roughGlass(material, eta_i, eta_o);
+        let leaves: float = select(1.0f, G1_l, glass);
+        let masked: float = select(G1_l, 1.0f, glass);
         if (refracted) {
             // Refraction
-            pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o);
-            throughputs[1] = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), material, w);
+            pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o) * leaves;
+            throughputs[1] = refractBSDF(masked, material, w);
         } else {
             // Reflection at out_dir's reflective half vector
-            pdfs[2] = reflectPDF(pdf_h, w);
-            throughputs[2] = reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w)
+            pdfs[2] = reflectPDF(pdf_h, w) * leaves;
+            throughputs[2] = reflectBSDF(masked, w)
                 * layersToward(out_dir, n_i, material, w.bare, w.crossed, w.coat_gloss, w.viewed);
         }
     }
@@ -1886,12 +1891,27 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 #endif
     // The VNDF's density of ggx_n, the refraction's and the reflection's
     let pdf_h: float = vndfPDF(v, ggx_n, n_i, n_i_dot_v, alpha, frame, w.v_dot_h);
-    // Refractive case
-    if (u - toon_share < w.p_diffuse + w.p_refract) {
-        return refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+    // Refractive case, otherwise assume reflective case
+    let refracts: bool = u - toon_share < w.p_diffuse + w.p_refract;
+    var sampled: SampleBSDF;
+    if (refracts) {
+        sampled = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+    } else {
+        sampled = reflectSample(in_dir, ggx_n, n_i, alpha, frame, material, w, pdf_h, random_state);
     }
-    // Otherwise assume reflective case.
-    return reflectSample(in_dir, ggx_n, n_i, alpha, frame, material, w, pdf_h, random_state);
+    if (roughGlass(material, eta_i, eta_o)) {
+        let G1_l: float = maskingG1(sampled.unit_direction, n_i, select(1.0f, -1.0f, refracts), alpha, frame);
+        let random_g: Random = pcg(stream(random_state, STREAM_FACETS));
+        sampled.pdf *= G1_l;
+        if (random_g.value < G1_l) {
+            sampled.throughput /= G1_l;
+        } else {
+            sampled.throughput = select(w.onward / w.p_reflect, refractBSDF(1.0f, material, w), refracts);
+            sampled = bounceOn(sampled, n_i, alpha, frame, material, eta_i, eta_o, random_g.state, float3(0.0f), 0.0f,
+                false, false).sampled;
+        }
+    }
+    return sampled;
 }
 
 // Rough glass: past G1_l of a bounce another facet stops it, where it bounces on, not lost: Smith's microsurface
