@@ -1114,6 +1114,11 @@ int main() {
             printf("rough %.2f met once: white metal that transmits %.4f of 1, opaque %.4f; half metal, half glass off their"
                 " blend by %+.4f, with plastic %+.4f%s\n", rough, both, metal, half, third, ok ? "" : "  FAILED");
         }
+        // A little metal in glass, whose light meets the facets again most often: by random numbers of its own
+        const double little = once(0.2f, 1, 1, 0.95f) - (0.2 * once(1, 0, 1, 0.95f) + 0.8 * once(0, 1, 1, 0.95f));
+        failed += fabs(little) >= 0.01;
+        printf("rough 1.00 met once head-on: a fifth metal, the rest glass off their blend by %+.4f%s\n", little,
+            fabs(little) < 0.01 ? "" : "  FAILED");
         bounces = before, summing = false;
     }
     // Each wavelength's weights integrate to white: a dispersive glass in the white sky keeps 1 in red, the channel
