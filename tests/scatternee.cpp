@@ -33,6 +33,7 @@ static bool shadow_first = true, blocked = false;
 bool fcptShadowFirst() { return shadow_first; }
 bool fcptShadowlessUsed() { return false; }
 uint32_t HookScene_shadowless_0(Hit, Hit) { return 0; }
+bool fcptPathTold() { return false; }
 bool fcptWorldReadsPath() { return false; }
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
