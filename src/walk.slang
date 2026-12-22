@@ -1660,6 +1660,11 @@ func lastVertex<S: IScene>(scene: S, counts: uint, resampled: bool) -> uint {
         most > LAST_VERTEX && !resampled);
 }
 
+// A sampled lobe's BSDF slot
+[ForceInline] func lobeSlot(lobe: uint) -> uint {
+    return lobe - select(0u, 1u, lobe == LOBE_SHEEN_VELVET) - select(0u, 2u, lobe == LOBE_TOON);
+}
+
 // Kind of a sampled lobe's bounce: diffuse and sheen reflection, transmission through the surface, else glossy
 [CudaDeviceExport] public func bounceKind(lobe: uint, through: bool) -> uint {
     let spread_out: bool = lobe == LOBE_DIFFUSE || lobe == LOBE_SHEEN_VELVET || lobe == LOBE_TOON;
@@ -3060,8 +3065,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                         && isTranslucent(material) && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
                     BSDF(ray.unit_direction, dir, surface.smooth_n, material, eta.x, eta.y, crossing, facets,
                         throughputs, pdfs);
-                    let slot: uint = lobe_index - select(0u, 1u, lobe_index == LOBE_SHEEN_VELVET)
-                        - select(0u, 2u, lobe_index == LOBE_TOON);
+                    let slot: uint = lobeSlot(lobe_index);
                     // Directions the lobe can't sample carry no throughput
                     if (pdfs[slot] > 0.0f) {
                         lobe = SampleBSDF(dir, throughputs[slot] * closure_total, surface.random_state,
