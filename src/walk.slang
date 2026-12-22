@@ -766,14 +766,17 @@ func turnToSide(inout sampled: SampleBSDF, in_dir: float3, smooth_n: float3, geo
     if (material.transmission > 0.0f && material.roughness > 0.0f && (far || sampled.lobe == LOBE_REFLECT)) {
         var rest: float3;
         let onward: float4 = meetAgain(in_dir, smooth_n, material, eta, facets, far, rest);
-        if (pcg(stream(sampled.random_state, STREAM_ONWARD)).value < onward.w) {
+        // Drawn from here on by numbers of its own: by the first meeting's, the facet and the lobe that sent it there would
+        // choose again
+        let turn: Random = pcg(stream(sampled.random_state, STREAM_ONWARD));
+        if (turn.value < onward.w) {
             var glass: Material = material;
             glass.metallic = 0.0f;
             glass.transmission = 1.0f;
             // A refraction meets the face again from its other side
             let again: SampleBSDF = sampleBSDF(sampled.unit_direction, geometry_n, glass, select(eta.x, eta.y, far),
-                select(eta.y, eta.x, far), drawFacets(sampled.unit_direction, geometry_n, glass, sampled.random_state),
-                sampled.random_state, float2(0.0f));
+                select(eta.y, eta.x, far), drawFacets(sampled.unit_direction, geometry_n, glass, turn.state),
+                turn.state, float2(0.0f));
             sampled.unit_direction = again.unit_direction;
             sampled.refracted = again.refracted != far;
             sampled.throughput = onward.xyz * again.throughput;
