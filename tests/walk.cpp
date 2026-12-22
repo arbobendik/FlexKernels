@@ -18,6 +18,7 @@ static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
 static bool mesh_encloses = false, manifold_on = false;
+static bool mesh_halved = false;  // The mesh of IOR 1.2 where its first corner lies at x < 0, a material of its own
 static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
@@ -138,6 +139,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const V ng = normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0]));
         const V ns = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
         Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        if (mesh_halved && tr.p[0].x < 0) surface.material.ior = 1.2f;
         if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
         if (hit.triangle_index == mesh_light) surface.material.emissive = scaled(ONE, 5);
         return surface;
@@ -327,6 +329,7 @@ bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
+uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
 bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instance_index == MESH_INST; }
 // FCPT's seeding (adapter.cuh's fcptSampleManifoldCaster): a direction from origin in a cone about axis, of cosine
 // 0.94, 0.57 or -1 (the sphere) for u.x < 0.5, < 0.85, else; the first caster along it, past up to 31 clear surfaces.
@@ -2140,6 +2143,15 @@ int main() {
             scene[1].opens = 0.1f;
             check("layer clear by the ray's length in a pane", under, down, 1, 1 << 14, false, false, exact({1, 2}));
             scene.resize(1);
+            // One mesh of two glasses, a water sheet waving, of IOR 1.2 on one side and 1.5 on the other: against the path
+            // tracer alone, no closed form
+            buildSheet(16, 4, -1.6f, 1.6f, -1.6f, 1.6f, [](float a, float b) { return 1 + 0.06f * cosf(5 * a + 0.4f) * cosf(3 * b); },
+                [](float a, float b) { return Vector<float, 2>(-0.3f * sinf(5 * a + 0.4f) * cosf(3 * b), -0.18f * cosf(5 * a + 0.4f) * sinf(3 * b)); });
+            mesh_light = mesh.size(), mesh_hi.z = 3.001f;
+            mesh.push_back({{V(-0.6f, -0.5f, 3), V(0.7f, -0.4f, 3), V(0.1f, 0.8f, 3)}, {up, up, up}});
+            bounces = 1, mesh_halved = true;
+            check("one mesh of two glasses", under, down, 1, 1 << 16);
+            mesh_halved = false;
             // A clear pane through a sphere lamp of radius 0.4 above its middle: the lamp's light from within, sent out
             // through the pane, beside what its lower cap sends straight down
             buildSheet(4, 2, -1, 7, -4, 4, [](float, float) { return 0.1f; }, [](float, float) { return Vector<float, 2>(0, 0); });
