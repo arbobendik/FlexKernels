@@ -307,7 +307,8 @@ bool fcptVaryingUsed() { return true; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
-bool fcptMediaUsed() { return true; }
+static bool media = true;  // Else glass absorbs by its material alone
+bool fcptMediaUsed() { return media; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
@@ -1168,6 +1169,33 @@ int main() {
     ball.absorption = scaled(ONE, 0.5f);
     scene = {{center, 1, false, ball, 0.5f, true, none}};
     furnace("cutout absorber", V(0, 0, 5), center, 0.1f, 4 * 0.0685110023574737, failed);
+    // Inside smooth glass of absorption 0.5 without media, seen straight through 0.5 of it, 1 - F_0 = 0.96: an emitter of 1,
+    // 0.96 * 0.5^0.5, and a white ball under a lamp of 1, 0.4 above it, the only light, 0.96 * 0.5^(0.5 + 0.4) / (PI * 0.4^2);
+    // and through all of it, absorbed once and no more past it, the emitter 2 behind, 0.96^2 * 0.5^2. Glass not closed, of no
+    // way through it, absorbs none of the first
+    ball = dielectric(1.5f);
+    ball.absorption = scaled(ONE, 0.5f);
+    media = false, sky = 0;
+    for (int restir = 0; restir < 2; restir++) {
+        summing = !restir, bounces = 2;
+        scene = {{center, 1, false, ball, 1, true, none}, {center - V(0, 0, 3.5f), 0.5f, false, lambert(0, 1), 1, false, none}};
+        furnace(restir ? "emitter behind coloured glass" : "emitter behind coloured glass, ReSTIR off", center + V(0, 0, 4), center, 0,
+            0.96 * 0.96 * 0.25, failed);
+        bounces = 1, scene[1] = {center, 0.5f, false, lambert(0, 1), 1, false, none};
+        furnace(restir ? "emitter in coloured glass" : "emitter in coloured glass, ReSTIR off", center + V(0, 0, 4), center, 0,
+            0.96 * sqrt(0.5), failed);
+        scene[0].encloses = false;
+        furnace(restir ? "emitter in open coloured glass" : "emitter in open coloured glass, ReSTIR off", center + V(0, 0, 4), center, 0, 0.96, failed);
+        scene[0].encloses = true;
+        scene[1].material = lambert(1, 0);
+        const V at = sun_pos;
+        const float intensity = sun_intensity;
+        sun = true, sun_pos = center + V(0, 0, 0.9f), sun_intensity = 1;
+        furnace(restir ? "lamp in coloured glass" : "lamp in coloured glass, ReSTIR off", center + V(0, 0, 4), center, 0,
+            0.96 * pow(0.5, 0.9) / (3.14159265 * 0.16), failed);
+        sun = false, sun_pos = at, sun_intensity = intensity;
+    }
+    media = true, summing = false;
     // Emitter of 1 inside each, seen straight: 0 hidden; visible 1, 1, 1 and e^-0.6
     bounces = 4, sky = 0, sun = false, camera_fog = none;
     for (int restir = 0; restir < 2; restir++) {
