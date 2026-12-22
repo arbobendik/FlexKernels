@@ -91,9 +91,9 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 coat;
     __extern_cpp public float p_coat;
     __extern_cpp public float translucent_share;
-    // A stretched metal's rebounces: their albedo and their share toward l, loss.x + mu * (loss.y + mu * loss.z)
+    // A metal's rebounces: their albedo, and 1 / lossMean, their share toward l being lossToward
     __extern_cpp public float3 rebound;
-    __extern_cpp public float3 loss;
+    __extern_cpp public float loss;
     // diffuse_weight of the light leaving behind, which crosses a coat once
     __extern_cpp public float3 translucent_weight;
     // sqrt(F0) of the gloss over the diffuse, 0 without
@@ -951,7 +951,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
     var share: float = translucentShare(material);
     if (coated && share > 0.0f) {
-        // Its two sides' weights, a stretched metal's rebounces in both, by translucentShare, the share of the one behind
+        // Its two sides' weights, a metal's rebounces in both, by translucentShare, the share of the one behind
         // weighted alike; uncoated, both sides weigh the same, their shares as they are
         let front: float = diffuse_component;
         let back: float = max(rgb_to_greyscale(translucent_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
@@ -975,7 +975,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, share, rebound_weight, float3(0.0f), translucent_weight, 0.0f,
+        coat_component * base_component_inv, share, rebound_weight, 0.0f, translucent_weight, 0.0f,
         half.F_dielectric * (material.transmission * (1.0f - material.metallic)) * scale * layer.up,
         float3(1.0f), float3(0.0f), float2(0.0f));
 }
@@ -1189,60 +1189,38 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         toon = mark * material.albedo;
     }
 #endif
-    // Metal: on-surface rebounces of the metallic lobe, summed as a series: a ray single scattering loses meets
-    // the microsurface again and leaves with Ebar, else bounces on, each meeting weighted by F = metalMean
-    // albedo = F * E + F^2 * Ebar * (1 - E) / (1 - F * (1 - Ebar)), E(mu) taken as Ebar
-    // => albedo = F * Ebar * m, m = 1 / (1 - F * (1 - Ebar))
-    // Limited per view so that no view returns more than it receives: m <= 1 / E_up(mu, r) with E_up >= E
-    // 1 - Ebar(alpha) = alpha^1.81585 * (2.15372 - 0.73285 alpha) / (1 + 1.28095 alpha), alpha = r^2: a fit of the
-    // white GGX lobe's average single-bounce return, measured by sampleBSDF, off by at most 0.0005
-    // E_up(mu, r) = 1.000645 - sum c_ij r^i mu^j (i >= 1, i + j <= 4): a fit of the single-bounce return from above,
-    // at or above it at every measured (mu, r), at most 0.118 (low r, grazing) and on average 0.014 above it
-    // r = roughness; anisotropic metal takes r of its smoother axis, whose single bounce returns the most, so its E_up
-    // stays above
-    //
-    // Stretched metal: that E_up lies far above E where the axes differ, and any factor of the view alone returns more
-    // than 1 of flat light, so what a bounce loses comes back as a term of its own, alike from both sides:
-    // BSDF = color * loss(v) * loss(l) / (PI * mean), drawn with the diffuse
-    // z = 1 - 1 / sqrt((1 + alpha_x^2) * (1 + alpha_y^2)), a = min(alpha_x, alpha_y), p = z / (0.04 + z)
-    // loss(mu) = z * (0.8276 - 0.2227 a + mu * (1.6401 p + z * (0.3554 a - 1.0135)) - mu^2 * 0.47 p): a fit of
-    // 1 - E from below for r in [0.02, 1] and aspect in [0.01, 1], 0.8276 a margin below the fit's 0.828
-    // mean = 2 * integral_0^1 mu * loss(mu) dmu = loss.x + 2 / 3 * loss.y + loss.z / 2
-    // => white returns E + loss(mu) <= 1 from either side, a white ball at least 0.93
+    // Metal: what a bounce loses toward v, lossToward(v), meets the facets again and comes back as a term of its own, alike
+    // from both sides, drawn with the diffuse:
+    // BSDF = color * lossToward(v) * lossToward(l) / (PI * mean), mean lossMean
+    // => white returns the 1 it receives from either side, as far as the loss fits. By 1 - G1_l at the facet drawn in
+    // place of its mean lossToward(v) it would exactly, but one light sample on rough metal vary by 30 % and more
     // color = F^2 * q / (1 - F * (1 - q)): F at the bounce lost and at each after it, which leaves with the chance
-    // q = (1 - z) * (1 + z * (1 - z)): colored balls within 0.04 of light walked between Smith's microfacets for r in
-    // [0.3, 1] and aspect in [0.1, 0.85]
-    // fade: from the isotropic factor to the term over the first fifth of difference between the axes, a transition,
-    // not physics
+    // q = (1 - z) * (1 + z * (1 - z)), z = 1 - 1 / sqrt((1 + alpha_x^2) * (1 + alpha_y^2)): colored balls within 0.04 of
+    // light walked between Smith's microfacets for r in [0.3, 1] and aspect in [0.1, 0.85]
     var rebounce: float3 = float3(1.0f);
     var rebound: float3 = float3(0.0f);
-    var loss: float3 = float3(0.0f);
+    var loss: float = 0.0f;
     if (material.metallic > 0.0f) {
-        let smoother: float = select(material.roughness, sqrt(min(frame.alphas.x, frame.alphas.y)),
-            frame.alphas.x > 0.0f);
-        let alpha: float = smoother * smoother;
-        let lost: float = select(0.0f, pow(alpha, 1.81585f) * (2.15372f - 0.73285f * alpha)
-            / (1.0f + 1.28095f * alpha), alpha > 0.0f);
-        let mu: float = clamp(dot(n_i, v), 0.0f, 1.0f);
-        let return_up: float = min(1.000645f - smoother * (0.003755f + mu * (-0.041334f + mu * (-0.909385f
-            + mu * 0.352754f))) - smoother * smoother * (0.276028f + mu * (1.270234f + mu * 0.0474f))
-            - smoother * smoother * smoother * (0.314529f - mu * 0.348307f)
-            + smoother * smoother * smoother * smoother * 0.272297f, 1.0f);
+        let alphas: float2 = metalAlphas(material, frame);
         let F: float3 = metalMean(material);
-        rebounce = min(1.0f / (1.0f - F * lost), float3(1.0f / max(return_up, BIAS)));
-        if (frame.alphas.x > 0.0f) {
-            let a: float = min(frame.alphas.x, frame.alphas.y);
-            let z: float = 1.0f - 1.0f / sqrt((1.0f + frame.alphas.x * frame.alphas.x)
-                * (1.0f + frame.alphas.y * frame.alphas.y));
-            let p: float = z / (0.04f + z);
-            loss = float3(0.8276f - 0.2227f * a, 1.6401f * p + z * (0.3554f * a - 1.0135f), - 0.47f * p);
-            let mean: float = loss.x + loss.y * (2.0f / 3.0f) + loss.z * 0.5f;
-            loss /= mean;
-            let q: float = (1.0f - z) * (1.0f + z * (1.0f - z));
-            let fade: float = min(5.0f - 5.0f * a / max(frame.alphas.x, frame.alphas.y), 1.0f);
-            rebounce = mix(rebounce, float3(1.0f), fade);
-            rebound = fade * material.metallic * z * mean * (loss.x + mu * (loss.y + mu * loss.z)) * F * F * q
-                / (1.0f - F * (1.0f - q));
+        let z: float = 1.0f - 1.0f / sqrt((1.0f + alphas.x * alphas.x) * (1.0f + alphas.y * alphas.y));
+        let q: float = (1.0f - z) * (1.0f + z * (1.0f - z));
+        loss = 1.0f / max(lossMean(alphas), BIAS);
+        rebound = material.metallic * lossToward(alphas, dot(n_i, v)) * F * F * q / (1.0f - F * (1.0f - q));
+        // Round metal set to transmit keeps one factor for all angles
+        if (material.transmission > 0.0f && !(frame.alphas.x > 0.0f)) {
+            let smoother: float = material.roughness;
+            let alpha: float = smoother * smoother;
+            let lost: float = select(0.0f, pow(alpha, 1.81585f) * (2.15372f - 0.73285f * alpha)
+                / (1.0f + 1.28095f * alpha), alpha > 0.0f);
+            let mu: float = clamp(dot(n_i, v), 0.0f, 1.0f);
+            let return_up: float = min(1.000645f - smoother * (0.003755f + mu * (-0.041334f + mu * (-0.909385f
+                + mu * 0.352754f))) - smoother * smoother * (0.276028f + mu * (1.270234f + mu * 0.0474f))
+                - smoother * smoother * smoother * (0.314529f - mu * 0.348307f)
+                + smoother * smoother * smoother * smoother * 0.272297f, 1.0f);
+            rebounce = min(1.0f / (1.0f - F * lost), float3(1.0f / max(return_up, BIAS)));
+            rebound = float3(0.0f);
+            loss = 0.0f;
         }
     }
     // Under a coat too: what leaves in front is weighed by what the coat passes of the light from l, as coatLayer's up is
@@ -1402,9 +1380,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         }
         f *= pass * (1.0f - material.sheen * min(sheenProfile(l, n_i, material).albedo, 1.0f));
     }
-    // A stretched metal's rebounces in front: + rebound * loss(l) / mean
-    if (!through && w.loss.x > 0.0f) {
-        f += w.rebound * ((w.loss.x + mu * (w.loss.y + mu * w.loss.z)) / side);
+    // A metal's rebounces in front: + rebound * lossToward(l) / mean
+    if (!through && w.loss > 0.0f) {
+        f += w.rebound * (lossToward(metalAlphas(material, anisotropicFrame(material, n_i)), mu) * w.loss / side);
     }
     return f / w.p_diffuse;
 }
