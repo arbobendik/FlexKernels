@@ -1451,10 +1451,10 @@ func skySeen<S: IScene, let SKIP: uint = 6u>(scene: S, in_dir: float3, dir: floa
 [ForceInline]
 func skySeenPast<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
     is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint) -> float3 {
-    if (skip_slot == 1u) {
+    if (scene.manifoldUsed() && skip_slot == 1u) {
         return skySeen<S, 1u>(scene, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth);
     }
-    if (skip_slot == 2u) {
+    if (scene.manifoldUsed() && skip_slot == 2u) {
         return skySeen<S, 2u>(scene, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth);
     }
     return skySeen<S, 6u>(scene, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth);
