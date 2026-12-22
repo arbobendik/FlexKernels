@@ -127,7 +127,7 @@ __device__ Result evaluate(const Case& c) {
     FixedArray<Vec, 6> throughputs;
     FixedArray<float, 6> pdfs;
     BSDF(in_dir, out_dir, n, material, c.in[18], c.in[19], refracted, drawFacets(in_dir, n, material, c.random_state),
-        &throughputs, &pdfs);
+        c.random_state, &throughputs, &pdfs);
     const float pdf = 0.5f + c.in[17];
     float balance[3] = {}, power[3] = {};
     for (int i = 0; i < 6; i++) {
