@@ -1101,6 +1101,28 @@ int main() {
             && fmax(sampled_se, furnace_se) <= ROW_ERROR * escaped;
         failed += !alike;
         printf("world by ray kind: sampled and escaped %s%s\n", alike ? "agree" : "differ", alike ? "" : "  FAILED");
+        // At its last vertex a path still finds the light no light sample holds, once: a smooth gloss's over a diffuse, and what
+        // rough metal under a tilted normal turns back to its side of the face, resampled and summed
+        const uint32_t kept_bounces = bounces;
+        lobe_world = false, bounces = 0, furnace_paths = 1 << 18;
+        for (const bool turned : {false, true}) {
+            scene[0].material = turned ? Material{ONE, ZERO, 0.5f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO}
+                : Material{scaled(ONE, 0.8f), ZERO, 0, 0, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+            scene[0].tilt = turned ? 0.8f : 0;
+            cdf = false;
+            const double due = furnace(turned ? "last vertex, turned back" : "last vertex, smooth gloss", camera, center, 0.3f, NAN,
+                failed), due_se = furnace_se;
+            cdf = true;
+            for (const bool sums : {false, true}) {
+                summing = sums;
+                const double lit = furnace(sums ? "  sky sampled, ReSTIR off" : "  sky sampled", camera, center, 0.3f, NAN, failed);
+                const bool found = fabs(lit - due) < 4 * hypot(furnace_se, due_se) && fmax(furnace_se, due_se) <= ROW_ERROR * due;
+                failed += !found;
+                printf("light at the last vertex: %.5f of %.5f%s\n", lit, due, found ? "" : "  FAILED");
+            }
+            summing = false;
+        }
+        scene[0].tilt = 0, bounces = kept_bounces, furnace_paths = 1 << 17;
         // A world reading no Light Path keeps main's walk bit for bit, its stored sky radiance the world times the
         // transmittance: two diffuse spheres side by side under a sky of 0.7, sampled
         cdf = true, lobe_world = false, sky = 0.7f, digest = 1469598103934665603ull, unit_normals = false;

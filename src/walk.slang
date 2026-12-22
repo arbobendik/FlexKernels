@@ -3855,9 +3855,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             counts = counted(counts, BOUNCE_TRANSPARENT);
             last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared;
         }
-        // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
-        // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
-        var last: bool = (live && b >= last_b && (nee || !scatter)) || (!live && !passing);
+        // A last vertex sampling light ends the walk, one without, or whose ray its light sample can't hold (no VERTEX_LIT), as
+        // a mirror's in a gloss or one turned back to its side of the face, traces its BSDF ray for what it meets alone, past
+        // which a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
+        var last: bool = (live && b >= last_b && ((nee && (straight || nee_vertex.has(VERTEX_LIT))) || !scatter))
+            || (!live && !passing);
         if (live && last && scatter && (hair || !environmentMapped(scene))) {
             let depth: uint = TOLD_DEPTH(b);
             last = !skyLit(scene, ray.unit_direction, depth, prev.lobe)
