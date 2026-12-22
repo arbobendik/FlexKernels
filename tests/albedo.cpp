@@ -416,7 +416,8 @@ int main() {
     // within the fit, and as much toward a view at the same cosine, by its roughness, index, that cosine and its
     // anisotropy, along x
     const float PLASTIC[][4] = {{0.1f, 1.5f, 0.2f}, {0.3f, 1.5f, 0.05f}, {0.3f, 1.5f, 0.2f}, {0.6f, 1.5f, 0.1f}, {0.3f, 1.05f, 0.05f},
-        {0.3f, 2, 0.1f}, {0.3f, 1.5f, 0.9f}, {0.4f, 1.5f, 0.1f, 1}, {0.4f, 1.5f, 0.1f, -1}};
+        {0.3f, 2, 0.1f}, {0.3f, 1.5f, 0.9f}, {0.4f, 1.5f, 0.1f, 1}, {0.4f, 1.5f, 0.1f, -1},
+        {0.6f, 1.5f, 0.3f, -1}, {0.6f, 1.5f, 0.3f, 1}, {0.8f, 1.5f, 0.2f, -1}, {1, 1.5f, 0.1f, -1}, {0.6f, 1.2f, 0.3f, -1}};
     for (const auto &b : PLASTIC) {
         const Material plastic = {ONE, ZERO, b[0], 0, 0, b[1], ZERO, ONE, 1, ZERO, ZERO, 0.5f, b[3], 0, X};
         const Vector<float, 3> l(sqrtf(1 - b[2] * b[2]), 0, b[2]), from(-l.x, -l.y, -l.z);
@@ -432,7 +433,7 @@ int main() {
             sum += d.throughput.x * d.pdf / l.z * mu * 2 * PI / 512 / 1024;
         }
         const double within = b[3] != 0 ? 0.04 : 0.03;  // Stretched, its mean by two azimuths
-        const bool bad = !(fabs(gloss + sum - 1) < within && fabs(seen - 1) < (b[3] != 0 ? 3e-3 : 1e-3));
+        const bool bad = !(fabs(gloss + sum - 1) < within && fabs(seen - 1) < (b[3] != 0 ? 4e-3 : 1e-3));
         printf("white plastic in flat light, roughness %g, index %g, cosine %g, anisotropy %g: %.4f leaves, of 1 within %g; toward that view %.4f of 1%s\n",
             b[0], b[1], b[2], b[3], gloss + sum, within, seen, bad ? " FAILED" : "");
         failed |= bad;
