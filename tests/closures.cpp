@@ -149,6 +149,8 @@ bool fcptShadowFirst() { return true; }                   float HookScene_majora
 bool fcptShadowlessUsed() { return false; }
 uint32_t HookScene_shadowless_0(Hit, Hit) { return 0; }
 bool fcptPathTold() { return false; }
+bool fcptVeiledUsed() { return false; }
+V HookScene_veilTransmittance_0(Ray, float, uint32_t, uint32_t, uint32_t, Hit, uint32_t) { return V(1, 1, 1); }
 bool fcptManifoldUsed() { return false; }
 bool fcptSubsurfaceUsed() { return false; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }

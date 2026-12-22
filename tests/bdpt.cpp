@@ -888,6 +888,8 @@ uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
         : 1;
 }
 bool fcptPathTold() { return path_told; }
+bool fcptVeiledUsed() { return false; }
+V HookScene_veilTransmittance_0(Ray, float, uint32_t, uint32_t, uint32_t, Hit, uint32_t) { return V(1, 1, 1); }
 bool fcptWorldReadsPath() { return false; }
 bool fcptFlagsEscapes() { return false; }
 // A transparent film's clear part, summed over the paths

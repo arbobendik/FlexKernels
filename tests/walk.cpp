@@ -29,7 +29,8 @@ static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ra
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2;
-    bool unshadowed = false; float opens = 0; };  // Hidden from shadow rays alone; clear to rays longer than opens
+    bool unshadowed = false; float opens = 0;  // Hidden from shadow rays alone; clear to rays longer than opens
+    uint32_t veiled = 0; };  // By bit, the lobes whose rays it is hidden from
 static float covers(const Shape& s, float length) { return s.opens > 0 ? !(length > s.opens) : s.coverage; }
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
@@ -200,6 +201,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     Surface surface = {smooth, n, copysignf(1e-4f, dotv(smooth, n)), s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
     if (bumps_used) surface.bump_n = n;
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
+    if (s.veiled >> lobe & 1) surface.coverage = 0;
     if (int(hit.instance_index) == kind_glowing)
         surface.material.emissive = scaled(ONE, lobe == 3 ? 1 : lobe == 0 ? 0.5f : 0);
     if (path_told && int(hit.instance_index) == kind_glowing) {
@@ -404,6 +406,19 @@ uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
         && scene[hit.instance_index].material.emissive.x > 0 ? 2 : 1;
 }
 bool fcptPathTold() { return path_told; }
+// Spheres hidden from lobes' rays, not from shadow rays, whose light the paths then bring where a light sample can't
+static bool veils = false;
+bool fcptVeiledUsed() { return veils; }
+V HookScene_veilTransmittance_0(Ray ray, float l, uint32_t kind, uint32_t, uint32_t, Hit, uint32_t) {
+    float share = 1;
+    for (float along = 0;;) {
+        const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, true, NO_HIT, false);
+        if (hit.instance_index == 0xFFFFFFFFu) return scaled(ONE, share);
+        const Shape& s = scene[hit.instance_index];
+        if (s.veiled >> kind & 1 && !s.unshadowed) share *= 1 - s.coverage;
+        along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
+    }
+}
 bool fcptManifoldUsed() { return manifold_on; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
@@ -2772,6 +2787,67 @@ int main() {
         scene[1].unshadowed = true;
         furnace("lamp in a globe in a volume", LAMP + V(0, 0, 30), LAMP, asinf(1.0f / 30), 0.62075, failed);
         shadowless = false;
+        // The room and the ball, their globe and shell hidden from diffuse rays, not from shadow rays, whole and half
+        // clear, or none there: lit as without, at the last vertex too; and hidden from reflected rays alone, half
+        // clear, which no path here is, path by path as an ordinary one
+        veils = true;
+        for (int k = 0; k < 8; k++) {
+            const uint32_t most = k & 4 ? 64 : 0;
+            const bool kept = k & 2, lamp = !(k & 1);
+            bounces = most, resampled = kept, summing = !kept, lamp_sampled = lamp;
+            lamp_radius = lamp ? 2 : 0, lamp_glow = lamp ? 6.25f : 0, sky = !lamp;
+            const auto row = [&](const char* name, double truth) {
+                name = strdup((std::string(lamp ? "lamp in a " : "ball in a ") + name + (kept ? ", resampled, " : ", ")
+                    + std::to_string(most) + " bounces").c_str());
+                const V eye = lamp ? LAMP + V(0, 0, 3) : V(0, 0, 3), aim = lamp ? LAMP + V(1, 0, 4) : ZERO;
+                return furnace(name, eye, aim, 0.3f, truth, failed);
+            };
+            scene = {lamp ? Shape{LAMP, 5, true, lambert(0.6f, 0), 1, false, none}
+                : Shape{ZERO, 1, false, lambert(0.6f, 0), 1, false, none}};
+            const double due = lamp && most ? 0.6 / (1 - 0.6) : 0.6;
+            row("room without a veil", due);
+            scene.push_back({lamp ? LAMP : ZERO, lamp ? 2.5f : 5.0f, false, lambert(0, 0), 1, false, none});
+            scene[1].veiled = 1;
+            row("veil", due);
+            scene[1].coverage = 0.5f;
+            row("half clear veil", due);
+            scene[1].veiled = 4;
+            const double other = row("half clear veil to others", NAN), others = furnace_se;
+            scene[1].veiled = 0;
+            const bool same = other == row("half clear shell", NAN) && others == furnace_se;
+            failed += !same;
+            printf("a veil to others and a shell %s\n", same ? "agree" : "differ  FAILED");
+        }
+        // Diffuse walls under a mirror's gloss and none hidden, at the last vertex: as where no scene has such objects
+        bounces = 0, resampled = false, summing = lamp_sampled = true, lamp_radius = 2, lamp_glow = 6.25f, sky = 0;
+        scene = {{LAMP, 5, true, lambert(0.6f, 0), 1, false, none}};
+        scene[0].material.roughness = 0, scene[0].material.ior = 1.5f;
+        double glossy[2];
+        for (const bool used : {false, true}) {
+            veils = used;
+            glossy[used] = furnace(used ? "glossy room, veils elsewhere" : "glossy room", LAMP + V(0, 0, 3),
+                LAMP + V(1, 0, 4), 0.3f, NAN, failed);
+        }
+        failed += glossy[0] != glossy[1];
+        printf("a glossy room with and without veils %s\n", glossy[0] == glossy[1] ? "agree" : "differ  FAILED");
+        // Thin fog beside a lamp lights a ray past such a globe as past none, at the last vertex and before, within a
+        // clear sphere, as an escaping ray crosses no fog here
+        camera_fog = {scaled(ONE, 0.05f), scaled(ONE, 0.05f)};
+        for (const uint32_t most : {0u, 1u}) {
+            bounces = most, scene = {{LAMP, 30, true, lambert(0, 0), 0, false, none}};
+            const double bare = furnace("fog by a lamp", LAMP + V(4, 0, 10), LAMP + V(4, 0, 0), 0, NAN, failed);
+            const double error = furnace_se;
+            scene.push_back({LAMP, 2.5f, false, lambert(0, 0), 1, false, none});
+            scene[1].veiled = 1;
+            const double veiled = furnace("fog by a lamp in a veil", LAMP + V(4, 0, 10), LAMP + V(4, 0, 0), 0, NAN,
+                failed);
+            const bool same = bare > 0 && fabs(veiled - bare) < 4 * hypot(error, furnace_se)
+                && furnace_se < 0.05 * bare;
+            failed += !same;
+            printf("fog by a lamp, bare and in a veil, %u bounces %s\n", most, same ? "agree" : "differ  FAILED");
+        }
+        camera_fog = none;
+        veils = false, bounces = 64;
         lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = lamp_sampled = summing = false;
     }
     {

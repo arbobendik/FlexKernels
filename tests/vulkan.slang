@@ -45,6 +45,10 @@ struct TestScene : IScene {
     bool dispersionUsed() { return true; }
     bool shadowFirst() { return true; }
     bool shadowlessUsed() { return true; }
+    bool veiledUsed() { return true; }
+    float3 veilTransmittance(Ray ray, float l, uint kind, uint lobe, uint depth, Hit light, uint random_state) {
+        return float3(kind == lobe ? 0.0f : 0.5f);
+    }
     uint shadowless(Hit hit, Hit light) { return hit.instance_index == light.instance_index ? 2u : 1u; }
     bool worldReadsPath() { return false; }
     bool pathTold() { return true; }
