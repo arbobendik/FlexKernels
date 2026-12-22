@@ -4,6 +4,113 @@
 #include "pathtracer.cpp"
 #include "terms.h"
 
+using V = Vector<float, 3>;
+const V BLACK(0, 0, 0), WHITE(1, 1, 1), UP(0, 0, 1);
+const float LIGHTS[] = {1, 0.5f, 0.2f, 0.05f}, WIDTHS[] = {0.1f, 0.3f, 0.6f, 1};
+const double TAU = 6.283185307179586;
+const int DRAWS = 1 << 18, LATTICES = 32, POINTS = 1024;
+// Standard errors a row may lie off what is due: by chance once in 1.7 million means of draws, 50,000 of lattices
+const double LIMIT = 5;
+const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
+
+static double along(V a, V b) { return double(a.x) * b.x + double(a.y) * b.y + double(a.z) * b.z; }
+static V unit(V a) { return a * V(float(1 / sqrt(along(a, a)))); }
+struct Mean {
+    double sum = 0, squares = 0, n = 0;
+    void add(double x) { sum += x, squares += x * x, n++; }
+    double value() const { return sum / n; }
+    double error() const { return sqrt(fmax(squares / n - value() * value(), 0) / (n - 1)); }
+};
+// What becomes of the light of one direction d, 1 on the face z = 0, by a BSDF f(view, light) that keeps
+// radiance / index^2 along a ray:
+// drawn = E[throughput] of sampleBSDF met from d
+// seen = integral f(d, x) |x.z| dx by BSDF(), what a view along d sees of a sky of 1
+// lit = integral f(x, d) |x.z| (index_x / index_d)^2 dx, what all views x see of the light
+// drawn = seen as both are one BSDF, lit = seen by reciprocity, and by energy each is at most 1, 1 if nothing absorbs
+struct Light { Mean drawn, seen, lit; };
+static Light lightFrom(V d, const Material& m, float width_x, float width_y, bool behind, float index, float other) {
+    Light light;
+    for (int i = 0; i < DRAWS; i++)
+        light.drawn.add(sampleBSDF(-d, UP, m, index, other, hash(i), Vector<float, 2>(0, 0)).throughput.x);
+    // By lattices of x turned by chance, a kind each: z = u^2 above and behind, d mirrored and bent by half vectors h of
+    // density D(h) h.z, GGX's of both widths. Each x is weighed by the density of all kinds together
+    const bool bends = m.transmission > 0 && index != other;
+    const auto facets = [&](V h) {
+        const double x = h.x / width_x, y = h.y / width_y, k = x * x + y * y + double(h.z) * h.z;
+        return 2 * fabs(h.z) / (TAU * width_x * width_y * k * k);
+    };
+    const auto density = [&](V x) {
+        double q = x.z > 0 || behind ? 1 / (2 * TAU * sqrt(fabs(x.z))) : 0;
+        const V sum = d + x, h = unit(sum);
+        if (along(sum, d) > 0) q += facets(h) / (4 * along(d, h));
+        const V t = unit((d * V(index) + x * V(other)) * V(index > other ? 1.0f : -1.0f));
+        const double in = along(d, t), out = along(x, t), k = index * in + other * out;
+        if (bends && in > 0 && out < 0) q += facets(t) * other * other * -out / (k * k);
+        return q;
+    };
+    for (int l = 0; l < LATTICES; l++) {
+        const Random u0 = pcg(hash(l)), v0 = pcg(u0.state);
+        double seen = 0, lit = 0;
+        for (int kind = 0; kind < 4; kind++) for (int i = 0; i < POINTS; i++) {
+            if ((kind == 1 && !behind) || (kind == 3 && !bends)) continue;
+            const float u = (i + u0.value) / POINTS, phi = TAU * fmod(i * 0.6180339887498949 + v0.value, 1);
+            V x(sqrtf(1 - u * u * u * u) * cosf(phi), sqrtf(1 - u * u * u * u) * sinf(phi), kind == 0 ? u * u : -u * u);
+            if (kind > 1) {
+                const float t = sqrtf(u / (1 - u)), e = index / other;
+                V h = unit(V(width_x * t * cosf(phi), width_y * t * sinf(phi), 1));
+                if (along(d, h) < 0) h = -h;
+                const float in = along(d, h), out = 1 - (1 - in * in) * e * e;
+                if (kind == 3 && out < 0) continue;  // Totally reflected
+                x = unit(kind == 2 ? h * V(2 * in) - d : h * V(e * in - sqrtf(out)) - d * V(e));
+            }
+            if (x.z == 0 || (x.z < 0 && !behind)) continue;
+            const double q = density(x) * POINTS;
+            const float here = x.z > 0 || !bends ? index : other, there = x.z > 0 || !bends ? other : index;
+            const unsigned seed = hash(4 * (l * POINTS + i) + kind);
+            seen += faceBSDF(-d, x, UP, UP, m, index, other, seed).x / q;
+            lit += faceBSDF(-x, d, UP, UP, m, here, there, seed).x / d.z * fabs(x.z) * here * here / index / index / q;
+        }
+        light.seen.add(seen), light.lit.add(lit);
+    }
+    return light;
+}
+// One light's row: at most 1, or 1 where the surface absorbs nothing (white), within LIMIT of its own errors
+static bool lightRow(const char* name, const Material& m, float roughness, float cosine, float azimuth, bool white,
+    bool behind = false, bool inside = false) {
+    const float s = sqrtf(1 - cosine * cosine), aspect = sqrtf(1 - 0.9f * m.anisotropy), width = roughness * roughness;
+    const Light l = lightFrom(V(s * cosf(azimuth), s * sinf(azimuth), cosine), m, width / aspect, width * aspect, behind,
+        inside ? m.ior : 1, inside ? 1 : m.ior);
+    bool bad = fabs(l.drawn.value() - l.seen.value()) > LIMIT * hypot(l.drawn.error() + 1.0 / DRAWS, l.seen.error()) + ROUNDING;
+    for (const Mean& x : {l.drawn, l.seen, l.lit})
+        bad |= !((white ? fabs(x.value() - 1) : x.value() - 1) <= LIMIT * x.error() + ROUNDING);
+    printf("%s%s, roughness %g, anisotropy %g, light at cosine %g, azimuth %.2f: drawn %.5f +- %.5f, seen %.5f +- %.5f, "
+        "lit %.5f +- %.5f, %s 1%s\n", name, inside ? " from inside" : "", roughness, m.anisotropy, cosine, azimuth,
+        l.drawn.value(), l.drawn.error(), l.seen.value(), l.seen.error(), l.lit.value(), l.lit.error(),
+        white ? "due" : "at most", bad ? "  FAILED" : "");
+    return bad;
+}
+// Glass that mirrors and bends without spread, smooth or of index 1: drawn from the light, and lit = the draws that two
+// views, mirrored and bent, send back along d
+static bool clearRow(const Material& m, float cosine, bool inside) {
+    const float index = inside ? m.ior : 1, other = inside ? 1 : m.ior, e = index / other;
+    const float s = sqrtf(1 - cosine * cosine), out = 1 - s * s * e * e;
+    const V d(s, 0, cosine), views[] = {V(-s, 0, cosine), V(-s * e, 0, -sqrtf(fmaxf(out, 0)))};
+    Mean drawn, lit;
+    for (int i = 0; i < DRAWS; i++) {
+        drawn.add(sampleBSDF(-d, UP, m, index, other, hash(i), Vector<float, 2>(0, 0)).throughput.x);
+        double sum = 0;
+        for (int k = 0; k < (out > 0 ? 2 : 1); k++) {
+            const SampleBSDF b = sampleBSDF(-views[k], UP, m, k ? other : index, k ? index : other, hash(i), Vector<float, 2>(0, 0));
+            if (along(b.unit_direction, d) > 1 - ROUNDING) sum += b.throughput.x;
+        }
+        lit.add(sum);
+    }
+    const bool bad = !(fabs(drawn.value() - 1) <= LIMIT * drawn.error() + ROUNDING && fabs(lit.value() - 1) <= LIMIT * lit.error() + ROUNDING);
+    printf("clear glass of index %g, roughness %g%s, light at cosine %g: drawn %.5f +- %.5f, lit %.5f +- %.5f, due 1%s\n", m.ior,
+        m.roughness, inside ? " from inside" : "", cosine, drawn.value(), drawn.error(), lit.value(), lit.error(), bad ? "  FAILED" : "");
+    return bad;
+}
+
 int main() {
     const float COSINES[] = {1, 0.5f, 0.2f};
     const Vector<float, 3> ZERO(0, 0, 0), ONE(1, 1, 1);
@@ -593,6 +700,26 @@ int main() {
         failed |= off > 0 || !(lobes[0] && lobes[1] && lobes[2] && lobes[5]);
         printf("coated half-transmissive: %d of %d samples off their connection (lobes 0, 1, 2, 5: %d, %d, %d, %d)%s\n",
             off, replayed, lobes[0], lobes[1], lobes[2], lobes[5], off > 0 ? "  FAILED" : "");
+    }
+    // Light from one side
+    for (const float c : LIGHTS) {
+        Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
+        failed |= lightRow("white diffuse", lambert, 1, c, 0, true);
+        leaf.albedo = V(0.4f), leaf.translucent = V(0.6f);
+        failed |= lightRow("white translucent", leaf, 1, c, 0, true, true);
+        for (const float r : WIDTHS) for (const float velvet : {0.0f, 1.0f}) {
+            Material sheen = lambert;
+            sheen.albedo = BLACK, sheen.sheen = WHITE, sheen.sheen_roughness = r, sheen.velvet = velvet;
+            failed |= lightRow(velvet > 0 ? "velvet over black" : "sheen over black", sheen, r, c, 0, false);
+        }
+        // Size and Smooth in the roughness' place, glossy for a mark of -1; what lies outside its cone is absorbed
+        for (const float mark : {1.0f, -1.0f}) for (const float size : {0.2f, 0.5f}) {
+            Material toon = lambert;
+            toon.toon = V(mark, mark * size, mark * size);
+            failed |= lightRow(mark > 0 ? "toon diffuse" : "toon glossy", toon, size, c, 0, false);
+        }
+        for (const bool inside : {false, true}) for (const float r : {0.0f, 0.1f, 0.3f, 0.6f, 1.0f})
+            failed |= clearRow({WHITE, BLACK, r, 0, 1, r > 0 ? 1 : 1.5f, BLACK, WHITE, 1}, c, inside);
     }
     return failed;
 }
