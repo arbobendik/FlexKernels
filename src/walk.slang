@@ -801,8 +801,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, flagsEscapes, (), false, "fcptFlagsEscapes()") \
     XB(bool, manifoldUsed, (), false, "fcptManifoldUsed()") \
     /* A surface as SMS's walks read it: without a path's side effects (denoising guides, closure slots) */ \
-    X(Surface, manifoldSurfaceAt, (Hit hit, float3 origin, uint init_random_state), "Surface()", \
-        "fcptSurfaceAt($0, $1, $2)") \
+    /* as a ray arriving along dir over length sees it, 0 where its constants alone are read */ \
+    X(Surface, manifoldSurfaceAt, (Hit hit, float3 origin, uint init_random_state, float3 dir, float length), "Surface()", \
+        "fcptSurfaceAt($0, $1, $2, $3, $4)") \
     X(float3x3, worldNormals, (uint instance_index, uint triangle_index), "mat3x3<f32>()", \
         "fcptWorldNormals($0, $1)") \
     X(bool, isManifoldCaster, (Hit hit), "false", "fcptIsManifoldCaster($0)") \
@@ -1815,7 +1816,7 @@ func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d
         if (h.is_point_light == 0u && scene.isManifoldCaster(h)) return h;
         let hp: float3 = pos + dir * h.distance;
         if (h.is_point_light == 0u) {
-            let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u);
+            let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u, dir, 0.0f);
             if (!(s.skip || s.alone || surfaceCoverage(s) < 1.0f || s.material.transmission > 0.0f)) return noHit();
         }
         rem -= h.distance; if (!(rem > 0.0f)) return noHit();
@@ -2042,7 +2043,8 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
             if (!first && (i >= c.k || hit.instance_index != c.hits[i].instance_index)) return false;
         }
         if (first) {
-            let surf: Surface = scene.manifoldSurfaceAt(hit, manifoldPoint(scene, hit), rng);
+            let surf: Surface = scene.manifoldSurfaceAt(hit, manifoldPoint(scene, hit), rng,
+                normalize(manifoldPoint(scene, hit) - prev), 0.0f);
             if (c.wavelength == 0.0f && scene.dispersionUsed() && dispersive(surf.material)) {
                 let drawn: float2 = sampleWavelength(random(rng));
                 c.wavelength = drawn.x; c.spectral_weight = wavelengthWeights(drawn.x) / drawn.y; c.drawn = i;
@@ -2190,14 +2192,14 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
         for (var i: uint = 0u; i < c.k; i++) {
             let hit_star: Hit = c.hits[i]; let st: ManifoldStep = steps[i];
             shading = hash(shading);
-            let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, st.p, shading);
+            let wi_x: float3 = -st.v_p;
+            let seg1: float3 = st.p - p_start;
+            let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, st.p, shading, wi_x, length(seg1));
             if (surf_p.skip || !manifoldSameCaster(surf_p.material, c, i)) return float3(0.0f);
             let wavelength: float = select(0.0f, c.wavelength, i >= c.drawn);
             let mat_p: Material = pathMaterial(surf_p.material, wavelength);
             let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i]) * surfaceCoverage(surf_p);
             if (all(w_p == float3(0.0f))) return float3(0.0f);
-            let wi_x: float3 = -st.v_p;
-            let seg1: float3 = st.p - p_start;
             let t1: float3 = scene.manifoldSegment(Ray(p_start, seg1 / max(length(seg1), LEAST_NORMAL)), shadowLength(seg1),
                 ext_1, fill_1, hash(shading ^ 0x5bd1e995u), v.b + i, lobe_p, surface, seg1_len, v.context.width, left, noHit());
             if (all(t1 == float3(0.0f))) return float3(0.0f);
