@@ -260,6 +260,7 @@ __extern_cpp public struct TreeSample {
     __extern_cpp public float3 radiance;
     __extern_cpp public float density;
     __extern_cpp public uint random_state;
+    __extern_cpp public bool lamp;  // Not a surface
 #ifdef FK_BDPT
     // The light point sampled and its emitter, noHit() for point lights of no radius
     __extern_cpp public float3 emitter_point;
@@ -748,6 +749,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         float3 dir, float2 raster), "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6, $7)") \
     X(float, majorant, (uint filling), "0.0f", "fcptMajorant($0)") \
     XB(bool, varyingUsed, (), false, "fcptVaryingUsed()") \
+    XB(bool, subsurfaceUsed, (), false, "fcptSubsurfaceUsed()") \
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     XB(bool, dispersionUsed, (), dispersiveUsed(), "fcptDispersionUsed()") \
     XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
@@ -1199,7 +1201,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     ) -> TreeSample {
     let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
     // The point's draws, a sphere's or a triangle's, past the descent
-    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, init_random_state);
+    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, init_random_state, false);
     let normal: float3 = select(smooth_n, float3(0.0f), sided);
     var lift_n: float3 = smooth_n;
     var start: float3 = origin + geometry_offset * lift_n;
@@ -1223,6 +1225,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+    sample.lamp = lamp;
     var shadow: float3;
     var emitter: Hit = noHit();
     var emitter_point: float3 = float3(0.0f);
@@ -2327,7 +2330,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends: of one a
         // surface's sky sample ends, none, as a scattering vertex draws none itself
         let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
-        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
+        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u, false);
         var f: float3 = float3(0.0f);
         if (sampled) {
             light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b)
@@ -2861,7 +2864,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let forced: bool = b == stop && rc == RC_LIGHT && !footprint && end_type != END_SKY;
         let replayed: bool = select(forced, k == end && end_type == END_NEE && footprint, arrived);
         let samples_light: bool = nee && select(scatter, replayed, replay);
-        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
+        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u, false);
         var lit: float3 = float3(0.0f);
         var context: ShadowContext = ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false,
             0.0f, 0.0f, noHit(), false);

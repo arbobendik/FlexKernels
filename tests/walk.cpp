@@ -304,6 +304,7 @@ Medium HookScene_cameraMedium_0(V direction, float distance, Vector<uint32_t, 2>
 }
 static int majorants_of_none = 0;
 bool fcptVaryingUsed() { return true; }
+bool fcptSubsurfaceUsed() { return false; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
