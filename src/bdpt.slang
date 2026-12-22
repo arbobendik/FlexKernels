@@ -1564,7 +1564,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (wrongSide(is_inside, sampled.refracted, sampled.unit_direction, faced.geometry_n)) {
             turnToSide(sampled, in_dir, faced.smooth_n, faced.geometry_n, material, eta, facets,
                 scene.roughGlassUsed());
-            scatterBack(sampled, faced);
+            scatterBack(sampled, faced.geometry_n, bumped(faced));
             sampled.pdf = -1.0f;
         }
         if (sampled.pdf < 0.0f) {

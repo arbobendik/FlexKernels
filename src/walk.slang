@@ -792,18 +792,19 @@ func bumped(surface: Surface) -> bool {
 
 // A bump's matte ray that went into the face met the next bump, which scatters it evenly: mirrored by the face it would
 // find a low lamp far more often than that bump is lit by it
-func scatterBack(inout sampled: SampleBSDF, surface: Surface) {
-    if (!bumped(surface) || sampled.lobe != LOBE_DIFFUSE) return;
+func scatterBack(inout sampled: SampleBSDF, geometry_n: float3, bump: bool) {
+    if (!bump || sampled.lobe != LOBE_DIFFUSE) return;
     let u: Random = pcg(sampled.random_state);
-    sampled.unit_direction = tangentToWorld(sampleCosWeightedHemisphere(u.value, pcg(u.state).value), surface.geometry_n);
+    sampled.unit_direction = tangentToWorld(sampleCosWeightedHemisphere(u.value, pcg(u.state).value), geometry_n);
 }
 
 // Opaque surfaces face the ray with both normals, the lift on its side of the face also where the smooth one is opposed;
 // for a renderer's denoising guides too. Of a bump's normal n the view v sees x = n.v / (n.b b.v) of the area it takes of
 // the mesh's own b, 0 to 2 for slopes up to the view's: n itself, drawn by x to 1, else its mirror image about b, which
-// so gets the 1 - x beyond its own 1
-[CudaDeviceExport] public func facingRay(inout surface: Surface, dir: float3) {
-    if (fullTarget() && bumped(surface)) {
+// so gets the 1 - x beyond its own 1. Whether it is one, all that scatterBack asks past the light samples' shadow rays
+[CudaDeviceExport] public func facingRay(inout surface: Surface, dir: float3) -> bool {
+    let bump: bool = fullTarget() && bumped(surface);
+    if (bump) {
         let n: float3 = surface.smooth_n * facingSign(0.0f, surface.geometry_n, dir);
         let b: float3 = surfaceBumpNormal(surface) * select(-1.0f, 1.0f, dot(surfaceBumpNormal(surface), n) >= 0.0f);
         if (!(draw(surface.random_state, NOISE_HAIR_LOBE).value * dot(n, b) * max(- dot(b, dir), 0.0f) < - dot(n, dir))) {
@@ -815,6 +816,7 @@ func scatterBack(inout sampled: SampleBSDF, surface: Surface) {
         dir);
     surface.geometry_n *= facingSign(surface.material.transmission, surface.geometry_n, dir);
     surface.geometry_offset *= select(1.0f, -1.0f, along * dot(surface.smooth_n, surface.geometry_n) < 0.0f);
+    return bump;
 }
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
@@ -2877,6 +2879,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var g_in: float;
     var filling: uint2;
     var turned: bool = false;
+    var bump: bool = false;
     var throughput: float3;
     var density: float;
     var is_inside: bool;
@@ -3051,7 +3054,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 turned = facingSign(surface.material.transmission, surface.geometry_n, ray.unit_direction) < 0.0f;
             }
             is_inside = surface.material.transmission > 0.0f && arrivesBehind(ray.unit_direction, surface.geometry_n);
-            facingRay(surface, ray.unit_direction);
+            bump = facingRay(surface, ray.unit_direction);
             // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
             if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(extinction_in == float3(0.0f)))) {
                 throughput *= beerLambert(hit.distance, select(surface.material.absorption,
@@ -3340,7 +3343,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
                 if (wrong_side) turnToSide(bsdf_sampled, ray.unit_direction, surface.smooth_n, surface.geometry_n, material,
                     eta, facets, scene.roughGlassUsed());
-                if (fullTarget() && wrong_side) scatterBack(bsdf_sampled, surface);
+                if (fullTarget() && wrong_side) scatterBack(bsdf_sampled, surface.geometry_n, bump);
                 if (mixed && !hair) {
                     bsdf_sampled.throughput *= closure_total;
                 }
