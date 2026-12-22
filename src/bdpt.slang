@@ -719,6 +719,38 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
         * cos_out / cos_l;
 }
 
+// What a vertex that scatters brings by its connections, for those passed through too: 1 / (1 - P), P the chance of
+// sampleBSDF's straight pass (IOR 1) at the facets drawn from state, which is no vertex and connects to nothing, 1
+// where no closure passes. No weight holds P: every strategy ending at the vertex has it alike
+[noinline] func bdptScattered(faced: Surface, in_dir: float3, wavelength: float, state: uint) -> float {
+    let count: uint = surfaceClosureCount(faced);
+    let mixed: bool = fullTarget() && count >= 2u;
+    let offset: uint = surfaceClosureOffset(faced);
+    var total: float = 0.0f;
+    var passing: float = 0.0f;
+    for (var k: uint = 0u; k < select(1u, count, mixed); k++) {
+        var closure: Material = faced.material;
+        var weight: float = 1.0f;
+        if (mixed) {
+            closure = closureMaterial(offset, k);
+            weight = closureWeight(offset, k);
+        }
+        total += weight;
+        if (closure.transmission > 0.0f && closure.ior == 1.0f) {
+            let material: Material = pathMaterial(closure, wavelength);
+            let v: float3 = - in_dir;
+            let n_i: float3 = faced.smooth_n * sign(dot(faced.smooth_n, v));
+            let facets: Facets = drawFacets(in_dir, faced.smooth_n, material, state);
+            let coat_frame: CoatFrame = coatFrame(material, n_i);
+            passing += weight * lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
+                anisotropicFrame(material, n_i), sheenProfile(v, n_i, material), coat_frame,
+                coatSeries(coat_frame, material), material, 1.0f, 1.0f).p_refract;
+        }
+    }
+    // Exactly 1 where none passes, under fast math too
+    return select(1.0f, total / (total - passing), passing > 0.0f && passing < total);
+}
+
 // The light subpath of a camera sample: its vertices y_1 .. into lights, then each traced to the camera; their count
 // Up to last - 1 vertices past y_0: paths of k = s + t - 1 <= last edges, t >= 1. Its throughput in RGB and at the
 // sample's wavelength hero, the dispersive vertices sampled at hero; past one, its RGB part from there and its
@@ -969,9 +1001,10 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         dvc /= bdptMis(cos_in);
         vertex.hit = hit;
         vertex.l = - in_dir;
-        vertex.beta = beta;
-        vertex.spectral = spectral;
-        vertex.part = select(beta, part, split);
+        let scatters: float = bdptScattered(faced, in_dir, wavelength, state);
+        vertex.beta = beta * scatters;
+        vertex.spectral = spectral * scatters;
+        vertex.part = select(beta, part, split) * scatters;
         vertex.dvcm = dvcm;
         vertex.dvc = dvc;
         vertex.medium = false;
@@ -1437,8 +1470,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
         if (t + 1u <= last) {
             let context: ShadowContext = shadowContext(scene, faced, turned, medium.extinction, filling, in_dir, b,
                 lobe, hit.distance, 0.0f, hit, false);
-            joining = BdptJoining(faced, false, 0.0f, nee, in_dir, context, address, b, lobe, beta, dvcm, dvc,
-                wavelength, eta, is_inside, facets, filling, medium.extinction, counts, t);
+            joining = BdptJoining(faced, false, 0.0f, nee, in_dir, context, address, b, lobe,
+                beta * bdptScattered(faced, in_dir, wavelength, faced.random_state), dvcm, dvc, wavelength, eta,
+                is_inside, facets, filling, medium.extinction, counts, t);
             pending = true;
         }
         if (t + 1u > last || !(total > 0.0f)) {
