@@ -2143,9 +2143,11 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
 // 0..floor(2^32 / n_t) n_t - 1: E[R_t] = prod_{s=M+1..t} (n_s - 1) / n_s, w_t = 1 / E[R_t] = max(t / M, 1) till 2^32 - 1
 // E[N] = 1 + sum_{t>=1} P(K > t) E[R_t] w_t = sum_{t>=0} (1 - p)^t = 1 / p
 // => contrib N
+// A one-sided light shines from its back -L_n; a sphere of radius L_r from within as well, as the path tracer sees it:
+// p = L - d wo inside it iff |p - c|^2 = L_r^2 + 2 L_r d L_n.wo + d^2 < L_r^2 <=> d < -2 L_r L_n.wo
 [noinline] func manifoldSolve<S: IScene>(scene: S, v: ManifoldVertex, L_vec: float3, is_distant: bool, L_rad: float3,
-    L_n: float3, L_hit: Hit, L_one_sided: bool, inout rng: uint, throughput: float3, spectral_weight: float3,
-    L_soft: bool) -> float3 {
+    L_n: float3, L_hit: Hit, L_one_sided: bool, L_r: float, inout rng: uint, throughput: float3,
+    spectral_weight: float3, L_soft: bool) -> float3 {
     let axis: float3 = select(normalize(L_vec - v.x), L_vec, is_distant);
     // x_proj: x offset to the side the path arrived from
     let x_proj: float3 = select(v.x, v.x + v.surface.geometry_offset * select(v.surface.smooth_n,
@@ -2219,11 +2221,12 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
         if (!is_distant) {
             if (L_hit.instance_index == UINT_MAX) L_term = L_rad / (last.d2 * last.d2);
             else {
-                if (L_one_sided && !(dot(L_n, last.wo_p) > 0.0f)) return float3(0.0f);
+                let facing: float = dot(L_n, last.wo_p);
+                if (L_one_sided && !(facing > 0.0f || last.d2 < -2.0f * L_r * facing)) return float3(0.0f);
                 let surf_L: Surface = scene.lightSurfaceAt(L_hit, L_vec, hash(rng ^ 0x165667b1u), last.wo_p, v.b + c.k, last.d2);
                 let emit_L: float3 = select(emitted(scene, surf_L.material.emissive, last.wo_p, surf_L.smooth_n),
                     float3(0.0f), surf_L.skip);
-                L_term = emit_L * L_rad * (abs(dot(L_n, last.wo_p)) / (last.d2 * last.d2));
+                L_term = emit_L * L_rad * (abs(facing) / (last.d2 * last.d2));
             }
             if (all(L_term == float3(0.0f))) return float3(0.0f);
         }
@@ -2314,7 +2317,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     for (var pass: uint = 0u; pass < 2u; pass++) {
         var L_vec: float3 = float3(0.0f); var L_rad: float3 = float3(0.0f); var L_n: float3 = float3(0.0f);
         var L_hit: Hit = noHit(); var is_distant: bool = false; var one_sided: bool = false; var ok: bool = false;
-        var soft: bool = false;
+        var soft: bool = false; var radius: float = 0.0f;
         if (pass == 0u && scene.lightBounds(0u).phi > 0.0f) {
             var pick: float = random(rng); var prob: float = 1.0f; var n: uint = 0u;
             var leaf: uint4 = scene.lightNode(0u);
@@ -2338,7 +2341,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                         let z: float = 1.0f - 2.0f * random(rng); let r: float = sqrt(max(1.0f - z * z, 0.0f));
                         let a: float = 2.0f * PI * random(rng); let sn: float3 = float3(r * cos(a), r * sin(a), z);
                         L_vec = light.position + light.variance * sn; L_n = -sn; one_sided = true; ok = true;
-                        L_rad = float3(4.0f * PI * light.variance * light.variance / prob);
+                        radius = light.variance; L_rad = float3(4.0f * PI * radius * radius / prob);
                         L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
                     }
                 } else {
@@ -2368,8 +2371,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             let pdf: float = environmentPdf(scene, dir);
             if (pdf > 0.0f) { L_vec = dir; is_distant = true; L_rad = float3(1.0f / pdf); ok = true; }
         }
-        if (ok) sum += manifoldSolve(scene, v, L_vec, is_distant, L_rad, L_n, L_hit, one_sided, rng, throughput,
-            spectral_weight, soft);
+        if (ok) sum += manifoldSolve(scene, v, L_vec, is_distant, L_rad, L_n, L_hit, one_sided, radius, rng,
+            throughput, spectral_weight, soft);
     }
     return sum / q;
 }
