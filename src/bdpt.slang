@@ -1337,6 +1337,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             MediumRay(b == 0u, select(prev_lobe, LOBE_NONE, b == 0u), select(b - 1u, 0u, b == 0u), hit.distance,
             0.0f), weight, glowed);
         if (t + 1u <= last) color += bdptColor(beta * glowed, wavelength, spectral_weight);
+        if (scene.passUsed() && viewed && t + 1u <= last) {
+            scene.viewedLight(UINT_MAX, bdptColor(beta * glowed, wavelength, spectral_weight) / float(scene.samples()));
+        }
         if (wavelength > 0.0f && scene.varyingUsed() && any(filling != UINT_MAX)) {
             weight = float3(upsample(weight, wavelength));
         }
@@ -1400,6 +1403,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             // A lamp met, emitting and passed through as the path tracer's
             let emission: float3 = scene.calculatePointLightContrib(hit.instance_index, in_dir, b, lobe, hit.distance);
             if (any(emission > float3(0.0f))) {
+                if (scene.passUsed() && viewed) {
+                    scene.viewedLight(UINT_MAX, bdptColor(beta * emission, wavelength, spectral_weight) / float(scene.samples()));
+                }
                 if (t == 1u) {
                     glow += bdptColor(beta * emission, wavelength, spectral_weight);
                 } else if (t <= last && lit) {
@@ -1432,6 +1438,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let emission: float3 = emitted(scene, pathMaterial(surface.material, wavelength).emissive, in_dir,
             surface.smooth_n);
         if (any(emission > float3(0.0f)) && (FK_BDPT_LENGTH == 0 || t == uint(FK_BDPT_LENGTH))) {
+            if (scene.passUsed() && viewed) {
+                scene.viewedLight(UINT_MAX, bdptColor(beta * emission, wavelength, spectral_weight) / float(scene.samples()));
+            }
             if (t == 1u) {
                 glow += bdptColor(beta * emission, wavelength, spectral_weight);
             } else if (t <= last && lit) {

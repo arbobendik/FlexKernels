@@ -757,6 +757,10 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* is 1 less that sum; item is a regenerating launch's (takeItem), else UINT_MAX, the launch's own pixel */ \
     XB(bool, filmClear, (), false, "fcptFilmClear()") \
     X(void, viewedSky, (uint item, float3 through), "", "fcptViewedSky($0, $1)") \
+    /* Whether a renderer sums apart the emission its camera sees, as Blender's Emission pass: of surfaces, lamps and */ \
+    /* varying media a ray still the camera's (VERTEX_VIEWED) meets, its share of the pixel's sum, never by a replay */ \
+    XB(bool, passUsed, (), false, "fcptPassUsed()") \
+    X(void, viewedLight, (uint item, float3 light), "", "fcptViewedLight($0, $1)") \
     XB(bool, manifoldUsed, (), false, "fcptManifoldUsed()") \
     /* A surface as SMS's walks read it: without a path's side effects (denoising guides, closure slots) */ \
     X(Surface, manifoldSurfaceAt, (Hit hit, float3 origin, uint init_random_state), "Surface()", \
@@ -2264,7 +2268,12 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     return sum / q;
 }
 
-[ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
+// Whether a path's emission met is the camera's own ray's, told by no replay
+[ForceInline] func views<S: IScene>(scene: S, replay: bool, nee_vertex: NEEVertex) -> bool {
+    return scene.passUsed() && !replay && nee_vertex.has(VERTEX_VIEWED);
+}
+
+[ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool, let REGEN: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
     chain: Reservoir, chain_throughput: float3, is_inside: bool, filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
@@ -2304,6 +2313,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         scene.scattered(scatter_in, extinction_in);
         if (varying && !replay && b + 1u <= last_b) {
             sel.glow += pathColor(throughput * glowed, spectral_weight, wavelength) / density;
+            if (views(scene, replay, nee_vertex)) {
+                scene.viewedLight(viewedItem<REGEN>(sel), pathColor(throughput * glowed, spectral_weight, wavelength) * scale / density);
+            }
         }
         glowed = float3(0.0f);
         b++;
@@ -2421,7 +2433,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     offerEnd<RESAMPLE>(sel, candidate, end_type, b, f, f * scale / density);
 }
 
-[ForceInline] func toHit<S: IScene>(scene: S, hit: Hit, replay: bool, filling: uint2, scatter_in: float3,
+[ForceInline] func toHit<S: IScene, let REGEN: bool>(scene: S, hit: Hit, replay: bool, viewed: bool, scale: float, filling: uint2, scatter_in: float3,
     extinction_in: float3, weight: float3, glowed: float3, spread: float, density: float, spectral_weight: float3,
     wavelength: float, inout ray: Ray, inout throughput: float3, inout width: float, inout sel: Selection) {
     // Project ray origin to hit point
@@ -2432,6 +2444,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             if (!replay) {
                 sel.glow += pathColor(throughput * glowed, spectral_weight, wavelength) / density;
             }
+            if (viewed) {
+                scene.viewedLight(viewedItem<REGEN>(sel), pathColor(throughput * glowed, spectral_weight, wavelength) * scale / density);
+            }
             throughput *= weight;
         } else if (any(extinction_in > float3(0.0f))) {
             throughput *= flightWeight(scatter_in, extinction_in, hit.distance, false);
@@ -2441,6 +2456,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         width += spread * hit.distance;
     }
 }
+
+// The item of what viewedSky and viewedLight are handed
+[ForceInline] func viewedItem<let REGEN: bool>(sel: Selection) -> uint { return select(UINT_MAX, sel.random_state, REGEN); }
 
 // An escape along ray, which ends the walk: its environment weighed against the sky's light sampling, returned
 // replaying, else offered into sel
@@ -2453,7 +2471,7 @@ func escape<S: IScene, let RESAMPLE: bool, let REGEN: bool>(scene: S, r: Reservo
     let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
     var f: float3 = float3(0.0f);
     if (scene.filmClear() && nee_vertex.has(VERTEX_VIEWED)) {
-        if (!replay) scene.viewedSky(select(UINT_MAX, sel.random_state, REGEN),
+        if (!replay) scene.viewedSky(viewedItem<REGEN>(sel),
             pathColor(throughput, spectral_weight, wavelength) * scale / density);
     } else {
         f = pathColor(throughput * environment(scene, ray.unit_direction
@@ -2695,7 +2713,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // A camera in no medium has none to cross, nor, in a scene of none, its escape before the walk's own
             let in_medium: bool = scene.cameraMediaUsed()
                 && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
-            if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
+            if (in_medium && crossMedium<S, RESAMPLE, REGEN>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
                 width, spread, prev, nee_vertex, sel, wavelength, spectral_weight,
                 lastVertex(scene, counts, RESAMPLE && !sel.sums), limits, counts, manifold_state, ended)) {
@@ -2715,7 +2733,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 path_done = true;
                 continue;
             }
-            toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight, glowed, spread, density,
+            toHit<S, REGEN>(scene, hit, replay, views(scene, replay, nee_vertex), scale, filling, scatter_in, extinction_in, weight, glowed, spread, density,
                 spectral_weight, wavelength, ray, throughput, width, sel);
             camera_b = b;
             b++;
@@ -2946,6 +2964,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             return fail;
         } else if (!replay && scatter) {
+            if (any(emission != float3(0.0f)) && views(scene, replay, nee_vertex)) {
+                scene.viewedLight(viewedItem<REGEN>(sel), pathColor(throughput * emission, spectral_weight, wavelength) * scale / density);
+            }
             // Emission seen directly carries no randomness to resample, shading adds it
             if (b > 0u && any(emission != float3(0.0f))) {
                 // here is the chain but where it reconnects here, which no found chain does
@@ -3231,6 +3252,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     candidate.radiance = safeDivide(f, chain_throughput);
                 }
                 offerEnd<RESAMPLE>(sel, candidate, END_POINT, b, f, f * scale / density);
+                if (views(scene, replay, nee_vertex)) scene.viewedLight(viewedItem<REGEN>(sel), f * scale / density);
             }
             var survival_probability: float = 1.0f;
             if (point_light_lighting || scatter) {
@@ -3261,7 +3283,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (scene.mediaUsed()) {
             var ended: Shift = {};
-            if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
+            if (crossMedium<S, RESAMPLE, REGEN>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, ended)) {
                 if (!REGEN || replay) {
@@ -3284,7 +3306,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             path_done = true;
             continue;
         }
-        toHit(scene, hit, replay, filling, scatter_in, extinction_in, weight,
+        toHit<S, REGEN>(scene, hit, replay, views(scene, replay, nee_vertex), scale, filling, scatter_in, extinction_in, weight,
             select(glowed, float3(0.0f), b >= last_b), spread, density, spectral_weight, wavelength, ray,
             throughput, width, sel);
     }

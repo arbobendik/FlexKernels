@@ -274,6 +274,10 @@ static bool film_clear = false;
 static double film_passed[3];
 bool fcptFilmClear() { return film_clear; }
 void HookScene_viewedSky_0(uint32_t, V through) { film_passed[0] += through.x, film_passed[1] += through.y, film_passed[2] += through.z; }
+// The emission the camera's own rays met, as a renderer's Emission pass hears it, summed over the paths
+static double light_seen[3] = {};  // In doubles: a float's sum of so many rounds them off
+bool fcptPassUsed() { return true; }
+void HookScene_viewedLight_0(uint32_t, V light) { for (int c = 0; c < 3; c++) light_seen[c] += light[c]; }
 static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (sun_rad > 0) {
@@ -1249,6 +1253,38 @@ int main() {
             failed);
         furnace(restir ? "light shell from inside" : "light shell from inside, ReSTIR off", center, V(0, 0, 1), 0, 0.5,
             failed);
+    }
+    {
+        // The emission the camera's own rays meet, heard apart for a renderer's Emission pass: all the picture has where
+        // nothing scatters it, of a glowing wall behind two clear glowing shells, a lamp and a varying fog glowing 1 over
+        // the 4 to a black ball, (1 - exp(-4 sigma)) / sigma; and none of what a white ball in a glowing shell scatters
+        const auto heard = [&](const char* name, V from, V aim, double picture, double due) {
+            std::fill(light_seen, light_seen + 3, 0.0);
+            const double all = furnace(name, from, aim, 0, picture, failed), share = light_seen[0] / (1 << 17);
+            const bool ok = fabs(share - (due < 0 ? all : due)) < (due < 0 ? 1e-4 : 0.01);
+            failed += !ok;
+            printf("  heard of it                 %.5f of %.5f%s\n", share, due < 0 ? all : due, ok ? "" : "  FAILED");
+        };
+        Material glow = dielectric(1);
+        glow.emissive = scaled(ONE, 0.5f);
+        for (int restir = 0; restir < 2; restir++) {
+            summing = !restir;
+            scene = {{center, 2, false, glow, 1, false, none}, {center, 1.5f, false, glow, 1, false, none},
+                {center, 1, false, lambert(0, 3), 1, false, none}};
+            heard("glow past two clear shells", V(0, 0, 5), center, 4, -1);
+            scene = {}, lamp_radius = 0.5f, lamp_glow = 2;
+            heard("a lamp seen", LAMP + V(0, 0, 3), LAMP, 2, -1);
+            lamp_radius = lamp_glow = 0;
+            scene = {{center, 1, false, lambert(0, 0), 1, false, none}};
+            varying = true, fog_glow = ONE;
+            camera_fog = {ZERO, scaled(ONE, 0.5f)};
+            heard("absorbing fog glowing", V(0, 0, 5), center, (1 - exp(-2.0)) / 0.5, -1);
+            camera_fog = {scaled(ONE, 0.5f), scaled(ONE, 0.5f)};
+            heard("scattering fog glowing", V(0, 0, 5), center, NAN, (1 - exp(-2.0)) / 0.5);
+            varying = false, fog_glow = ZERO, camera_fog = none;
+            scene = {{center, 2, false, glow, 1, false, none}, {center, 1, false, lambert(1, 0), 1, false, none}};
+            heard("white ball in a glowing shell", V(0, 0, 5), center, NAN, 0.5);
+        }
     }
     summing = seen = false;
     // Light from below a face never reaches it: 0
