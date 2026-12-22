@@ -471,6 +471,8 @@ public float sign(float e) {
     default: return select(select(0.0f, -1.0f, e < 0.0f), 1.0f, e > 0.0f);
     }
 }
+// n on w's side of the face, n itself where w runs along it
+[ForceInline] public func facing(n: float3, w: float3) -> float3 { return select(n, negate(n), dot(n, w) < 0.0f); }
 public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     __target_switch {
     case wgsl: __intrinsic_asm "insertBits($0, $1, $2, $3)";
@@ -657,7 +659,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     eta_o: float, refracted: bool, facets: Facets, out throughputs: float3[6], out pdfs: float[6]) {
     let v: float3 = negate(in_dir);
     let n_dot_v: float = dot(n, v);
-    let n_i: float3 = n * sign(n_dot_v);
+    let n_i: float3 = facing(n, v);
     let n_i_dot_l: float = dot(n_i, out_dir);
     let translucent: bool = translucencyUsed() && rgb_to_greyscale(material.translucent) > 0.0f;
     let through: bool = dot(n, out_dir) * n_dot_v < 0.0f;
@@ -828,7 +830,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         if (given) {
             n_c = normalize(material.coat_normal);
         }
-        frame = CoatFrame(n_c * sign(dot(n_c, n)), material.coat_roughness * material.coat_roughness,
+        frame = CoatFrame(facing(n_c, n), material.coat_roughness * material.coat_roughness,
             max(material.coat_ior, 1.01f));
     }
     return frame;
@@ -972,7 +974,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [CudaDeviceExport] public func normalWeights(in_dir: float3, n: float3, material: Material, eta_i: float, eta_o: float)
     -> Weights {
     let v: float3 = negate(in_dir);
-    let n_i: float3 = n * sign(dot(n, v));
+    let n_i: float3 = facing(n, v);
     let coat_frame: CoatFrame = coatFrame(material, n_i);
     let coat_h: float3 = select(float3(0.0f), coat_frame.normal, coatUsed() && material.coat > 0.0f);
     return lobeWeights(in_dir, v, n_i, n_i, coat_h, n_i, coat_h, anisotropicFrame(material, n_i),
@@ -1539,7 +1541,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Basic dot products
     let v: float3 = negate(in_dir);
     let n_dot_v: float = dot(n, v);
-    var n_i: float3 = n * sign(n_dot_v);
+    let n_i: float3 = facing(n, v);
     let n_i_dot_v: float = abs(n_dot_v);
     // Material constants
     let alpha: float = material.roughness * material.roughness;
@@ -1592,7 +1594,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 [CudaDeviceExport] public func drawFacets(in_dir: float3, n: float3, material: Material, random_state: uint) -> Facets {
     let v: float3 = negate(in_dir);
-    let n_i: float3 = n * sign(dot(n, v));
+    let n_i: float3 = facing(n, v);
     var state: uint = random_state;
     return Facets(sampleHalfVector(v, n_i, material.roughness * material.roughness, anisotropicFrame(material, n_i),
         state, NOISE_HALF_1), coatHalf(v, coatFrame(material, n_i), random_state));
@@ -1619,8 +1621,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [CudaDeviceExport] public func refractedHalf(v: float3, out_dir: float3, n_i: float3, eta_i: float, eta_o: float)
     -> float3 {
     // Refractive half-vector (eq. 16)
-    let h_t: float3 = normalize(negate(eta_i * v + eta_o * out_dir));
-    return h_t * sign(dot(h_t, n_i));
+    return facing(normalize(negate(eta_i * v + eta_o * out_dir)), n_i);
 }
 
 // I = L * PI * radius^2, the sphere's projected area
@@ -1945,7 +1946,7 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
     if (material.ior == 1.0f) {
         through = straightThrough(material);
         let v: float3 = negate(toward);
-        let sheen_profile: SheenProfile = sheenProfile(v, n * sign(dot(n, v)), material);
+        let sheen_profile: SheenProfile = sheenProfile(v, facing(n, v), material);
         if (sheen_profile.on) {
             through *= 1.0f - material.sheen * min(sheen_profile.albedo, 1.0f);
         }
