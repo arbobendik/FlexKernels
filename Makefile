@@ -240,7 +240,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# surfaces scattering and passing rays straight on
 	build/bdpt-cpu scene=lnopqrstuvwxyz1234568A spp=128 out=
 	# Media 4000 off the origin, where light scatters within a rounding of its start: every pixel finite
-	build/bdpt-cpu scene=pq mode=bdpt rows=default at=4000 spp=256 out=
+	build/bdpt-cpu scene=pq7 mode=bdpt rows=default at=4000 spp=256 out=
 	build/bdpt-s1-cpu scene=a spp=256 out=
 	build/bdpt-s3-cpu scene=a12 spp=256 out=
 	node tests/compare.mjs tests/golden-cuda.txt build/cpu.txt
