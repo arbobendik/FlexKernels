@@ -405,7 +405,7 @@ int main() {
         bool bad = false;
         for (int k = 0; k < 3; k++) {
             const double error = 4 * sqrt(fmax(squares[k] - sum[k] * sum[k], 0) / (1 << 18));
-            bad |= sum[k] > 1 + error || sum[k] < 0.99 - error;
+            bad |= fabs(sum[k] - 1) > error + ROUNDING;
         }
         printf("colored sheen %g %g %g over %s, r %g, cosine %g: %.4f %.4f %.4f%s\n", tint.x * weight, tint.y * weight,
             tint.z * weight, metal ? "metal" : "diffuse", r, mu, sum[0], sum[1], sum[2], bad ? " FAILED" : "");
@@ -548,10 +548,11 @@ int main() {
     failed |= !(hair_miss < 0.01f);
     failed |= !(fabsf(asinf(hairDirection(Vector<float, 3>(-1, 0, 0), Vector<float, 3>(0, 0, 1), 0, 128, 170, 0.05f, 0.035f, 256, 512).z) + 0.0704f) < 0.001f);
     failed |= hairRow(oblique, FIBERS[2], FIBERS[1], 5, 0.3f, 0.035f, 256) != hairRow(oblique, FIBERS[2], FIBERS[1], 1, 0.3f, 0.035f, 256);
-    // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1 at every sample; over black its
-    // albedo E_c is the quadrature of F * G1 over the coat's VNDF, and BSDF() over the hemisphere returns it
+    // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1 at every sample; over black E_c, by a
+    // walk from facet to facet of GGX's Smith surface, Fresnel at each meeting, the rest lost below (Heitz et al. 2016),
+    // apart from this code, and BSDF() over the hemisphere returns it
     const float COAT_R[3] = {0, 0.3f, 1};
-    const double E_C[3][3] = {{0.0400, 0.0892, 0.3388}, {0.0397, 0.0867, 0.2476}, {0.0127, 0.0209, 0.0328}};
+    const double E_C[3][3] = {{0.0400, 0.0892, 0.3388}, {0.0398, 0.0882, 0.2620}, {0.0146, 0.0259, 0.0463}};
     const auto coated = [&](Vector<float, 3> albedo, float r) {
         Material m = {albedo, ZERO, 0.5f, 0, 0, 1.5f, ZERO, ONE, 0};
         m.coat = 1, m.coat_roughness = r, m.coat_ior = 1.5f, m.coat_tint = ONE;
@@ -658,9 +659,9 @@ int main() {
             e += sampleBSDF(in_dir, up, tilted, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
             through += sampleBSDF(inside, up, glass, 1.5f, 1, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
         }
-        const bool ok = fabs(e - 0.0867) < 0.002 && fabs(through - 1) < 2e-3;
+        const bool ok = fabs(e - 0.0882) < 0.002 && fabs(through - 1) < 2e-3;
         failed |= !ok;
-        printf("coat normal tilted 20 degrees: E_c %.4f of 0.0867; coated glass from inside %.4f of 1%s\n", e, through,
+        printf("coat normal tilted 20 degrees: E_c %.4f of 0.0882; coated glass from inside %.4f of 1%s\n", e, through,
             ok ? "" : "  FAILED");
     }
     {
@@ -693,6 +694,14 @@ int main() {
             Material sheen = lambert;
             sheen.albedo = BLACK, sheen.sheen = WHITE, sheen.sheen_roughness = r, sheen.velvet = velvet;
             failed |= lightRow(velvet > 0 ? "velvet over black" : "sheen over black", sheen, r, c, 0, false);
+            sheen.albedo = WHITE;
+            failed |= lightRow(velvet > 0 ? "velvet over white" : "sheen over white", sheen, r, c, 0, true);
+        }
+        for (const float r : WIDTHS) {
+            Material plastic = {WHITE, BLACK, r, 0, 0, 1.5f, BLACK, WHITE, 1}, coat = lambert;
+            coat.coat = 1, coat.coat_roughness = r, coat.coat_ior = 1.5f, coat.coat_tint = WHITE;
+            failed |= lightRow("white plastic", plastic, r, c, 0, true);
+            failed |= lightRow("coat over white", coat, r, c, 0, true);
         }
         // Size and Smooth in the roughness' place, glossy for a mark of -1; what lies outside its cone is absorbed
         for (const float mark : {1.0f, -1.0f}) for (const float size : {0.2f, 0.5f}) {
