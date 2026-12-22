@@ -615,13 +615,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
     // Gram-Schmidt: make tangent perpendicular to interpolated normal.
     t = perpendicular(t, n);
-    // Handedness: ensure TBN is right-handed; flip T if geometric b disagrees with cross(n,t).
-    if (dot(cross(n, t), b_geom) > 0.0f) {
-        t = negate(t);
-    }
+    // T runs along u, B against v, up the image, on mirrored mappings too, where the frame is left-handed
     let b: float3 = cross(n, t);
 
-    return float3x3(t, b, n);
+    return float3x3(t, select(b, negate(b), dot(b, b_geom) > 0.0f), n);
 }
 
 [CudaDeviceExport] public func tangentToWorldNormalMap(v: float3, tbn: float3x3) -> float3 {

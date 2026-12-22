@@ -73,8 +73,13 @@ __device__ Result evaluate(const Case& c) {
     r.g1 = smithG1(alpha, fabsf(n_dot_in));
     const float uv[][2] = {{c.in[12], c.in[13]}, {c.in[12] + 0.5f, c.in[13] + 0.1f * c.in[14]},
         {c.in[12] + 0.2f * c.in[12], c.in[13] + 0.6f}};
-    r.normal_map = tangentToWorldNormalMap(out_dir, normalMapTBN(in_dir, out_dir, vec(c.in + 9), vec2(uv[0]), vec2(uv[1]),
-        vec2(uv[2]), n));
+    // The stored values are a right-handed frame's, whose T ran against u where this one is left-handed
+    const auto tbn = normalMapTBN(in_dir, out_dir, vec(c.in + 9), vec2(uv[0]), vec2(uv[1]), vec2(uv[2]), n);
+    const Vec map_x = tbn[0], map_y = tbn[1];
+    const float map_z[] = {map_x.y * map_y.z - map_x.z * map_y.y, map_x.z * map_y.x - map_x.x * map_y.z,
+        map_x.x * map_y.y - map_x.y * map_y.x};
+    const float right_handed[] = {dot3(vec(map_z), n) < 0 ? - out_dir.x : out_dir.x, out_dir.y, out_dir.z};
+    r.normal_map = tangentToWorldNormalMap(vec(right_handed), tbn);
     const float zero[] = {0, 0, 0}, one[] = {1, 1, 1};
     const Mat material = {albedo, vec(zero), c.in[16], c.in[15], c.in[17], fmaxf(c.in[18], c.in[19]), vec(zero), vec(one),
         1};
@@ -211,6 +216,17 @@ int main() {
     kernel<<<(cases.size() + 63) / 64, 64>>>(device_cases, device_results, cases.size());
     cudaMemcpy(results.data(), device_results, results.size() * sizeof(Result), cudaMemcpyDeviceToHost);
 #else
+    // A normal map's x runs along u and its y up the image, against v, on a triangle with edges (1, 0, 0) and (0, 1, 0),
+    // along which u and v rise or fall, mirrored where one of them does
+    for (const float u : {1.0f, -1.0f}) for (const float v : {1.0f, -1.0f}) {
+        const float corners[3][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, uv[3][2] = {{0, 0}, {u, 0}, {0, v}}, up[] = {0, 0, 1};
+        const auto tbn = normalMapTBN(vec(corners[0]), vec(corners[1]), vec(corners[2]), vec2(uv[0]), vec2(uv[1]),
+            vec2(uv[2]), vec(up));
+        if (!(fabsf(tbn[0].x - u) < 1e-6f && fabsf(tbn[1].y + v) < 1e-6f)) {
+            fprintf(stderr, "normal map with u %g, v %g: x %g along u, y %g against v\n", u, v, tbn[0].x * u, - tbn[1].y * v);
+            return 1;
+        }
+    }
     kernel(cases.data(), results.data(), cases.size());
 #endif
     for (size_t i = 0; i < cases.size(); i++) {
