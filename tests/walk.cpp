@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <time.h>
 #include <algorithm>
+#include <random>
 #include "pathtracer.cpp"
 #include "terms.h"
 
@@ -17,7 +18,7 @@ static V crossv(V a, V b) { return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.
 static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
-static bool mesh_encloses = false, manifold_on = false;
+static bool mesh_encloses = false, manifold_on = false, subsurface = false;
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2; };
 static std::vector<Shape> scene;
@@ -316,6 +317,7 @@ bool fcptRoughGlassUsed() { return rough_glass; }
 bool fcptDispersionUsed() { return true; }
 bool fcptShadowFirst() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
+bool fcptSubsurfaceUsed() { return subsurface; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instance_index == MESH_INST; }
 // FCPT's seeding (adapter.cuh's fcptSampleManifoldCaster): a direction from origin in a cone about axis, of cosine
@@ -455,8 +457,8 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
-        const double y = resampled ? kept.f[furnace_channel] * kept.w
-            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0);
+        const double y = (resampled ? kept.f[furnace_channel] * kept.w : sel.color[furnace_channel])
+            + (seen ? sel.glow[furnace_channel] : 0);
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
         if (furnace_ys) furnace_ys->push_back(y);
@@ -609,6 +611,46 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     return !ok;
 }
 
+// What a ball of radius 1 returns of an even sky to furnace's rays from 3 away within 0.3 of its center, by a walk apart
+// from FlexKernels: isotropic steps of mean length path, each keeping albedo, behind a smooth face of an IOR
+static double simulated(double path, double albedo, double ior) {
+    std::mt19937_64 generator(1);
+    std::uniform_real_distribution<double> uniform(0, 1);
+    const auto reflects = [&](double c, double n) {  // n = n_i / n_t
+        const double t2 = 1 - n * n * (1 - c * c), t = sqrt(fmax(t2, 0));
+        const double s = (n * c - t) / (n * c + t), p = (c - n * t) / (c + n * t);
+        return t2 <= 0 || uniform(generator) < (s * s + p * p) / 2;
+    };
+    const int N = 1 << 18;
+    double sum = 0;
+    for (int i = 0; i < N; i++) {
+        const double z = 1 - uniform(generator) * (1 - cos(0.3)), r = sqrt(1 - z * z), l = 3 * z - sqrt(1 - 9 * r * r);
+        // In the plane of the ray and the center: the point met, the ray's cosine there, refracted about the normal
+        double at[3] = {l * r, 0, 3 - l * z}, d[3] = {r, 0, -z}, kept = 1;
+        const double c = -(at[0] * d[0] + at[2] * d[2]);
+        bool within = !reflects(c, 1 / ior);
+        const double bend = c / ior - sqrt(1 - (1 - c * c) / (ior * ior));
+        for (int k = 0; k < 3; k++) d[k] = d[k] / ior + bend * at[k];
+        while (within) {
+            const double b = at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+            const double out = -b + sqrt(fmax(b * b + 1 - at[0] * at[0] - at[1] * at[1] - at[2] * at[2], 0));
+            const double step = fmin(out, -path * log(1 - uniform(generator)));
+            for (int k = 0; k < 3; k++) at[k] += step * d[k];
+            if (step < out) {
+                const double up = 1 - 2 * uniform(generator), turn = 2 * M_PI * uniform(generator);
+                d[0] = sqrt(1 - up * up) * cos(turn), d[1] = sqrt(1 - up * up) * sin(turn), d[2] = up, kept *= albedo;
+                within = kept > 1e-5;
+                if (!within) kept = 0;
+            } else {
+                const double facing = at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+                within = reflects(facing, ior);
+                for (int k = 0; within && k < 3; k++) d[k] -= 2 * facing * at[k];
+            }
+        }
+        sum += kept;
+    }
+    return sum / N;
+}
 int main() {
     int failed = 0;
     const V camera(0, 0, 3), center(0, 0, 0);
@@ -2231,6 +2273,30 @@ int main() {
         }
         occluder_rule = false;
         lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = lamp_sampled = summing = false;
+    }
+    {
+        // Subsurface scattering at Blender's limits, 12 bounces, 4 diffuse, 4 glossy, none in a volume: white returns all
+        // the sky's light, its samples summed or resampled, dense too, and skin what the walk apart returns by channel
+        const uint32_t limits = fkBounceLimits;
+        fkBounceLimits = 0x1F000000u | 12u << 12 | 4u << 6 | 4u, bounces = 12, sky = 1, cdf = subsurface = seen = true;
+        const V path(0.2f, 0.05f, 0.02f), albedo(0.99f, 0.95f, 0.9f);
+        for (const float ior : {1.0f, 1.4f}) for (const bool kept : {false, true}) {
+            resampled = kept, summing = !kept;
+            for (const float size : {0.1f, 0.01f}) {
+                scene = {{center, 1, false, dielectric(ior), 1, true, {scaled(ONE, 1 / size), scaled(ONE, 1 / size), 0x1p-11f}}};
+                char name[64];
+                snprintf(name, sizeof name, "white wax %g, IOR %g%s", size, ior, kept ? ", kept" : "");
+                furnace(name, camera, center, 0.3f, 1, failed);
+            }
+            scene[0].volume = {V(albedo.x / path.x, albedo.y / path.y, albedo.z / path.z),
+                V(1 / path.x, 1 / path.y, 1 / path.z), 0x1p-11f};
+            for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
+                const double due = simulated(path[furnace_channel], albedo[furnace_channel], ior);
+                furnace(kept ? "skin, kept" : "skin", camera, center, 0.3f, due, failed);
+            }
+            furnace_channel = 0;
+        }
+        fkBounceLimits = limits, subsurface = seen = resampled = summing = false;
     }
     return failed;
 }
