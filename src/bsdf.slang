@@ -811,7 +811,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // H(t) = integral_0^t P sin = 1 - cos(min(t, a)) + (1 + a / s) * (cos(a) - cos(t))
 //      - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s beyond a, glossy
 [CudaDeviceExport] public func toonIntegral(t: float, a: float, s: float, glossy: bool) -> float {
-    var integral: float = select(sin(min(t, a)) * sin(min(t, a)) / 2.0f, 1.0f - cos(min(t, a)), glossy);
+    // 1 - cos(x) = 2 * sin(x / 2)^2, no 0 for the least toon
+    let half: float = sin(min(t, a) / 2.0f);
+    var integral: float = select(sin(min(t, a)) * sin(min(t, a)) / 2.0f, 2.0f * half * half, glossy);
     if (t > a && s > 0.0f) {
         if (glossy) integral += (1.0f + a / s) * (cos(a) - cos(t)) - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s;
         else integral += (1.0f + a / s) * (cos(2.0f * a) - cos(2.0f * t)) / 4.0f
