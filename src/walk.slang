@@ -2269,8 +2269,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             width += spread * along;
             spread += PI;
         }
-        // Light sampled at a scattering vertex generating, or replaying at the stop in a homogeneous medium
-        let sampled: bool = !replay || (b == stop && !varying);
+        // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends: of one a
+        // surface's sky sample ends, none, as a scattering vertex draws none itself
+        let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
         var f: float3 = float3(0.0f);
         if (sampled) {
