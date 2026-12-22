@@ -1,6 +1,6 @@
 // Bidirectional path tracing against the unidirectional walk on a small Cornell box of triangles, on the CPU
 // build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8]
-//     [rows=all|default] [out=DIR]
+//     [rows=all|default] [at=X] [out=DIR]
 // Scenes: a the empty box, b a rough metal block in it, c a smooth glass block, d the light 10 times smaller across at
 // 100 times the emission, e a smooth glass ball of flat triangles, f..i a block of smooth glass, mirror, rough glass
 // and glass of IOR 1.0001; j the ceiling open to a mapped sky alone, bright above; k lamps besides the ceiling's light:
@@ -77,6 +77,7 @@ static std::vector<uint32_t> offsets;  // First global triangle of each instance
 static std::vector<std::array<V, 2>> boxes;  // Each instance's bounds
 static V environment_color = ZERO;     // Black world: ambient and missed rays
 static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is in
+static float at = 0;                // The scene's triangles and its camera moved by this along each axis
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
@@ -379,6 +380,7 @@ static void buildScene(char id) {
             camera_medium = medium;
         }
     }
+    for (Tri& t : tris) for (V* p : {&t.a, &t.b, &t.c}) *p = *p + V(at, at, at);
     offsets.push_back(uint32_t(tris.size()));
     boxes.clear();
     for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
@@ -1098,13 +1100,16 @@ int main(int argc, char** argv) {
         else if (key == "lightpaths") light_paths = uint32_t(atoi(value.c_str()));
         else if (key == "wh") W = uint32_t(atoi(value.c_str())), H = uint32_t(atoi(value.c_str() + value.find('x') + 1));
         else if (key == "cam") camera = value == "blender" ? BLEND_CAMERA : BOX_CAMERA;
+        else if (key == "at") at = float(atof(value.c_str()));
         else if (key == "paths") paths = std::max(1, atoi(value.c_str()));
         else if (key == "bounces") bounces = uint32_t(atoi(value.c_str()));
         else if (key == "out") out = value;
         else if (key == "rows") rows = value;
         else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
-            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] [out=DIR]\n", argv[0]); return 1; }
+            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] [at=X] "
+            "[out=DIR]\n", argv[0]); return 1; }
     }
+    camera.origin = camera.origin + V(at, at, at);
     if (!out.empty()) mkdir(out.c_str(), 0755);
     closure_materials = {lambert(V(0.7f, 0.1f, 0.1f)), metal(V(0.9f, 0.9f, 0.9f), 0.3f), glass(1.45f), glass(1.0f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f};

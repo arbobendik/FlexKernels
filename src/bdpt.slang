@@ -362,7 +362,8 @@ func bdptSoftSends(start: BdptStart, p: float3) -> bool {
 // A light vertex's dVCM: y_1's times the light tree's area density of y_0 as sampled from y_1, shaded as connected
 // y_0 at infinity: the solid-angle density of the sky's or the sun's light sample toward omega
 func bdptFirst<S: IScene>(scene: S, vertex: BdptVertex, nee: BdptNee, start: BdptStart) -> float {
-    if (vertex.index != 1u) {
+    // 0 too where y_1 scattered so near y_0 that both round to one point, 0 / 0 below: its d^4 over the density's d^2
+    if (vertex.index != 1u || vertex.dvcm == 0.0f) {
         return vertex.dvcm;
     }
     if (start.kind == 1u) {

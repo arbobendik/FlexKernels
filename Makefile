@@ -238,6 +238,8 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes
 	build/bdpt-cpu scene=lnopqrstuvwx spp=128 out=
+	# Media 4000 off the origin, where light scatters within a rounding of its start: every pixel finite
+	build/bdpt-cpu scene=pq mode=bdpt rows=default at=4000 spp=256 out=
 	build/bdpt-s1-cpu scene=a spp=256 out=
 	build/bdpt-s3-cpu scene=a spp=256 out=
 	node tests/compare.mjs tests/golden-cuda.txt build/cpu.txt
