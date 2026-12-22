@@ -677,9 +677,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
         // the disk across it at c (PDF_area 1 / (PI r^2), cos 1), as the sun's but near; its first vertex keeps it only
         // where the ray back from there toward -omega meets that vertex's own disk, the light the lamp sends it there
         let light: Light = scene.light(leaf.y);
-        let z: float = 1.0f - 2.0f * random_dir.x;
-        let r: float = sqrt(max(1.0f - z * z, 0.0f));
-        dir = float3(r * cos(2.0f * PI * random_dir.y), r * sin(2.0f * PI * random_dir.y), z);
+        dir = onSphere(random_dir);
         let rho: float = light.variance * sqrt(random_uv.x);
         start.p = light.position + tangentToWorld(float3(rho * cos(2.0f * PI * random_uv.y), 0.0f,
             rho * sin(2.0f * PI * random_uv.y)), dir);
@@ -697,10 +695,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
     }
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
-        // Uniform on the sphere: z = 1 - 2 u, phi = 2 PI v
-        let z: float = 1.0f - 2.0f * random_uv.x;
-        let r: float = sqrt(max(1.0f - z * z, 0.0f));
-        normal = float3(r * cos(2.0f * PI * random_uv.y), r * sin(2.0f * PI * random_uv.y), z);
+        normal = onSphere(random_uv);
         start.p = light.position + light.variance * normal;
         pdf_area = probability / (4.0f * PI * light.variance * light.variance);
         emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
