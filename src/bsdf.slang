@@ -898,8 +898,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 
 // The coat at one microfacet coat_h
-[ForceInline] func coatLayer(in_dir: float3, v: float3, coat_h: float3, coat_frame: CoatFrame, coat_series: float3,
-    material: Material, eta_i: float, eta_o: float) -> CoatLayer {
+[ForceInline] func coatLayer(in_dir: float3, v: float3, n_i: float3, coat_h: float3, coat_frame: CoatFrame,
+    coat_series: float3, material: Material, eta_i: float, eta_o: float) -> CoatLayer {
     // Coat: under the sheen, over the base lobes at coat_h
     // f_c: coatFresnel's, series: coatSeries', 1 behind
     // => coat = material.coat * f_c, behind * coat_tint^2 crossing the coat in and out
@@ -916,7 +916,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f), float3(1.0f), float3(0.0f));
     if (coatUsed() && material.coat > 0.0f && dot(coat_h, coat_h) > 0.0f) {
         let behind: bool = eta_i > eta_o;
-        let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, eta_i, behind);
+        let f_c: float = coatFresnel(in_dir, v, n_i, coat_h, coat_frame, eta_i, behind);
         let up: float3 = mix(float3(1.0f), (1.0f - f_c) * select(float3(1.0f), coat_series, !behind), material.coat);
         var down: float3 = up;
         var again: float3 = float3(0.0f);
@@ -1083,19 +1083,36 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return float2(mean, 0.36f - 0.9f * mean);
 }
 
+// A coat's normal n_c leaning from the face's n_i makes it a face of steps, slopes about n_c between upright risers: the
+// slopes' area turned toward w over the face's own, (n_c.w) / ((n_c.n_i) * (n_i.w)), past 1 where they hide each other
+[CudaDeviceExport] public func slopesToward(w: float3, n_i: float3, n_c: float3) -> float {
+    if (all(n_c == n_i)) return 1.0f;
+    return max(dot(n_c, w), 0.0f) / max(dot(n_c, n_i) * dot(n_i, w), LEAST_NORMAL);
+}
+// What passes a coat whose slopes take a share of the light, over 1 - F0 as glossPass has it
+// => (1 - share * (1 - (1 - F0) * pass)) / (1 - F0)
+[ForceInline] func slopesPass(pass: float, share: float, ior: float) -> float {
+    if (share == 1.0f) return pass;
+    let lets: float = 4.0f * ior / ((ior + 1.0f) * (ior + 1.0f));
+    return (1.0f - share * (1.0f - lets * pass)) / lets;
+}
+
 // Whether a coat or a sheen lies on it: no surface without either pays for them
 [ForceInline] func layered(material: Material) -> bool {
     return (coatUsed() && material.coat > 0.0f) || (sheenUsed() && any(material.sheen > float3(0.0f)));
 }
 // What a coat and a sheen pass of a light from l in front, over the mean lobeWeights takes bare and crossed by: of a coat
-// 1 - what it returns of l: about a normal n_c tilted from n_i (n_c.l) / (n_i.l) of its return about n_c, as the area it
-// shows l is to the surface's, at most all of it
+// 1 - what it returns of l
 [CudaDeviceExport] public func layersPass(l: float3, n_i: float3, material: Material, bare: float3, crossed: float3,
     coat_gloss: float2) -> float3 {
     var pass: float3 = bare;
     if (coatUsed() && any(crossed > float3(0.0f))) {
-        let mu_c: float = max(dot(coatFrame(material, n_i).normal, l), 0.0f);
-        pass += crossed * (1.0f - min((1.0f - glossPass(coat_gloss, mu_c)) * mu_c / max(dot(n_i, l), BIAS), 1.0f));
+        let coat_frame: CoatFrame = coatFrame(material, n_i);
+        let mu_c: float = dot(coat_frame.normal, l);
+        // Of a leaning coat's as far as its slopes take the light and, about their mirror's direction, let it out
+        let share: float = min(slopesToward(l, n_i, coat_frame.normal), 1.0f)
+            / max(slopesToward(2.0f * mu_c * coat_frame.normal - l, n_i, coat_frame.normal), 1.0f);
+        pass += crossed * slopesPass(glossPass(coat_gloss, max(mu_c, 0.0f)), share, coat_frame.ior);
     }
     if (sheenUsed()) pass *= 1.0f - material.sheen * min(sheenProfile(l, n_i, material).albedo, 1.0f);
     return pass;
@@ -1275,8 +1292,14 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         if (under_coat) {
             coat_gloss = glossOf(coat_frame.alpha, (coat_frame.ior - 1.0f) / (coat_frame.ior + 1.0f));
             crossed = material.coat * coat_series;
-            let mean: float3 = 1.0f - material.coat + crossed
-                * (glossMean(coat_gloss) + 0.93f * glossSpread(gloss.xy) * glossSpread(coat_gloss) * gloss.z);
+            // A leaning coat's share in layersPass over all directions, by the sine of its lean: a fit within 0.05
+            var share: float = 1.0f;
+            if (any(coat_frame.normal != n_i)) {
+                let s: float = length(coat_frame.normal - dot(n_i, coat_frame.normal) * n_i);
+                share = (1.0f - s) * (1.0f - s * (1.0f - sqrt(coat_frame.alpha)));
+            }
+            let mean: float3 = 1.0f - material.coat + crossed * (slopesPass(glossMean(coat_gloss), share, coat_frame.ior)
+                + 0.93f * glossSpread(gloss.xy) * glossSpread(coat_gloss) * gloss.z);
             // The share of what crosses that the layers pass on average
             passed *= mean / max(1.0f - material.coat + crossed, float3(BIAS));
             bare = (1.0f - material.coat) / max(mean, float3(BIAS));
@@ -1302,7 +1325,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level);
-    let drawn_layer: CoatLayer = coatLayer(in_dir, v, coat_h, coat_frame, coat_series, material, eta_i, eta_o);
+    let drawn_layer: CoatLayer = coatLayer(in_dir, v, n_i, coat_h, coat_frame, coat_series, material, eta_i, eta_o);
     let drawn: Weights = facetWeights(drawn_half, drawn_layer, material, scale, sheen_component, toon_component,
         rebounce, rebound, kept, coat_kept, sheen, toon);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
@@ -1315,7 +1338,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     var coated: Weights = drawn;
     if (any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
-        coated = facetWeights(drawn_half, coatLayer(in_dir, v, coat_n, coat_frame, coat_series, material, eta_i,
+        coated = facetWeights(drawn_half, coatLayer(in_dir, v, n_i, coat_n, coat_frame, coat_series, material, eta_i,
             eta_o), material, scale, sheen_component, toon_component, rebounce, rebound, kept,
             1.0f - sheenToward(reflect(in_dir, coat_n), v, n_i, material), sheen, toon);
     }
@@ -1600,15 +1623,17 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // f_c = F(v_dot_h_c, 1, n) * G1_c_l, 0 where l_c falls below n_c
 // Behind, eta_i > eta_o, the coat's inner face: f_c = F(cos_c, n, 1) * G1_c_l
 // sin_c = eta_i / n * sqrt(1 - v_dot_h_c^2), cos_c = sqrt(1 - sin_c^2)
-[CudaDeviceExport] public func coatFresnel(in_dir: float3, v: float3, coat_h: float3, coat_frame: CoatFrame,
-    eta_i: float, behind: bool) -> float {
+[CudaDeviceExport] public func coatFresnel(in_dir: float3, v: float3, n_i: float3, coat_h: float3,
+    coat_frame: CoatFrame, eta_i: float, behind: bool) -> float {
     let n: float = coat_frame.ior;
-    let n_dot_l_c: float = dot(coat_frame.normal, reflect(in_dir, coat_h));
+    let l: float3 = reflect(in_dir, coat_h);
+    let n_dot_l_c: float = dot(coat_frame.normal, l);
     let v_dot_h_c: float = abs(dot(v, coat_h));
     let sin_c: float = eta_i / n * sqrt(max(1.0f - v_dot_h_c * v_dot_h_c, 0.0f));
     let cos_c: float = sqrt(max(1.0f - sin_c * sin_c, 0.0f));
     return select(0.0f, fresnel(select(v_dot_h_c, cos_c, behind), select(1.0f, n, behind), select(n, 1.0f, behind))
-        * smithG1(coat_frame.alpha, n_dot_l_c), n_dot_l_c > 0.0f);
+        * smithG1(coat_frame.alpha, n_dot_l_c) * min(slopesToward(v, n_i, coat_frame.normal), 1.0f)
+        / max(slopesToward(l, n_i, coat_frame.normal), 1.0f), n_dot_l_c > 0.0f);
 }
 
 // A metal's F averaged over the cosine-weighted hemisphere, F_metal as facetWeights reflects it
