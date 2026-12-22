@@ -4123,7 +4123,9 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     if (sel.sums) walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave);
     else walkPaths<S, false, true, false>(scene, dom, r, false, scale, sel, wave);
     if (wave.suspended) {
-        wave.s.color = sel.color; wave.s.glow = sel.glow; wave.s.seed = r.seed; wave.s.rpath = r.path;
+        // Of resampled paths no one reads the sum
+        wave.s.color = select(float3(0.0f), sel.color, sel.sums);
+        wave.s.glow = sel.glow; wave.s.seed = r.seed; wave.s.rpath = r.path;
         if (!sel.sums) {
             wave.x.sel_r = waveSample(sel.r); wave.x.sel_f = sel.r.f; wave.x.sel_radiance = sel.r.radiance;
             wave.x.sel_w_sum = sel.w_sum; wave.x.sel_random_state = sel.random_state;
