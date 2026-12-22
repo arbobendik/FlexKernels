@@ -390,6 +390,15 @@ func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Mediu
     return sides;
 }
 
+// Whether a surface bounds glass absorbing by its material: closed (encloses), as a pane built as one plane has no way through it
+[ForceInline] func absorbs<S: IScene>(scene: S, surface: Surface) -> bool {
+    return absorptiveUsed() && !scene.mediaUsed() && surface.material.transmission > 0.0f && surface.encloses;
+}
+// Its extinction: beerLambert's sigma_a = -ln(absorption)
+func glassExtinction(material: Material) -> float3 {
+    return - log(max(material.absorption, float3(BIAS)));
+}
+
 func shadowContext<S: IScene>(scene: S, surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, own: Hit, fiber: bool) -> ShadowContext {
     var context: ShadowContext = ShadowContext(extinction, extinction, uint4(filling, filling), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
     if (surfaceEncloses(surface)) {
@@ -399,6 +408,10 @@ func shadowContext<S: IScene>(scene: S, surface: Surface, turned: bool, extincti
         if (turned) {
             context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.zwxy, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
         }
+    }
+    if (absorbs(scene, surface)) {
+        context.extinction_behind = glassExtinction(surface.material);
+        if (dot(dir, surface.geometry_n) > 0.0f) context.extinction_front = float3(0.0f);
     }
     return context;
 }
@@ -827,7 +840,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint2 filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
-        "shadowTransmittance($0, $1)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
+        "shadowTransmittance($0, $1, $2)", "fcptShadowTransmittanceIn($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)") \
     /* Hair's tables: a record texel by index, and a texel of baked sums by image at uv */ \
     X(float4, hairRecord, (uint index), "vec4<f32>(0.0)", "fcptHairRecord($0)") \
     X(float4, hairTexel, (uint image, float2 uv), "vec4<f32>(0.0)", "fcptHairTexel($0, $1)") \
@@ -2566,6 +2579,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         } else if (any(extinction_in > float3(0.0f))) {
             throughput *= flightWeight(scatter_in, extinction_in, hit.distance, false);
         }
+    } else if (absorptiveUsed()) {
+        throughput *= exp(- extinction_in * hit.distance);
     }
     if (coneUsed()) {
         width += spread * hit.distance;
@@ -2922,7 +2937,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             is_inside = surface.material.transmission > 0.0f && arrivesBehind(ray.unit_direction, surface.geometry_n);
             facingRay(surface, ray.unit_direction);
-            if (is_inside) {
+            // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
+            if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(extinction_in == float3(0.0f)))) {
                 throughput *= beerLambert(hit.distance, select(surface.material.absorption,
                     float3(upsample(surface.material.absorption, wavelength)), wavelength > 0.0f));
             }
@@ -3337,6 +3353,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (refracted && !through) {
                 is_inside = !is_inside;
+            }
+            if (absorbs(scene, surface)) {
+                // The glass's behind its face; before it, what the path came through, unknown where it came from behind
+                if (dot(dir, surface.geometry_n) < 0.0f) extinction_in = glassExtinction(material);
+                else if (dot(ray.unit_direction, surface.geometry_n) > 0.0f) extinction_in = float3(0.0f);
             }
             if (scene.mediaUsed() && surfaceEncloses(surface)) {
                 // Into the medium on the side the ray leaves by
