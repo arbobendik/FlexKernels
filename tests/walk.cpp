@@ -490,6 +490,8 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
         Reservoir path = {};
         path.seed = hash(3 * i + 2);
+        // PATH_STRATIFIED: begun with a wavelength to draw, its stratum's
+        path.path = 1u << 24 | (i * 79u % 128) << 25;
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
@@ -1781,7 +1783,7 @@ int main() {
             Domain dom = {cam, cam + scaled(dir, h.distance), h};
             double sum = 0, sum2 = 0;
             for (int i = 0; i < N; i++) {
-                Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101));
+                Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101)); path.path = 1u << 24 | (i * 79u % 128) << 25;
                 Selection sel = {}; sel.random_state = hash(uint32_t(3 * i + 103)); sel.sums = true;
                 walk_hook(dom, path, false, 1, &sel);
                 const double y = sel.color.x;
@@ -1926,7 +1928,7 @@ int main() {
             double sum[3] = {0, 0, 0}, sum2[3] = {0, 0, 0};
             for (int i = 0; i < N; i++) {
                 const uint32_t k = uint32_t(i) + off;
-                Reservoir path = {}; path.seed = hash(3 * k + 101);
+                Reservoir path = {}; path.seed = hash(3 * k + 101); path.path = 1u << 24 | (i * 79u % 128) << 25;
                 Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = mode == 0;
                 const long drawn = caster_draws;
                 walk_hook(dom, path, false, 1, &sel);
