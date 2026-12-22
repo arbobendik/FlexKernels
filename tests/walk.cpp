@@ -330,7 +330,7 @@ bool fcptManifoldUsed() { return manifold_on; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instance_index == MESH_INST; }
 // FCPT's seeding (adapter.cuh's fcptSampleManifoldCaster): a direction from origin in a cone about axis, of cosine
-// 0.94, 0.57 or -1 (the sphere) for u.x < 0.5, < 0.85, else; the first caster along it, past up to 16 clear surfaces.
+// 0.94, 0.57 or -1 (the sphere) for u.x < 0.5, < 0.85, else; the first caster along it, past up to 31 clear surfaces.
 // Seeds drawn, the reference and the trials one each, and the most of one path's; SMS paths lit
 static long caster_draws = 0, caster_draws_max = 0, sms_lit = 0;
 Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
@@ -344,7 +344,7 @@ Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
     V pos = origin;
     float total = 0;
     Hit left = NO_HIT;
-    for (int hop = 0; hop < 16; hop++) {
+    for (int hop = 0; hop < 32; hop++) {
         const Hit h = HookScene_traverseInstanceBVH_0(Ray{pos, dir}, false, 4294967296.0f, true, left, false);
         if (h.instance_index == 0xFFFFFFFFu) return NO_HIT;
         total += h.distance;
@@ -2111,6 +2111,17 @@ int main() {
             mesh_tinted = true;
             check("pane coloured by the ray's length and side", under, down, 1, 1 << 14, false, false, exact({1, 2}, true));
             mesh_tinted = false;
+            // 20 clear layers between the pane's faces
+            for (int k = 0; k < 20; k++) scene.push_back({V(0, 0, 101.1f + 0.04f * k), 100, false, dielectric(1), 1, false, none});
+            {
+                double m[3], se[3], sd[3];
+                manifold_on = true, runRay3(under, down, 1 << 14, m, se, sd, 1u << 20);
+                const double truth = exact({1, 2});
+                const bool ok = fabs(m[0] - truth) <= 3 * se[0];
+                failed += !ok;
+                printf("manifold 20 clear layers in a pane: SMS %.5f +- %.5f of %.5f%s\n", m[0], se[0], truth, ok ? "" : "  FAILED");
+            }
+            scene.resize(1);
             refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
