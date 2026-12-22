@@ -568,6 +568,11 @@ func leaned(x: float3, g: float3, turn: float) -> float3 {
     return turn * x + (1.0f - turn) * dot(x, g) * g;
 }
 
+// Whether n.v is LEAN_WIDTH or more on the face's side of v, as in nearly every hit: leanOf's turn is 1 there
+[ForceInline] func upright(n: float3, g: float3, dir: float3) -> bool {
+    return dot(n, dir) * select(1.0f, -1.0f, dot(g, dir) <= 0.0f) >= LEAN_WIDTH;
+}
+
 // The smooth normal a surface met along dir is shaded by, for a renderer's denoising guides too: an opaque face's toward
 // the ray's side as the face; one leaning from the ray turned, but where light passes straight at IOR 1: shadow rays pass
 // there about the surface's own. An opaque face's one into the face and from the ray becomes its opposite, by which the
@@ -576,8 +581,7 @@ func leaned(x: float3, g: float3, turn: float) -> float3 {
     -> float3 {
     let facing: float = facingSign(transmission, geometry_n, dir);
     var n: float3 = smooth_n * facing;
-    // Nowhere where n.v is LEAN_WIDTH or more on the face's side of v, as in nearly every hit: leanOf's turn is 1
-    if (dot(n, dir) * select(1.0f, -1.0f, dot(geometry_n * facing, dir) <= 0.0f) >= LEAN_WIDTH) return n;
+    if (upright(n, geometry_n * facing, dir)) return n;
     let turn: float = leanOf(n, geometry_n * facing, - dir).turn;
     if (turn < 1.0f && !(transmission > 0.0f && ior == 1.0f)) n = normalize(leaned(n, geometry_n * facing, turn));
     return n * select(1.0f, -1.0f, !(transmission > 0.0f) && dot(n, dir) > 0.0f);
@@ -775,10 +779,15 @@ func uncovered(inout surface: Surface, u: float) {
 
 // Opaque surfaces face the ray with both normals, the lift on its side of the face also where the smooth one is opposed
 func facingRay(inout surface: Surface, dir: float3) {
+    let facing: float = facingSign(surface.material.transmission, surface.geometry_n, dir);
+    let smooth_n: float3 = surface.smooth_n;
+    surface.smooth_n *= facing;
+    surface.geometry_n *= facing;
+    // As nearly every hit: facedNormal turns none here, and the lift's side stays
+    if (upright(surface.smooth_n, surface.geometry_n, dir)) return;
     let along: float = dot(surface.smooth_n, surface.geometry_n);
-    surface.smooth_n = facedNormal(surface.smooth_n, surface.geometry_n, surface.material.transmission, surface.material.ior,
-        dir);
-    surface.geometry_n *= facingSign(surface.material.transmission, surface.geometry_n, dir);
+    surface.smooth_n = facedNormal(smooth_n, surface.geometry_n * facing, surface.material.transmission,
+        surface.material.ior, dir);
     surface.geometry_offset *= select(1.0f, -1.0f, along * dot(surface.smooth_n, surface.geometry_n) < 0.0f);
 }
 
