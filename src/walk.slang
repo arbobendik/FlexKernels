@@ -3102,9 +3102,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             ray.unit_direction = dir;
             ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
             if (scene.manifoldUsed() && !straight) {
-                if (manifold_from_x) manifold_state = select(0u, manifold_state + 1u, lobe_index == select(LOBE_REFLECT, LOBE_REFRACT, caster_refracting));
+                // A ray redrawn past the face, x's or a caster's, which no SMS solution takes, leaves its light the path tracer's
+                if (manifold_from_x) manifold_state = select(0u, manifold_state + 1u, !wrong_side && lobe_index == select(LOBE_REFLECT, LOBE_REFRACT, caster_refracting));
                 // mixed x: SMS over every non-delta closure lobe (manifoldVertexWeight)
-                else manifold_state = select(0u, 1u, nee && !hair && !at_caster && b < last_b
+                else manifold_state = select(0u, 1u, !wrong_side && nee && !hair && !at_caster && b < last_b
                     && ((mixed && !delta) || (!mixed && (spread_out || roughness >= MANIFOLD_ROUGH))));
             }
         } else {

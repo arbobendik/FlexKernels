@@ -1711,6 +1711,20 @@ int main() {
                 ase[0], asd[0], za, bm[0], bse[0], bsd[0], zb, ratio, double(clock() - t0) / CLOCKS_PER_SEC,
                 ok ? "" : "  FAILED");
         }
+        // 5b'. A smooth normal tilted so far off a rough flat sheet's face that most rays go past the face and are drawn
+        // again: the path tracer's, no SMS solution one of them. Taken from both, SMS read 0.07515 +- 0.00019 against the
+        // path tracer's 0.17830 +- 0.00112 here, z = 90.6
+        buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [](float, float) { return 1.0f; },
+            [](float, float) { return Vector<float, 2>(3.0f, 0.0f); });
+        mesh_mat.roughness = 0.05f;
+        check("smooth normal tilted 72 degrees off the face", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17);
+        // And the floor's own under a wide untilted sheet, near half its rays drawn past its face and mirrored toward the
+        // low sun: taken from both, SMS read 0.41112 +- 0.00506 against 0.63848 +- 0.00732 here, z = 25.55
+        buildSheet(4, 4, -3.0f, 3.0f, -3.0f, 3.0f, [](float, float) { return 1.0f; },
+            [](float, float) { return Vector<float, 2>(0.0f, 0.0f); });
+        scene[0].tilt = 1.5f, sun_row = 2, sun_col = 8;
+        check("floor's smooth normal tilted 86 degrees off its face", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17);
+        scene[0].tilt = 0, sun_row = 0, sun_col = 4, mesh_mat.roughness = 0;
         // 5c. Delta arming: a floor of a smooth specular lobe (IOR 1.5, roughness 0), then of a smooth clear coat, over
         // its diffuse one under the lens and the sun, seen obliquely so its mirror path refracts by the lens toward
         // the sun pixel
