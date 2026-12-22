@@ -1406,8 +1406,8 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
     return l.throughput * l.pdf / select(1.0f, 1.0f + l.pdf * l.pdf / (light.density * light.density), competing && light.density > 0.0f) * light.radiance;
 }
 
-// A mix's lobes toward dir, out of line
-[noinline] func mixLobes(in_dir: float3, dir: float3, surface: Surface, wavelength: float, refracted: bool,
+// A mix's lobes toward dir
+[ForceInline] func mixLobes(in_dir: float3, dir: float3, surface: Surface, wavelength: float, refracted: bool,
     out terms: float3[6], out pdfs: float[6], out density: float) {
     closuresLobes(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
         refracted, surface.random_state, terms, pdfs, density);
@@ -3123,8 +3123,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (mixed && !hair && mis_live) {
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
-                mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, mis_refracted, surface.random_state);
+                var terms: float3[6];
+                var pdfs: float[6];
+                mixLobes(ray.unit_direction, dir, surface, wavelength, mis_refracted, terms, pdfs, mis_pdf);
             }
             if (nee && !delta && !wrong_side) {
                 nee_vertex = NEEVertex(VERTEX_LIT | select(0u, VERTEX_AROUND, sided) | select(0u, VERTEX_LAST, b >= last_b)

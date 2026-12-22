@@ -1963,7 +1963,8 @@ public func closureWeight(offset: uint, k: uint) -> float {
 // lobes as BSDF weighs them by the microfacets sampleBSDF draws for it from random_state, as a material's light sample
 // weighs its own, so a light sample's terms match what sampling the closure reaches
 // => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
-[ForceInline] func closuresLobes<let TERMS: bool = true>(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
+// Out of line for walk_0
+[noinline] func closuresLobes(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
     wavelength: float, refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6],
     out density: float) {
     terms = {};
@@ -1987,35 +1988,13 @@ public func closureWeight(offset: uint, k: uint) -> float {
         let weight: float = closureWeight(offset, k);
         for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
-                if (TERMS) terms[i] += weight * throughputs[i] * lp[i];
+                terms[i] += weight * throughputs[i] * lp[i];
                 let p: float = weight / total * lp[i];
-                if (TERMS) pdfs[i] += p;
+                pdfs[i] += p;
                 density += p;
             }
         }
     }
-}
-
-[noinline] [CudaDeviceExport] public func closuresBSDF(in_dir: float3, out_dir: float3, n: float3, offset: uint,
-    count: uint, wavelength: float, refracted: bool, random_state: uint, out density: float) -> float3 {
-    var terms: float3[6];
-    var pdfs: float[6];
-    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, refracted, random_state, terms, pdfs, density);
-    var f: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < 6u; i++) {
-        f += terms[i];
-    }
-    return f;
-}
-
-// Mixture density of a surface's closures toward out_dir for MIS, out of line for walk_0
-[noinline] func closuresDensity(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
-    wavelength: float, refracted: bool, random_state: uint) -> float {
-    var terms: float3[6];
-    var pdfs: float[6];
-    var density: float;
-    closuresLobes<false>(in_dir, out_dir, n, offset, count, wavelength, refracted, random_state, terms, pdfs, density);
-    return density;
 }
 
 struct ClosurePick {
