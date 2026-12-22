@@ -78,15 +78,23 @@ fn parity_toward(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, material: 
         ggx_n = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
         l_dot_h = dot(out_dir, ggx_n);
     }
-    let lobes = lobeWeights(in_dir, v, n_i, drawFacets(in_dir, n, material, random_state).h, vec3<f32>(0.0), ggx_n,
+    let facets = drawFacets(in_dir, n, material, random_state);
+    let lobes = lobeWeights(in_dir, v, n_i, facets.h, vec3<f32>(0.0), ggx_n,
         vec3<f32>(0.0), frame, sheenProfile(v, n_i, material), CoatFrame(vec3<f32>(0.0), 0.0, 0.0), vec3<f32>(0.0),
         material, eta_i, eta_o);
-    let pdf = parity_density(dot(n_i, out_dir), l_dot_h, abs(n_dot_v), alpha, lobes, eta_i, eta_o, lobe, v, ggx_n, n_i,
-        material);
+    // Off rough glass the chance to leave, in the density
+    var leaves = 1.0;
+    var carried = vec3<f32>(1.0);
+    if (lobe != 0u && roughGlass(material, eta_i, eta_o)) {
+        leaves = glassLeaving(lobes, random_state, v, out_dir, n_i, alpha, frame, lobe == 1u, &carried);
+        carried /= maskingG1(out_dir, n_i, select(1.0, -1.0, lobe == 1u), alpha, frame);
+    }
+    let pdf = leaves * parity_density(dot(n_i, out_dir), l_dot_h, abs(n_dot_v), alpha, lobes, eta_i, eta_o, lobe, v,
+        ggx_n, n_i, material);
     if (!(pdf > 0.0)) {
         return SampleBSDF();
     }
-    return SampleBSDF(out_dir, parity_throughput(out_dir, n_i, alpha, material, lobes, lobe), random_state,
+    return SampleBSDF(out_dir, parity_throughput(out_dir, n_i, alpha, material, lobes, lobe) * carried, random_state,
         lobe == 1u, lobe, pdf);
 }
 // BSDF toward out_dir, across the face where in_dir and out_dir lie on opposite sides of g_n
@@ -95,7 +103,7 @@ fn parity_face(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, g_n: vec3<f3
     var throughputs: array<vec3<f32>, 6>;
     var pdfs: array<f32, 6>;
     BSDF(in_dir, out_dir, n, material, eta_i, eta_o, dot(g_n, - in_dir) * dot(g_n, out_dir) <= 0.0,
-        drawFacets(in_dir, n, material, random_state), &throughputs, &pdfs);
+        drawFacets(in_dir, n, material, random_state), random_state, &throughputs, &pdfs);
     var f = vec3<f32>(0.0);
     for (var i = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0) {
@@ -109,7 +117,7 @@ fn parity_nee(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, material: Mat
     refracted: bool, pdf: f32, power: bool, random_state: u32) -> vec3<f32> {
     var throughputs: array<vec3<f32>, 6>;
     var pdfs: array<f32, 6>;
-    BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, drawFacets(in_dir, n, material, random_state),
+    BSDF(in_dir, out_dir, n, material, eta_i, eta_o, refracted, drawFacets(in_dir, n, material, random_state), random_state,
         &throughputs, &pdfs);
     var f = vec3<f32>(0.0);
     for (var i = 0u; i < 6u; i++) {

@@ -1130,10 +1130,10 @@ int main() {
             const double metal = once(1, 0, rough, 0.5f), glass = once(0, 1, rough, 0.5f), plastic = once(0, 0, rough, 0.5f),
                 both = once(1, 1, rough, 0.5f), half = once(0.5f, 1, rough, 0.5f) - (metal + glass) / 2,
                 third = once(0.5f, 0.5f, rough, 0.5f) - (metal / 2 + (glass + plastic) / 4);
-            const bool ok = both < 1.015 && both == metal && fabs(half) < 0.01 && fabs(third) < 0.01;
+            const bool ok = both < 1.015 && both == metal && fabs(glass - 1) < 0.01 && fabs(half) < 0.01 && fabs(third) < 0.01;
             failed += !ok;
-            printf("rough %.2f met once: white metal that transmits %.4f of 1, opaque %.4f; half metal, half glass off their"
-                " blend by %+.4f, with plastic %+.4f%s\n", rough, both, metal, half, third, ok ? "" : "  FAILED");
+            printf("rough %.2f met once: white glass %.4f of 1, metal that transmits %.4f, opaque %.4f; half metal, half glass off"
+                " their blend by %+.4f, with plastic %+.4f%s\n", rough, glass, both, metal, half, third, ok ? "" : "  FAILED");
         }
         // A little metal in glass, whose light meets the facets again most often: by random numbers of its own
         const double little = once(0.2f, 1, 1, 0.95f) - (0.2 * once(1, 0, 1, 0.95f) + 0.8 * once(0, 1, 1, 0.95f));
@@ -1452,7 +1452,7 @@ int main() {
         furnace(tilt == 0 ? "hair under the sun, its normal toward it" : "hair under the sun, its normal away",
             scaled(p, 5), p, 0.001f, 0.25 / 3.14159265, failed);
     }
-    // Rough glass cap lit from behind: its BSDF straight through times 1e8 / d^2
+    // Rough glass cap lit from behind: its BSDF straight through, its further bounces too, times 1e8 / d^2
     {
         Material glass = dielectric(1.5f);
         glass.roughness = 0.6f;
@@ -1460,7 +1460,11 @@ int main() {
         scene[0].axis = V(-1, 0, 0), scene[0].cap = 0.95f;
         const V through(1, 0, 0), face(-1, 0, 0);
         const Vector<float, 2> eta = vertexEta(glass, 1);
-        const double reach = 1e4 + 1 - 1e-4, f = faceBSDF(through, through, face, face, glass, eta.x, eta.y, 0).x;
+        const double reach = 1e4 + 1 - 1e-4;
+        double f = faceBSDF(through, through, face, face, glass, eta.x, eta.y, 0).x;
+        for (uint32_t i = 0; i < 1u << 17; i++)  // and what its facets bounce on
+            f += glassToward(through, through, face, glass, eta.x, eta.y, true, drawFacets(through, face, glass, hash(i)),
+                hash(i), 1, false, false).x / (1 << 17);
         furnace("rough glass lit from behind", V(-5, 0, 0), V(-1, 0, 0), 0, f * 1e8 / (reach * reach), failed);
     }
     bounces = 64, sun = false;
