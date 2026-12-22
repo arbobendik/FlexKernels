@@ -1757,7 +1757,7 @@ func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d
         if (h.is_point_light == 0u && scene.isManifoldCaster(h)) return h;
         let hp: float3 = pos + dir * h.distance;
         if (h.is_point_light == 0u) {
-            let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u, dir, 0.0f);
+            let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u, dir, h.distance); // Its coverage may read the length
             if (!(s.skip || s.alone || surfaceCoverage(s) < 1.0f || s.material.transmission > 0.0f)) return noHit();
         }
         rem -= h.distance; if (!(rem > 0.0f)) return noHit();
