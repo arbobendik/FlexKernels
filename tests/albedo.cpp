@@ -18,7 +18,7 @@ const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
 const double METAL_REST = 0.0172, METAL_OVER = 0.0002;
 // What the fits of a layer's return and of its mean leave: everywhere, and wider only at a light of cosine 0.05
 const double FIT_REST = 0.01;
-const double GLOSS_REST = 0.0012;  // A white plastic toward a view lies below 1 by the fit of its gloss's mean, most at roughness 0.2
+const double GLOSS_REST = 0.0003;  // A white plastic lies this far off 1 by the fit of its gloss's mean
 const double SHARP_REST = 0.012;  // Two returns of roughness 0.1, each a spike along the face, fall on one light
 const double FAINT_REST = 0.036;  // An index of 1.05 returns 0.0006 head on and nearly all along the face
 const double ACROSS_REST = 0.019;  // Across a brushed gloss a round one's fit stands for the stretched
@@ -163,9 +163,18 @@ int main() {
         for (unsigned i = 0; i < 1u << 18; i++)
             mean.add(sampleBSDF(in_dir, n, MATERIALS[m], 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
         const double off = mean.value() - ALBEDOS[m][k], noise = LIMIT * mean.error() + ROUNDING + (m % 3 ? 0 : METAL_OVER);
-        const bool bad = !(-off <= noise + (m % 3 ? GLOSS_REST : METAL_REST) && off <= noise + (m < 3 ? 0 : METAL_REST));
+        const bool bad = !(-off <= noise + (m % 3 ? GLOSS_REST : METAL_REST) && off <= noise + (m % 3 ? GLOSS_REST : m ? METAL_REST : 0));
         printf("albedo of material %d at cosine %g: %.4f +- %.4f, due %.4f%s\n", m, COSINES[k], mean.value(), mean.error(),
             ALBEDOS[m][k], bad ? "  FAILED" : "");
+        failed |= bad;
+    }
+    // White plastics, head on, where the diffuse and with it the rest of its gloss's mean weighs most
+    for (const float ior : {1.33f, 1.5f, 1.8f}) for (const float r : {0.05f, 0.1f, 0.2f, 0.3f, 0.5f, 0.6f, 0.8f}) {
+        Mean mean;
+        const Material plastic = {ONE, ZERO, r, 0, 0, ior, ZERO, ONE, 1};
+        for (unsigned i = 0; i < 1u << 20; i++) mean.add(sampleBSDF(-UP, UP, plastic, 1, ior, hash(i), Vector<float, 2>(0, 0)).throughput.x);
+        const bool bad = !(fabs(mean.value() - 1) <= LIMIT * mean.error() + ROUNDING + GLOSS_REST);
+        printf("white plastic of index %g, roughness %g: %.6f +- %.6f, due 1%s\n", ior, r, mean.value(), mean.error(), bad ? "  FAILED" : "");
         failed |= bad;
     }
     {
