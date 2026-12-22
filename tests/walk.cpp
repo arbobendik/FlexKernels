@@ -5,11 +5,13 @@
 #include <initializer_list>
 #include <time.h>
 #include <algorithm>
+#include <tuple>
 #include "pathtracer.cpp"
 #include "terms.h"
 
 using V = Vector<float, 3>;
 static const V ZERO(0, 0, 0), ONE(1, 1, 1);
+static bool subsurface = false, halved = false;  // Its lower half's face white and diffuse alone
 static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
 static V crossv(V a, V b) { return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
@@ -50,11 +52,14 @@ static float last_ior = 1;
 // Rays leaving the face last shaded, not along it, and those starting on its side away from their direction
 static bool sides_checked = false;
 static int sides = 0, side_misfits = 0;
+// Rays of a furnace's path, a subsurface's steps among them; its paths past that walk's bound, and what they return
+static uint32_t rays = 0; static int bound = 0; static double bound_sum = 0, bound_sum2 = 0;
 // A lamp of this radius and radiance no light sample picks, which rays pass, shadow rays without meeting it
 static float lamp_radius = 0, lamp_glow = 0;
 static const V LAMP(3, 0, 0);
 static bool lamp_soft = false;  // Or a soft one, a disk facing the ray's origin, which light samples pick
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed) {
+    rays++;
     if (sides_checked && last_shaded.instance_index != 0xFFFFFFFFu) {
         const Shape& s = scene[last_shaded.instance_index];
         const V o = ray.origin - s.center;
@@ -143,6 +148,8 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
     Surface surface = {smooth, n, 1e-4f, s.material, false, state, s.coverage, s.encloses, s.volume, 0xFFFFFFFFu};
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
+    if (subsurface) surface.geometry_offset = 0;  // As a consumer's transmitting face
+    if (halved && n.z < 0) surface.material = lambert(1, 0);
     if (hit.instance_index == 0) surface.closure_offset = 0, surface.closure_count = closure_count;
     return surface;
 }
@@ -302,7 +309,7 @@ Medium HookScene_cameraMedium_0(V direction, float distance, Vector<uint32_t, 2>
 }
 static int majorants_of_none = 0;
 bool fcptVaryingUsed() { return true; }
-bool fcptSubsurfaceUsed() { return false; }
+bool fcptSubsurfaceUsed() { return subsurface; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
@@ -441,7 +448,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
-        segment_start = camera;
+        segment_start = camera, rays = 0;
         walk_hook(dom, path, false, 1, &sel);
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
             || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;
@@ -449,8 +456,9 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
-        const double y = resampled ? kept.f[furnace_channel] * kept.w
-            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0);
+        const double y = (resampled ? kept.f[furnace_channel] * kept.w : sel.color[furnace_channel])
+            + (seen ? sel.glow[furnace_channel] : 0);
+        if (rays >= 4096) bound++, bound_sum += y, bound_sum2 += y * y;
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
         if (furnace_ys) furnace_ys->push_back(y);
@@ -469,7 +477,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
 static void escapesReplayed(const char* name, const std::vector<std::pair<Domain, Reservoir>>& paths, int& failed) {
     int replayed = 0, unshifted = 0, bad = 0;
     for (const auto& [dom, r] : paths) {
-        if ((r.path >> 12 & 7) != 3 || !(r.f[0] > 0)) continue;
+        if ((r.path >> 12 & 7) != 3 || !(r.f[0] > 1e-30f)) continue;  // Rounded below
         Selection sel = {};
         const Shift shift = walk_hook(dom, r, true, 1, &sel);
         if (!(shift.f[0] > 0)) unshifted++;
@@ -2101,6 +2109,126 @@ int main() {
         scene = {{LAMP, 1, false, clear, 1, true, fog}};
         furnace("soft lamp within a volume", LAMP + V(0, 0, 100), LAMP, 0.01f, 0.5221, failed);
         lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = summing = false;
+    }
+    {
+        // Energy conservation: a white body of subsurface scattering under a white sky returns 1, its volume limit 0,
+        // as its walk is one vertex of the path, behind a face of any roughness and ior, whose rough refraction loses
+        // nothing, thin or dense, each channel of a mean free path of its own, its samples summed or kept; its kept
+        // escapes replay the same f
+        const uint32_t limits = fkBounceLimits;
+        fkBounceLimits = limits & ~(31u << 18), bounces = 30, sky = 1, cdf = true, subsurface = true;
+        camera_fog = none, sun = varying = false;
+        Material face = dielectric(1);
+        face.lossless = 1;
+        for (const V& extinction : {V(3, 3, 3), V(20, 20, 20), V(10, 50, 100)}) {
+            Medium body = {extinction, extinction};
+            body.g = 2;  // PHASE_SUBSURFACE
+            for (const auto& [roughness, ior] : {std::pair{0.0f, 1.0f}, {0.5f, 1.4f}, {1.0f, 1.5f}}) {
+                face.roughness = roughness, face.ior = ior;
+                scene = {{center, 1, false, face, 1, true, body}};
+                std::vector<std::pair<Domain, Reservoir>> paths;
+                for (const bool kept : {false, true}) {
+                    resampled = seen = kept, summing = !kept, keeping = kept && ior == 1.0f ? &paths : nullptr;
+                    for (furnace_channel = 0; furnace_channel < (extinction[2] > 50 ? 3 : 1); furnace_channel++) {
+                        char name[64];
+                        snprintf(name, sizeof name, "white subsurface %g, %g, %g%s", extinction[furnace_channel],
+                            roughness, ior, kept ? ", kept" : "");
+                        furnace(name, camera, center, 0.3f, 1, failed);
+                    }
+                }
+                keeping = nullptr;
+                if (!paths.empty()) escapesReplayed("white subsurface", paths, failed);
+            }
+        }
+        furnace_channel = 0, resampled = seen = false, summing = true;
+        // Seen whole, from afar: black behind a face of ior 1 returns what crosses it unscattered, 2 (path / 2)^2; a
+        // colour of 0.8 and 0.5, of the albedos Chiang et al.'s inversion gives them, behind one of 1.4, what a walk
+        // apart from FlexKernels simulated behind the same lossless face (a true one, light scattering on it as often as
+        // it does, returns 0.818 and 0.403 at roughness 0.3, 0.818 and 0.396 at 1); a lamp within a white one, a white
+        // sphere of radius 0.3 emitting 1, lets out all its light, 0.3^2 of the disc's
+        const V afar(0, 0, 100);
+        for (const auto& [albedo, roughness, due] : {std::tuple{0.0f, 0.0f, 0.005}, {0.99059f, 0.3f, 0.8193},
+                {0.99059f, 1.0f, 0.8342}, {0.91171f, 0.3f, 0.4067}, {0.91171f, 1.0f, 0.4460}}) {
+            Medium body = {scaled(ONE, albedo * 10), scaled(ONE, 10)};
+            body.g = 2, face.roughness = roughness, face.ior = albedo > 0 ? 1.4f : 1;
+            scene = {{center, 1, false, face, 1, true, body}};
+            char name[64];
+            snprintf(name, sizeof name, "subsurface of albedo %g, %g", albedo, roughness);
+            furnace(name, afar, center, 0.01f, due, failed);
+        }
+        face.roughness = 0, face.ior = 1;
+        // Its share of a face half diffuse, and a fifth of it, at Blender's limits of 12 bounces, 4 of them diffuse,
+        // resampled too, what ends past a reservoir's 30 vertices added
+        Medium white = {scaled(ONE, 10), scaled(ONE, 10)};
+        white.g = 2, bounces = 12, fkBounceLimits = 0x1F000000u | 12u << 12 | 4u << 6 | 4u;
+        for (const float share : {0.5f, 0.2f}) {
+            Material part = face;
+            part.transmission = share, part.roughness = 0.5f, part.ior = 1.4f;
+            scene = {{center, 1, false, part, 1, true, white}};
+            for (const bool kept : {false, true}) {
+                resampled = seen = kept, summing = !kept;
+                char name[64];
+                snprintf(name, sizeof name, "subsurface of share %g%s", share, kept ? ", kept" : "");
+                furnace(name, camera, center, 0.3f, 1, failed);
+            }
+            resampled = seen = false, summing = true;
+        }
+        bounces = 30, fkBounceLimits = limits & ~(31u << 18);
+        for (const float share : {1.0f, 0.5f}) {
+            Material part = face;
+            part.transmission = share, sky = 0;
+            scene = {{center, 1, false, part, 1, true, white}, {center, 0.3f, false, lambert(1, 1), 1, false, none}};
+            furnace(share == 1 ? "lamp within subsurface" : "lamp within half", afar, center, 0.01f, 0.09, failed);
+        }
+        // A soft lamp of radius 0.3 in the middle, as bright as a walk apart from FlexKernels returned it: its light
+        // samples count whichever side of the ray that came they lie on
+        lamp_radius = 0.3f, lamp_glow = 1 / 0.09f, lamp_soft = true;
+        scene = {{LAMP, 1, false, face, 1, true, {scaled(ONE, 2), scaled(ONE, 2)}}};
+        scene[0].volume.g = 2;
+        furnace("soft lamp within subsurface", LAMP + V(0, 0, 100), LAMP, 0.01f, 0.5221, failed);
+        lamp_radius = lamp_glow = 0, lamp_soft = false;
+        // Subsurface above, white diffuse below, lit from below alone: it gives back what it gets, half the sky's light
+        // over every direction it is seen from
+        sky = 1, below = V(0, 0, 1), halved = true, face.ior = 1.4f;  // Which no shadow ray passes
+        scene = {{center, 1, false, face, 1, true, {scaled(ONE, 3), scaled(ONE, 3)}}};
+        scene[0].volume.g = 2;
+        double sum = 0, sum2 = 0;
+        const int N = 1 << 18;
+        for (int i = 0; i < N; i++) {
+            Random u[4] = {pcg(hash(5 * i + 1))};
+            for (int k = 1; k < 4; k++) u[k] = pcg(u[k - 1].state);
+            const float z = 1 - 2 * u[0].value, q = sqrtf(1 - z * z), turn = 6.2831853f * u[1].value;
+            const V w(q * cosf(turn), q * sinf(turn), z);
+            const V t = normv(crossv(w, fabsf(z) < 0.9f ? V(0, 0, 1) : V(1, 0, 0)));
+            const float radius = sqrtf(u[2].value), angle = 6.2831853f * u[3].value;
+            const V from = scaled(w, 3) + scaled(t, radius * cosf(angle)) + scaled(crossv(w, t), radius * sinf(angle));
+            const Ray ray = {from, scaled(w, -1)};
+            const Hit hit = HookScene_traverseInstanceBVH_0(ray, true, 1e30f, true, NO_HIT, true);
+            Reservoir path = {};
+            path.seed = hash(5 * i + 2);
+            Selection sel = {};
+            sel.random_state = hash(5 * i + 3), sel.sums = true;
+            walk_hook({from, from + scaled(ray.unit_direction, hit.distance), hit}, path, false, 1, &sel);
+            sum += sel.color[0], sum2 += sel.color[0] * sel.color[0];
+        }
+        const double given = sum / N, se = sqrt((sum2 / N - given * given) / N);
+        failed += !(fabs(given - 0.5) < 4 * se);
+        printf("half subsurface, half diffuse, lit from below: %.5f +- %.5f of 0.5%s\n", given, se,
+            fabs(given - 0.5) < 4 * se ? "" : "  FAILED");
+        below = ZERO, halved = false, bounces = 30;
+        // A white body 10,000 mean free paths in radius: paths still inside past SUBSURFACE_STEPS leave where they came
+        // in, an approximation of 4 % of them, their share's limit for ever denser bodies, and return all they carry,
+        // beside the light sampled at the faces they turned back at; large, so that no ray's offset is a free path
+        Medium dense = {scaled(ONE, 100), scaled(ONE, 100)};
+        dense.g = 2, face.roughness = 0, face.ior = 1.4f, bound = 0, bound_sum = bound_sum2 = 0;
+        scene = {{ZERO, 100, false, face, 1, true, dense}};
+        furnace("white subsurface, dense", V(0, 0, 300), ZERO, 0.3f, 1, failed);
+        const double each = bound_sum / bound, each_se = sqrt((bound_sum2 / bound - each * each) / bound);
+        const bool returned = bound > 0 && bound < 0.042 * (1 << 17) && each > 1 - 4 * each_se && each_se < 0.1;
+        failed += !returned;
+        printf("dense subsurface: %d paths bound, %.3f +- %.3f each%s\n", bound, each, each_se,
+            returned ? "" : "  FAILED");
+        subsurface = summing = false, fkBounceLimits = limits;
     }
     return failed;
 }
