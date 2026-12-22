@@ -26,6 +26,7 @@ const double ACROSS_REST = 0.019;  // Across a brushed gloss a round one's fit s
 
 static double along(V a, V b) { return double(a.x) * b.x + double(a.y) * b.y + double(a.z) * b.z; }
 static V unit(V a) { return a * V(float(1 / sqrt(along(a, a)))); }
+static const char* verdict(bool bad) { return bad ? "  FAILED" : ""; }
 struct Mean {
     double sum = 0, squares = 0, n = 0;
     void add(double x) { sum += x, squares += x * x, n++; }
@@ -206,18 +207,22 @@ int main() {
                 m == 5 ? 1 : SPECULAR[m].ior, hash(i), Vector<float, 2>(0, 0)).throughput;
             sum[0] += t.x / (1 << 18), sum[1] += t.y / (1 << 18), sum[2] += t.z / (1 << 18);
         }
-        printf("specular %d: %.4f %.4f %.4f\n", m, sum[0], sum[1], sum[2]);
-        for (int c = 0; c < 3; c++) failed |= m < 3 ? fabs(sum[c] - REFLECTED[m][c]) > 0.002f
+        bool bad = false;
+        for (int c = 0; c < 3; c++) bad |= m < 3 ? fabs(sum[c] - REFLECTED[m][c]) > 0.002f
             : sum[c] > 1.002f || (m > 3 && sum[c] < 0.99f);
+        printf("specular %d: %.4f %.4f %.4f%s\n", m, sum[0], sum[1], sum[2], verdict(bad));
+        failed |= bad;
     }
     // The lobes' albedos seen straight on: a white dielectric's reflection F0 = 0.04, its diffuse the 0.96 left
     const Weights seen = normalWeights(normal, n, MATERIALS[2], 1, 1.5f);
-    printf("normal weights: F %.4f, diffuse %.4f\n", seen.F.x, seen.diffuse_weight.x);
-    failed |= fabs(seen.F.x - 0.04f) > 1e-4f || fabs(seen.diffuse_weight.x - 0.96f) > 1e-4f;
+    const bool dim = fabs(seen.F.x - 0.04f) > 1e-4f || fabs(seen.diffuse_weight.x - 0.96f) > 1e-4f;
+    printf("normal weights: F %.4f, diffuse %.4f%s\n", seen.F.x, seen.diffuse_weight.x, verdict(dim));
+    failed |= dim;
     const Material TRANSLUCENT[] = {{ZERO, ZERO, 1, 0, 0, 1, ZERO, ONE, 1, ONE},
         {Vector<float, 3>(0.5f, 0.5f, 0.5f), ZERO, 1, 0, 0, 1, ZERO, ONE, 1, Vector<float, 3>(0.5f, 0.5f, 0.5f)}};
     for (int m = 0; m < 2; m++) for (int k = 0; k < 3; k++) {
         double sum = 0, through = 0, worst = 0;
+        int astray = 0;
         const Vector<float, 3> in_dir(sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]);
         for (unsigned i = 0; i < 1u << 18; i++) {
             const SampleBSDF s = sampleBSDF(in_dir, n, TRANSLUCENT[m], 1, 1, hash(i), Vector<float, 2>(0, 0));
@@ -225,12 +230,14 @@ int main() {
             const float f = faceBSDF(in_dir, s.unit_direction, n, n, TRANSLUCENT[m], 1, 1, hash(i)).x;
             const float back = s.unit_direction.z < 0;
             sum += s.throughput.x, through += back * s.throughput.x;
-            failed |= s.refracted != back || (m == 0 && !back);
+            astray += s.refracted != back || (m == 0 && !back);
             worst = fmax(worst, fmax(fabs(c.pdf / s.pdf - 1), fabs(f / (s.throughput.x * s.pdf) - 1)));
         }
-        printf("translucent %d at cosine %g: %.4f, through %.4f, worst density or BSDF mismatch %.2g\n", m, COSINES[k],
-            sum / (1 << 18), through / (1 << 18), worst);
-        failed |= fabs(sum / (1 << 18) - 1) > 0.002f || fabs(through / (1 << 18) - (m ? 0.5f : 1)) > 0.01f || worst > 1e-5;
+        const bool bad = fabs(sum / (1 << 18) - 1) > 0.002f || fabs(through / (1 << 18) - (m ? 0.5f : 1)) > 0.01f || worst > 1e-5
+            || astray > 0;
+        printf("translucent %d at cosine %g: %.4f, through %.4f, worst density or BSDF mismatch %.2g%s\n", m, COSINES[k],
+            sum / (1 << 18), through / (1 << 18), worst, verdict(bad));
+        failed |= bad;
     }
     // The same sheet under a smooth coat, and a sheen over it: returns and passes at most all; the coat, met from the air on
     // both sides, passes as much from behind as from in front, 1 - F(mu)
@@ -259,12 +266,13 @@ int main() {
         const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, -mu * side);
         const float index = side > 0 ? 1 : 1.5f, other = side > 0 ? 1.5f : 1;
         double sum = 0, worst = 0, along_ray = 0, spread = 0;
+        int back = 0;
         for (unsigned i = 0; i < 1u << 16; i++) {
             const SampleBSDF s = sampleBSDF(in_dir, n, sheet, index, other, hash(i), Vector<float, 2>(0, 0));
             const float f = faceBSDF(in_dir, s.unit_direction, n, n, sheet, index, other, hash(i)).x;
             sum += s.throughput.x / (1 << 16);
             along_ray += (s.unit_direction.x * in_dir.x + s.unit_direction.y * in_dir.y + s.unit_direction.z * in_dir.z) / (1 << 16);
-            failed |= !s.refracted || s.unit_direction.z * side >= 0;
+            back += !s.refracted || s.unit_direction.z * side >= 0;
             worst = fmax(worst, fabs(f / (s.throughput.x * s.pdf) - 1));
         }
         for (unsigned i = 0; r > 0.1f && i < 1u << 20; i++) {
@@ -273,7 +281,7 @@ int main() {
             spread += TAU / (1 << 20) * faceBSDF(in_dir, Vector<float, 3>(w * cosf(phi), w * sinf(phi), -z * side), n, n, sheet, index,
                 other, hash(i)).x;
         }
-        const bool bad = fabs(sum - 1) > 1e-4 || worst > 1e-3 || (r > 0.1f ? fabs(spread - 1) > 0.02 : along_ray < 0.99);
+        const bool bad = back > 0 || fabs(sum - 1) > 1e-4 || worst > 1e-3 || (r > 0.1f ? fabs(spread - 1) > 0.02 : along_ray < 0.99);
         printf("thin sheet, roughness %g, cosine %g, side %g: sends on %.5f, evaluated %.4f, along its ray %.4f, worst mismatch %.2g%s\n",
             r, mu, side, sum, spread, along_ray, worst, bad ? "  FAILED" : "");
         failed |= bad;
@@ -301,8 +309,9 @@ int main() {
         }
         worst_bin = fmax(worst_bin, fmax(fabs(kept[b] - expect_kept), fabs(moved[b] - expect_moved)) / (0.0005 + sqrt(expect_kept / (1 << 22))));
     }
-    printf("translucent tilted: worst bin off its density by %.2f of the tolerance\n", worst_bin);
-    failed |= worst_bin > 1;
+    const bool leaning = worst_bin > 1;
+    printf("translucent tilted: worst bin off its density by %.2f of the tolerance%s\n", worst_bin, verdict(leaning));
+    failed |= leaning;
     const float ROUGHNESSES[] = {0.05f, 0.1f, 0.3f, 0.5f, 1}, VIEWS[] = {1, 0.5f, 0.2f, 0.02f};
     for (const float r : ROUGHNESSES) for (const float mu : VIEWS) {
         const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, -mu), v(-in_dir.x, 0, mu);
@@ -331,10 +340,11 @@ int main() {
         // 4 standard errors of the sampled means
         const double se = 4 * sqrt(fmax(alone2 - alone * alone, 0) / (1 << 18)) + 0.002,
             over_se = 4 * sqrt(fmax(over2 - over * over, 0) / (1 << 18)) + 0.002;
-        printf("sheen %g at cosine %g: alone %.4f of %.4f, over white %.4f of %.4f, worst mismatch %.2g\n", r, mu,
-            alone, albedo, over, white, worst);
-        failed |= fabs(alone - albedo) > se || fabs(over - white) > over_se || white > 1.002 || white < 0.99
+        const bool bad = fabs(alone - albedo) > se || fabs(over - white) > over_se || white > 1.002 || white < 0.99
             || worst > 1e-5;
+        printf("sheen %g at cosine %g: alone %.4f of %.4f, over white %.4f of %.4f, worst mismatch %.2g%s\n", r, mu,
+            alone, albedo, over, white, worst, verdict(bad));
+        failed |= bad;
     }
     // White velvet: alone its albedo E, over a white diffuse at most what it receives, sampled as connected and
     // evaluated, f(l, v) = f(v, l)
@@ -366,10 +376,11 @@ int main() {
         // 4 standard errors of the sampled means
         const double se = 4 * sqrt(fmax(alone2 - alone * alone, 0) / (1 << 18)) + 0.002,
             over_se = 4 * sqrt(fmax(over2 - over * over, 0) / (1 << 18)) + 0.002;
-        printf("velvet %g at cosine %g: alone %.4f of %.4f, over white %.4f of %.4f, worst mismatch %.2g, asymmetry "
-            "%.2g\n", r, mu, alone, albedo, over, white, worst, asymmetry);
-        failed |= fabs(alone - albedo) > se || fabs(over - white) > over_se || white > 1 + VELVET_REST || worst > 1e-5
+        const bool bad = fabs(alone - albedo) > se || fabs(over - white) > over_se || white > 1 + VELVET_REST || worst > 1e-5
             || asymmetry > 1e-3;
+        printf("velvet %g at cosine %g: alone %.4f of %.4f, over white %.4f of %.4f, worst mismatch %.2g, asymmetry "
+            "%.2g%s\n", r, mu, alone, albedo, over, white, worst, asymmetry, verdict(bad));
+        failed |= bad;
     }
     // Velvet's mean albedo over rings of view cosine and over the hemisphere, 2 * integral E(mu) * mu dmu, by midpoint
     // quadrature, against Blender's closure integrated apart
@@ -395,9 +406,10 @@ int main() {
         }
         for (int q = 0; q < 3; q++) off = fmax(off, fabs(ring[q] / weight[q] - RINGS[k][q]));
         off = fmax(off, fabs(hemisphere - RINGS[k][3]));
-        printf("velvet %g rings %.5f %.5f %.5f, hemisphere %.5f, off by %.2g\n", RING_SIGMAS[k], ring[0] / weight[0],
-            ring[1] / weight[1], ring[2] / weight[2], hemisphere, off);
-        failed |= off > 1e-3;
+        const bool bad = off > 1e-3;
+        printf("velvet %g rings %.5f %.5f %.5f, hemisphere %.5f, off by %.2g%s\n", RING_SIGMAS[k], ring[0] / weight[0],
+            ring[1] / weight[1], ring[2] / weight[2], hemisphere, off, verdict(bad));
+        failed |= bad;
     }
     // Toon lobes, white: albedo by quadrature against these lobes' albedos integrated apart, sampled as evaluated,
     // f(l, v) = f(v, l); the diffuse lobe's every sample weighs P(theta_v)
@@ -512,10 +524,11 @@ int main() {
                 visible[k] += anisotropicG1(v, alphas) * fmax(dot(v, h), 0) * D / v.z;
             }
         }
-        printf("anisotropic %g %g: D %.5f, visible normals %.5f %.5f %.5f %.5f %.5f %.5f\n", a[0], a[1], d, visible[0],
-            visible[1], visible[2], visible[3], visible[4], visible[5]);
-        failed |= fabs(d - 1) > 1e-3;
-        for (const double x : visible) failed |= fabs(x - 1) > 1e-3;
+        bool bad = fabs(d - 1) > 1e-3;
+        for (const double x : visible) bad |= fabs(x - 1) > 1e-3;
+        printf("anisotropic %g %g: D %.5f, visible normals %.5f %.5f %.5f %.5f %.5f %.5f%s\n", a[0], a[1], d, visible[0],
+            visible[1], visible[2], visible[3], visible[4], visible[5], verdict(bad));
+        failed |= bad;
     }
     const Vector<float, 3> X(1, 0, 0);
     const float ANISOTROPIES[] = {0.8f, -0.5f, 0.8f}, ROUGHNESS = 0.5f;
@@ -582,12 +595,14 @@ int main() {
         const SampleBSDF e = towardLobe(oblique, s.unit_direction, n, isotropic, 1, 1.5f, s.lobe, hash(i));
         if (e.pdf > 0 && e.throughput.x > 0) limit = fmax(limit, fmax(fabs(c.pdf / e.pdf - 1), fabs(c.throughput.x / e.throughput.x - 1)));
     }
-    printf("anisotropic glass toward isotropic: worst mismatch %.2g\n", limit);
-    failed |= limit > 1e-4;
+    const bool apart = limit > 1e-4;
+    printf("anisotropic glass toward isotropic: worst mismatch %.2g%s\n", limit, verdict(apart));
+    failed |= apart;
     near.anisotropy = 0.8f, near.tangent = n;
     const SampleBSDF along = sampleBSDF(oblique, n, near, 1, 1.5f, hash(0), Vector<float, 2>(0, 0));
-    printf("anisotropic glass of a tangent along the normal: %g\n", along.throughput.x * along.pdf);
-    failed |= !isfinite(along.throughput.x * along.pdf);
+    const bool broken = !isfinite(along.throughput.x * along.pdf);
+    printf("anisotropic glass of a tangent along the normal: %g%s\n", along.throughput.x * along.pdf, verdict(broken));
+    failed |= broken;
     for (int m = 1; m < 3; m++) {
         const Material M = stretched(m, ONE);
         double share[64] = {}, worst_bin = 0;
@@ -605,8 +620,9 @@ int main() {
             }
             worst_bin = fmax(worst_bin, fabs(share[b] - expect) / (0.0005 + sqrt(expect / (1 << 22))));
         }
-        printf("anisotropic %s density: worst bin off by %.2f of the tolerance\n", m < 2 ? "metal" : "glass", worst_bin);
-        failed |= worst_bin > 1;
+        const bool bad = worst_bin > 1;
+        printf("anisotropic %s density: worst bin off by %.2f of the tolerance%s\n", m < 2 ? "metal" : "glass", worst_bin, verdict(bad));
+        failed |= bad;
     }
     const Vector<float, 3> FIBERS[] = {Vector<float, 3>(0, 1, 0), Vector<float, 3>(0.6f, 0, 0.8f), unit(Vector<float, 3>(-0.3f, 0.5f, 0.2f))};
     const float SIDES[] = {1, -1}, ROWS[] = {64, 192, 128};
@@ -617,10 +633,12 @@ int main() {
         const float miss = fabs(hairRow(in_dir, t, d, 0, 0.3f, 0, 256) - ROWS[k]) + fabs(hairColumn(in_dir, t, d, 512) - 170) + 0 * hairColumn(oblique, t, in_dir, 512);
         hair_miss = miss > hair_miss || miss != miss ? miss : hair_miss;
     }
-    printf("hair along the fiber: worst row and column miss %g\n", hair_miss);
-    failed |= !(hair_miss < 0.01f);
-    failed |= !(fabsf(asinf(hairDirection(Vector<float, 3>(-1, 0, 0), Vector<float, 3>(0, 0, 1), 0, 128, 170, 0.05f, 0.035f, 256, 512).z) + 0.0704f) < 0.001f);
-    failed |= hairRow(oblique, FIBERS[2], FIBERS[1], 5, 0.3f, 0.035f, 256) != hairRow(oblique, FIBERS[2], FIBERS[1], 1, 0.3f, 0.035f, 256);
+    const float tilt = fabsf(asinf(hairDirection(Vector<float, 3>(-1, 0, 0), Vector<float, 3>(0, 0, 1), 0, 128, 170, 0.05f, 0.035f, 256, 512).z) + 0.0704f);
+    const bool turned = hairRow(oblique, FIBERS[2], FIBERS[1], 5, 0.3f, 0.035f, 256) != hairRow(oblique, FIBERS[2], FIBERS[1], 1, 0.3f, 0.035f, 256);
+    const bool astray = !(hair_miss < 0.01f) || !(tilt < 0.001f) || turned;
+    printf("hair along the fiber: worst row and column miss %g, tilt off by %.2g, row of lobe 5 %s%s\n", hair_miss, tilt,
+        turned ? "another than 1's" : "as 1's", verdict(astray));
+    failed |= astray;
     // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1 in the mean of 2^24 samples,
     // each of which carries what the coat passes in its own direction; over black its
     // albedo E_c is the quadrature of F * G1 over the coat's VNDF, and BSDF() over the hemisphere returns it
@@ -837,9 +855,10 @@ int main() {
             const float pdf_off = s.lobe == 5 ? 2e-4f : 1e-4f;
             replayed++, off += fabsf(c.pdf / s.pdf - 1) > pdf_off || fabsf(c.throughput.x / s.throughput.x - 1) > 1e-4f;
         }
-        failed |= off > 0 || !(lobes[0] && lobes[1] && lobes[2] && lobes[5]);
+        const bool bad = off > 0 || !(lobes[0] && lobes[1] && lobes[2] && lobes[5]);
+        failed |= bad;
         printf("coated half-transmissive: %d of %d samples off their connection (lobes 0, 1, 2, 5: %d, %d, %d, %d)%s\n",
-            off, replayed, lobes[0], lobes[1], lobes[2], lobes[5], off > 0 ? "  FAILED" : "");
+            off, replayed, lobes[0], lobes[1], lobes[2], lobes[5], verdict(bad));
     }
     {
         // A metal nearly black, its F82 tint 0, straight on: by definition its albedo of the light, however little
