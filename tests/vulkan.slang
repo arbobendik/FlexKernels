@@ -50,6 +50,8 @@ struct TestScene : IScene {
     bool flagsEscapes() { return true; }
     bool filmClear() { return true; }
     void viewedSky(float3 through) {}
+    bool passUsed() { return true; }
+    void viewedLight(float3 light) {}
     bool manifoldUsed() { return false; }
     Surface manifoldSurfaceAt(Hit hit, float3 origin, uint init_random_state, float3 dir, float length) {
         return surfaceAt(hit, origin, init_random_state);
