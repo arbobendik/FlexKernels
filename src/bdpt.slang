@@ -30,13 +30,10 @@ public static const uint LOBE_LIGHT = 16u;
 [ForceInline] func bdptMis(x: float) -> float {
     return x * x;
 }
-// The tests' switches: FK_BDPT_STRATEGY one kind of strategy alone, unweighted, the light subpath untraced for s = 0
-// (1 s = 0, 2 s = 1, 3 t = 1, 4 s, t >= 2); FK_BDPT_LENGTH the camera subpath's emission met at t = FK_BDPT_LENGTH alone
+// The tests' switch: FK_BDPT_STRATEGY one kind of strategy alone, unweighted, the light subpath untraced for s = 0
+// (1 s = 0, 2 s = 1, 3 t = 1, 4 s, t >= 2)
 #ifndef FK_BDPT_STRATEGY
 #define FK_BDPT_STRATEGY 0
-#endif
-#ifndef FK_BDPT_LENGTH
-#define FK_BDPT_LENGTH 0
 #endif
 [ForceInline] func bdptStrategy(w: float, kind: uint) -> float {
     if (FK_BDPT_STRATEGY == 0) return w;
@@ -1391,7 +1388,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         // Emission met: s = 0
         let emission: float3 = emitted(scene, pathMaterial(surface.material, wavelength).emissive, in_dir,
             surface.smooth_n);
-        if (any(emission > float3(0.0f)) && (FK_BDPT_LENGTH == 0 || t == uint(FK_BDPT_LENGTH))) {
+        if (any(emission > float3(0.0f))) {
             if (t == 1u) {
                 glow += bdptColor(beta * emission, wavelength, spectral_weight);
             } else if (t <= last && lit) {
