@@ -3420,14 +3420,12 @@ func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
     }
 }
 
-public func spatialJob<S: IScene>(scene: S, p: int2, t: uint, inout job: ShiftJob
-    , target: bool
-    ) -> bool {
+// Spatial round job t of p: its sample into the domain of q, partner(p, t)
+public func spatialJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job: ShiftJob, target: bool) -> bool {
     if (t > 2u || any(p < int2(0)) || any(p >= int2(scene.renderSize()))) {
         return false;
     }
     let head: uint4 = scene.reservoirTemporal(p, 0u);
-    let q: int2 = partner(scene, p, t);
     if (!target) {
         job.r.path = head.y;
         job.r.w = asfloat(head.z);
@@ -3464,7 +3462,7 @@ public func spatialBins<S: IScene>(scene: S, p: int2) -> uint[3] {
     for (var t: uint = 0u; t < min(scene.restirNeighbours(), 3u); t++) {
         var job: ShiftJob = emptyShiftJob();
         // The job replayed in p's domain, its partner's sample, so that a group's jobs start at neighbouring pixels
-        if (spatialJob(scene, partner(scene, p, t), t, job, false)) {
+        if (spatialJob(scene, partner(scene, p, t), p, t, job, false)) {
             bins[t] = shiftBin(job.r);
         }
     }
@@ -3787,10 +3785,11 @@ public func restir_prepass<S: IScene>(scene: S, global_invocation_id: uint3, loc
 public func restir_shift<S: IScene>(scene: S, workgroup_id: uint3, local_invocation_index: uint) {
     let job: uint = queuedShift(scene, workgroup_id, local_invocation_index);
     if (job != UINT_MAX) {
-        let p: int2 = partner(scene, int2(uint2(job, job >> 14u) & uint2(16383u)), job >> 28u);
+        let q: int2 = int2(uint2(job, job >> 14u) & uint2(16383u));
+        let p: int2 = partner(scene, q, job >> 28u);
         var shift_job: ShiftJob = emptyShiftJob();
         var shifted: Shift = Shift(float3(0.0f), 0.0f);
-        if (spatialJob(scene, p, job >> 28u, shift_job, true)) {
+        if (spatialJob(scene, p, q, job >> 28u, shift_job, true)) {
             shifted = passShift(scene, shift_job.dom, shift_job.r);
         }
         scene.storeShiftData(p, job >> 28u, uint4(asuint(shifted.f), asuint(shifted.jac)));
