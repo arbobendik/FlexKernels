@@ -53,6 +53,8 @@ static bool sides_checked = false;
 static int sides = 0, side_misfits = 0;
 // A lamp of this radius and radiance no light sample picks, which rays pass, shadow rays without meeting it
 static float lamp_radius = 0, lamp_glow = 0;
+static const V LAMP(3, 0, 0);
+static bool lamp_soft = false;  // Or a soft one, a disk facing the ray's origin, which light samples pick
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed, float = 0) {
     if (sides_checked && last_shaded.instance_index != 0xFFFFFFFFu) {
         const Shape& s = scene[last_shaded.instance_index];
@@ -90,7 +92,11 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
         }
     }
     if (lamps && lamp_radius > 0) {
-        const float t = raySphere_0(V(3, 0, 0), lamp_radius, &ray, hit.distance);
+        const V to = LAMP - ray.origin;
+        const float t = lamp_soft ? dotv(to, to) / dotv(ray.unit_direction, to)
+            : raySphere_0(LAMP, lamp_radius, &ray, hit.distance);
+        const V on = scaled(ray.unit_direction, t) - to;
+        if (!lamp_soft || t > 0 && dotv(on, on) <= lamp_radius * lamp_radius)
         if (t < hit.distance) hit = {Vector<float, 2>(0, 0), 1000000u, 0, 1, t};
     }
     if (!mesh.empty()) {
@@ -168,21 +174,31 @@ SampleBSDF HookScene_sampleHair_0(V hair, V albedo, V tint, V in_dir, uint32_t s
     return sampled;
 }
 Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V, uint32_t, float) {
+    if (lamp_soft) {
+        Surface lamp = {};
+        lamp.material.emissive = scaled(ONE, lamp_glow);
+        return lamp;
+    }
     return sceneSurfaceAt(hit, point, state);
 }
 // Sun: irradiance 1 along -x, a delta light 1e4 along +x of intensity 1e8
 static bool sun = false; static const V SUN(1e4f, 0, 0); static V sun_pos = SUN; static float sun_intensity = 1e8f;
 static int light_reads = 0;
-Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return light_reads++, Vector<uint32_t, 4>(sun ? 2 : 1, 0, 0, 0); }
+Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
+    return light_reads++, Vector<uint32_t, 4>(sun || lamp_soft ? 2 : 1, 0, 0, lamp_soft ? 3 : 0);
+}
 uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
-    return sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
+    return lamp_soft ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
+        : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
 Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit) { return 0; }
 static bool slot_leaf = false;
-bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf; }
-Light HookScene_light_0(uint32_t) { return Light{sun_pos, 0, ONE, sun_intensity, 0}; }
+bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf || lamp_soft; }
+Light HookScene_light_0(uint32_t) {
+    return lamp_soft ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
+}
 uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
@@ -2104,6 +2120,16 @@ int main() {
                     off, se, wrong ? "  FAILED" : "");
             }
         }
+    }
+    {
+        // A soft lamp of radius 0.3 within 2 white mean free paths, seen whole from afar: as bright as a walk apart from
+        // FlexKernels returned it, its light samples counting whichever side of the arriving ray they lie on
+        camera_fog = none, sun = varying = resampled = seen = false, cdf = summing = lamp_soft = true, sky = 0;
+        bounces = 30, furnace_channel = 0, lamp_radius = 0.3f, lamp_glow = 1 / 0.09f;
+        Material clear = dielectric(1);
+        scene = {{LAMP, 1, false, clear, 1, true, fog}};
+        furnace("soft lamp within a volume", LAMP + V(0, 0, 100), LAMP, 0.01f, 0.5221, failed);
+        lamp_radius = lamp_glow = 0, sky = 1, lamp_soft = summing = false;
     }
     return failed;
 }
