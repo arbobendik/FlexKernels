@@ -30,6 +30,9 @@ public static const uint LOBE_LIGHT = 16u;
 [ForceInline] func bdptMis(x: float) -> float {
     return x * x;
 }
+// The least density of a lobe in the weights, which any density alike for all strategies keeps whole: the one height of
+// rough glass's facets lets next to nothing leave along the face, height^Lambda, and 1 over it was no number
+static const float BDPT_LEAST_DENSITY = 1e-12f;
 // The partial weights dVCM and dVC, sums of squares, are kept by their roots: rough glass of an IOR near 1 has
 // densities of a million, whose squares over a path leave a float's range, and infinity times a density of 0 is no
 // number. The root of a sum of squares, a, b >= 0, by the larger, so that no square leaves it either
@@ -205,13 +208,15 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
         refracted);
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted),
         dot(coatFrame(material, n_i).normal, in_dir) < 0.0f);
+    // Rough glass's facets stand by one number at every vertex, alike for all strategies
     var throughputs: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), 0u, throughputs, pdfs);
     metalGlossy(material, throughputs, pdfs);
     var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += pdfs[i];
+        if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += select(pdfs[i], max(pdfs[i], BDPT_LEAST_DENSITY),
+            roughGlassUsed());
     }
     return density;
 }
@@ -853,7 +858,7 @@ func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir
         return false;
     }
     let wide: bool = sampled.lobe == LOBE_DIFFUSE || sampled.lobe == LOBE_SHEEN_VELVET || sampled.lobe == LOBE_TOON
-        || sampled.lobe == LOBE_METAL || (sampled.pdf > 0.0f && select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT)
+        || sampled.lobe == LOBE_METAL || sampled.pdf < 0.0f || (sampled.pdf > 0.0f && select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT)
         >= RESTIR_ROUGHNESS);
     if (wide) parting = float3(LEAST_NORMAL);
     else parting = partingPast(parting, in_dir, sampled.unit_direction, sampled.refracted, eta, material);
@@ -1118,7 +1123,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         if (count == 1u) start.crossing = bdptCrossing(surface);
         lights[count - 1u] = vertex;
         let out_dir: float3 = sampled.unit_direction;
-        if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)
+        // A ray that rough glass's facets bounced on is the camera subpath's alone, of no density
+        if (count >= most || (roughGlassUsed() && sampled.pdf < 0.0f)
+            || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)
             || (scene.dispersionUsed() && bdptPartsWide(parting, parts, hero, in_dir, sampled, is_inside, eta, material))) {
             break;
         }
@@ -1211,8 +1218,9 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
         else f = bdptVertexTerms(surface, medium, g, in_dir, light.dir, hero);
         if (!(light.density > 0.0f)) {
             // A point light of no radius, no other strategy reaching it
-            color += beta * (f[0] + f[1] + f[2]) * light.radiance
-                * bdptStrategy(1.0f, 2u);
+            color += beta * (f[0] + f[1] + f[2]) * light.radiance * bdptStrategy(1.0f, 2u);
+            if (roughGlassUsed() && !medium && !hair) color += beta * bdptOnward(surface, in_dir, light.dir, hero, 0.0f)
+                * light.radiance * bdptStrategy(1.0f, 2u);
         } else {
             let l: float3 = normalize(light.emitter_point - p);
             let direct: float = bdptNeePdf(scene, nee, scene.lightSlot(light.emitter), light.emitter_point);
@@ -1235,6 +1243,8 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
                     color += beta * f[k] * light.radiance
                         * bdptStrategy(1.0f / (bdptMis(forward[k] / direct) + 1.0f + w_camera), 2u);
                 }
+                if (roughGlassUsed() && !medium && !hair) color += beta * bdptOnward(surface, in_dir, light.dir, hero,
+                    direct) * light.radiance * bdptStrategy(1.0f, 2u);
             }
         }
     }
@@ -1249,7 +1259,10 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
         if (hair) f = bdptHair(scene, surface, in_dir, dir, forward);
         else f = bdptVertexTerms(surface, medium, g, in_dir, dir, hero);
         var radiance: float3 = float3(0.0f);
-        if (pdf > 0.0f && (any(f[0] != float3(0.0f)) || any(f[1] != float3(0.0f)) || any(f[2] != float3(0.0f)))) {
+        var onward: float3 = float3(0.0f);
+        if (roughGlassUsed() && !medium && !hair && pdf > 0.0f) onward = bdptOnward(surface, in_dir, dir, hero, pdf);
+        if (pdf > 0.0f && (any(f[0] != float3(0.0f)) || any(f[1] != float3(0.0f)) || any(f[2] != float3(0.0f))
+            || (roughGlassUsed() && any(onward != float3(0.0f))))) {
             let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
             let front: bool = dot(context.side, dir) > 0.0f;
             var left: Hit = noHit();
@@ -1282,6 +1295,11 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
                 if (scene.worldReadsPath()) world = bdptWorld(scene, dir, b, k, bdptCrossing(surface));
                 color += beta * f[k] * radiance * world / pdf
                     * bdptStrategy(1.0f / (bdptMis(forward[k] / pdf) + 1.0f + w_camera), 2u);
+            }
+            if (roughGlassUsed() && any(onward != float3(0.0f))) {
+                let far: bool = dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, dir) <= 0.0f;
+                if (scene.worldReadsPath()) onward *= bdptWorld(scene, dir, b, select(1u, 2u, far), bdptCrossing(surface));
+                color += beta * onward * radiance / pdf * bdptStrategy(1.0f, 2u);
             }
         }
     }
@@ -1657,14 +1675,22 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         // Continue: the path tracer's BSDF sample. What it turns back from the wrong side of the face no density nor
         // evaluation reaches: the camera subpath's alone, of no density and with no strategy up to here to share it
         if (wrongSide(is_inside, sampled.refracted, sampled.unit_direction, faced.geometry_n)) {
-            turnToSide(sampled, in_dir, faced.smooth_n, faced.geometry_n, material, eta, facets,
-                scene.roughGlassUsed());
+            sampled.unit_direction -= 2.0f * dot(sampled.unit_direction, faced.geometry_n) * faced.geometry_n;
             sampled.pdf = 0.0f;
             dvc = 0.0f;
         }
         if (scene.dispersionUsed() && bdptPartsWide(parting, parts, hero, in_dir, sampled, is_inside, eta, material)) {
             finished = true;
             continue;
+        }
+        // Nor what rough glass's facets bounced on, but for the light samples, by its last bounce's density (bdptOnward)
+        var bounced: float = 0.0f;
+        if (roughGlassUsed() && sampled.pdf < 0.0f) {
+            bounced = - sampled.pdf;
+            if (fullTarget() && surfaceClosureCount(faced) >= 2u) bounced *= closureShare(surfaceClosureOffset(faced),
+                surfaceClosureCount(faced), faced.random_state, total);
+            sampled.pdf = 0.0f;
+            dvc = 0.0f;
         }
         let out_dir: float3 = sampled.unit_direction;
         let cos_out: float = abs(dot(surface.geometry_n, out_dir));
@@ -1685,6 +1711,10 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             dvcm = 0.0f;
             dvc *= cos_out;
         }
+        if (roughGlassUsed() && bounced > 0.0f) {
+            dvcm = 1.0f / max(bounced, LEAST_NORMAL);
+            apart = true;
+        }
         beta *= max(sampled.throughput * total, float3(0.0f));
         let survival: float = survivalProbability(abs(beta), 1.0f);
         if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) {
@@ -1693,7 +1723,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         }
         beta /= survival;
         prev = nee;
-        prev_delta = !(sampled.pdf > 0.0f);
+        prev_delta = !(sampled.pdf > 0.0f) && !(roughGlassUsed() && bounced > 0.0f);
         prev_lobe = sampled.lobe;
         counts_left = counts;
         counts = counted(counts, kind);
