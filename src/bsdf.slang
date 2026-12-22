@@ -500,12 +500,15 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return RandomSphere(z.state, normalize(float3(x.value, y.value, z.value)));
 }
 
-[CudaDeviceExport] public func trowbridgeReitz(alpha: float, n_dot_h: float) -> float {
+[CudaDeviceExport] public func trowbridgeReitz(alpha: float, n: float3, h: float3) -> float {
     let numerator: float = alpha * alpha;
+    let n_dot_h: float = dot(n, h);
     // D = alpha^2 / (PI * (n_dot_h^2 * (alpha^2 - 1) + 1)^2)
-    // n_dot_h^2 * (alpha^2 - 1) + 1 = (1 - n_dot_h) * (1 + n_dot_h) + alpha^2 * n_dot_h^2
+    // n_dot_h^2 * (alpha^2 - 1) + 1 = |h - n_dot_h * n|^2 + alpha^2 * n_dot_h^2, not 1 - n_dot_h^2 of the rounded cosine,
+    // whose steps of 1.2e-7 are 12 times alpha^2 at roughness 0.01: one facet, met from both sides, had two densities
     // => D = numerator / max(PI * denom^2, LEAST_NORMAL), finite as alpha -> 0
-    let denom: float = (1.0f - n_dot_h) * (1.0f + n_dot_h) + numerator * n_dot_h * n_dot_h;
+    let across: float3 = h - n_dot_h * n;
+    let denom: float = dot(across, across) + numerator * n_dot_h * n_dot_h;
     return numerator / max(PI * denom * denom, LEAST_NORMAL);
 }
 
@@ -1226,7 +1229,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         return select(0.0f, visible * v_dot_h / n_i_dot_v, v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
     }
     // PDF_VNDF = G1_v * v_dot_h * D / n_dot_v
-    return select(0.0f, smithG1(alpha, n_i_dot_v) * v_dot_h * trowbridgeReitz(alpha, n_dot_h) / n_i_dot_v,
+    return select(0.0f, smithG1(alpha, n_i_dot_v) * v_dot_h * trowbridgeReitz(alpha, n_i, h) / n_i_dot_v,
         alpha > 0.0f && v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
 }
 
@@ -1516,7 +1519,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         return 0.0f;
     }
     let n_dot_v: float = dot(coat_frame.normal, v);
-    return w.p_coat * (smithG1(alpha_c, n_dot_v) * trowbridgeReitz(alpha_c, dot(coat_frame.normal, coat_h))
+    return w.p_coat * (smithG1(alpha_c, n_dot_v) * trowbridgeReitz(alpha_c, coat_frame.normal, coat_h)
         / (4.0f * n_dot_v));
 }
 
