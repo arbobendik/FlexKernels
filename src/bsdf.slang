@@ -91,6 +91,9 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 coat;
     __extern_cpp public float p_coat;
     __extern_cpp public float translucent_share;
+    // A stretched metal's rebounces: their albedo and their share toward l, loss.x + mu * (loss.y + mu * loss.z)
+    __extern_cpp public float3 rebound;
+    __extern_cpp public float3 loss;
 }
 
 // A vertex's facets, drawn once from its random_state for sampleBSDF and every BSDF toward its lights: the VNDF's
@@ -871,7 +874,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 // The lobes' weights and shares of one half vector's terms under one coat layer, over lobeWeights' terms free of both
 [ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, material: Material, scale: float3,
-    sheen_component: float, toon_component: float, rebounce: float3, sheen: float3, toon: float3) -> Weights {
+    sheen_component: float, toon_component: float, rebounce: float3, rebound: float3, sheen: float3, toon: float3)
+    -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
     // Schlick's rise toward grazing with Hoffman's F82 edge tint, as Blender's Principled metal: mu_82 = 1 / 7, the
@@ -902,9 +906,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         * (1.0f - half.F_dielectric * half.G1_l) * scale * layer.up;
     let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * scale
         * layer.through;
+    let rebound_weight: float3 = rebound * scale * layer.up;
     // Add fresnel term for improved sampling performance
     let reflect_component: float = max(reflect_weight * F_greyscale, 0.0f);
-    let diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f);
+    let diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
     let refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
     // p_sheen_velvet = min(sheen_component, 1), 1 without base lobes
     // p_lobe = lobe_component / base_component * (1 - p_sheen_velvet)
@@ -922,7 +927,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, 0.0f);
+        coat_component * base_component_inv, 0.0f, rebound_weight, float3(0.0f));
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -990,7 +995,23 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // at or above it at every measured (mu, r), at most 0.118 (low r, grazing) and on average 0.014 above it
     // r = roughness; anisotropic metal takes r of its smoother axis, whose single bounce returns the most, so its E_up
     // stays above
+    //
+    // Stretched metal: that E_up lies far above E where the axes differ, and any factor of the view alone returns more
+    // than 1 of flat light, so what a bounce loses comes back as a term of its own, alike from both sides:
+    // BSDF = color * loss(v) * loss(l) / (PI * mean), drawn with the diffuse
+    // z = 1 - 1 / sqrt((1 + alpha_x^2) * (1 + alpha_y^2)), a = min(alpha_x, alpha_y), p = z / (0.04 + z)
+    // loss(mu) = z * (0.8276 - 0.2227 a + mu * (1.6401 p + z * (0.3554 a - 1.0135)) - mu^2 * 0.47 p): a fit of
+    // 1 - E from below for r in [0.02, 1] and aspect in [0.01, 1], 0.8276 a margin below the fit's 0.828
+    // mean = 2 * integral_0^1 mu * loss(mu) dmu = loss.x + 2 / 3 * loss.y + loss.z / 2
+    // => white returns E + loss(mu) <= 1 from either side, a white ball at least 0.93
+    // color = F^2 * q / (1 - F * (1 - q)): F at the bounce lost and at each after it, which leaves with the chance
+    // q = (1 - z) * (1 + z * (1 - z)): colored balls within 0.04 of light walked between Smith's microfacets for r in
+    // [0.3, 1] and aspect in [0.1, 0.85]
+    // fade: from the isotropic factor to the term over the first fifth of difference between the axes, a transition,
+    // not physics
     var rebounce: float3 = float3(1.0f);
+    var rebound: float3 = float3(0.0f);
+    var loss: float3 = float3(0.0f);
     if (material.metallic > 0.0f) {
         let smoother: float = select(material.roughness, sqrt(min(frame.alphas.x, frame.alphas.y)),
             frame.alphas.x > 0.0f);
@@ -1002,27 +1023,42 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             + mu * 0.352754f))) - smoother * smoother * (0.276028f + mu * (1.270234f + mu * 0.0474f))
             - smoother * smoother * smoother * (0.314529f - mu * 0.348307f)
             + smoother * smoother * smoother * smoother * 0.272297f, 1.0f);
-        rebounce = min(1.0f / (1.0f - metalMean(material) * lost), float3(1.0f / max(return_up, BIAS)));
+        let F: float3 = metalMean(material);
+        rebounce = min(1.0f / (1.0f - F * lost), float3(1.0f / max(return_up, BIAS)));
+        if (frame.alphas.x > 0.0f) {
+            let a: float = min(frame.alphas.x, frame.alphas.y);
+            let z: float = 1.0f - 1.0f / sqrt((1.0f + frame.alphas.x * frame.alphas.x)
+                * (1.0f + frame.alphas.y * frame.alphas.y));
+            let p: float = z / (0.04f + z);
+            loss = float3(0.8276f - 0.2227f * a, 1.6401f * p + z * (0.3554f * a - 1.0135f), - 0.47f * p);
+            let mean: float = loss.x + loss.y * (2.0f / 3.0f) + loss.z * 0.5f;
+            loss /= mean;
+            let q: float = (1.0f - z) * (1.0f + z * (1.0f - z));
+            let fade: float = min(5.0f - 5.0f * a / max(frame.alphas.x, frame.alphas.y), 1.0f);
+            rebounce = mix(rebounce, float3(1.0f), fade);
+            rebound = fade * material.metallic * z * mean * (loss.x + mu * (loss.y + mu * loss.z)) * F * F * q
+                / (1.0f - F * (1.0f - q));
+        }
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level);
     let drawn_layer: CoatLayer = coatLayer(in_dir, v, coat_h, coat_frame, coat_series, material, eta_i, eta_o);
     let drawn: Weights = facetWeights(drawn_half, drawn_layer, material, scale, sheen_component, toon_component,
-        rebounce, sheen, toon);
+        rebounce, rebound, sheen, toon);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
     var leaving: Weights = drawn;
     if (any(ggx_n != h)) {
         leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level),
-            drawn_layer, material, scale, sheen_component, toon_component, rebounce, sheen, toon);
+            drawn_layer, material, scale, sheen_component, toon_component, rebounce, rebound, sheen, toon);
     }
     var coated: Weights = drawn;
     if (any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
         coated = facetWeights(drawn_half, coatLayer(in_dir, v, coat_n, coat_frame, coat_series, material, eta_i,
-            eta_o), material, scale, sheen_component, toon_component, rebounce, sheen, toon);
+            eta_o), material, scale, sheen_component, toon_component, rebounce, rebound, sheen, toon);
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
-        sheen, toon, coated.coat, coated.p_coat, translucentShare(material));
+        sheen, toon, coated.coat, coated.p_coat, translucentShare(material), drawn.rebound, loss);
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
@@ -1110,9 +1146,14 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // => throughput = diffuse_weight * translucent / share behind, diffuse_weight * albedo / (1 - share) in front
     let share: float = w.translucent_share;
     let through: bool = dot(n_i, l) < 0.0f;
-    let color: float3 = select(material.albedo, select(material.albedo, material.translucent, through)
-        / select(1.0f - share, share, through), share > 0.0f);
-    return w.diffuse_weight * color / w.p_diffuse;
+    let side: float = select(1.0f, select(1.0f - share, share, through), share > 0.0f);
+    var f: float3 = w.diffuse_weight * (select(material.albedo, material.translucent, through && share > 0.0f) / side);
+    // A stretched metal's rebounces in front: + rebound * loss(l) / mean
+    if (!through && w.loss.x > 0.0f) {
+        let mu: float = dot(n_i, l);
+        f += w.rebound * ((w.loss.x + mu * (w.loss.y + mu * w.loss.z)) / side);
+    }
+    return f / w.p_diffuse;
 }
 
 // Diffuse case of sampleBSDF, u its draw over the base lobes
