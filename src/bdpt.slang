@@ -1533,7 +1533,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let cos_out: float = abs(dot(surface.geometry_n, out_dir));
         // Its label, the kind of bounce of the lobe sampled, as the path tracer counts it
         let through: bool = isTranslucent(material) && sampled.lobe == LOBE_DIFFUSE
-            && dot(out_dir, faced.geometry_n) < 0.0f;
+            && wrongSide(is_inside, false, out_dir, faced.geometry_n);
         let kind: uint = bounceKind(sampled.lobe, through);
         if (sampled.pdf > 0.0f) {
             let forward: float = bdptDensity(surface, in_dir, out_dir, hero)[kind / 6u];
