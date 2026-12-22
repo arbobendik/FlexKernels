@@ -1037,15 +1037,23 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return float2(mean, 0.36f - 0.9f * mean);
 }
 
-// A stretched gloss's toward l: its alpha there, sqrt(alpha_x^2 * cos^2 + alpha_y^2 * sin^2) at l's azimuth, as in G1
+// The alpha of the round gloss that returns of light at cosine mu and an azimuth, cos2 the square of its cosine from the
+// first axis, what a stretched one does: G1's there, a = sqrt(alpha_x^2 * cos2 + alpha_y^2 * (1 - cos2)), toward the
+// mean m of both axes the more the rougher the gloss and the steeper the light, as its facets then turn it off that
+// azimuth: a + (m - a) * s / (1 + s), s = min(m * sqrt(alpha_x * alpha_y), 1) * (0.3 + 4 mu + 12 mu^2), a fit
+[ForceInline] func stretchedAlpha(alphas: float2, cos2: float, mu: float) -> float {
+    let a: float = sqrt(alphas.x * alphas.x * cos2 + alphas.y * alphas.y * (1.0f - cos2));
+    let m: float = 0.5f * (alphas.x + alphas.y);
+    let s: float = min(m * sqrt(alphas.x * alphas.y), 1.0f) * (0.3f + mu * (4.0f + 12.0f * mu));
+    return a + (m - a) * s / (1.0f + s);
+}
+// A stretched gloss's toward l
 [ForceInline] func glossToward(gloss: float2, l: float3, n_i: float3, material: Material) -> float2 {
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     if (!(frame.alphas.x > 0.0f) || gloss.x < 0.0f) return gloss;
     let w: float3 = anisotropicLocal(l, frame.tangent, n_i);
     let x2: float = w.x * w.x;
-    let y2: float = w.y * w.y;
-    return float2(sqrt((x2 * frame.alphas.x * frame.alphas.x + y2 * frame.alphas.y * frame.alphas.y)
-        / max(x2 + y2, LEAST_NORMAL) * gloss.y), gloss.y);
+    return float2(stretchedAlpha(frame.alphas, x2 / max(x2 + w.y * w.y, LEAST_NORMAL), abs(w.z)) * sqrt(gloss.y), gloss.y);
 }
 
 // A ray of sampleBSDF's that the facets stop, reflected or refracted: the chance that it meets them again, of a reflection
@@ -1169,12 +1177,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let gloss: float2 = select(float2(-1.0f, 1.0f), glossOf(material.roughness * material.roughness, r), f0 > 0.0f
         && !(eta_i > eta_o));
     var even: float = 1.0f / glossMean(gloss);
-    // Stretched: the mean over the azimuth too, by the two of Gauss and Chebyshev, cos^2 = (1 +- sqrt(1/2)) / 2
+    // Stretched: the mean over the azimuth too, by the two of Gauss and Chebyshev, cos^2 = (1 +- sqrt(1/2)) / 2, at a
+    // cosine of 0.5
     if (frame.alphas.x > 0.0f && gloss.x >= 0.0f) {
-        let x2: float = frame.alphas.x * frame.alphas.x * gloss.y;
-        let y2: float = frame.alphas.y * frame.alphas.y * gloss.y;
-        even = 2.0f / (glossMean(float2(sqrt(0.8535534f * x2 + 0.1464466f * y2), gloss.y))
-            + glossMean(float2(sqrt(0.1464466f * x2 + 0.8535534f * y2), gloss.y)));
+        let k: float = sqrt(gloss.y);
+        even = 2.0f / (glossMean(float2(stretchedAlpha(frame.alphas, 0.8535534f, 0.5f) * k, gloss.y))
+            + glossMean(float2(stretchedAlpha(frame.alphas, 0.1464466f, 0.5f) * k, gloss.y)));
     }
     // Under a coat too: what leaves in front is weighed by what the coat passes of the light from l, as coatLayer's up is
     // by what it passes toward v; behind it crosses none
