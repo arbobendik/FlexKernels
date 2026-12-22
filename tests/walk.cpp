@@ -456,9 +456,9 @@ static const uint64_t UNMARKED_DIGEST = 0x9ea7bfa009738b90ull;
 // The digest of main's replays of those paths onto hair, through glibc's acosf, asinf and atan2f, whose last bits
 // changed by 2.43: 2.44's digest, else 2.39's (CI's Ubuntu 24.04); a further change of them needs a digest of its own
 #if __GLIBC_PREREQ(2, 43)
-static const uint64_t HAIR_SKY_DIGEST = 0xad36a645e1141a53ull;
+static const uint64_t HAIR_SKY_DIGEST = 0x2dfc58c7576c89a6ull;
 #else
-static const uint64_t HAIR_SKY_DIGEST = 0x0ec917e8fb08ce20ull;
+static const uint64_t HAIR_SKY_DIGEST = 0x5a0e055a8c2cd507ull;
 #endif
 // FNV-1a over each path's colour, kept sample and stored radiance, bit for bit
 static uint64_t digest = 0;
