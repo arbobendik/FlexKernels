@@ -67,6 +67,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightSeen_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  manifold_hook)\(/static __device__ \1(/' $@
+	sed -i -E 's/^__device__ (__noinline__ float3  glassToward)\(/static __device__ \1(/' $@
 	case $@ in *-restir/*) sed -i -E 's/^__device__ (float childShare|uint pickChild|float importance)\(/__device__ __forceinline__ \1(/' $@;; esac
 	echo '#undef Matrix' >> $@
 	case '$(SLANGFLAGS)' in *-DFK_WAVE=1*) sed -i '1i #define FK_WAVE 1' $@;; esac
@@ -217,7 +218,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/passes-cpu
 	build/dispersion-cpu
 	build/closures-cpu
-	build/bdpt-cpu scene=acfjkm spp=128 out=
+	build/bdpt-cpu scene=acfhjkm spp=128 out=
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
 	# surfaces scattering and passing rays straight on
