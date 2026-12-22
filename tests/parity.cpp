@@ -1,16 +1,25 @@
 #include <stdio.h>
 #include <vector>
 #ifdef __CUDACC__
-#include "renderer.h"
+// The structs the kernels leave to their CUDA consumer: Material's fields and Reservoir's, in their order
+struct BSDFMaterial {
+    float3 albedo, emissive; float roughness, metallic, transmission, ior; float3 absorption, specular_tint{1, 1, 1};
+    float specular_level = 1; float3 translucent{}, sheen{}; float sheen_roughness = 0.5f, anisotropy = 0,
+        anisotropic_rotation = 0; float3 tangent{}; float velvet = 0, dispersion = 0, coat = 0, coat_roughness = 0.03f,
+        coat_ior = 1.5f; float3 coat_tint{1, 1, 1}, coat_normal{};
+};
+struct Reservoir { unsigned seed, path; float w, c; float3 f; float jac; uint4 rc; float3 dir, radiance; unsigned bounces; };
 // No blue-noise tensor bound
 __device__ unsigned fkBlueNoise(unsigned, unsigned, unsigned) { return 0xFFFFFFFFu; }
 __device__ unsigned fkBlueNoiseSize() { return 512u; }
+// No surface of closures
+__device__ BSDFMaterial fkClosureMaterial(unsigned, unsigned) { return {}; }
+__device__ float fkClosureWeight(unsigned, unsigned) { return 0; }
 #include "pathtracer.cuh"
 #include "terms.h"
 typedef float3 Vec;
 typedef float2 Vec2;
 typedef BSDFMaterial Mat;
-typedef LightNode Bounds;
 __device__ Vec vec(const float* a) { return make_float3(a[0], a[1], a[2]); }
 __device__ Vec2 vec2(const float* a) { return make_float2(a[0], a[1]); }
 __device__ float rnorm(const float* a) { return rnorm3df(a[0], a[1], a[2]); }
@@ -22,7 +31,6 @@ __device__ float rnorm(const float* a) { return rnorm3df(a[0], a[1], a[2]); }
 typedef Vector<float, 3> Vec;
 typedef Vector<float, 2> Vec2;
 typedef Material Mat;
-typedef LightBounds Bounds;
 Vec vec(const float* a) { return Vec(a[0], a[1], a[2]); }
 Vec2 vec2(const float* a) { return Vec2(a[0], a[1]); }
 float rnorm(const float* a) { return 1 / sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); }
@@ -35,7 +43,7 @@ struct Result {
     unsigned h_state; Vec h, cosine_hemisphere, tangent_to_world, world_to_tangent, vndf, safe_divide;
     unsigned normal_state; float normal_value; unsigned sphere_state; Vec sphere; unsigned hemisphere_state; Vec hemisphere;
     float g1; Vec normal_map;
-    Weights lobes; float n_dot_h; Vec lobe_throughput[3]; float lobe_density[3]; SampleBSDF sample;
+    Weights lobes; float n_dot_h, grey_F; Vec lobe_throughput[3]; float lobe_density[3]; SampleBSDF sample;
     Vec connected[3]; float connected_pdf[3]; Vec bsdf; unsigned nee; Reservoir r; Selection sel; unsigned path;
     Vec beer_lambert, point_light, nee_balance, nee_power, straight_through;
     float importance_first, importance_second; unsigned child;
@@ -85,6 +93,7 @@ __device__ Result evaluate(const Case& c) {
     r.lobes = lobeWeights(in_dir, v, vec(n_i), vec(ggx_n), vec(zero), vec(ggx_n), vec(zero), frame,
         sheenProfile(v, vec(n_i), material), CoatFrame{}, vec(zero), material, c.in[18], c.in[19]);
     r.n_dot_h = dot3(vec(n_i), vec(ggx_n));
+    r.grey_F = rgb_to_greyscale(r.lobes.F);
     const float p_lobe[] = {r.lobes.p_diffuse, r.lobes.p_refract, r.lobes.p_reflect};
     for (unsigned lobe = 0; lobe < 3; lobe++) {
         const bool side = lobe == 1 ? dot3(vec(n_i), out_dir) < 0 : dot3(vec(n_i), out_dir) > 0;
@@ -148,8 +157,8 @@ __device__ Result evaluate(const Case& c) {
         light_point[i] = c.in[i] * (1 + 3 * c.in[16]) + c.in[9 + i], facing[i] = c.in[3 + i] * float(c.in[17] < 1);
         normal_scaled[i] = c.in[6 + i] * (1 + c.in[16]), toward[i] = c.in[3 + i] * (1 + c.in[15]);
     }
-    const Bounds first = {vec(low_first), vec(high_first), n, 1 + albedo.x, 2 * albedo.y - 1};
-    const Bounds second = {vec(low_second), vec(high_second), vec(c.in + 9), albedo.z * c.in[15], 1 - 2 * c.in[17]};
+    const LightBounds first = {vec(low_first), vec(high_first), n, 1 + albedo.x, 2 * albedo.y - 1};
+    const LightBounds second = {vec(low_second), vec(high_second), vec(c.in + 9), albedo.z * c.in[15], 1 - 2 * c.in[17]};
     r.importance_first = importance(first, vec(light_point), vec(facing));
     r.importance_second = importance(second, vec(light_point), vec(facing));
     r.pick = albedo.y, r.probability = 1;
@@ -238,7 +247,7 @@ int main() {
         const Weights& l = r.lobes;
         printf(" %.9g", r.g1); print(r.normal_map);
         printf(" %.9g %.9g", l.v_dot_h, r.n_dot_h); print(l.refracted); print(l.F);
-        printf(" %.9g %.9g %.9g %.9g %.9g %.9g %.9g", rgb_to_greyscale(l.F), l.reflect_weight, l.diffuse_weight.x,
+        printf(" %.9g %.9g %.9g %.9g %.9g %.9g %.9g", r.grey_F, l.reflect_weight, l.diffuse_weight.x,
             l.refract_weight.x, l.p_diffuse, l.p_reflect, l.p_refract);
         for (unsigned lobe = 0; lobe < 3; lobe++) { print(r.lobe_throughput[lobe]); printf(" %.9g", r.lobe_density[lobe]); }
         print(r.sample.unit_direction); print(r.sample.throughput);
