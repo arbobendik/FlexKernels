@@ -1972,5 +1972,44 @@ int main() {
         bounces = 2;
         mesh.clear(); manifold_on = false; sun_rad = 0; sun_pos = SUN; sun_intensity = 1e8f;
     }
+    {
+        // A path moves to another pixel only where it moves back: of two pixels seeing a ball at 1 and at 1.4 through a
+        // fog of 1, constant or varying by its key, under a lamp, a sky and an emitting ball, each kept path, whatever it
+        // ends at, replays onto its own pixel to its own f, and each pixel's mean stays the same with the other's paths
+        // moved in by restir_spatial's pairwise weights, their confidences 1, both of the same seeds for less noise
+        const auto view = [&](int k) { scene = {{V(0, 0, -3), k ? 1.6f : 2.0f, false, lambert(0.8f, 0), 1, false, none},
+            {V(1, 0, 0), 0.5f, false, lambert(0, 2), 1, false, none}}; };
+        bounces = 2, sky = 0.02f, sun = true, sun_pos = V(-3, 0, 0), sun_intensity = 20, seen = summing = false;
+        camera_fog = {ONE, ONE};
+        for (const bool varies : {false, true}) {
+            std::vector<std::pair<Domain, Reservoir>> paths[2];
+            varying = varies;
+            for (const int k : {0, 1}) view(k), keeping = &paths[k], furnace("  through fog", ZERO, V(0, 0, -1), 0,
+                NAN, failed);
+            keeping = nullptr;
+            for (const int k : {0, 1}) {
+                int ends[5] = {}, bad = 0; double off = 0, off2 = 0;
+                const size_t n = paths[k].size();
+                for (size_t i = 0; i < n; i++) {
+                    const auto& [dom, r] = paths[k][i];
+                    const auto& [other, y] = paths[1 - k][i];
+                    Selection sel = {};
+                    view(1 - k); const float there = r.w > 0 ? walk_hook(other, r, true, 1, &sel).f[0] : 0;
+                    view(k); const float here = y.w > 0 ? walk_hook(dom, y, true, 1, &sel).f[0] : 0;
+                    if (r.w > 0) ends[r.path >> 12 & 7]++, bad += !(fabsf(walk_hook(dom, r, true, 1, &sel).f[0] - r.f[0])
+                        <= 1e-3f * r.f[0]);
+                    const double moved = (r.w > 0 ? r.w * r.f[0] * (r.f[0] / (r.f[0] + there) - 1) : 0)
+                        + (here > 0 ? y.w * here * y.f[0] / (y.f[0] + here) : 0);
+                    off += moved / n, off2 += moved * moved / n;
+                }
+                const double se = sqrt((off2 - off * off) / n);
+                const bool wrong = bad > 0 || !(fabs(off) < 4 * se) || !ends[0] || !ends[1] || !ends[4];
+                failed += wrong;
+                printf("moved between pixels, %s fog: %d of %zu differ on their own, ends %d %d %d %d %d, mean off by %.5f "
+                    "+- %.5f%s\n", varies ? "varying" : "constant", bad, n, ends[0], ends[1], ends[2], ends[3], ends[4],
+                    off, se, wrong ? "  FAILED" : "");
+            }
+        }
+    }
     return failed;
 }
