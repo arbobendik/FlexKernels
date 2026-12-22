@@ -1494,6 +1494,13 @@ int main() {
         regen_restir = true;
         failed += waved(center, none, " with ReSTIR on past a clear shell", &veiled);
         regen_restir = false;
+        // and in fog, which every segment tells of its ray
+        camera_fog = {scaled(ONE, 0.1f), scaled(ONE, 0.1f)}, varying = true, tracked = tracked_misfits = 0;
+        failed += regenerated(center, none, " past a clear shell in tracked fog", &veiled);
+        failed += tracked_misfits > 0 || tracked == 0;
+        printf("camera segments past a clear shell: %d misfits of %d tracked%s\n", tracked_misfits, tracked,
+            tracked_misfits > 0 || tracked == 0 ? "  FAILED" : "");
+        varying = false, camera_fog = none;
         kind_glowing = -1;
     }
     {
