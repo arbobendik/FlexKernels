@@ -447,6 +447,10 @@ static bool resampled = false;
 static double furnace_se = 0;
 // Each path's value of the next furnaces, where asked
 static std::vector<double>* furnace_ys = nullptr;
+// The largest standard error of a row, as a share of the value due or of its partner row's
+static const double ROW_ERROR = 0.01;
+// Of a row few paths add to: a lamp found by bounces alone, a ball behind a cutout
+static const double SPARSE_ROW_ERROR = 0.02;
 // Channel the furnace reads
 static int furnace_channel = 0;
 // The digest of the walk drawing by noise address, no tensor bound, for two diffuse spheres under a sky of 0.7
@@ -467,7 +471,8 @@ static void digested(float x) {
     memcpy(&bits, &x, 4);
     digest = (digest ^ bits) * 1099511628211ull;
 }
-static double furnace(const char* name, V camera, V aim, float angle, double truth, int& failed, float absorbs = 0) {
+static double furnace(const char* name, V camera, V aim, float angle, double truth, int& failed, float absorbs = 0,
+    double error = ROW_ERROR) {
     const int N = 1 << 17;
     double sum = 0, sum2 = 0, through = 0;
     for (int i = 0; i < N; i++) {
@@ -513,7 +518,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
     const double mean = sum / N, se = sqrt(fmax(sum2 / N - mean * mean, 0) / N);
     furnace_se = se;
     truth *= through / N;
-    const bool ok = truth != truth || (fabs(mean - truth) < fmax(4 * se, 1e-4) && se < 0.01);
+    const bool ok = truth != truth || (fabs(mean - truth) < fmax(4 * se, 1e-4) && se <= fmax(error * truth, 1e-4));
     failed += !ok;
     printf("%-28s %.5f +- %.5f of %.5f%s\n", name, mean, se, truth, ok ? "" : "  FAILED");
     return mean;
@@ -979,7 +984,8 @@ int main() {
             sampled_se = furnace_se;
         cdf = false;
         const double escaped = furnace("  sky unsampled", camera, center, 0.3f, NAN, failed);
-        const bool alike = fabs(sampled - escaped) < 4 * hypot(sampled_se, furnace_se);
+        const bool alike = fabs(sampled - escaped) < 4 * hypot(sampled_se, furnace_se)
+            && fmax(sampled_se, furnace_se) <= ROW_ERROR * escaped;
         failed += !alike;
         printf("world by ray kind: sampled and escaped %s%s\n", alike ? "agree" : "differ", alike ? "" : "  FAILED");
         // A world reading no Light Path keeps main's walk bit for bit, its stored sky radiance the world times the
@@ -1156,7 +1162,8 @@ int main() {
     summing = false, resampled = true;
     const double chosen = furnace("  resampled", camera, center, 0.3f, NAN, failed);
     resampled = false;
-    const bool agree = fabs(chosen - summed) < 4 * sqrt(summed_se * summed_se + furnace_se * furnace_se);
+    const bool agree = fabs(chosen - summed) < 4 * sqrt(summed_se * summed_se + furnace_se * furnace_se)
+        && fmax(summed_se, furnace_se) <= ROW_ERROR * summed;
     failed += !agree;
     printf("dispersive glass on red: resampled %.5f, summed %.5f%s\n", chosen, summed, agree ? "" : "  FAILED");
     scene = {{center, 1, false, dielectric(1), 1, true, fog}};
@@ -1258,7 +1265,7 @@ int main() {
         furnace(name, V(0, 0, 5), center, 0.1f, 0.25, failed);
         scene[1] = {center, 1, false, ball, 1, true, none};
         snprintf(name, sizeof name, "absorber in a cutout%s", turn);
-        furnace(name, V(0, 0, 5), center, 0.1f, 0.0685110023574737, failed);
+        furnace(name, V(0, 0, 5), center, 0.1f, 0.0685110023574737, failed, 0, SPARSE_ROW_ERROR);
     }
     Material ball = dielectric(1);
     ball.absorption = scaled(ONE, 0.5f);
@@ -1462,7 +1469,8 @@ int main() {
         cdf = false;
         const double escaped = furnace("  sky unsampled", camera, aim, 0.3f, NAN, failed);
         cdf = true;
-        const bool off = !(fabs(sampled - escaped) < 4 * sqrt(sampled_se * sampled_se + furnace_se * furnace_se));
+        const bool off = !(fabs(sampled - escaped) < 4 * sqrt(sampled_se * sampled_se + furnace_se * furnace_se)
+            && fmax(sampled_se, furnace_se) <= ROW_ERROR * escaped);
         failed += off;
         printf("%s: sampled %.5f, unsampled %.5f%s\n", name, sampled, escaped, off ? "  FAILED" : "");
     };
@@ -2473,7 +2481,7 @@ int main() {
             lamp_soft = soft;
             const std::string lamp = soft ? "soft lamp cut by a face" : "lamp cut by a face";
             bounces = 1, lamp_sampled = false;
-            furnace((lamp + ", bounces").c_str(), V(2, 0, 3), V(2, 0, 0), 0, due, failed);
+            furnace((lamp + ", bounces").c_str(), V(2, 0, 3), V(2, 0, 0), 0, due, failed, 0, SPARSE_ROW_ERROR);
             lamp_sampled = true;
             furnace((lamp + ", sampled").c_str(), V(2, 0, 3), V(2, 0, 0), 0, due, failed);
             bounces = 0;
