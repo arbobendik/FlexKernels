@@ -101,7 +101,8 @@ struct BdptStart {
     float3 p;
     uint slot;
     float cos;
-    // 0 an emitter, 1 the sky, 2 the sun, the two at infinity toward omega, 3 a soft lamp, a beam toward -omega
+    // 0 an emitter, omega its normal at y_0, 1 the sky, 2 the sun, the two at infinity toward omega, 3 a soft lamp, a
+    // beam toward -omega
     uint kind;
     float3 omega;
     float4 lamp;  // A soft lamp's centre and radius
@@ -246,8 +247,10 @@ func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3, own: Hit) -
 func bdptNeePdf<S: IScene>(scene: S, nee: BdptNee, j: uint, light_point: float3) -> float {
     let n: float3 = nee.smooth_n * sign(dot(nee.geometry_n, light_point - nee.p));
     let start: float3 = nee.p + nee.offset * n;
-    // 0 on the light itself, its limit nearing it, where a path meets the light no distance from its start, not 0 / 0
-    if (all(start == light_point)) {
+    // 0 on the light itself, its limit nearing it, where a path meets the light no distance from its start, up to a few
+    // roundings of the point: not 0 / 0, nor without bound where those leave the two aside in the light's plane
+    let toward: float3 = light_point - start;
+    if (dot(toward, toward) <= 1e-13f * dot(light_point, light_point)) {
         return 0.0f;
     }
     return lightPdf<S, false>(scene, nee.p, select(n, float3(0.0f), nee.sided), start, j, light_point);
@@ -417,8 +420,16 @@ func bdptFirst<S: IScene>(scene: S, vertex: BdptVertex, nee: BdptNee, start: Bdp
         // A soft lamp's beam: the light tree's solid-angle density toward omega, at the point it meets y_1's disk
         return vertex.dvcm * bdptMis(bdptNeePdf(scene, nee, start.slot, bdptSoftPoint(start, vertex.p)));
     }
+    // The density of a direction, not of y_0: the camera's side samples from the start lifted off y_1 and meets the
+    // light where the same direction leads. y_0 itself lies aside from there, in the light's plane at a lift's distance
+    let start_p: float3 = nee.p + nee.offset * nee.smooth_n * sign(dot(nee.geometry_n, vertex.l));
+    let along: float = dot(start.omega, start_p - start.p) / start.cos;
+    if (!(along > 0.0f)) {
+        return 0.0f;
+    }
     let to_start: float3 = start.p - vertex.p;
-    return vertex.dvcm * bdptMis(bdptNeePdf(scene, nee, start.slot, start.p) * start.cos / dot(to_start, to_start));
+    return vertex.dvcm * bdptMis(bdptNeePdf(scene, nee, start.slot, start_p + along * vertex.l) * start.cos
+        / dot(to_start, to_start));
 }
 
 // A light vertex seen from origin, its neighbour toward the camera along in_dir, by the kind of bounce (rows, one of a
@@ -741,6 +752,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
     dir = tangentToWorld(local, normal);
     start.slot = j;
     start.cos = cos_light;
+    start.omega = normal;
     at = start.p;
     span = 1.0f;
     return pdf_area > 0.0f && pdf_dir > 0.0f;
