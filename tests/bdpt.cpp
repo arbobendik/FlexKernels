@@ -277,8 +277,8 @@ static void buildScene(char id) {
         addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
         addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
         const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
-        if (!open && id != 's') addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits),
-            V(0, -1, 0));
+        if (!open && id != 's' && id != 'y') addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s),
+            lambert(ZERO, emits), V(0, -1, 0));
         if (id == 's') {
             // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
             lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.25f), V(0.25f, 0, 0), 0, 1, V(15, 15, 15)});
@@ -331,6 +331,19 @@ static void buildScene(char id) {
             // Smooth normals a few degrees off the faces: a diffuse ball and a glossy one
             addBall(2, V(-0.4f, -0.6f, -0.3f), 0.38f, 1, lambert(V(0.8f, 0.8f, 0.6f)), 0.25f);
             addBall(3, V(0.4f, -0.62f, 0.15f), 0.36f, 1, metal(V(0.95f, 0.8f, 0.5f), 0.3f), 0.25f);
+        }
+        if (id == 'y' || id == 'z') {
+            // Four balls of 20 triangles, their normals up to 37 degrees off the faces, so that many rays sampled leave
+            // to the wrong side of the face: diffuse, rough metal, a mirror and rough glass, under a rectangle lamp
+            // the ceiling's size or, no box around them, under a sky
+            if (id == 'y') lamps.push_back({V(0, 0.98f, 0), V(0, 0, 0.9f), V(0.9f, 0, 0), 0, 1, V(2, 2, 2)});
+            else tris.clear(), setSky(16, 8, V(0.5f, 0.5f, 0.5f)), p_sky = 1;
+            Material rough = glass(1.5f);
+            rough.roughness = 0.3f;
+            addBall(2, V(-0.48f, 0.4f, 0), 0.48f, 0, lambert(V(0.9f, 0.9f, 0.9f)), 1);
+            addBall(3, V(0.48f, 0.4f, 0), 0.48f, 0, metal(V(0.9f, 0.9f, 0.9f), 0.3f), 1);
+            addBall(4, V(-0.48f, -0.5f, 0), 0.48f, 0, metal(V(0.9f, 0.9f, 0.9f), 0), 1);
+            addBall(5, V(0.48f, -0.5f, 0), 0.48f, 0, rough, 1);
         }
         if (id == 'o') {
             // A yellow Lambert half covered before the back wall, a tinted pane of IOR 1 nearer the camera
@@ -1162,7 +1175,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwx" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1185,7 +1198,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if (scene < 'a' || scene > 'x') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
+        if (scene < 'a' || scene > 'z') { printf("no scene %c  FAILED\n", scene); failed++; continue; }
         buildScene(scene);
         printf("scene %c: %zu triangles, %zu lamps, %zu light tree nodes, %s, %u bounces\n", scene, tris.size(),
             lamps.size(), nodes.size(), sky_w ? "mapped sky" : "black world", bounces);

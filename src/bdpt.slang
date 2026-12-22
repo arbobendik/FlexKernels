@@ -1198,6 +1198,24 @@ struct BdptJoining {
     uint t;
 };
 
+// A ray sampled to the wrong side of the face, step by step as walkPaths takes it, which this must follow: sampled
+// again about the face's normal where rough and transmitting, else mirrored
+func turnToSide(inout sampled: SampleBSDF, geometry_n: float3, material: Material, eta: float2) {
+    if (material.transmission > 0.0f && material.roughness > 0.0f) {
+        // A refraction meets the face again from its other side
+        let far: bool = sampled.refracted;
+        let again: SampleBSDF = sampleBSDF(sampled.unit_direction, geometry_n, material, select(eta.x, eta.y, far),
+            select(eta.y, eta.x, far), drawFacets(sampled.unit_direction, geometry_n, material, sampled.random_state),
+            sampled.random_state, float2(0.0f));
+        sampled.unit_direction = again.unit_direction;
+        sampled.refracted = again.refracted != far;
+        sampled.throughput = again.throughput;
+        sampled.lobe = again.lobe;
+    } else {
+        sampled.unit_direction -= 2.0f * dot(sampled.unit_direction, geometry_n) * geometry_n;
+    }
+}
+
 // One camera sample: its light subpath, then its camera subpath from the domain met, segment by segment through the
 // media, RGB up to its first dispersive vertex and at the sample's wavelength hero past it as the path tracer's, every
 // strategy's contribution to color (the glow of emission seen directly apart), splats to the film
@@ -1427,12 +1445,14 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, scale: float, shar
             finished = true;
             continue;
         }
-        // Continue: the path tracer's BSDF sample, the wrong side of the face ending the subpath
-        let out_dir: float3 = sampled.unit_direction;
-        if (wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
-            finished = true;
-            continue;
+        // Continue: the path tracer's BSDF sample. What it turns back from the wrong side of the face no density nor
+        // evaluation reaches: the camera subpath's alone, of no density and with no strategy up to here to share it
+        if (wrongSide(is_inside, sampled.refracted, sampled.unit_direction, faced.geometry_n)) {
+            turnToSide(sampled, faced.geometry_n, material, eta);
+            sampled.pdf = 0.0f;
+            dvc = 0.0f;
         }
+        let out_dir: float3 = sampled.unit_direction;
         let cos_out: float = abs(dot(surface.geometry_n, out_dir));
         // Its label, the kind of bounce of the lobe sampled, as the path tracer counts it
         let through: bool = isTranslucent(material) && sampled.lobe == LOBE_DIFFUSE
