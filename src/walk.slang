@@ -2628,9 +2628,12 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     extinction_in = float3(0.0f);
     g_in = 0.0f;
     filling = uint2(UINT_MAX);
-    if (coneUsed()) {
+    if (fullTarget()) {
+        // From the camera, its segment to the first hit crossed as any other's, past which dom is read no more
+        ray.origin = dom.x0;
+        hit.distance = length(dom.x1 - dom.x0);
         spread = dom.spread;
-        width = dom.width + spread * length(dom.x1 - dom.x0);
+        width = dom.width;
     }
     throughput = float3(1.0f);
     // Replaying the densities of the reconnection, generating the product of Russian roulette survival probabilities
@@ -2781,21 +2784,18 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             camera_pending = false;
             // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
             b = UINT_MAX;
-            ray.origin = dom.x0;
-            hit.distance = length(dom.x1 - dom.x0);
-            let camera: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
-            if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
-            scatter_in = camera.scatter;
-            extinction_in = camera.extinction;
-            g_in = camera.g;
-            if (coneUsed()) {
-                width = dom.width;
+            if (scene.cameraMediaUsed()) {
+                let camera: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
+                scatter_in = camera.scatter;
+                extinction_in = camera.extinction;
+                g_in = camera.g;
             }
+            if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
             var ended: Shift = {};
             let unscattered: uint = b;
             // A camera in no medium has none to cross, nor, in a scene of none, its escape before the walk's own
             let in_medium: bool = scene.cameraMediaUsed()
-                && (any(camera.extinction != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
+                && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
             if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
                 width, spread, prev, nee_vertex, sky_pdf, sel, wavelength, spectral_weight, last_b, limits, counts,
