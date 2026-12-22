@@ -2001,18 +2001,10 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
     fill_1 = select(front, v.context.fillings.zw, v.context.fillings.xy);
     let refracted_x: bool = wrongSide(v.is_inside, false, wi_x, v.surface.geometry_n);
     x_start = v.x + v.surface.geometry_offset * select(v.surface.smooth_n, -v.surface.smooth_n, v.is_inside != refracted_x);
-    if (fullTarget() && v.mixed) {
-        var density_x: float; var terms: float3[6]; var lobes: float[6];
-        closuresLobes(v.in_dir, wi_x, v.surface.smooth_n, surfaceClosureOffset(v.surface), surfaceClosureCount(v.surface),
-            v.wavelength, refracted_x, v.surface.random_state, terms, lobes, density_x);
-        var f_mixed: float3 = float3(0.0f);
-        for (var i: uint = 0u; i < 6u; i++) { if ((slots >> i & 1u) != 0u) f_mixed += terms[i]; }
-        return f_mixed;
-    }
-    var throughputs: float3[6]; var pdfs: float[6];
-    BSDF(v.in_dir, wi_x, v.surface.smooth_n, v.material, v.eta.x, v.eta.y, refracted_x, v.facets, throughputs, pdfs);
+    var terms: float3[6]; var pdfs: float[6]; var mis: float[6];
+    surfaceLobes(v.in_dir, wi_x, v.surface, v.wavelength, v.eta, refracted_x, v.facets, 6u, terms, pdfs, mis);
     var f_x: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < 6u; i++) { if (pdfs[i] > 0.0f && (slots >> i & 1u) != 0u) f_x += throughputs[i] * pdfs[i]; }
+    for (var i: uint = 0u; i < 6u; i++) { if (pdfs[i] > 0.0f && (slots >> i & 1u) != 0u) f_x += terms[i]; }
     return f_x;
 }
 
