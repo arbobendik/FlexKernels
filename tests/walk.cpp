@@ -54,7 +54,7 @@ static float last_ior = 1;
 static bool sides_checked = false;
 static int sides = 0, side_misfits = 0;
 // Rays of a furnace's path, a subsurface's steps among them; its paths that reached that walk's bound
-static uint32_t rays = 0; static int bound = 0;
+static uint32_t rays = 0, longest = 0; static int bound = 0;
 // A lamp of this radius and radiance no light sample picks, which rays pass, shadow rays without meeting it
 static float lamp_radius = 0, lamp_glow = 0;
 static const V LAMP(3, 0, 0);
@@ -375,7 +375,11 @@ static int outside_asked = 0, outside_misfits = 0;
 uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_outsideMedium_0(Hit hit) {
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
-    return world;
+    // Of subsurface bodies about one center, the medium of the next larger one
+    const Shape* around = nullptr;
+    for (const Shape& s : scene) if (subsurface && s.encloses && s.radius > scene[hit.instance_index].radius
+        && (!around || s.radius < around->radius)) around = &s;
+    return around ? around->volume : world;
 }
 static bool exact = false;  // The fog's extinction constant, as its majorant's sign tells
 float HookScene_majorant_0(uint32_t filling) {
@@ -460,7 +464,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         digested(kept.w);
         const double y = (resampled ? kept.f[furnace_channel] * kept.w : sel.color[furnace_channel])
             + (seen ? sel.glow[furnace_channel] : 0);
-        bound += rays >= fkSubsurfaceSteps;
+        bound += rays >= fkSubsurfaceSteps, longest = std::max(longest, rays);
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
         if (furnace_ys) furnace_ys->push_back(y);
@@ -2318,7 +2322,18 @@ int main() {
         furnace("white subsurface, dense", V(0, 0, 300), ZERO, 0.3f, 1, failed);
         failed += bound > 10;
         printf("dense subsurface: %d of 32768 paths at the bound%s\n", bound, bound > 10 ? "  FAILED" : "");
-        furnace_paths = 1 << 17;
+        // Past that bound, here 8, light leaves at once with all it carries: past a mix of closures behind normals tilted
+        // 60 degrees off their faces, which would turn it back, and from three bodies within each other, all one bounce
+        dense = {scaled(ONE, 20), scaled(ONE, 20)}, dense.g = 2, face.roughness = 0.3f, fkSubsurfaceSteps = 8, bounces = 4;
+        fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
+        closure_mats[0] = face, closure_mats[1] = lambert(1, 0), closure_weights[0] = 1, closure_weights[1] = 0;
+        for (const int bodies : {1, 3}) {
+            bound = longest = 0, closure_count = bodies == 1 ? 2 : 0, scene.clear();
+            for (int k = 0; k < bodies; k++) scene.push_back({center, 1 - 0.1f * k, false, face, 1, true, dense, false, false, 1.05f});
+            furnace(bodies == 1 ? "a mix past the bound" : "three bodies past the bound", camera, center, 0.3f, 1, failed);
+            held("light past the bound leaves at once", bound > 1000 && longest < 24);
+        }
+        fkSubsurfaceSteps = 32768, closure_count = 0, furnace_paths = 1 << 17, bounces = 0;
         subsurface = summing = false, fkBounceLimits = limits;
     }
     return failed;
