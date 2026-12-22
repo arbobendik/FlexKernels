@@ -3714,7 +3714,15 @@ public func spatialJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job
     if (!(asfloat(head.z) > 0.0f) || !scene.storedDomainTemporal(q, head.x, job.dom)) {
         return false;
     }
-    job.r = scene.loadReservoirTemporal(p);
+    // Without a reconnection vertex or direction a replay reads the seed and the path alone
+    let rc: uint = extractBits(head.y, PATH_RC, 2u);
+    if (rc == RC_SURFACE || rc == RC_ENV) {
+        job.r = scene.loadReservoirTemporal(p);
+    } else {
+        job.r.seed = head.x;
+        job.r.path = head.y;
+        job.r.w = asfloat(head.z);
+    }
     return true;
 }
 
