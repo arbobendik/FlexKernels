@@ -1082,6 +1082,11 @@ int main() {
             printf("rough %.2f met once: white metal that transmits %.4f of 1, opaque %.4f; half metal, half glass off their"
                 " blend by %+.4f, with plastic %+.4f%s\n", rough, both, metal, half, third, ok ? "" : "  FAILED");
         }
+        // A little metal in glass, whose light meets the facets again most often: by random numbers of its own
+        const double little = once(0.2f, 1, 1, 0.95f) - (0.2 * once(1, 0, 1, 0.95f) + 0.8 * once(0, 1, 1, 0.95f));
+        failed += fabs(little) >= 0.01;
+        printf("rough 1.00 met once head-on: a fifth metal, the rest glass off their blend by %+.4f%s\n", little,
+            fabs(little) < 0.01 ? "" : "  FAILED");
         // A white translucent face, 0.3 of it clear at IOR 1, sends on 2 * 0.7 + 0.3 under a normal however tilted, its
         // diffuse rays through the face to the wrong side mirrored whole, not weighed as refractions
         const double across = once(0, 0.3f, 1, 0.95f, 1, 1, 1.2566371f);
