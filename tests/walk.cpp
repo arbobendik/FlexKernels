@@ -166,6 +166,8 @@ static void toldRay(uint32_t depth, uint32_t lobe, float length, V p) {
     const V d = p - (lobe == 3 ? V(0, 0, 3) : told_from);
     told++, told_misfits += depth != (lobe != 3) || (told_alone && fabsf(length - sqrtf(dotv(d, d))) > 2e-3f);
 }
+// A scene of bumps: its surfaces hand over the normal they had without
+static bool bumps_used = false;
 static V handed_direction;
 static int shaded_misfits = 0;
 static bool unit_normals = true;
@@ -196,6 +198,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
     Surface surface = {smooth, n, copysignf(1e-4f, dotv(smooth, n)), s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
+    if (bumps_used) surface.bump_n = n;
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     if (int(hit.instance_index) == kind_glowing)
         surface.material.emissive = scaled(ONE, lobe == 3 ? 1 : lobe == 0 ? 0.5f : 0);
@@ -2827,6 +2830,65 @@ int main() {
             const bool bad = !(fabs(log(sum / row.due)) < row.off) && ++failed;
             printf("bumps, %s%s: %.4f of %.4f%s\n", row.name, kept ? ", resampled" : "", sum, row.due, bad ? "  FAILED" : "");
         }
+        // Bumps beside their mesh's own normal, by the share of each that the view sees, on
+        // Gaussian slopes and on bricks, whose joints, of slope 2, take 0.0643 of the wall one way and 0.0198 the other,
+        // the view 30 degrees off the latter. due: the relief of real triangles, all its bounces; off: the largest
+        // |log(value / due)|, less than the turned normal's alone. Without due, a lamp 40 degrees wide or an even sky (0
+        // high), which light samples and bounces alone find alike, and of which a white face never returns more than all.
+        // Metal's under a sun of no size, from 0.11 on, as no light sample is taken below: the first bounce off ten random
+        // reliefs, whose light differs by 7, 3, 1, 30 and 17 %
+        struct Relief { const char* name; float view, azimuth, height, slope, rough, albedo; double due, off; bool metal; } reliefs[] = {
+            {"bricks, lamp behind, 45 high", 45, 0, 45, 2, 1, 0.5f, 0.11447, 0.05},
+            {"rough, lamp beyond, 10 high", 7, 180, 10, 0.21f, 0.4f, 0.3f, 0.57273, 0.60},
+            {"matte, lamp beyond, 10 high", 10, 180, 10, 0.3f, 1, 0.5f, 0.00539, 0.55},
+            {"matte, wide lamp beyond, light samples against bounces", 10, 180, 30, 0.3f, 1, 0.5f, 0, 0},
+            {"rough, wide lamp behind, light samples against bounces", 20, 0, 30, 0.3f, 0.4f, 0.3f, 0, 0},
+            {"metal 0.11, sun beyond, 10 high", 45, 180, 10, 0.3f, 0.11f, 1, 0.33705, 0.4, true},
+            {"metal 0.2, sun beyond, 10 high", 45, 180, 10, 0.3f, 0.2f, 1, 0.32321, 0.3, true},
+            {"metal 0.4, sun beyond, 20 high", 45, 180, 20, 0.3f, 0.4f, 1, 0.39758, 0.2, true},
+            {"metal 0.11, sun behind, 20 high", 70, 0, 20, 0.3f, 0.11f, 1, 0.007723, 0.6, true},
+            {"metal 0.2, sun behind, 20 high", 70, 0, 20, 0.3f, 0.2f, 1, 0.010092, 0.5, true},
+            {"white, even sky at 5", 5, 0, 0, 0.3f, 1, 1, 0, 0}, {"white, even sky at 45", 45, 0, 0, 0.3f, 1, 1, 0, 0}};
+        summing = true, resampled = false, below = scaled(g, -1), sun_intensity = 1e8f, bumps_used = true;
+        for (const Relief& row : reliefs) {
+            const bool even = row.height == 0;
+            const float h = row.height * to_radians, view = row.view * to_radians, half = (row.due > 0 ? 2.5f : 20) * to_radians;
+            Material m = lambert(row.albedo, 0); m.roughness = row.rough, m.ior = row.rough < 1 ? 1.5f : 1;
+            m.metallic = row.metal, sun = row.metal, lamp_soft = !sun;
+            sky = even, lamp_radius = even || sun ? 0 : 10 * tanf(half);
+            lamp_glow = even || sun ? 0 : 1 / (2 * M_PI * (1 - cosf(half)));
+            double mean[2] = {}, error[2] = {};
+            for (const int sampled : {0, 1}) if (sampled || row.due == 0) {
+                cdf = sampled && !sun, lamp_sampled = cdf && !even;
+                double sum = 0, squares = 0;
+                const int N = 1 << (row.metal && row.rough < 0.2f ? 22 : 19);
+                for (int i = 0; i < N; i++) {
+                    const Random u = pcg(hash(4 * i + 1)), v = pcg(u.state);
+                    const float pick = (i + 0.5f) / N, joint = pick < 0.0643f ? 1 : pick < 0.0841f ? 0 : 2;
+                    const float at = row.slope == 2 ? 0.52359878f - 1.5707963f * (joint + (v.value < 0.5f ? 2 : 0))
+                        : 6.2831853f * v.value, to = at + row.azimuth * to_radians;
+                    const V l(cosf(h) * cosf(to), cosf(h) * sinf(to), sinf(h)), p = LAMP - scaled(l, 10);
+                    const V dir(-cosf(view) * cosf(at), -cosf(view) * sinf(at), -sinf(view));
+                    sun_pos = p + scaled(l, 1e4f);
+                    scene = {{p - scaled(g, 1000), 1000, false, m, 1, false, none}}, scene[0].axis = g, scene[0].cap = 0.999f;
+                    scene[0].tilt = atanf(row.slope == 2 ? joint == 2 ? 0 : 2 : row.slope * sqrtf(-2 * logf(1 - u.value)));
+                    const V camera = segment_start = p - scaled(dir, 5);
+                    const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
+                    const Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
+                    Reservoir path = {}; Selection sel = {};
+                    path.seed = hash(4 * i + 2), sel.random_state = hash(4 * i + 3), sel.sums = true;
+                    walk_hook(dom, path, false, 1, &sel);
+                    sum += sel.color[0], squares += double(sel.color[0]) * sel.color[0];
+                }
+                mean[sampled] = sum / N, error[sampled] = sqrt((squares / N - mean[sampled] * mean[sampled]) / N);
+            }
+            const bool bad = !(row.due > 0 ? fabs(log(mean[1] / row.due)) < row.off && error[1] < row.off / 4 * row.due
+                : fabs(mean[0] - mean[1]) <= 3 * hypot(error[0], error[1]) && hypot(error[0], error[1]) <= 0.02 * mean[1]
+                    && (!even || mean[1] <= 1 + 3 * error[1])) && ++failed;
+            printf("bumps, %s: %.5f +- %.5f of %.5f +- %.5f%s\n", row.name, mean[1], error[1], row.due > 0 ? row.due : mean[0],
+                error[0], bad ? "  FAILED" : "");
+        }
+        bumps_used = false;
         // And a white face of a normal into it and from the view, lit about its opposite, (-0.866, 0, 0.5); from behind not
         lamp_radius = lamp_glow = 0, sky = 0, sun = summing = true, lamp_soft = lamp_sampled = resampled = cdf = false;
         scene = {{scaled(g, -1), 1, false, lambert(1, 0), 1, false, none}}, scene[0].tilt = 120 * to_radians;
