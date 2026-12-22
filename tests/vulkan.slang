@@ -44,6 +44,7 @@ struct TestScene : IScene {
     bool mediaUsed() { return true; }
     bool roughGlassUsed() { return true; }
     bool dispersionUsed() { return true; }
+    bool fogSkyUsed() { return true; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
     bool shadowsApart() { return false; }
