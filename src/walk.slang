@@ -728,19 +728,26 @@ func leaned(x: float3, g: float3, turn: float) -> float3 {
     return turn * x + (1.0f - turn) * dot(x, g) * g;
 }
 
-// Opaque surfaces face the ray with both normals; a smooth normal leaning from it is turned, but where light passes
-// straight at IOR 1: shadow rays pass there about the surface's own. An opaque face's one into the face and from the ray
-// becomes its opposite, by which the BSDF shades, so that lamps are sampled by it too; the lift keeps its side
+// The smooth normal a surface met along dir is shaded by, for a renderer's denoising guides too: an opaque face's toward
+// the ray's side as the face; one leaning from the ray turned, but where light passes straight at IOR 1: shadow rays pass
+// there about the surface's own. An opaque face's one into the face and from the ray becomes its opposite, by which the
+// BSDF shades, so that lamps are sampled by it too
+[CudaDeviceExport] public func facedNormal(smooth_n: float3, geometry_n: float3, transmission: float, ior: float, dir: float3)
+    -> float3 {
+    let facing: float = facingSign(transmission, geometry_n, dir);
+    var n: float3 = smooth_n * facing;
+    let turn: float = leanOf(n, geometry_n * facing, - dir).turn;
+    if (turn < 1.0f && !(transmission > 0.0f && ior == 1.0f)) n = normalize(leaned(n, geometry_n * facing, turn));
+    return n * select(1.0f, -1.0f, !(transmission > 0.0f) && dot(n, dir) > 0.0f);
+}
+
+// Opaque surfaces face the ray with both normals, the lift on its side of the face also where the smooth one is opposed
 func facingRay(inout surface: Surface, dir: float3) {
-    let facing: float = facingSign(surface.material.transmission, surface.geometry_n, dir);
-    surface.smooth_n *= facing;
-    surface.geometry_n *= facing;
-    let turn: float = leanOf(surface.smooth_n, surface.geometry_n, - dir).turn;
-    if (turn < 1.0f && !(surface.material.transmission > 0.0f && surface.material.ior == 1.0f))
-        surface.smooth_n = normalize(leaned(surface.smooth_n, surface.geometry_n, turn));
-    let into: float = select(1.0f, -1.0f, !(surface.material.transmission > 0.0f) && dot(surface.smooth_n, dir) > 0.0f);
-    surface.smooth_n *= into;
-    surface.geometry_offset *= into;
+    let along: float = dot(surface.smooth_n, surface.geometry_n);
+    surface.smooth_n = facedNormal(surface.smooth_n, surface.geometry_n, surface.material.transmission, surface.material.ior,
+        dir);
+    surface.geometry_n *= facingSign(surface.material.transmission, surface.geometry_n, dir);
+    surface.geometry_offset *= select(1.0f, -1.0f, along * dot(surface.smooth_n, surface.geometry_n) < 0.0f);
 }
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
