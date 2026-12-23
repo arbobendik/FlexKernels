@@ -1462,6 +1462,28 @@ static double sendsOut(const Material& material, float degrees, double& error, i
     return sum;
 }
 
+// What bumped rough glass, met once, sends back to a lamp on the view's side leaves it by glossy rays alone, also what crosses
+// a side of its groove and comes back out through it: a lamp hidden from transmitted rays gives it all, one from glossy none
+static void crossedKinds(int& failed) {
+    veils = true, bumps = atanf(1), sky = 0, cdf = false, bounces = 0, lamp_radius = 1, lamp_glow = 5, lamp_sampled = true;
+    Material glass = dielectric(1.5f);
+    glass.roughness = 0.4f;
+    scene = {{LAMP - V(0, 0, 3), 0.5f, false, glass, 1, false, Medium{ZERO, ZERO}}};
+    for (const bool chosen : {false, true}) {
+        resampled = chosen, summing = !resampled;
+        double open = 0;
+        for (const uint32_t veiled : {0u, 4u, 2u}) {
+            lamp_veiled = veiled;
+            const double lit = furnace("bumped rough glass before a lamp", LAMP + V(0, 2.5f, -3), scene[0].center + V(0, 0, 0.41f), 0.03f, NAN, failed);
+            if (!veiled) open = lit;
+            const bool ok = open > 0.01 && lit == (veiled == 2 ? 0 : open);
+            failed += !ok;
+            printf("  %s, the lamp hidden from kinds %u%s\n", resampled ? "resampled" : "summed", veiled, ok ? "" : ", not the glossy rays' alone  FAILED");
+        }
+    }
+    bumps = 0, veils = resampled = summing = lamp_sampled = false, cdf = true, sky = 1, bounces = 64, lamp_veiled = 0, lamp_radius = lamp_glow = 0;
+}
+
 // White bumps absorb nothing: what they send into all directions of a sun's light is what the face receives of it, and
 // under an even sky they are as bright as it is, whichever samples bring the light. Grey ones pay their albedo again for
 // what meets the other side: due what real V grooves of matte walls return, traced wall to wall by furnace's own rays
@@ -1601,6 +1623,7 @@ static void bumped(int& failed) {
             if (veiled == 15) bare = mean, failed += !(bare > 0.3);
         }
     }
+    crossedKinds(failed);
     bumps = 0, veils = resampled = summing = false, cdf = true, seen = false;
 }
 
@@ -1608,6 +1631,7 @@ int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "crossed")) return crossedKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "counts")) return anyCount(failed), failed;
