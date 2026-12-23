@@ -2323,7 +2323,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     var collides: bool = any(scatter_in > 0.0f) && filling.x == UINT_MAX;
     if (filling.x != UINT_MAX) collides = abs(scene.majorant(filling.x)) > 0.0f;
     if (varying && filling.y != UINT_MAX) collides = collides || abs(scene.majorant(filling.y)) > 0.0f;
-    if (replay && b == stop && rc == RC_SURFACE && collides) {
+    if (replay && b == stop && (rc == RC_SURFACE || rc == RC_ENV) && collides) {
         return true;
     }
     if (collides) prev.pdf = 0.0f;
