@@ -53,8 +53,6 @@ public static const uint STREAM_MEDIUM = 320u;
 public static const uint STREAM_CAMERA = 384u;
 // Specular manifold sampling
 public static const uint STREAM_MANIFOLD = 448u;
-// Whether a reflection the facets stop meets them again
-public static const uint STREAM_ONWARD = 576u;
 static const uint MANIFOLD_MAX_ITER = 20u;
 // Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M / t, w_t = t / M
 static const uint MANIFOLD_SURE_TRIALS = 64u;
@@ -743,38 +741,6 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
 }
 
-// A ray sampled to the wrong side of the face, mirrored back: but of a rough transmitting face what glass sent there, all
-// of a refraction and meetAgain's share of a reflection, which meets the facets again about the face's normal, as glass
-func turnToSide(inout sampled: SampleBSDF, in_dir: float3, smooth_n: float3, geometry_n: float3, material: Material,
-    eta: float2, facets: Facets, rough_glass: bool) {
-    let far: bool = sampled.refracted;
-    if (rough_glass && material.transmission > 0.0f && material.roughness > 0.0f && (sampled.lobe == LOBE_REFRACT
-        || sampled.lobe == LOBE_REFLECT)) {
-        var rest: float3;
-        let onward: float4 = meetAgain(in_dir, smooth_n, material, eta, facets, far, rest);
-        // Drawn from here on by numbers of its own: by the first meeting's, the facet and the lobe that sent it there would
-        // choose again
-        let turn: Random = pcg(stream(sampled.random_state, STREAM_ONWARD));
-        if (turn.value < onward.w) {
-            var glass: Material = material;
-            glass.metallic = 0.0f;
-            glass.transmission = 1.0f;
-            // A refraction meets the face again from its other side
-            let again: SampleBSDF = sampleBSDF(sampled.unit_direction, geometry_n, glass, select(eta.x, eta.y, far),
-                select(eta.y, eta.x, far), drawFacets(sampled.unit_direction, geometry_n, glass, turn.state),
-                turn.state, float2(0.0f));
-            sampled.unit_direction = again.unit_direction;
-            sampled.refracted = again.refracted != far;
-            sampled.throughput = onward.xyz * again.throughput;
-            sampled.lobe = again.lobe;
-            return;
-        }
-        // Metal's and the gloss's part, as an opaque face's
-        sampled.throughput *= rest;
-    }
-    sampled.unit_direction -= 2.0f * dot(sampled.unit_direction, geometry_n) * geometry_n;
-}
-
 // The zero Surface
 [ForceInline] func emptySurface() -> Surface {
     __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
@@ -815,9 +781,6 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     XB(bool, mediaUsed, (), false, "fcptMediaUsed()") \
-    /* Whether any surface is both rough and clear: any closure, texel and kind of ray by itself, as a wrong no */ \
-    /* turns its rays back whole */ \
-    XB(bool, roughGlassUsed, (), roughClearUsed(), "fcptRoughGlassUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
     XB(bool, worldReadsPath, (), false, "fcptWorldReadsPath()") \
     /* Whether a surface may pass a shadow ray otherwise than a path's ray, as one reading Is Shadow Ray does */ \
