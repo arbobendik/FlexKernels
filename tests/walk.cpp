@@ -1094,6 +1094,24 @@ int main(int argc, char** argv) {
     }
     scene[0].material = mirror;
     furnace("mirror at the last bounce, sky", camera, center, 0.3f, 1, failed);
+    // White that samples the sky at its last bounce, but for a part no light sample reaches: a smooth gloss or coat over it,
+    // rays past the face where its normals lean; each path replayed onto its own domain, those of that part as escapes
+    for (const int part : {0, 1, 2}) {
+        const char* const NAMES[] = {"smooth gloss at the last bounce, sky", "smooth coat at the last bounce, sky",
+            "leaning normals at the last bounce, sky"};
+        std::vector<std::pair<Domain, Reservoir>> parted;
+        Material m = lambert(1, 0);
+        if (part == 0) m.roughness = 0, m.ior = 1.5f, m.specular_level = 1;
+        if (part == 1) m.coat = 1, m.coat_roughness = 0, m.coat_ior = 1.5f, m.coat_tint = ONE;
+        scene[0].material = m, scene[0].tilt = part == 2 ? 0.9f : 0, keeping = &parted;
+        furnace(NAMES[part], camera, center, 0.3f, 1, failed);
+        keeping = nullptr;
+        escapesReplayed(NAMES[part], parted, failed);
+        const int bad = misreplayed(parted);
+        failed += bad > 0;
+        printf("%s, all replayed: %d of %zu differ%s\n", NAMES[part], bad, parted.size(), bad > 0 ? "  FAILED" : "");
+    }
+    scene[0].tilt = 0;
     // A last vertex sampling no sky, under an unmapped sky or of hair, takes it by its BSDF ray: hair's isotropic
     // fiber sends half its rays into its own sphere
     std::vector<std::pair<Domain, Reservoir>> skyward;
