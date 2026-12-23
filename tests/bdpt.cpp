@@ -1127,6 +1127,17 @@ void HookScene_splat_0(V2 raster, V value) {
     const size_t i = size_t(floorf(raster.y)) * W + size_t(floorf(raster.x));
     frame_splat[3 * i] += value.x, frame_splat[3 * i + 1] += value.y, frame_splat[3 * i + 2] += value.z;
 }
+// Light's parting apart (apart=1), at every fourth sample: over K = N / 4 turns, here by the frame, whose light is over N
+static bool parts_apart = false;
+bool fcptPartsApart() { return parts_apart; }
+uint32_t HookScene_partingTurn_0(uint32_t k) { return k % 4 ? 0xFFFFFFFFu : k / 4; }
+static V turned(V parting) { return V(parting.x * 4 / paths, parting.y * 4 / paths, parting.z * 4 / paths); }
+void HookScene_addParting_0(I2 p, Vector<float, 4> parting) {
+    const V light = turned(V(parting.x, parting.y, parting.z));
+    HookScene_addColor_0(p, Vector<float, 4>(light.x, light.y, light.z, 0));
+}
+void HookScene_splatParting_0(V2 raster, V value) { HookScene_splat_0(raster, turned(value)); }
+void HookScene_storeParting_0(uint32_t, Vector<float, 4>) {}
 static uint32_t asuint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 // w: whether the scene has volumes, where light subpaths may start in a medium; past it the light subpaths per sample
 // (lightpaths=N, 0 for one per pixel)
@@ -1537,6 +1548,7 @@ int main(int argc, char** argv) {
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
         if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEFGHIKLMNOPQRSTVWXYZ" : value;
+        else if (key == "apart") parts_apart = atoi(value.c_str());
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
