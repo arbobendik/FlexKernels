@@ -878,7 +878,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* Whether a caster's shading normal may be mapped or bumped, constant where it compiles; and such a normal, shaded */ \
     /* as a path arriving along a segment of the length sees it: of unit length, then its derivatives along the hit's uv */ \
     /* and the length, all zero where it is the mesh's, w not read. Without the rounding of a bump's height differences: */ \
-    /* walks to one solution must end at one point */ \
+    /* walks to one solution must end at one point. The very normal the surface hooks shade with, or light is lost */ \
     XB(bool, manifoldNormalUsed, (), false, "fcptManifoldNormalUsed()") \
     X(float4x4, manifoldNormal, (Hit hit, float length), "mat4x4<f32>()", "fcptManifoldNormal($0, $1)") \
     X(bool, isManifoldCaster, (Hit hit), "false", "fcptIsManifoldCaster($0)") \
@@ -2635,6 +2635,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
 // Whether SMS finds the light that a path met through casters again within MANIFOLD_TRIALS + 1 trials: P = 1 - (1 - p)^(T + 1),
 // the share of it manifoldSolve brings, so that a path not found again brings the rest. Its own points are the solution, of
 // the facets m_i = C_i about n_i it met, a smooth face's too: its rays set out lifted off the faces, by which C_i isn't 0
+// => there p is asked at m = C_i, brought at m = 0: the shares differ by p's change over the lift
 [noinline] public func manifoldAgain<S: IScene>(scene: S, trail: ManifoldTrail, light: float3, lit: Hit, seed: uint) -> bool {
     var rng: uint = seed; var L_vec: float3 = light; let is_distant: bool = lit.instance_index == UINT_MAX;
     let is_surface: bool = (trail.kind & 1u) != 0u;
