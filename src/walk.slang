@@ -980,6 +980,12 @@ SURFACE_FIELD(float, groove, surfaceGroove, 0.0f)
         "fcptSurfaceAt($0, $1, $2, $3, $4)") \
     X(float3x3, worldNormals, (uint instance_index, uint triangle_index), "mat3x3<f32>()", \
         "fcptWorldNormals($0, $1)") \
+    /* Whether a caster's shading normal may be mapped or bumped, constant where it compiles; and such a normal, shaded */ \
+    /* as a path arriving along a segment of the length sees it: of unit length, then its derivatives along the hit's uv */ \
+    /* and the length, all zero where it is the mesh's, w not read. Without the rounding of a bump's height differences: */ \
+    /* walks to one solution must end at one point. The very normal the surface hooks shade with, or light is lost */ \
+    XB(bool, manifoldNormalUsed, (), false, "fcptManifoldNormalUsed()") \
+    X(float4x4, manifoldNormal, (Hit hit, float length), "mat4x4<f32>()", "fcptManifoldNormal($0, $1)") \
     X(bool, isManifoldCaster, (Hit hit), "false", "fcptIsManifoldCaster($0)") \
     /* A caster's material: a solution is its first guess's alone, each on casters of the materials it met */ \
     X(uint, manifoldMaterial, (Hit hit), "0u", "fcptManifoldMaterial($0)") \
@@ -2324,14 +2330,22 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     let area_scale: float = sqrt(area2);
     r.n_g = ng_raw * (outward / area_scale);
     r.p = tri[0] + hit.uv.x * r.dp_du + hit.uv.y * r.dp_dv;
-    let dn_raw_du: float3 = vn[1] - vn[0]; let dn_raw_dv: float3 = vn[2] - vn[0];
+    var dn_raw_du: float3 = vn[1] - vn[0]; var dn_raw_dv: float3 = vn[2] - vn[0]; var dn_dl: float3 = float3(0.0f);
     let n_raw: float3 = vn[0] + hit.uv.x * dn_raw_du + hit.uv.y * dn_raw_dv;
     let n_len2: float = dot(n_raw, n_raw);
     if (!(n_len2 > 1e-12f)) return r;
-    let inv_nl: float = rsqrt(n_len2); r.n_s = n_raw * inv_nl;
+    var inv_nl: float = rsqrt(n_len2); r.n_s = n_raw * inv_nl;
     let to_x: float3 = x - r.p; let d1_2: float = dot(to_x, to_x);
     if (!(d1_2 > 1e-12f)) return r;
     r.d1 = sqrt(d1_2); let inv_d1: float = 1.0f / r.d1; r.v_p = to_x * inv_d1;
+    if (scene.manifoldNormalUsed()) {
+        // Shaded at the length d1 = |x - p|, d d1 / du = -v_p . dp/du
+        let mapped: float4x4 = scene.manifoldNormal(hit, r.d1);
+        if (dot(mapped[0].xyz, mapped[0].xyz) > 0.0f) {
+            r.n_s = mapped[0].xyz; inv_nl = 1.0f; dn_dl = mapped[3].xyz;
+            dn_raw_du = mapped[1].xyz - dn_dl * dot(r.v_p, r.dp_du); dn_raw_dv = mapped[2].xyz - dn_dl * dot(r.v_p, r.dp_dv);
+        }
+    }
     let n_dot_v: float = dot(r.n_s, r.v_p); let side: float = select(-1.0f, 1.0f, n_dot_v >= 0.0f);
     r.n_i = r.n_s * side;
     r.eta = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
@@ -2379,6 +2393,12 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     let c_v: float = select(1.0f, sgn * r.eta.x, refracting); let c_w: float = select(1.0f, sgn * r.eta.y, refracting);
     let a_s: float3 = (s - r.h * dot(r.h, s)) * inv_hl; let a_t: float3 = (t - r.h * dot(r.h, t)) * inv_hl;
     r.gx_s = c_v * inv_d1 * (a_s - r.v_p * dot(r.v_p, a_s)); r.gx_t = c_v * inv_d1 * (a_t - r.v_p * dot(r.v_p, a_t));
+    if (scene.manifoldNormalUsed()) {
+        // And by the normal's length d1, d d1 / dx = v_p
+        let dni_dl: float3 = unitDeriv(r.n_s, dn_dl, inv_nl) * side;
+        let ds_dl: float3 = unitDeriv(s, -dni_dl * r_dot_n - r.n_i * dot(ref_t, dni_dl), inv_sl);
+        r.gx_s += dot(ds_dl, r.h) * r.v_p; r.gx_t += dot(cross(dni_dl, s) + cross(r.n_i, ds_dl), r.h) * r.v_p;
+    }
     if (!is_distant) {
         r.gl_s = c_w / r.d2 * (a_s - r.wo_p * dot(r.wo_p, a_s)); r.gl_t = c_w / r.d2 * (a_t - r.wo_p * dot(r.wo_p, a_t));
     }
@@ -2681,7 +2701,11 @@ func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws:
         // wo by the offset normal m in manifoldEval's frame at p: h(v, wo) = m
         let p: float3 = manifoldPoint(scene, hit);
         let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
-        let n_s: float3 = normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]));
+        var n_s: float3 = normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]));
+        if (scene.manifoldNormalUsed()) {
+            let mapped: float3 = scene.manifoldNormal(hit, length(prev - p))[0].xyz;
+            n_s = select(n_s, mapped, dot(mapped, mapped) > 0.0f);
+        }
         let v_p: float3 = normalize(prev - p); let n_dot_v: float = dot(n_s, v_p);
         let n_i: float3 = select(-n_s, n_s, n_dot_v >= 0.0f);
         let ref_t: float3 = manifoldFrameRef(ref, vn);
@@ -2760,7 +2784,10 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
     out dup_tol2: float[MANIFOLD_CHAIN]) {
     star = {}; dup_tol2 = {};
     for (var i: uint = 0u; i < k; i++) {
-        let dup_tol: float = max(MANIFOLD_SAME * steps[i].d1, MANIFOLD_ULPS * manifoldRadius(steps[i]));
+        var scale: float = steps[i].d1;
+        // Under a mapped normal solutions lie as near as C turns there: by 1 over |dp| = 1 / sqrt(|det dC/dA|)
+        if (scene.manifoldNormalUsed()) scale = min(scale, rsqrt(max(steps[i].det_area, LEAST_NORMAL)));
+        let dup_tol: float = max(MANIFOLD_SAME * scale, MANIFOLD_ULPS * manifoldRadius(steps[i]));
         star[i] = steps[i].p;
         dup_tol2[i] = dup_tol * dup_tol;
     }
@@ -2808,8 +2835,12 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
             lobe_0 | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)) * L_rad;
         if (all(sky_rad == float3(0.0f))) return float3(0.0f);
     }
-    // A light no path meets, a lamp of no size, is SMS's whole, trials without a bound
+    // A light no path meets, a lamp of no size, is SMS's whole, trials without a bound: none through a mapped normal, whose
+    // solutions may be too many to be found again
     let unmet: bool = !is_distant && L_hit.instance_index == UINT_MAX;
+    for (var i: uint = 0u; i < c.k && unmet && scene.manifoldNormalUsed(); i++) {
+        if (any(scene.manifoldNormal(c.hits[i], 1.0f)[0].xyz != float3(0.0f))) return float3(0.0f);
+    }
     var det_area: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN] = {};
     if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, det_area, steps)
         || !(det_area > MANIFOLD_FOLD)) return float3(0.0f);
