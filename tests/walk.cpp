@@ -741,7 +741,8 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     for (unsigned i = 0; i < RP * RS; i++) stores += item_stores[i] > 1;
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
     regen = true, regen_frame = RF, next_item = RP, walk_calls = 0;
-    for (unsigned i = 0; i < RP; i++) restir_initial_regen_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
+    // In whole groups of 8 x 8 threads, some past the image's edges
+    for (unsigned i = 0; i < 64; i++) restir_initial_regen_hook(Vector<uint32_t, 3>(i % 8, i / 8, 0));
     regen = false;
     for (unsigned i = 0; i < RP * RS; i++)
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
