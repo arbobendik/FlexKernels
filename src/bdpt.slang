@@ -236,14 +236,15 @@ func bdptOnward(surface: Surface, in_dir: float3, out_dir: float3, wavelength: f
 }
 
 // What a groove's sides bounce on toward a light sample of the density, 0 of a light without size, against the camera's ray,
-// which alone else holds it, by its last bounce's
-func bdptBounced(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float, density: float) -> float3 {
+// which alone else holds it, by its last bounce's; without what leaves by the kinds hidden
+func bdptBounced(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float, density: float, hidden: uint = 0u)
+    -> float3 {
     var eta: float2;
     let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
     if (surfaceGroove(faced) == 0.0f) return float3(0.0f);
     let facets: Facets = drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state);
     return reliefToward(in_dir, out_dir, faced, wavelength, eta, facets, select(1.0f, density, density > 0.0f),
-        density > 0.0f, false);
+        density > 0.0f, false, hidden);
 }
 
 // The MIS densities of sampling out_dir from v = -in_dir by the kind of bounce, closures by their weights' shares, at
@@ -1401,7 +1402,11 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
                 color += beta * onward * radiance / pdf * bdptStrategy(1.0f, 2u);
             }
             if (bdptRelief() && any(bounced != float3(0.0f))) {
-                if (scene.worldReadsPath()) bounced *= bdptWorld(scene, dir, b, 0u, bdptCrossing(surface));
+                if (scene.worldReadsPath()) {
+                    let glossy: float3 = bdptBounced(surface, in_dir, dir, hero, pdf, 1u);
+                    bounced = (bounced - glossy) * bdptWorld(scene, dir, b, 0u, bdptCrossing(surface))
+                        + glossy * bdptWorld(scene, dir, b, 1u, bdptCrossing(surface));
+                }
                 color += beta * bounced * radiance / pdf * bdptStrategy(1.0f, 2u);
             }
         }
