@@ -2641,7 +2641,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 }
 
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
-    chain: Reservoir, chain_throughput: float3, is_inside: bool, filling: uint2, inout b: uint, inout ray: Ray,
+    chain: Reservoir, chain_throughput: float3, is_inside: bool, inout filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
     inout prev: Vertex, inout nee_vertex: NEEVertex, inout sel: Selection, wavelength: float,
@@ -2808,6 +2808,11 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             | select(0u, VERTEX_LAST, b >= last_b), phase_pdf, ray.origin, float3(0.0f), 0.0f);
         if (scene.veiledUsed()) {
             nee_vertex.flags |= vertexTold(kind, arrivalLobe(b, prev.lobe), seenDepth(scene, b, spared, counts));
+            if (!subsurface && scene.insideVeiled(ray, BOUNCE_VOLUME)) {
+                scatter_in = float3(0.0f);
+                extinction_in = float3(0.0f);
+                filling = uint2(UINT_MAX);
+            }
         }
         // Scattering vertex: never reconnected, its sky weighed by nee_vertex alone
         prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
@@ -2897,9 +2902,11 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     if (scene.shadowlessUsed() && nee_vertex.has(VERTEX_PASSED) && weight < 1.0f && !metAlso(metBy(scene, Ray(nee_vertex.origin
         + nee_vertex.offset * nee_vertex.smooth_n, ray.unit_direction), POW32, any(nee_vertex.smooth_n != float3(0.0f)), noHit(),
         noHit()), nee_vertex.kind())) weight = 0.0f;
-    let met: float3 = throughput * environment(scene, ray.unit_direction
+    var met: float3 = throughput * environment(scene, ray.unit_direction
         , seenDepth(scene, b, spared, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
         );
+    if (scene.veiledUsed() && any(met != float3(0.0f)))
+        met *= veiled(scene, nee_vertex, ray.unit_direction, POW32, noHit(), true, noiseAddress(r.seed, b));
     let f: float3 = pathColor(met, spectral_weight, wavelength);
     if (replay) {
         if (b == stop && rc == RC_ENV) {
@@ -3370,6 +3377,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (!metAlso(met, nee_vertex.kind())) share = select(0.0f, 1.0f, met >= MET_GLOW);
             }
             emission *= share;
+        }
+        if (scene.veiledUsed() && used && rgb_to_greyscale(emission) > 0.0f) {
+            emission *= veiled(scene, nee_vertex, ray.unit_direction, length(ray.origin - nee_vertex.origin
+                - nee_vertex.offset * nee_vertex.smooth_n), hit, false, noiseAddress(r.seed, b));
         }
         // Replaying the suffix after the reconnection vertex up to the emission it ends at
         if (replay && rc == RC_SURFACE && b > k && b == end && (end_type == END_EMIT || end_type == END_POINT)) {
