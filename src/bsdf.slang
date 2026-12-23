@@ -1396,7 +1396,8 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 
 // Tangent projected onto the normal plane, rotated by 2 * PI * anisotropic_rotation
 // aspect = sqrt(1 - 0.9 * |anisotropy|)
-// alpha_t = alpha / aspect, alpha_b = alpha * aspect, swapped for anisotropy < 0
+// alpha_t = min(alpha / aspect, 1), alpha_b = alpha * aspect, swapped for anisotropy < 0: 1 the roughest, up to where the
+// fits of what facets return go, and by which renderers read the two inputs
 [CudaDeviceExport] public func anisotropicFrame(material: Material, n_i: float3) -> AnisotropicFrame {
     let alpha: float = material.roughness * material.roughness;
     if (!anisotropyUsed() || material.anisotropy == 0.0f || !(alpha > 0.0f)) {
@@ -1406,7 +1407,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let angle: float = 2.0f * PI * material.anisotropic_rotation;
     let aspect: float = sqrt(1.0f - 0.9f * abs(material.anisotropy));
     let ratio: float = select(aspect, 1.0f / aspect, material.anisotropy < 0.0f);
-    return AnisotropicFrame(t * cos(angle) + cross(n_i, t) * sin(angle), float2(alpha / ratio, alpha * ratio));
+    return AnisotropicFrame(t * cos(angle) + cross(n_i, t) * sin(angle), min(float2(alpha / ratio, alpha * ratio), 1.0f));
 }
 
 // w in the frame (t, n x t, n)
