@@ -1100,6 +1100,7 @@ bool fcptLampsUsed() { return !lamps.empty(); }
 bool fcptShadowsApart() { return apart; }
 // The slab, that shadow rays pass otherwise than paths: a light past it is its light samples' alone
 bool fcptShadowlessUsed() { return apart; }
+uint32_t HookScene_passingKind_0(Hit) { return 30; }
 uint32_t HookScene_shadowless_0(Hit hit, Hit) { return apart && !hit.is_point_light && hit.instance_index == 3 ? 15 : 0; }
 bool fcptWorldReadsPath() { return by_path || limited; }
 bool fcptHairUsed() { return hairy; }
