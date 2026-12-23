@@ -24,7 +24,8 @@
 // lit as its geometry tells, its rays met in single precision, as L's and M's; O a rectangle, a ball lamp and another
 // in a row, V the first two in one another, a ball lamp cutting
 // them and one about all and the camera, before a mirror; S a floor below a tinted pane that parts light a little, below
-// one of another tint, below a ball lamp.
+// one of another tint, below a ball lamp; W a ball lamp of a limit of bounces of its
+// own, none, 0, 1 and 3, beside a rectangle of none, X j's sky limited so, a clear pane in both, no bounce.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -105,6 +106,8 @@ static bool covered = true;         // Whether D and E have their pane
 static bool skipped = false;        // Whether instances 2 and 3 are no surface to their shader (T)
 static bool hairy = false;          // Whether instance 2 is hair scattering alike all round (I)
 static bool by_path = false;        // Whether the world reads Light Path (H)
+static bool limited = false;        // Whether the first lamp or the sky has a limit of bounces of its own (W, X)
+static uint32_t limit = 0xFFFFFFFFu;  // That limit, none by default
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
@@ -247,7 +250,7 @@ static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f, single = strchr("LMP", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q' || id == 'G', dispersion_on = strchr("rS", id);
-    backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN", id), hairy = id == 'I', skipped = id == 'T';
+    backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN", id), limited = strchr("WX", id), hairy = id == 'I', skipped = id == 'T';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -299,7 +302,7 @@ static void buildScene(char id) {
     } else {
         const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
             green = wall(V(0.1f, 0.5f, 0.1f));
-        const bool open = strchr("jlBHI", id);
+        const bool open = strchr("jlBHIX", id);
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
         if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
@@ -359,13 +362,19 @@ static void buildScene(char id) {
         }
         if (id == 'H') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.4f));
         if (id == 'I') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, lambert(V(0.9f, 0.7f, 0.5f)));
-        if (id == 'j' || id == 'B' || id == 'H' || id == 'I') {
+        if (id == 'j' || id == 'B' || id == 'H' || id == 'I' || id == 'X') {
             // The sky alone, bright about +y above the open ceiling
             setSky(16, 8, V(0.25f, 0.3f, 0.45f));
             sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
                 sky_texels[4 * 16 + 4] = V(10, 9, 8), sky_texels[4 * 16 + 3] = V(6, 6, 6);
             p_sky = 1;
         }
+        if (id == 'W') {
+            lamps.push_back({V(-0.45f, 0.25f, -0.35f), ZERO, ZERO, 0.1f, 0, V(120, 100, 80)});
+            lamps.push_back({V(0.45f, 0.92f, -0.45f), V(0, 0, 0.12f), V(0.18f, 0, 0), 0, 1, V(20, 20, 20)});
+        }
+        if (id == 'W' || id == 'X') addQuad(3, V(-0.8f, -1, 0.2f), V(0.5f, -1, 0.2f), V(0.5f, 0.6f, 0.2f),
+            V(-0.8f, 0.6f, 0.2f), glass(1.0f), V(0, 0, 1));
         if (id == 'k') {
             // A sphere lamp, a rectangle facing down and an ellipse on the back wall facing the camera
             lamps.push_back({V(-0.45f, 0.25f, -0.35f), ZERO, ZERO, 0.1f, 0, V(12, 10, 8)});
@@ -886,8 +895,13 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
 Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
     return HookScene_surfaceAtPath_0(hit, origin, state, 0, 0, 3, ZERO, V2(-1, -1));
 }
-V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t, uint32_t, float) {
+// Whether a light's limit lets a path of a depth's bounces see it, its straight passes from bit 16 on
+static bool lightReaches(uint32_t depth) { return !limited || limit == NONE || (depth & 0xFFFFu) <= limit + 1; }
+bool fcptPassesSeen() { return by_path || limited; }
+uint32_t HookScene_lampLimit_0(uint32_t k) { return limited && k == 0 ? limit : NONE; }
+V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t depth, uint32_t, float) {
     const Lamp& l = lamps[k];
+    if (k == 0 && !lightReaches(depth)) return ZERO;
     return l.shape == 0 || l.shape == 3 || dotv(dir, crossv(l.a, l.b)) > 0 ? l.L : ZERO;
 }
 // A lamp's: its emission alone toward dir, as FCPT's fcptLightSurfaceAt
@@ -937,7 +951,8 @@ Light HookScene_light_0(uint32_t k) {
 uint32_t HookScene_triangleOffset_0(uint32_t instance) { return offsets[instance]; }
 // H's sky by the ray's kind and depth, as a world reading Light Path: camera rays (LOBE_NONE) 5 times, glossy ones half
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
-    return scaled(sky(dir), !by_path ? 1 : (lobe == 3 ? 5 : lobe == 2 || lobe == 5 ? 0.5f : 1) / (1 + depth));
+    if (!lightReaches(depth + 1)) return ZERO;
+    return scaled(sky(dir), !by_path ? 1 : (lobe == 3 ? 5 : lobe == 2 || lobe == 5 ? 0.5f : 1) / ((depth + 1) & 0xFFFFu));
 }
 Vector<float, 4> HookScene_environmentCdf_0(U2 cell) {
     return sky_w ? sky_cdf[cell.y * (sky_w + 1) + cell.x] : Vector<float, 4>(0, 0, 0, 0);
@@ -954,7 +969,7 @@ void HookScene_viewedLight_0(uint32_t, V light) { for (int c = 0; c < 3; c++) li
 bool fcptDispersionUsed() { return dispersion_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
 bool fcptShadowsApart() { return apart; }
-bool fcptWorldReadsPath() { return by_path; }
+bool fcptWorldReadsPath() { return by_path || limited; }
 bool fcptHairUsed() { return hairy; }
 // I's hair, alike all round: f cos = albedo / (4 PI), white under a sky of 1 as bright as it
 SampleBSDF HookScene_connectHair_0(V, V albedo, V, V, V out) {
@@ -1437,7 +1452,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGHIKLMNOPSTV" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGHIKLMNOPSTVWX" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1462,7 +1477,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGHIKLMNOPSTV", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGHIKLMNOPSTVWX", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1485,9 +1500,11 @@ int main(int argc, char** argv) {
         if (std::string("abcmnpsv").find(scene) != std::string::npos && rows == "all")
             limits.push_back({" bl", 4u | 4u << 6 | 12u << 12 | 0u << 18 | 8u << 24}),
                 limits.push_back({" d1", 1u | 2u << 6 | 31u << 12 | 31u << 18 | 31u << 24});
-        for (const auto& [tag, limit] : limits) {
-            row = tag, fkBounceLimits = limit;
-            if (!tag.empty()) printf("scene %c%s: fkBounceLimits 0x%08X\n", scene, tag.c_str(), limit);
+        // The light's own limit of bounces
+        if (limited) for (const char* tag : {" l0", " l1", " l3"}) limits.push_back({tag, 0x1F7DF7DFu});
+        for (const auto& [tag, kinds] : limits) {
+            row = tag, fkBounceLimits = kinds, limit = limited && !tag.empty() ? atoi(tag.c_str() + 2) : NONE;
+            if (!tag.empty()) printf("scene %c%s: fkBounceLimits 0x%08X\n", scene, tag.c_str(), kinds);
             std::string stem = out + "/" + scene + tag + "-";
             std::replace(stem.begin(), stem.end(), ' ', '-');
             Image pt, bd;
