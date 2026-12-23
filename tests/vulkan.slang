@@ -51,6 +51,7 @@ struct TestScene : IScene {
     bool passesSeen() { return false; }
     float4 sceneSphere() { return float4(0.0f, 0.0f, 0.0f, 10.0f); }
     bool veiledUsed() { return true; }
+    uint lightHidden(Hit light) { return light.instance_index & 7u; }
     float3 veilTransmittance(Ray ray, float l, uint kind, uint lobe, uint depth, Hit light, uint random_state) {
         return shadowTransmittance(ray, l) * float(kind + lobe + depth + random_state);
     }
