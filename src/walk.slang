@@ -4,6 +4,14 @@ implementing pathtracer;
 [ForceInline] int3 select(int3 f, int3 t, bool3 cond) { return select(cond, t, f); }
 [ForceInline] bool select(bool f, bool t, bool cond) { return select<bool>(cond, t, f); }
 
+
+// A struct a function only reads, on CUDA by its address: by value every call copied it into a local of its own, which stays in the
+// caller's frame whether or not a scene ever takes that call
+#ifdef FK_HELD
+#define HELD __constref
+#else
+#define HELD
+#endif
 #ifdef FK_RESTIR
 
 public static const uint END_NEE = 0u;
@@ -417,7 +425,7 @@ func glassExtinction(material: Material) -> float3 {
     return - log(max(material.absorption, float3(BIAS)));
 }
 
-func shadowContext<S: IScene>(scene: S, surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, own: Hit, fiber: bool) -> ShadowContext {
+func shadowContext<S: IScene>(scene: S, HELD surface: Surface, turned: bool, extinction: float3, filling: uint2, dir: float3, depth: uint, lobe: uint, length: float, width: float, HELD own: Hit, fiber: bool) -> ShadowContext {
     var context: ShadowContext = ShadowContext(extinction, extinction, uint4(filling, filling), surface.geometry_n, depth, lobe, true, length, width, own, fiber);
     if (surfaceEncloses(surface)) {
         let sides: MediumSides = mediumSides(scene, surface, select(surface.geometry_n, - surface.geometry_n, turned),
@@ -1318,7 +1326,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
 // Sphere: uniform in its cone, PDF = P(light) * sphereDensity
 // radiance = L * T / PDF; sided: light all around, origin lifted to the light's side of the face
 [noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
-    , context: ShadowContext
+    , HELD context: ShadowContext
     ) -> TreeSample {
     let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
     // The point's draws, a sphere's or a triangle's, past the descent
@@ -1489,7 +1497,7 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
 
 // Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
 // 2 h before p, h = dot(p - center, dir), nearer than the vertex; a flat or soft lamp is met once
-func lampLeft<S: IScene>(scene: S, hit: Hit, p: float3, dir: float3, from: float3) -> bool {
+func lampLeft<S: IScene>(scene: S, HELD hit: Hit, p: float3, dir: float3, from: float3) -> bool {
     let h: float = dot(p - scene.light(hit.instance_index).position, dir);
     var j: uint = 0u;
     if (flatLampsFeature()) j = scene.lightSlot(hit);
@@ -1517,7 +1525,7 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 }
 
 // A mix's lobes toward dir, out of line
-[noinline] func mixLobes(in_dir: float3, dir: float3, surface: Surface, wavelength: float, refracted: bool,
+[noinline] func mixLobes(in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float, refracted: bool,
     out terms: float3[6], out pdfs: float[6], out density: float) {
     closuresLobes(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
         refracted, surface.random_state, terms, pdfs, density);
@@ -1541,8 +1549,8 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 }
 
 // What rough glass's facets bounce on toward a light sample of PDF density, over it, weighed as glassToward does
-func facetsToward(in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2, refracted: bool,
-    facets: Facets, density: float, competing: bool, sky: bool) -> float3 {
+func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float, eta: float2, refracted: bool,
+    HELD facets: Facets, density: float, competing: bool, sky: bool) -> float3 {
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
         return closuresToward(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
             wavelength, refracted, surface.random_state, density, competing, sky);
@@ -1557,8 +1565,8 @@ func facetsToward(in_dir: float3, dir: float3, surface: Surface, wavelength: flo
 // competing, not for a delta light's
 // radiance = L / PDF_light
 // Per lobe: w_power = PDF_light^2 / (PDF_light^2 + PDF_lobe^2) = 1 / (1 + (PDF_lobe / PDF_light)^2)
-func lightSeen(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2, competing: bool,
-    facets: Facets, skip_slot: uint) -> float3 {
+func lightSeen(in_dir: float3, HELD light: TreeSample, HELD surface: Surface, wavelength: float, eta: float2, competing: bool,
+    HELD facets: Facets, skip_slot: uint) -> float3 {
     return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, 0u);
 }
 // The kinds of rays a sampled light is hidden from, where the scene hides any (veiledUsed), out of its density
@@ -1568,8 +1576,8 @@ func lightSeen(in_dir: float3, light: TreeSample, surface: Surface, wavelength: 
     return hidden;
 }
 // And of a light hidden from kinds of rays, to the lobes whose rays would meet it
-func lightSeenPast(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2, competing: bool,
-    facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
+func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface, wavelength: float, eta: float2, competing: bool,
+    HELD facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
     return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, hidden);
 }
 [ForceInline] func lightLobes(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2,
@@ -1632,8 +1640,8 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 
 // What of the sky's light toward dir reaches each lobe, by the switch its rays obey: a diffuse one's by the shadow
 // rays', a glossy or transmitted one's by its own, as the ray it would send there
-[noinline] func skyPassed<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3,
-    context: ShadowContext, random_state: uint, inout terms: float3[6], pdfs: float[6]) {
+[noinline] func skyPassed<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_inside: bool, dir: float3,
+    HELD context: ShadowContext, random_state: uint, inout terms: float3[6], pdfs: float[6]) {
     let far: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != far),
         dir);
@@ -1672,8 +1680,8 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     for (var i: uint = 0u; i < 6u; i++) terms[i] *= passed[kinds[i]];
 }
 
-[noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3
-    , context: ShadowContext, random_state: uint
+[noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_inside: bool, dir: float3
+    , HELD context: ShadowContext, random_state: uint
     ) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
@@ -1696,16 +1704,16 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 // w_balance = pdf / (pdf + PDF_lobe)
 // => throughput * PDF_lobe / pdf * w_balance = throughput * PDF_lobe / (PDF_lobe + pdf); w_balance = 1 where no escape
 // competes (the last vertex, whose BSDF ray is not traced)
-func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
-    is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint) -> float3 {
+func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float, eta: float2,
+    is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint) -> float3 {
     return skyLobes(scene, false, float3(0.0f), in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
         depth, skip_slot, ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false, 0.0f, 0.0f,
         noHit(), false), 0u);
 }
 // Its sum, of what reaches each lobe where the scene hides objects from kinds of rays (veiledUsed)
-func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float3, surface: Surface, wavelength: float,
-    eta: float2, is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint,
-    context: ShadowContext, random_state: uint) -> float3 {
+func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float,
+    eta: float2, is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint,
+    HELD context: ShadowContext, random_state: uint) -> float3 {
     return skyLobes(scene, true, origin, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth,
         skip_slot, context, random_state);
 }
@@ -1746,9 +1754,9 @@ func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float
     return f;
 }
 
-func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: float, eta: float2, is_inside: bool,
-    init_random_state: uint, facets: Facets, competing: bool
-    , context: ShadowContext, skip_slot: uint = 6u
+func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, wavelength: float, eta: float2, is_inside: bool,
+    init_random_state: uint, HELD facets: Facets, competing: bool
+    , HELD context: ShadowContext, skip_slot: uint = 6u
     ) -> SkySample {
     let dir: float3 = skyDirection(scene, init_random_state);
     let pdf: float = environmentPdf(scene, dir);
@@ -1818,7 +1826,7 @@ func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
 // would: T, what those objects let through of a shadow ray, of a lamp or a glowing face; of the sky, light noHit(), for
 // diffuse rays and a medium's, a glossy or transmitted one's going by its own switch. So neither a lamp's size nor a
 // roughness, which share a light out between samples and rays, changes how much of it comes
-func veiled<S: IScene>(scene: S, vertex: NEEVertex, dir: float3, length: float, light: Hit, sky: bool, random_state: uint)
+func veiled<S: IScene>(scene: S, HELD vertex: NEEVertex, dir: float3, length: float, HELD light: Hit, sky: bool, random_state: uint)
     -> float3 {
     let kind: uint = vertex.kind();
     if (kind == KIND_CAMERA || (sky && (kind == BOUNCE_GLOSSY || kind == BOUNCE_TRANSMISSION))) return float3(1.0f);
@@ -2864,9 +2872,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 
 // An escape along ray, which ends the walk: its environment weighed against the sky's light sampling, returned
 // replaying, else offered into sel
-func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
-    scale: float, chain: Reservoir, chain_throughput: float3, b: uint, ray: Ray, throughput: float3,
-    density: float, prev: Vertex, nee_vertex: NEEVertex, spectral_weight: float3, wavelength: float,
+func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
+    scale: float, HELD chain: Reservoir, chain_throughput: float3, b: uint, HELD ray: Ray, throughput: float3,
+    density: float, HELD prev: Vertex, HELD nee_vertex: NEEVertex, spectral_weight: float3, wavelength: float,
     counts: uint, spared: uint, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     if (prev.lobe == LOBE_NONE && scene.clears(select(clearShare(pathColor(throughput, spectral_weight, wavelength)) * scale / density,
@@ -2981,7 +2989,7 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
 
 // The direction the F line leaves by, come along d + parting to the facet that sends the d line from d to dir, less dir;
 // where it doesn't pass, wide apart
-func partingPast(parting: float3, d: float3, dir: float3, refracted: bool, eta: float2, material: Material) -> float3 {
+func partingPast(parting: float3, d: float3, dir: float3, refracted: bool, eta: float2, HELD material: Material) -> float3 {
     let ior: float = dispersedIor(material.ior, material.dispersion, LINE_F);
     let at_f: float2 = select(eta, float2(select(eta.x, ior, eta.x == material.ior), select(eta.y, ior,
         eta.y == material.ior)), refracted);
