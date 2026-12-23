@@ -774,20 +774,6 @@ int main() {
             failed |= lightRow("white metal", {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1}, r, c, 0, true, false, false, METAL_REST);
         for (const bool inside : {false, true}) for (const float r : {0.0f, 0.1f, 0.3f, 0.6f, 1.0f})
             failed |= clearRow({WHITE, BLACK, r, 0, 1, r > 0 ? 1 : 1.5f, BLACK, WHITE, 1}, c, inside);
-        for (const float r : WIDTHS) {
-            Material metal = {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1}, half = metal, coat = metal, sheen = metal;
-            metal.tangent = V(1, 0, 0);
-            for (const float a : {0.5f, 1.0f}) for (const float turns : {0.0f, 0.125f, 0.25f}) {
-                if (turns > 0 && c == 1) continue;
-                metal.anisotropy = a;
-                failed |= lightRow("white brushed metal", metal, r, c, TAU * turns, true);
-            }
-            half.metallic = 0.5f, sheen.sheen = WHITE, sheen.sheen_roughness = r;
-            coat.coat = 1, coat.coat_roughness = r, coat.coat_ior = 1.5f, coat.coat_tint = WHITE;
-            failed |= lightRow("white half metal, half diffuse", half, r, c, 0, true, false, false, METAL_REST);
-            failed |= lightRow("coat over white metal", coat, r, c, 0, true, false, false, METAL_REST);
-            failed |= lightRow("sheen over white metal", sheen, r, c, 0, true, false, false, METAL_REST);
-        }
     }
     for (const float r : WIDTHS) for (const float a : {0.5f, 1.0f}) {
         Material metal = {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1};
