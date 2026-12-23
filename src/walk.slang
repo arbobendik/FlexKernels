@@ -291,6 +291,8 @@ public static const uint VERTEX_LAST = 4u;
 public static const uint VERTEX_SKY = 8u;
 // The ray still the camera's, passed straight through all it met
 public static const uint VERTEX_VIEWED = 16u;
+// The ray went past a lamp since
+public static const uint VERTEX_LAMPS = 32u;
 __extern_cpp public struct NEEVertex {
     __extern_cpp public uint flags;
     __extern_cpp public float pdf;
@@ -1454,6 +1456,25 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     }
     let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
+}
+
+// Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
+// 2 h before p, h = dot(p - center, dir), nearer than the vertex; a flat or soft lamp is met once
+func lampLeft<S: IScene>(scene: S, hit: Hit, p: float3, dir: float3, from: float3) -> bool {
+    let h: float = dot(p - scene.light(hit.instance_index).position, dir);
+    let j: uint = scene.lightSlot(hit);
+    if (!(h > 0.0f && 2.0f * h < distance(p, from)) || j == UINT_MAX) {
+        return false;
+    }
+    var trail: uint2 = scene.lightTrail(j).xy;
+    var n: uint = 0u;
+    var leaf: uint4 = scene.lightNode(0u);
+    while (leaf.x == 0u) {
+        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
+        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
+        leaf = scene.lightNode(n);
+    }
+    return leaf.w == 0u;
 }
 
 // throughput * PDF_hair = f * cos, radiance = L / PDF_light
@@ -2685,7 +2706,7 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
     wavelength = 0.0f;
     spectral_weight = float3(1.0f);
     // Light sampling at the vertex the ray left, none at the camera
-    nee_vertex = NEEVertex(VERTEX_VIEWED, 0.0f, float3(0.0f), float3(0.0f), 0.0f);
+    nee_vertex = NEEVertex(VERTEX_VIEWED, 0.0f, dom.x0, float3(0.0f), 0.0f);
     threshold = 0.0f;
     prev = Vertex(LOBE_NONE, 0.0f, 0.0f, false);
     // Template for generated paths reconnecting at the first vertex meeting both footprint criteria
@@ -3000,6 +3021,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (point_light_lighting) {
             emission = scene.calculatePointLightContrib(hit.instance_index, ray.unit_direction, seen_b,
                 arrivalLobe(b, prev.lobe), seen_length);
+            // A ball the ray leaves, met where it entered, no second time
+            if (nee_vertex.has(VERTEX_LAMPS)
+                && lampLeft(scene, hit, ray.origin, ray.unit_direction, nee_vertex.origin)) emission = float3(0.0f);
+            nee_vertex.flags |= VERTEX_LAMPS;
         }
         if (scene.manifoldUsed() && manifold_state >= 2u && (point_light_lighting || scene.lightSlot(hit) != UINT_MAX)) {
             emission = float3(0.0f);
@@ -3271,7 +3296,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, behind));
             } else if (wrong_side || !unbent) {
                 nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent);
-                if (scene.passesSeen() && !straight) nee_vertex.origin = ray.origin;
+                if (!straight) nee_vertex.origin = ray.origin;
             }
             if (arrived) {
                 if (!inverse_footprint) {
