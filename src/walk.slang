@@ -3740,7 +3740,7 @@ func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, 
 func nextPart(inout sel: Selection, inout r: Reservoir, end: float, pixel: uint, k: uint, resampled: bool,
     samples: uint) -> bool {
     if (extractBits(r.path, PATH_STRATIFIED, 1u) == 0u) {
-        if (!(end > 0.0f) || (end < 2.0f && (hash(pixel) + k) % DISPERSION_EVERY != 0u)) {
+        if (!(end > 0.0f) || (end < 2.0f && k % DISPERSION_EVERY != 0u)) {
             if (resampled) sel.color = float3(0.0f);
             return false;
         }
