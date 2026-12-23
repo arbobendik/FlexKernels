@@ -192,7 +192,7 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     let ggx_n = normalize(- in_dir + out_dir);
     let lobes = ${FLEXLIGHT
         ? "bsdfLobes(in_dir, - in_dir, n_i, ggx_n, material, v[18], v[19], anisotropicFrame(material, n_i))"
-        : `lobeWeights(in_dir, - in_dir, n_i, Facets(ggx_n, vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(0.0)), ggx_n, vec3<f32>(0.0), anisotropicFrame(material, n_i),
+        : `lobeWeights(in_dir, - in_dir, n_i, Facets(ggx_n, vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0)), ggx_n, vec3<f32>(0.0), anisotropicFrame(material, n_i),
             sheenProfile(- in_dir, n_i, material), CoatFrame(vec3<f32>(0.0), 0.0, 0.0, 0.0),
             material, v[18], v[19])`};
     r[41] = bitcast<u32>(lobes.v_dot_h);
