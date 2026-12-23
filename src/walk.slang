@@ -761,11 +761,6 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
     return select(POW32, t, select(max(uv.x * uv.x, uv.y * uv.y), dot(uv, uv), a_row.w > 0.0f) <= 1.0f);
 }
 
-// Whether the material is a thin surface transmitting diffusely
-func isTranslucent(material: Material) -> bool {
-    return rgb_to_greyscale(material.translucent) > 0.0f;
-}
-
 // Uncovered: straight through at IOR 1, no closure or hair of its own, emission and absorption kept
 func uncovered(inout surface: Surface, u: float) {
     if (!fullTarget() || u < surfaceCoverage(surface)) {
@@ -3842,8 +3837,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             && (!scatter || (!hair && (mixed || (material.transmission > 0.0f && material.ior == 1.0f))));
         var facets: Facets = Facets(float3(0.0f), float3(0.0f), float3(0.0f), float3(0.0f));
         var nee: bool = scatter && live;
+        var around: bool = takesAround(material);
         if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
-            n_dot_v);
+            n_dot_v, around);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         let at_caster: bool = scene.manifoldUsed() && !point_light_lighting && scatter && scene.isManifoldCaster(hit);
         // manifold_state s > 0: chain left x s - 1 casters back; casters s <= MANIFOLD_CHAIN and lights past: SMS only
@@ -3965,11 +3961,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (!arrived) sky.dir = skyDirection(scene, noiseAddress(r.seed, b));
             sky_pdf = environmentPdf(scene, sky.dir);
             sky_on = arrived || sky_pdf > 0.0f;
-            // Whether it is seen before what shadow rays pass on the way, which most rays of a room never get to; of an opaque
-            // side only above it, but for a coat's own normal and a groove's other side
+            // Whether it is seen before what shadow rays pass on the way, which most rays of a room never get to; where its
+            // light may reach the surface or a groove's other side
             if (!arrived && sky_on) {
-                sky_on = sided || mixed || material.coat > 0.0f || dot(surface.smooth_n, sky.dir) > 0.0f
-                    || (grooves && dot(surfaceRelief(surface), sky.dir) > 0.0f);
+                sky_on = around || (grooves && dot(surfaceRelief(surface), sky.dir) > 0.0f)
+                    || (dot(facing(surface.smooth_n, negate(ray.unit_direction)), sky.dir) > 0.0f
+                        && !wrongSide(is_inside, false, sky.dir, surface.geometry_n));
                 if (sky_on) sky.radiance = skyRadiance(scene, ray.origin, surface, is_inside, sky.dir, context,
                     noiseAddress(r.seed, b));
                 sky_on = sky_on && any(sky.radiance != float3(0.0f));
