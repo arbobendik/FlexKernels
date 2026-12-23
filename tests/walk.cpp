@@ -2484,5 +2484,23 @@ int main() {
         printf("volume alone scattering straight on: %.4f of %.4f%s\n", got, due, same ? "" : "  FAILED");
         beside = summing = false, below = ZERO, camera_fog = none, bounces = 64;
     }
+    {
+        // A black ball in a glowing fog in a black shell, the number of its roulette 0, as one white number in 2^24 is:
+        // it reflects nothing, so its path ends there and gathers the fog's glow before it alone
+        scene = {{center, 1, false, lambert(0, 0), 1, false, none}, {center, 4, true, lambert(0, 0), 1, false, none}};
+        varying = true, camera_fog = {ZERO, scaled(ONE, 0.2f)}, fog_glow = ONE;
+        uint32_t seed = 1;
+        while (draw(noiseAddress(seed, 0), 8).value > 0) seed++;
+        const V down(0, 0, -1);
+        const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, down}, true, 1e30f, true, NO_HIT, true);
+        Reservoir path = {};
+        path.seed = seed;
+        Selection sel = {};
+        walk_hook(Domain{camera, camera + scaled(down, hit.distance), hit}, path, false, 1, &sel);
+        const bool ended = sel.glow.x >= 0 && sel.glow.x < INFINITY;
+        failed += !ended;
+        printf("black ball in glowing fog, roulette at 0: glow %.4f%s\n", sel.glow.x, ended ? "" : "  FAILED");
+        varying = false, camera_fog = none, fog_glow = ZERO;
+    }
     return failed;
 }
