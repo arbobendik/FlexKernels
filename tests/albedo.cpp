@@ -686,6 +686,22 @@ int main() {
             g.metallic, dark, worst, ok ? "" : "  FAILED");
     }
     {
+        // White under a coat whose normal leans returns an even sky whole, as under one that doesn't
+        double worst = 0;
+        for (const float lean : {15.0f, 40.0f, 70.0f}) for (const float rough : {0.1f, 0.3f, 0.6f}) for (const float mu : {1.0f, 0.5f, 0.2f}) {
+            Material m = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1};
+            m.coat = 1, m.coat_roughness = rough, m.coat_ior = 1.5f, m.coat_tint = WHITE;
+            m.coat_normal = V(sinf(lean * TAU / 360), 0, cosf(lean * TAU / 360));
+            double all = 0;
+            for (unsigned i = 0; i < 1u << 18; i++)
+                all += sampleBSDF(V(-sqrtf(1 - mu * mu), 0, -mu), UP, m, 1, 1, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+            printf("white under a coat of roughness %g leaning by %g degrees, seen at cosine %g: %.4f of 1%s\n", rough, lean, mu,
+                all, all > 1 + FIT_REST ? "  FAILED" : "");
+            worst = fmax(worst, all);
+        }
+        failed |= worst > 1 + FIT_REST;
+    }
+    {
         // Coat normal tilted 20 degrees, the view at cosine 0.5 to it: E_c as about the shading normal; coated glass
         // seen from inside returns all
         Material tilted = coated(ZERO, 0.3f), glass = coated(ONE, 0.3f);
