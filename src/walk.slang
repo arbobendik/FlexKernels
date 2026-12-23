@@ -58,8 +58,9 @@ public static const uint STREAM_ONWARD = 576u;
 // the turns at its own face are no bounce to any limit, as light that entered is one event; ended past SUBSURFACE_MOST
 public static const float PHASE_SUBSURFACE = 0.00048828125f;
 static const uint SUBSURFACE_MOST = 1u << 20u;
-// Approximation: its mean free path doubles every so many vertices until the next face, so that a body of size / path = N
-// takes some SUBSURFACE_DOUBLING * log2(N / 64) steps, not N^2
+// Approximation: its mean free path l doubles every so many vertices until the next face, so that a body of size / l = N
+// takes some SUBSURFACE_DOUBLING * log2(N / 64) steps, not N^2. Light k steps on keeps a^k at albedo a, r^2 = 2 k l^2 away
+// => at 2 l it is there after k / 4 steps, and a^k = (a^4)^(k / 4): the albedo becomes a^4
 static const uint SUBSURFACE_DOUBLING = 4096u;
 static const uint MANIFOLD_MAX_ITER = 20u;
 // Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M (M - 1) / (t (t - 1)), at most 2 M trials expected
@@ -2504,7 +2505,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
         if (!subsurface) counts = taken(counts, BOUNCE_VOLUME);
         if (subsurface && b % SUBSURFACE_DOUBLING == SUBSURFACE_DOUBLING - 1u) {
-            scatter_in *= 0.5f;
+            let albedo: float3 = safeDivide(scatter_in, extinction_in);
+            scatter_in *= 0.5f * albedo * albedo * albedo;
             extinction_in *= 0.5f;
         }
         nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | select(0u, VERTEX_LAST, b >= last_b), phase_pdf, ray.origin,

@@ -1624,6 +1624,15 @@ int main() {
         {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f, 0), 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
     failed += waved(center, none, " of a fog ball", &fog_ball);
+    // and the same ball of white wax, within which a path crosses any number of loop heads, regenerated too
+    std::vector<Shape> waxed = fog_ball;
+    waxed[0].material = dielectric(1.4f), waxed[0].volume = {scaled(ONE, 10), scaled(ONE, 10), 0x1p-11f};
+    fkBounceLimits = 0x1F000000u | 12u << 12 | 4u << 6 | 4u, subsurface = true;
+    failed += regenerated(center, none, " of a wax ball", &waxed);
+    failed += waved(center, none, " of a wax ball", &waxed);
+    regen_restir = true;
+    failed += waved(center, none, " with ReSTIR on of a wax ball", &waxed);
+    regen_restir = false, subsurface = false, fkBounceLimits = 0x1F7DF7DFu;
     // Regenerated paths under Cycles' light paths: a rough metal sphere of partial coverage, its transparent passes
     // pushing the bounces back, inside a clear shell, before a white wall, under bounce limits by kind,
     // each item bit for bit its own launch's, each path's state begun anew where it regenerates
@@ -2636,6 +2645,11 @@ int main() {
             }
             furnace_channel = 0;
         }
+        // and one 333 mean free paths wide, whose steps double past 4096: 0.99453 with their albedo kept as it is
+        const float dense = 0.99997f / 0.003f;
+        scene[0] = {center, 1, false, dielectric(1), 1, true, {scaled(ONE, dense), scaled(ONE, 1 / 0.003f), 0x1p-11f}};
+        resampled = false, summing = true;
+        furnace("dense, albedo 0.99997", camera, center, 0.3f, simulated(0.003f, double(dense) * 0.003f, 1), failed);
         fkBounceLimits = limits, subsurface = seen = resampled = summing = false;
     }
     return failed;
