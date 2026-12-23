@@ -865,7 +865,7 @@ SURFACE_FIELD(float, groove, surfaceGroove, 0.0f)
     /* Whether some object is hidden from a kind of ray (bounceKind's), which traverseInstanceBVH then passes; what such */ \
     /* objects, their media too, let through of a vertex's shadow ray, of its lobe and depth, up to l; and a light */ \
     /* sample's ray to the sky for a lobe: past what is hidden from its kind, for a diffuse one from shadow rays */ \
-    XB(bool, veiledUsed, (), false, "false") \
+    XB(bool, veiledUsed, (), false, "(false)") \
     /* Whether any surface has a bump or a normal map (Surface's relief_n) */ \
     XB(bool, reliefUsed, (), false, "fcptReliefUsed()") \
     X(float3, veilTransmittance, (Ray ray, float l, uint kind, uint lobe, uint depth, Hit light, uint random_state), \
