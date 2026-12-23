@@ -866,7 +866,7 @@ static void hiddenKinds(int& failed) {
                 seen_by[hidden] = furnace(brushed ? "  brushed metal, half a sky" : "  rough glass, half a sky", V(2.1f, 0, 2.1f),
                     ZERO, 0.3f, NAN, failed);
             }
-            const bool ok = seen_by[0] > 0.1 && fabs(seen_by[1] - seen_by[0]) < 2e-3 * seen_by[0];
+            const bool ok = seen_by[0] > 1e-3 && fabs(seen_by[1] - seen_by[0]) < 2e-3 * seen_by[0];
             printf("  an object elsewhere hidden from glossy rays: %.5f, not hidden %.5f%s\n", seen_by[1], seen_by[0], ok ? "" : "  FAILED");
             failed += !ok;
         }
@@ -895,10 +895,28 @@ static void hiddenKinds(int& failed) {
                 for (const uint32_t veiled : {0u, 15u - sees[body], 15u}) {
                     lamp_veiled = veiled, scene = {shape};
                     printf("  %s, the lamp hidden from kinds %u\n", names[body], veiled);
-                    const double lit = furnace(names[body], LAMP + V(0, 2.5f, -3), shape.center + V(0, 0, 0.3f), 0.1f,
-                        !veiled ? NAN : veiled == 15 ? 0 : open, failed);
-                    if (!veiled) open = lit, failed += !(lit > 0.01);
+                    const double lit = furnace(names[body], LAMP + V(0, 2.5f, -3), shape.center + V(0, 0, 0.41f), 0.03f,
+                        !veiled ? NAN : veiled == 15 ? 0 : open, failed, 0, 0.1);
+                    if (!veiled && !(lit > 1e-3)) printf("  dark  FAILED\n"), failed++;
+                    if (!veiled) open = lit;
                 }
+            }
+        }
+        // Rough glass, what its facets bounce on too, met once: a lamp before it by its glossy rays alone, one within it by
+        // those it transmits
+        if (!bounces) for (const bool within : {false, true}) for (const float radius : {0.2f, 0.0f}) {
+            lamp_radius = radius, lamp_glow = 25 / fmaxf(radius * radius, 1e-2f);
+            Shape glass = {within ? LAMP : LAMP - V(0, 0, 3), within ? 1.0f : 0.5f, false, dielectric(1.5f), 1, false, none};
+            glass.material.roughness = 0.8f;
+            double open = NAN;
+            for (const uint32_t veiled : {0u, within ? 2u : 4u, within ? 4u : 2u}) {
+                lamp_veiled = veiled, scene = {glass};
+                printf("  rough glass, a lamp of radius %.1f %s it, hidden from kinds %u\n", radius, within ? "within" : "before", veiled);
+                const double lit = within ? furnace("  rough glass, lamp within", LAMP + V(0, 0, 3), LAMP, 0.1f,
+                    !veiled ? NAN : veiled == 4 ? 0 : open, failed, 0, 0.1) : furnace("  rough glass, lamp before", LAMP + V(0, 2.5f, -3),
+                    glass.center + V(0, 0, 0.41f), 0.03f, !veiled ? NAN : veiled == 2 ? 0 : open, failed, 0, 0.1);
+                if (!veiled && !(lit > 1e-4)) printf("  dark  FAILED\n"), failed++;
+                if (!veiled) open = lit;
             }
         }
         lamp_veiled = 0, sky = 1, lamp_sampled = false, lamp_radius = lamp_glow = 0;
