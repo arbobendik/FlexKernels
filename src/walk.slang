@@ -3729,7 +3729,7 @@ func nextPart(inout sel: Selection, inout r: Reservoir, end: float, pixel: uint,
     var by: float = -1.0f;
     var more: bool = true;
     if (extractBits(r.path, PATH_STRATIFIED, 1u) == 0u) {
-        if (!(end > 0.0f) || (end < 2.0f && (hash(pixel) + k) % DISPERSION_EVERY != 0u)) {
+        if (true) {
             return false;
         }
         r.path = insertBits(r.path, select(6u, 7u, end == 2.0f), PATH_PARTED, 3u);
