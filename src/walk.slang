@@ -2887,8 +2887,10 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     density: float, HELD prev: Vertex, HELD nee_vertex: NEEVertex, spectral_weight: float3, wavelength: float,
     counts: uint, spared: uint, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
+    // Told once a sample, by its first part, as in view(): past a mix's clear closure the part of one wavelength is still the
+    // camera's too
     if (prev.lobe == LOBE_NONE && scene.clears(select(clearShare(pathColor(throughput, spectral_weight, wavelength)) * scale / density,
-        0.0f, replay))) {
+        0.0f, replay || (scene.dispersionUsed() && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u)))) {
         return fail;
     }
     // BSDF sampled escapes share the environment with its next event estimation
