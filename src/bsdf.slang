@@ -1243,8 +1243,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // => PDF = cosine_hemisphere.y / PI
     // Translucent: PDF = share * |cosine_hemisphere.y| / PI behind, (1 - share) * cosine_hemisphere.y / PI in front
     let share: float = w.translucent_share;
-    return select(0.0f, select(w.p_diffuse * n_i_dot_l * INV_PI, w.p_diffuse * abs(n_i_dot_l) * INV_PI
-        * select(1.0f - share, share, n_i_dot_l < 0.0f), share > 0.0f), n_i_dot_v > 0.0f);
+    return select(0.0f, w.p_diffuse * abs(n_i_dot_l) * INV_PI * select(1.0f - share, share, n_i_dot_l < 0.0f),
+        n_i_dot_v > 0.0f);
 }
 
 // Velvet in place of the Charlie sheen
@@ -1504,8 +1504,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         return 0.0f;
     }
     let n_dot_v: float = dot(coat_frame.normal, v);
-    return w.p_coat * (smithG1(alpha_c, n_dot_v) * trowbridgeReitz(alpha_c, coat_frame.normal, coat_h)
-        / (4.0f * n_dot_v));
+    // No facet leans to the normal's other side
+    return select(0.0f, w.p_coat * (smithG1(alpha_c, n_dot_v) * trowbridgeReitz(alpha_c, coat_frame.normal, coat_h)
+        / (4.0f * n_dot_v)), dot(coat_frame.normal, coat_h) > 0.0f);
 }
 
 [CudaDeviceExport] public func refractBSDF(G1_l: float, material: Material, w: Weights) -> float3 {
