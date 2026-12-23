@@ -15,7 +15,8 @@
 // wall with normals painted into it; A a wall alone under a pane of clear glass and a sun of 0.01 degrees, its image
 // known; C two clear panes before a glowing wall, seen past a diffuse wall's edge and lighting that wall by a mirror
 // alone: black with 1 transparent pass, as each path to the light takes 2; K two hollow balls of glass as good as
-// smooth, of roughness 0.003 and 0.01; B under j's sky, below a slab of glass that passes shadow rays straight, tinted.
+// smooth, of roughness 0.003 and 0.01; B under j's sky, below a slab of glass that passes shadow rays straight, tinted; D thin fog
+// and E a matte floor under a small bright sky, below a pane black to all but shadow rays, their light known.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -91,7 +92,8 @@ static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is i
 static float at = 0;                // The scene's triangles and its camera moved by this along each axis
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
-static bool apart = false;          // Whether a shadow ray passes what a path's ray refracts at (scene B)
+static bool apart = false;          // Whether a shadow ray passes what a path's ray doesn't (scenes B, D, E)
+static bool covered = true;         // Whether D and E have their pane
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
@@ -227,7 +229,7 @@ static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
-    backfacing_black = id == 't', apart = id == 'B';
+    backfacing_black = id == 't', apart = strchr("BDE", id);
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -279,7 +281,7 @@ static void buildScene(char id) {
     } else {
         const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
             green = wall(V(0.1f, 0.5f, 0.1f));
-        const bool open = id == 'j' || id == 'l' || apart;
+        const bool open = id == 'j' || id == 'l' || id == 'B';
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
         if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
@@ -445,6 +447,20 @@ static void buildScene(char id) {
             lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.01f * PI_F / 180), 0,
                 V(1e8f, 1e8f, 1e8f)});
             sun = 0, p_sun = 1;
+        }
+        if (id == 'D' || id == 'E') {
+            // Four cells of a sky about +y alone, over thin fog or a matte floor, below a pane black to a path's ray
+            tris.clear(), offsets.clear(), setSky(16, 8, V(1e-4f, 1e-4f, 1e-4f)), p_sky = 1;
+            for (const int cell : {51, 52, 67, 68}) sky_texels[cell] = V(20, 20, 20);
+            addQuad(0, V(-3, -3, -2), V(3, -3, -2), V(3, 3, -2), V(-3, 3, -2), lambert(ZERO), V(0, 0, 1));
+            if (id == 'E') addQuad(1, V(-3, -1, -2), V(3, -1, -2), V(3, -1, 1), V(-3, -1, 1), lambert(V(0.7f, 0.7f, 0.7f)),
+                V(0, 1, 0));
+            if (id == 'D') {
+                addBox(1, V(0, 0, 0), V(0.99f, 0.99f, 0.99f), 0, glass(1.0f)), volumes = true;
+                for (Tri& t : tris) if (t.instance == 1) t.encloses = true, t.volume = Medium{V(0.05f, 0.05f, 0.05f),
+                    V(0.05f, 0.05f, 0.05f)};
+            }
+            if (covered) addBox(3, V(0, 1.5f, 0), V(4, 0.05f, 4), 0, lambert(ZERO));
         }
         if (id == 'C') {
             tris.clear(), offsets.clear();
@@ -666,7 +682,7 @@ static V straight(const Material& m) {
 }
 // A mix's: its closures' by their weights' shares, each by its own IOR
 static V occluder(const Tri& t, bool passing = true) {
-    if (apart && !passing && t.instance == 3) return V(0.9f, 0.6f, 0.3f);  // Scene B's slab to a shadow ray
+    if (apart && !passing && t.instance == 3) return t.m.transmission > 0 ? V(0.9f, 0.6f, 0.3f) : ONE;  // The slab to a shadow ray
     V through = straight(t.m);
     if (t.closures >= 2) {
         float total = 0;
@@ -1265,7 +1281,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCK" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCDEK" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1289,7 +1305,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12389ABCK", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEK", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1375,6 +1391,27 @@ int main(int argc, char** argv) {
                 if (bd.frames) {
                     const double mean = bd.whole[0].mean(), error = bd.whole[0].se();
                     failed += line("bdpt A of its closed form", mean, error, truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
+                }
+            }
+            if (scene == 'D' || scene == 'E') {
+                // Straight light by the sky's samples alone, whose weight against a path's own ray, which the pane stops, is
+                // PDF_env / (PDF_env + PDF_ray): of the light without the pane that weight's mean over the bright cells,
+                // PDF_env = 0.25 * 128 / (2 PI^2 sin(theta)), by the phase function 1 / (4 PI) and by the cosine over PI
+                double part = 0, all = 0;
+                for (int i = 0; i < 400; i++) for (int j = 0; j < 400; j++) {
+                    const double theta = M_PI * (3 + (i + 0.5) / 200) / 8, phi = M_PI * (3 + (j + 0.5) / 200) / 8,
+                        cosine = sin(theta) * sin(phi), env = 32 / (2 * M_PI * M_PI * sin(theta)),
+                        ray = scene == 'D' ? 1 / (4 * M_PI) : cosine / M_PI, light = ray * sin(theta);
+                    part += light * env / (env + ray), all += light;
+                }
+                covered = false, buildScene(scene);
+                const Image open = render(0, spp);
+                covered = true, buildScene(scene);
+                const double truth = open.whole[0].mean() * part / all;
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = hypot(image->whole[0].se(), open.whole[0].se());
+                    failed += line(image == &pt ? "pt through its pane" : "bdpt through its pane", mean, error, truth,
+                        fabs(mean - truth) < 0.01 * truth + 3 * error);
                 }
             }
             if (scene == '3') {

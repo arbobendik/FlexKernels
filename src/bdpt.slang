@@ -1202,7 +1202,7 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
         }
     }
     // The sky's sample by its CDF, the path tracer's at a surface
-    if (environmentMapped(scene) && (weighed || !medium)) {
+    if (environmentMapped(scene)) {
         // The direction the path tracer's sky sample draws; the terms of the strategies toward it first, so that no
         // shadow ray is traced where no lobe reaches the sky, then the light along it through one shadow ray, a
         // surface's lifted off its side toward dir, through the medium on that side
@@ -1224,11 +1224,13 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
             // The world shaded only where its light gets through
             let transmitted: float3 = radiance;
             if (any(radiance != float3(0.0f))) radiance *= scene.env_map_sample(dir, 0u, LOBE_NONE);
-            // At a surface, as the path tracer samples the sky at no vertex in a medium
-            if (scene.shadowsApart() && !medium && any(radiance > float3(0.0f))) {
-                color += select(1.0f, -1.0f, passing) * bdptColor(beta * bdptWalkedSky(scene, surface, in_dir, dir, pdf,
-                    wavelength, is_inside, competing, context.depth) * select(radiance, transmitted,
-                    scene.worldReadsPath()), wavelength, spectral_weight) * bdptStrategy(1.0f, 2u);
+            if (scene.shadowsApart() && any(radiance > float3(0.0f))) {
+                var walked: float3 = radiance;
+                if (medium) walked *= skyPhase(scene, g, in_dir, dir, competing);
+                else walked = bdptWalkedSky(scene, surface, in_dir, dir, pdf, wavelength, is_inside, competing,
+                    context.depth) * select(radiance, transmitted, scene.worldReadsPath());
+                color += select(1.0f, -1.0f, passing) * bdptColor(beta * walked, wavelength, spectral_weight)
+                    * bdptStrategy(1.0f, 2u);
             }
         }
         if (weighed && any(radiance > float3(0.0f))) {

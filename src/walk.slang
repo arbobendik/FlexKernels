@@ -1614,6 +1614,13 @@ func skyLobes(in_dir: float3, dir: float3, surface: Surface, material: Material,
     return color;
 }
 
+// The phase function toward the sky's sample dir over its density, times its weight against the phase ray, as skyLobes'
+func skyPhase<S: IScene>(scene: S, g: float, in_dir: float3, dir: float3, competing: bool) -> float {
+    let phase: float = phaseHG(g, dot(in_dir, dir));
+    let pdf: float = environmentPdf(scene, dir);
+    return select(0.0f, phase / (select(0.0f, phase, competing) + pdf), pdf > 0.0f);
+}
+
 // w = PDF_lobe / (PDF_lobe + PDF_env), 1 for delta lobes and without environment sampling
 func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
     if (pdf <= 0.0f || !environmentMapped(scene)) {
@@ -2404,8 +2411,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             width += spread * along;
             spread += PI;
         }
-        // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends: of one a
-        // surface's sky sample ends, none, as a scattering vertex draws none itself
+        // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends
         let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f, 0u);
         var f: float3 = float3(0.0f);
@@ -2423,6 +2429,21 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             f = pathColor(throughput * light.radiance * (phase * powerHeuristic(light.density, competing)),
                 spectral_weight, wavelength);
         }
+        // The sky sampled too, or replaying a path that sample ends, by its CDF as at a surface, through what is clear
+        // to shadow rays: sky_f = throughput * T * L * p(mu) / (PDF_env + p(mu)), what escapeWeight leaves it
+        var sky_f: float3 = float3(0.0f);
+        if (environmentMapped(scene) && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
+            let address: uint = noiseAddress(r.seed, b);
+            let dir: float3 = skyDirection(scene, address);
+            let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b);
+            if (scattered > 0.0f) {
+                sky_f = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address, b,
+                    arrivalLobe(b, prev.lobe), false, along, width, noHit(), noHit());
+                if (any(sky_f != float3(0.0f))) sky_f = pathColor(throughput * (scattered * sky_f
+                    * scene.env_map_sample(dir, b, LOBE_DIFFUSE)), spectral_weight, wavelength);
+            }
+            if (replay) f = sky_f;
+        }
         if (replay && b == stop) {
             if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
             return true;
@@ -2432,6 +2453,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         if (!replay) {
             offerLit<RESAMPLE>(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, b, counts,
                 chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
+            if (any(sky_f != float3(0.0f))) offerLit<RESAMPLE>(sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
+                chain, chain, false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), sky_f, END_SKY, scale,
+                density);
             if (scene.manifoldUsed()) {
                 if (manifolds) {
                     var mv: ManifoldVertex = {};
@@ -2456,15 +2480,15 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             }
             density *= survival_probability;
         }
-        // The last vertex's light sample takes all light but the sky, which its phase ray brings where it is lit
+        // The last vertex's light samples take all light but an unmapped sky, which its phase ray brings where it is lit
         var phase_pdf: float = 0.0f;
         ray.unit_direction = samplePhase(g_in, ray.unit_direction, noiseAddress(r.seed, b), phase_pdf);
         counts = taken(counts, BOUNCE_VOLUME);
-        nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | select(0u, VERTEX_LAST, b >= last_b), phase_pdf, ray.origin,
-            float3(0.0f), 0.0f);
-        // Scattering vertex: never reconnected, PDF 0 against the sky
+        nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | VERTEX_SKY | select(0u, VERTEX_LAST, b >= last_b),
+            phase_pdf, ray.origin, float3(0.0f), 0.0f);
+        // Scattering vertex: never reconnected, its sky weighed by nee_vertex alone
         prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
-        if (b >= last_b && !skyLit(scene, ray.unit_direction, b, prev.lobe)) {
+        if (b >= last_b && (environmentMapped(scene) || !skyLit(scene, ray.unit_direction, b, prev.lobe))) {
             return true;
         }
         hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false);
