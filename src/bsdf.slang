@@ -2029,26 +2029,6 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return dot(rgb, a + (b - a) * (x - float(i)));
 }
 
-// The material at λ: each colour its reflectance at λ, emission its radiance at λ, in all three channels
-[CudaDeviceExport] public func atWavelength(material: Material, wavelength: float) -> Material {
-    var at: Material = material;
-    at.albedo = float3(upsample(material.albedo, wavelength));
-    at.emissive = float3(upsample(material.emissive, wavelength));
-    at.absorption = float3(upsample(material.absorption, wavelength));
-    at.specular_tint = float3(upsample(material.specular_tint, wavelength));
-    at.translucent = float3(upsample(material.translucent, wavelength));
-    at.sheen = float3(upsample(material.sheen, wavelength));
-    at.coat_tint = float3(upsample(material.coat_tint, wavelength));
-    return at;
-}
-
-// The material's colours at the path's wavelength past its first dispersive hit, its own before (wavelength 0)
-[CudaDeviceExport] public func pathMaterial(material: Material, wavelength: float) -> Material {
-    var at: Material;
-    if (wavelength > 0.0f) at = atWavelength(material, wavelength); else at = material;
-    return at;
-}
-
 // Indices at the path's wavelength past its first dispersive hit, at the material's IOR before (wavelength 0)
 [CudaDeviceExport] public func wavelengthEta(material: Material, n_dot_v: float, wavelength: float) -> float2 {
     var refractive: Material = material;
@@ -2058,8 +2038,8 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return vertexEta(refractive, n_dot_v);
 }
 
-// Colour at accumulation: f_c = w_c(λ) / p(λ) * upsample(f, λ), f a spectral path's throughput times the radiance
-// it meets; RGB paths (wavelength 0) unchanged
+// Colour at accumulation: f_c = w_c(λ) / p(λ) * upsample(f, λ), f the light a path of λ's indices brings by the scene's
+// three colours: E_λ[f_c] = f_c, so that tints and media multiply as on any path; of wavelength 0 unchanged
 [CudaDeviceExport] public func pathColor(f: float3, weight: float3, wavelength: float) -> float3 {
     if (wavelength > 0.0f) {
         return weight * upsample(f, wavelength);
@@ -2332,9 +2312,8 @@ public func closureWeight(offset: uint, k: uint) -> float {
         return;
     }
     for (var k: uint = 0u; k < count; k++) {
-        let closure: Material = closureMaterial(offset, k);
-        let material: Material = pathMaterial(closure, wavelength);
-        let eta: float2 = wavelengthEta(closure, dot(n, negate(in_dir)), wavelength); // Its own IOR's
+        let material: Material = closureMaterial(offset, k);
+        let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
         float3 throughputs[6];
         float lp[6];
         BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state),
@@ -2371,9 +2350,8 @@ public func closureWeight(offset: uint, k: uint) -> float {
     var total: float = 0.0f;
     for (var k: uint = 0u; k < count; k++) total += closureWeight(offset, k);
     for (var k: uint = 0u; k < count; k++) {
-        let closure: Material = closureMaterial(offset, k);
-        let material: Material = pathMaterial(closure, wavelength);
-        let eta: float2 = wavelengthEta(closure, dot(n, negate(in_dir)), wavelength);
+        let material: Material = closureMaterial(offset, k);
+        let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength);
         let weight: float = closureWeight(offset, k);
         if (weight > 0.0f && bouncesOn(material, eta.x, eta.y)) f += select(weight, total, sky) * glassToward(in_dir,
             out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state), random_state,
@@ -2427,9 +2405,8 @@ struct ClosurePick {
 #ifdef FK_BDPT
     picked.index = pick;
 #endif
-    let closure: Material = closureMaterial(offset, pick);
-    picked.material = pathMaterial(closure, wavelength);
-    picked.eta = wavelengthEta(closure, dot(smooth_n, negate(in_dir)), wavelength);
+    picked.material = closureMaterial(offset, pick);
+    picked.eta = wavelengthEta(picked.material, dot(smooth_n, negate(in_dir)), wavelength);
     picked.facets = drawFacets(in_dir, smooth_n, picked.material, random_state);
     return picked;
 }
@@ -2441,7 +2418,7 @@ struct ClosurePick {
     for (var k: uint = 0u; k < count; k++) {
         let closure: Material = closureMaterial(offset, k);
         let eta: float2 = wavelengthEta(closure, n_dot_v, wavelength);
-        nee = nee || neeDecision(pathMaterial(closure, wavelength), n_dot_v, eta.x, eta.y);
+        nee = nee || neeDecision(closure, n_dot_v, eta.x, eta.y);
     }
     return nee;
 }
