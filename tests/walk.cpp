@@ -3517,7 +3517,7 @@ int main(int argc, char** argv) {
         {
             const float kept = sun_rad;
             buildBall(ZERO, 1, 11, 16);
-            scene = {}, sun_rad = 0, sky = 1, cdf = false, manifold_on = false, bounces = 64;
+            scene = {}, sun_rad = 0, sky = 1, cdf = false, manifold_on = false, bounces = 1024;
             for (const float rough : {0.0f, 0.3f}) for (const bool rim : {false, true}) {
                 mesh_mat = dielectric(1.5f), mesh_mat.roughness = rough;
                 double sum = 0, squares = 0;
