@@ -457,8 +457,9 @@ extern public bool fkRoughGlassUsed();
 #ifdef FK_RESTIR_PASSES
     case cuda: __intrinsic_asm "fcptRoughGlassUsed()";
     case cpp: __intrinsic_asm "fcptRoughGlassUsed()";
-    case wgsl: __intrinsic_asm "(ROUGH_GLASS)";
 #endif
+    case glsl: __intrinsic_asm "(ROUGH_GLASS)";
+    case wgsl: __intrinsic_asm "(ROUGH_GLASS)";
     default: return true;
     }
 }
