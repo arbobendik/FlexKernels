@@ -1057,8 +1057,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         * scale * layer.through;
     // What this half vector's facet loses comes back whole: drawn by F * G1_l and it, white's every draw weighs
     // G1_l + (1 - G1_l) = 1. Glass draws by F, as what its facets stop bounces on
-    let rebound_weight: float3 = rebound * (1.0f - half.G1_l) * scale * layer.metal;
-    let round: bool = material.metallic > 0.0f && !(material.transmission > 0.0f) && !brushedMetal(material);
+    let rebound_weight: float3 = rebound * max(1.0f - half.G1_l, 0.0f) * scale * layer.metal;
+    let round: bool = material.metallic > 0.0f && !(material.transmission * (1.0f - material.metallic) > 0.0f)
+        && !brushedMetal(material);
     // Add fresnel term for improved sampling performance
     let reflect_component: float = max(reflect_weight * F_greyscale * select(1.0f, half.G1_l, round), 0.0f);
     var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
@@ -1415,8 +1416,9 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     var rebound: float3 = float3(0.0f);
     var round: float2 = float2(0.0f);
     if (material.metallic > 0.0f && !brushedMetal(material)) {
-        let mean: float = max(metalLossMean(material.roughness), LEAST_NORMAL);
-        round = float2(material.roughness, 1.0f / mean);
+        // One least roughness for the lobe and its mean, or what 1 - G1_l rounds to near a mirror is multiplied by 1e8
+        let least: float = max(material.roughness, 0.01f);
+        round = float2(least, 1.0f / metalLossMean(least));
         let F: float3 = metalMean(material);
         let rough: float = material.roughness;
         let q: float = 1.26f - 0.541f * rough * rough * rough / (1.0f + rough * (1.4f * rough - 1.6f));
@@ -1840,11 +1842,11 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
         float3(0.0f), float3(1.0f));
 }
 
-// What one bounce off round white metal of roughness r loses of light at cosine mu, to facets below the face or behind
-// others, the mean of 1 - G1_l over the visible normals, over that at cosine 0: a fit in u = mu / r^2 by whose share of
-// its own mean white returns 0.996 to 1.002 of one light
+// What one bounce off round white metal of roughness r, 0.01 at least, loses of light at cosine mu, to facets below the
+// face or behind others, the mean of 1 - G1_l over the visible normals, over that at cosine 0: a fit in u = mu / r^2 by
+// whose share of its own mean white returns 0.996 to 1.002 of one light
 [ForceInline] func metalLoss(r: float, mu_n: float) -> float {
-    let u: float = clamp(mu_n, 0.0f, 1.0f) / max(r * r, 1e-4f);
+    let u: float = clamp(mu_n, 0.0f, 1.0f) / (r * r);
     let last: float = 0.5951f + r * (-1.056f - 0.0209f * r);
     return (1.0f + u * (3.2186f + r * (-8.8944f + 9.3419f * r))) / (1.0f + u * (1.0632f + r * (-5.584f + 6.4395f * r)
         + u * (-0.2087f + r * (2.636f - 3.0048f * r) + u * last * last)));
