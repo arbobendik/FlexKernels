@@ -3377,7 +3377,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (!(straight || hair || point_light_lighting)) hit = noHit();
         // Past a lamp from no margin, as a wall may stand right behind it
-        hit = scene.traverseInstanceBVH(ray, !point_light_lighting, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
+        hit = scene.traverseInstanceBVH(ray, true, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
             !(hair || point_light_lighting), hit, nee_vertex.has(VERTEX_VIEWED)
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
