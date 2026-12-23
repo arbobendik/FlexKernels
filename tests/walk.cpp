@@ -529,7 +529,7 @@ static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
 static bool resampled = false;
 // Standard error of the last furnace's mean
-static double furnace_se = 0;
+static double furnace_se = 0, furnace_rgb[3], furnace_rgb_se[3];
 // Each path's value of the next furnaces, where asked
 static std::vector<double>* furnace_ys = nullptr;
 // The largest standard error of a row, as a share of the value due or of its partner row's
@@ -559,7 +559,7 @@ static void digested(float x) {
 static double furnace(const char* name, V camera, V aim, float angle, double truth, int& failed, float absorbs = 0,
     double error = ROW_ERROR) {
     const int N = 1 << 17;
-    double sum = 0, sum2 = 0, through = 0;
+    double sum[3] = {}, sum2[3] = {}, through = 0;
     for (int i = 0; i < N; i++) {
         Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
         const float z = 1 - u.value * (1 - cosf(angle)), r = sqrtf(fmaxf(0, 1 - z * z)), phi = 6.2831853f * v.value;
@@ -580,19 +580,21 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
             || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;
         const Parts parts = partsPast(dom, path, end, i);
-        const double apart = parts.color[furnace_channel] + parts.glow[furnace_channel];
         const Reservoir kept = finalize(sel, 1);
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
-        const double y = apart + (resampled ? kept.f[furnace_channel] * kept.w : sel.color[furnace_channel])
-            + (seen ? sel.glow[furnace_channel] : 0);
         through += exp(-absorbs * hit.distance);
-        sum += y, sum2 += y * y;
-        if (furnace_ys) furnace_ys->push_back(y);
+        for (int k = 0; k < 3; k++) {
+            const double y = parts.color[k] + parts.glow[k] + (resampled ? kept.f[k] * kept.w : sel.color[k])
+                + (seen ? sel.glow[k] : 0);
+            sum[k] += y, sum2[k] += y * y;
+            if (furnace_ys && k == furnace_channel) furnace_ys->push_back(y);
+        }
     }
-    const double mean = sum / N, se = sqrt(fmax(sum2 / N - mean * mean, 0) / N);
-    furnace_se = se;
+    for (int k = 0; k < 3; k++)
+        furnace_rgb[k] = sum[k] / N, furnace_rgb_se[k] = sqrt(fmax(sum2[k] / N - furnace_rgb[k] * furnace_rgb[k], 0) / N);
+    const double mean = furnace_rgb[furnace_channel], se = furnace_se = furnace_rgb_se[furnace_channel];
     truth *= through / N;
     const bool ok = truth != truth || (fabs(mean - truth) < fmax(4 * se, 1e-4) && se <= fmax(error * truth, 1e-4));
     failed += !ok;
@@ -973,32 +975,38 @@ static void sameMixed(int& failed) {
 }
 
 // Skin, fog of it, a body that only absorbs and glass of two tints, a white sky about them, seen through a ball of glass that
-// parts light as through one that parts none: colours part by the indices alone, no tint and no medium is another past it
+// parts light: as through one that parts none, for no tint and no medium is another past it, but for what the ball itself
+// reflects, of its index at each wavelength, some 0.013 more of blue. A body that stops all light tells that share
 static void behindParting(int& failed) {
-    const Medium none = {ZERO, ZERO}, within[4] = {{V(18, 9, 9), V(20, 20, 50), 0x1p-11f},
+    const Medium none = {ZERO, ZERO}, within[5] = {{ZERO, scaled(ONE, 1000)}, {V(18, 9, 9), V(20, 20, 50), 0x1p-11f},
         {V(3.6f, 1.8f, 1.8f), V(4, 4, 10)}, {ZERO, V(0.1f, 0.5f, 2)}, none};
+    const char* names[5] = {"black", "skin", "fog", "absorbing", "tinted"};
     const uint32_t limits = fkBounceLimits;
-    fkBounceLimits = 0x1F000000u | 12u << 12 | 4u << 6 | 4u, bounces = 12, sky = 1, cdf = subsurface = seen = summing = true;
-    resampled = false;
+    fkBounceLimits = 0x1F000000u | 12u << 18 | 12u << 12 | 4u << 6 | 4u, bounces = 12, sky = 1;
+    cdf = subsurface = seen = summing = true, resampled = false;
     Material parting = dielectric(1.5f), tinted = dielectric(1.5f);
     tinted.albedo = V(0.75f, 0.4f, 0.05f);
-    for (int body = 0; body < 4; body++) for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
-        const char* names[4] = {"skin", "fog", "absorbing", "tinted"};
-        double due = 0, due_se = 0;
+    double more[3], more_se[3];
+    for (int body = 0; body < 5; body++) {
+        double plain[3], plain_se[3];
         for (const float spread : {0.0f, 0.1f}) {
             parting.dispersion = spread;
             scene = {{V(0, 0, 3), 0.8f, false, parting, 1, true, none},
-                {ZERO, 1, false, body == 3 ? tinted : dielectric(1.4f), 1, body < 3, within[body]}};
-            const double got = furnace(spread == 0 ? "through a ball of glass" : "  that parts light", V(0, 0, 6), V(0, 0, 3),
-                0.1f, NAN, failed);
-            if (spread == 0) { due = got, due_se = furnace_se; continue; }
-            const bool same = fabs(got - due) < 0.015 * due + 4 * hypot(due_se, furnace_se);
+                {ZERO, 1, false, body == 4 ? tinted : dielectric(1.4f), 1, body < 4, within[body]}};
+            furnace(spread == 0 ? "through a ball of glass" : "  that parts light", V(0, 0, 6), V(0, 0, 3), 0.1f, NAN, failed);
+            for (int k = 0; k < 3 && spread == 0; k++) plain[k] = furnace_rgb[k], plain_se[k] = furnace_rgb_se[k];
+        }
+        for (int k = 0; k < 3; k++) {
+            const double got = furnace_rgb[k], error = hypot(plain_se[k], furnace_rgb_se[k]);
+            if (body == 0) { more[k] = got - plain[k], more_se[k] = error; continue; }
+            const double due = plain[k] + more[k];
+            const bool same = fabs(got - due) < 0.015 * due + 3 * hypot(error, more_se[k]);
             failed += !same;
-            printf("%s behind it, %c: %.4f +- %.4f of %.4f%s\n", names[body], "rgb"[furnace_channel], got, furnace_se, due,
+            printf("%s behind it, %c: %.4f +- %.4f of %.4f%s\n", names[body], "rgb"[k], got, furnace_rgb_se[k], due,
                 same ? "" : "  FAILED");
         }
     }
-    furnace_channel = 0, fkBounceLimits = limits, cdf = subsurface = seen = summing = false;
+    fkBounceLimits = limits, cdf = subsurface = seen = summing = false;
 }
 
 int main(int argc, char** argv) {
