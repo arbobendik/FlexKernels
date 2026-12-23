@@ -823,6 +823,8 @@ static const uint RELIEF_MOST = 1024u;
         || dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f
         || dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f);
 }
+// The other side's normal, out of glass as smooth_n
+[ForceInline] func reliefOther(n: float3, G: float3) -> float3 { return select(-G, G, dot(G, n) > 0.0f) - n; }
 // The side and the height the view meets, by a number of the vertex's own; relief_n is G from here on, toward the view,
 // while glass' smooth_n points out as ever
 [ForceInline] func reliefMet(inout surface: Surface, dir: float3, clear: bool = false) {
@@ -834,7 +836,7 @@ static const uint RELIEF_MOST = 1024u;
         if (!reliefShown(surface, dir, G, shown, clear)) return;
         let random_side: Random = pcg(stream(surface.random_state, STREAM_RELIEF));
         let other: bool = random_side.value >= shown;
-        surface.smooth_n = select(surface.smooth_n, select(-G, G, dot(G, surface.smooth_n) > 0.0f) - surface.smooth_n, other);
+        if (other) surface.smooth_n = reliefOther(surface.smooth_n, G);
         surface.relief_n = G;
         // Its rays lift along the mesh's normal, not the bump's, which facingRay may have found behind the face
         if (!(surface.material.transmission > 0.0f)) surface.geometry_offset = select(- abs(surface.geometry_offset),
@@ -842,11 +844,15 @@ static const uint RELIEF_MOST = 1024u;
         surface.groove = 1.0f - pcg(random_side.state).value * min(1.0f, 2.0f / select(shown, 2.0f - shown, other));
     }
 }
-// The normal rays set out along: a groove's sides', what stands above the mesh, glass' pointing out as its smooth_n
-[ForceInline] func liftNormal<S: IScene>(scene: S, surface: Surface) -> float3 {
-    if (!(scene.reliefUsed() && surfaceGroove(surface) != 0.0f)) return surface.smooth_n;
+// The mesh's normal where a groove was met, glass' pointing out as its smooth_n
+[ForceInline] func reliefNormal(surface: Surface) -> float3 {
     let G: float3 = normalize(surfaceRelief(surface));
     return select(-G, G, dot(G, surface.smooth_n) > 0.0f);
+}
+// The normal rays set out along: a groove's sides', what stands above the mesh
+[ForceInline] func liftNormal<S: IScene>(scene: S, surface: Surface) -> float3 {
+    if (!(scene.reliefUsed() && surfaceGroove(surface) != 0.0f)) return surface.smooth_n;
+    return reliefNormal(surface);
 }
 
 // How far up the other side a ray along d meets it, 0 where it leaves
