@@ -691,7 +691,7 @@ func isTranslucent(material: Material) -> bool {
     return rgb_to_greyscale(material.translucent) > 0.0f;
 }
 
-// Uncovered: straight through at IOR 1, emission and absorption kept
+// Uncovered: straight through at IOR 1, no closure or hair of its own, emission and absorption kept
 func uncovered(inout surface: Surface, u: float) {
     if (!fullTarget() || u < surfaceCoverage(surface)) {
         return;
@@ -703,6 +703,12 @@ func uncovered(inout surface: Surface, u: float) {
     material.ior = 1.0f;
     material.absorption = surface.material.absorption;
     surface.material = material;
+    __target_switch {
+    case wgsl: break;
+    default:
+        surface.closure_count = 0u;
+        surface.hair = float3(0.0f);
+    }
 }
 
 // Opaque surfaces face the ray with both normals. A smooth normal painted into an opaque face, n.g < 0, and away from the
