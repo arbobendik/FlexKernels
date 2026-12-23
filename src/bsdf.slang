@@ -2786,25 +2786,6 @@ public func closureWeight(offset: uint, k: uint) -> float {
     return density;
 }
 
-// glassToward of a surface's rough glass closures by their weights. Of closure k, picked with the share s = w_k / W, a
-// sampled ray has the density s * p, so its light sample is weighed by density / s against p
-// => w_k * p / (1 + (s * p / density)^2) a lamp's, w_k * p / (density + s * p) = W * p / (density / s + p) a sky's
-[noinline] func closuresToward(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint, wavelength: float,
-    refracted: bool, random_state: uint, density: float, competing: bool, sky: bool) -> float3 {
-    var f: float3 = float3(0.0f);
-    var total: float = 0.0f;
-    for (var k: uint = 0u; k < count; k++) total += closureWeight(offset, k);
-    for (var k: uint = 0u; k < count; k++) {
-        let material: Material = closureMaterial(offset, k);
-        let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength);
-        let weight: float = closureWeight(offset, k);
-        if (weight > 0.0f && bouncesOn(material, eta.x, eta.y)) f += select(weight, total, sky) * glassToward(in_dir,
-            out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state), random_state,
-            density * total / weight, competing, sky);
-    }
-    return f;
-}
-
 struct ClosurePick {
     Material material;
     Facets facets;
