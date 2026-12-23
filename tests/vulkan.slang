@@ -5,6 +5,7 @@ export public uint fkBlueNoise(uint x, uint y, uint t) { return NOISE_UNBOUND; }
 export public uint fkBlueNoiseSize() { return 512u; }
 export public bool fkRoughGlassUsed() { return true; }
 export public bool fkRoughDiffuseUsed() { return true; }
+export public bool fkThinUsed() { return true; }
 // Nor any closures: no surface of the test's has two or more
 export public Material fkClosureMaterial(uint offset, uint k) { Material material = {}; return material; }
 export public float fkClosureWeight(uint offset, uint k) { return 0.0f; }
