@@ -4187,8 +4187,13 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
     if (STORE) scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
+// Its walks take on further items where the consumer regenerates, at one path per pixel alone; launched only then
 public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
+    // A group's threads past the image's edge, whose pixel would be the next row's
+    if (any(global_invocation_id.xy >= scene.renderSize())) {
+        return;
+    }
     var dom: Domain = {};
     let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     if (!scene.currentDomain(p, dom)) {
@@ -4361,7 +4366,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     var w_n: float[3];
     var c_n: float[3];
     var domains: uint = 0u;
-    for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
+    for (var t: uint = 0u; t < min(scene.restirNeighbours(), 3u); t++) {
         let q: int2 = partner(scene, p, t);
         partners[t] = q;
         var neighbor: Domain = {};
@@ -4379,7 +4384,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     var canonical_mis: float = select(0.0f, 1.0f, count == 0.0f);
     var sel: Selection = emptySelection();
     sel.random_state = stream(stream(hash(scene.frame()), global_invocation_id.x + scene.renderSize().x * global_invocation_id.y), STREAM_SELECT + 2u);
-    for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
+    for (var t: uint = 0u; t < min(scene.restirNeighbours(), 3u); t++) {
         let q: int2 = partners[t];
         if ((domains >> t & 1u) != 0u) {
             let share: float = (c_n[t] + c_pair) / c_sum;
