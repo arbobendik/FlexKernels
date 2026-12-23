@@ -3899,12 +3899,22 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var dir: float3;
             var pdf: float;
             var hidden: uint = 0u;
+            var radiance: float3 = r.radiance;
             if (upward) {
                 dir = r.dir;
                 if (!arrived) dir = skyDirection(scene, noiseAddress(r.seed, b));
                 pdf = environmentPdf(scene, dir);
                 if (!arrived && !(pdf > 0.0f)) continue;
                 if (replay && hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
+                // Whether it is seen before what shadow rays pass on the way, which most rays of a room never get to; of an opaque
+                // side only above it, but for a coat's own normal and a groove's other side
+                if (!arrived) {
+                    if (sided || mixed || material.coat > 0.0f || dot(surface.smooth_n, dir) > 0.0f
+                        || (grooves && dot(surfaceRelief(surface), dir) > 0.0f))
+                        radiance = skyRadiance(scene, ray.origin, surface, is_inside, dir, context, noiseAddress(r.seed, b));
+                    else radiance = float3(0.0f);
+                    if (all(radiance == float3(0.0f))) continue;
+                }
                 if (scene.shadowlessUsed() && b < last_b) hidden = skyPast(scene, ray.origin, surface, is_inside, dir) << 4u;
             } else {
                 light = sampleLightTree(scene, ray.origin, select(lit_n, float3(0.0f), hair), surface.geometry_n,
@@ -3935,13 +3945,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     float3(0.0f));
                 continue;
             }
-            sky = SkySample(dir, r.radiance, skyShared(scene, scene.veiledUsed(), ray.origin, seen, dir, surface, is_inside, seen_b,
+            sky = SkySample(dir, radiance, skyShared(scene, scene.veiledUsed(), ray.origin, seen, dir, surface, is_inside, seen_b,
                 context, noiseAddress(r.seed, b), terms, pdfs));
-            if (!arrived && (any(sky.color != float3(0.0f)) || ahead))
-                sky.radiance = skyRadiance(scene, ray.origin, surface, is_inside, dir, context, noiseAddress(r.seed, b));
             sky_hidden = hidden;
-            if (ahead && any(sky.radiance != float3(0.0f)))
-                sky_ward = Toward(dir, pdf, b < last_b, true, float3(0.0f));
+            if (ahead) sky_ward = Toward(dir, pdf, b < last_b, true, float3(0.0f));
         }
         // That ray, walked on once where the groove stops it, also where the path ends at this vertex; none for a stored one
         var left: SampleBSDF = SampleBSDF();
