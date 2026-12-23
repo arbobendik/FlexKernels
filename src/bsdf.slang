@@ -929,7 +929,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f), float3(1.0f), float3(0.0f));
     if (coatUsed() && material.coat > 0.0f && dot(coat_h, coat_h) > 0.0f) {
         let behind: bool = eta_i > eta_o;
-        let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, eta_i, behind);
+        // A thin sheet bends no light toward the coat behind it, which meets it from the air
+        let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, select(eta_i, 1.0f, isThin(material)), behind);
         let up: float3 = mix(float3(1.0f), (1.0f - f_c) * select(float3(1.0f), coat_series, !behind), material.coat);
         var down: float3 = up;
         var again: float3 = float3(0.0f);
