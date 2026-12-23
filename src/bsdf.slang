@@ -50,7 +50,7 @@ __extern_cpp public struct Material {
     // (w, w * Size, w * Smooth) of a Toon BSDF taking weight |w|, glossy for w < 0
     __extern_cpp public float3 toon = float3(0.0f);
 #endif
-    // Scale over Abbe number of the spread of the IOR by wavelength, 0 for none
+    // Scale over Abbe number of the spread of the IOR by wavelength, 0 for none; below 0 a sheet of no thickness (isThin)
     __extern_cpp public float dispersion = 0.0f;
     // Coat weight, roughness, ior and tint
     __extern_cpp public float coat = 0.0f;
@@ -490,6 +490,22 @@ extern public bool fkRoughDiffuseUsed();
     }
 }
 #endif
+// Whether some surface is a sheet of no thickness (isThin)
+#ifdef FK_NOISE_LINKED
+extern public bool fkThinUsed();
+#endif
+[ForceInline] public bool thinUsed() {
+    __target_switch {
+#ifdef FK_NOISE_LINKED
+    case spirv: return fkThinUsed();
+#endif
+#ifdef FK_RESTIR_PASSES
+    case cuda: __intrinsic_asm "fcptThinUsed()";
+#endif
+    case cpp: return true;
+    default: return false;
+    }
+}
 // Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
 [ForceInline] public bool absorptiveUsed() {
     __target_switch {
@@ -733,7 +749,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // out_dir's half vector, facing n_i: refractive half-vector (eq. 16) refracted, else reflective half-vector
     var ggx_n: float3 = float3(0.0f);
     if (refracted) {
-        ggx_n = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
+        ggx_n = crossedHalf(v, out_dir, n_i, eta_i, eta_o, material);
     } else {
         ggx_n = reflectedHalf(in_dir, out_dir);
     }
@@ -752,6 +768,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         if (refracted) {
             // Refraction
             pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o);
+            if (isThin(material)) pdfs[1] = thinPDF(v, out_dir, n_i, alpha, frame, w);
             throughputs[1] = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), material, w);
         } else {
             // Reflection at out_dir's reflective half vector
@@ -934,6 +951,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     if (layered || (1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f) {
         G1_l = maskingG1(reflect(in_dir, ggx_n), n_i, 1.0f, material.roughness * material.roughness, frame);
     }
+    // A thin sheet's reflection is a closure of its own beside it
+    if (isThin(material)) {
+        return HalfTerms(v_dot_h, thinned(reflect(in_dir, ggx_n), n_i), float3(0.0f), G1_l, over);
+    }
     return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l, over);
 }
 
@@ -952,7 +973,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f), float3(1.0f), float3(1.0f), float3(1.0f));
     if (coatUsed() && material.coat > 0.0f && dot(coat_h, coat_h) > 0.0f) {
         let behind: bool = eta_i > eta_o;
-        let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, eta_i, behind);
+        // A thin sheet bends no light toward the coat behind it, which meets it from the air
+        let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, select(eta_i, 1.0f, isThin(material)), behind);
         let tint2: float3 = material.coat_tint * material.coat_tint;
         // Under a sheen: out and below of layerAgain
         var over: float3 = float3(1.0f);
@@ -1875,7 +1897,44 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     // G = G1_v * G1_l
     // => throughput = refract_weight * G1_l * sqrt(albedo)
     // ior = 1 => G1_l = 1
-    return w.refract_weight * select(G1_l, 1.0f, material.ior == 1.0f) * sqrt(material.albedo) / w.p_refract;
+    // thin => the density of what leaves, all of it: throughput = refract_weight * sqrt(albedo)
+    var masking: float = select(G1_l, 1.0f, material.ior == 1.0f);
+    if (isThin(material)) masking = 1.0f;
+    return w.refract_weight * masking * sqrt(material.albedo) / w.p_refract;
+}
+
+// A sheet of no thickness (thin): its refraction is the GGX reflection mirrored through it, what the reflection sends
+// into the sheet left there, so that all of it leaves behind
+[ForceInline] public func isThin(material: Material) -> bool {
+    return thinUsed() && material.dispersion < 0.0f;
+}
+// The refraction's half vector of out_dir, a thin sheet's the reflection's toward out_dir mirrored
+[ForceInline] public func crossedHalf(v: float3, out_dir: float3, n_i: float3, eta_i: float, eta_o: float,
+    material: Material) -> float3 {
+    if (isThin(material)) {
+        return normalize(v + out_dir - 2.0f * dot(out_dir, n_i) * n_i);
+    }
+    return refractedHalf(v, out_dir, n_i, eta_i, eta_o);
+}
+// l behind n_i's sheet, on whichever side of it: l - (n_i_dot_l + |n_i_dot_l|) * n_i
+[ForceInline] func thinned(l: float3, n_i: float3) -> float3 {
+    return l - (dot(l, n_i) + abs(dot(l, n_i))) * n_i;
+}
+// PDF = p_refract * (PDF_REFLECT(l mirrored) + PDF_REFLECT(l)), the reflection's densities of both that leave as l
+[CudaDeviceExport] public func thinPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
+    w: Weights) -> float {
+    if (!(dot(l, n_i) < 0.0f)) {
+        return 0.0f;
+    }
+    return w.p_refract * (reflectedPDF(v, l - 2.0f * dot(l, n_i) * n_i, n_i, alpha, frame)
+        + reflectedPDF(v, l, n_i, alpha, frame));
+}
+// PDF_VNDF(h) / (4 * v_dot_h), h the half vector of v and l, 0 where it lies below n_i's plane
+[ForceInline] func reflectedPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame) -> float {
+    let h: float3 = normalize(v + l);
+    let v_dot_h: float = dot(v, h);
+    let pdf_h: float = vndfPDF(v, h, n_i, dot(n_i, v), alpha, frame, v_dot_h);
+    return select(0.0f, pdf_h / (4.0f * v_dot_h), pdf_h > 0.0f);
 }
 
 // Refractive case of sampleBSDF, through its half vector ggx_n
@@ -2031,7 +2090,9 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     }
     // Refractive case
     if (u - toon_share < w.p_diffuse + w.p_refract) {
-        return refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+        var sampled: SampleBSDF = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+        if (isThin(material)) sampled.pdf = thinPDF(v, sampled.unit_direction, n_i, alpha, frame, w);
+        return sampled;
     }
     // Otherwise assume reflective case.
     return reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
@@ -2041,7 +2102,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 static const uint STREAM_FACETS = 640u;
 [CudaDeviceExport] public func bouncesOn(material: Material, eta_i: float, eta_o: float) -> bool {
     return roughGlassUsed() && ((material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f
-        && eta_i != eta_o) || brushedMetal(material));
+        && eta_i != eta_o && !isThin(material)) || brushedMetal(material));
 }
 // Whether anisotropicFrame stretches a metal's facets
 [ForceInline] func brushedMetal(material: Material) -> bool {
