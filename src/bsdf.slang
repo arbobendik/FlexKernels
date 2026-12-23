@@ -675,6 +675,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return mul(v, tbn);
 }
 
+// Tangent of the angle between a face's normal and a corner's of any length: 0 where they are alike, where an acos of
+// their cosine, 1 - 2^-24 by rounding, gives 3.5e-4
+[ForceInline] func tilt(geometry_n: float3, n: float3) -> float {
+    return length(cross(geometry_n, n)) / max(abs(dot(geometry_n, n)), LEAST_NORMAL);
+}
+
 // Offset along the smooth normal to prevent unnatural hard shadow / reflection borders due to the difference
 // between the smooth normal and geometry
 [CudaDeviceExport] public func geometryOffset(t0: float3, t1: float3, t2: float3, n0: float3, n1: float3, n2: float3, geometry_n: float3, uvw: float3, position: float3) -> float {
@@ -683,10 +689,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let edge3: float3 = t2 - t1;
     let min_edge_length: float = min(length(edge1), min(length(edge2), length(edge3)));
     let diffs: float3 = float3(distance(position, t0), distance(position, t1), distance(position, t2));
-    let angles: float3 = acos(min(abs(float3(dot(geometry_n, normalize(n0)), dot(geometry_n, normalize(n1)),
-        dot(geometry_n, normalize(n2)))), float3(1.0f)));
-    // Limit angles to 45 degrees
-    let angle_tan: float3 = clamp(tan(angles), float3(0.0f), float3(PI * 0.25f));
+    // At most that of 38 degrees
+    let angle_tan: float3 = min(float3(tilt(geometry_n, n0), tilt(geometry_n, n1), tilt(geometry_n, n2)),
+        float3(PI * 0.25f));
     // Keep geometry offset within reasonable range
     return clamp(dot(diffs * angle_tan, uvw), 0.0f, min_edge_length * 0.125f);
 }
