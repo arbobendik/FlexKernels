@@ -1983,7 +1983,7 @@ int main(int argc, char** argv) {
         uint32_t state = hash(N);
         MediumRay ray = {false, 0, 0, 1e6f};
         const float at = track_0(&met, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), ZERO, V(0, 0, 1), 1e6f, &state, &weight,
-            &glowing, &ray, false, false, 0);
+            &glowing, &ray, false, false);
         const bool apart = fabs(passed / N - T) > 0.005 || fabs(glowed / N - (1 - T) / sigma) > 0.01 || !(at < 1e6f)
             || fabs(met.extinction.x - sigma / 2) > 1e-6f || keyless;
         failed += apart;
@@ -2048,7 +2048,7 @@ int main(int argc, char** argv) {
                 V weight = ONE;
                 MediumRay ray = {false, 0, 0, 2.5f};
                 met[c] += (track_0(&at, fog, ZERO, V(0.48f, 0.36f, 0.8f), 2.5f, &state, &weight, &glowed, &ray, false,
-                    false, 0) < 2.5f) * weight.x / (1 << 18);
+                    false) < 2.5f) * weight.x / (1 << 18);
             }
         }
         const bool off = fabs(pass[1] - T) > 0.005 || fabs(pass[0] - T) > 0.005 || fabs(glow[1] - light) > 0.01
@@ -2092,7 +2092,7 @@ int main(int argc, char** argv) {
             const V through = passing_hook(Medium{s, e}, alone, ZERO, dir, 0, d, &state, ray, false, &glow);
             Medium at = {s, e};
             state = hash(i + N);
-            const float along = track_0(&at, alone, ZERO, dir, d, &state, &weight, &glowing, &ray, false, false, 0);
+            const float along = track_0(&at, alone, ZERO, dir, d, &state, &weight, &glowing, &ray, false, false);
             kept &= at.extinction.x == e.x && at.scatter.z == s.z;
             for (int c = 0; c < 3; c++) {
                 passed[c] += double(through[c]) / N, lit[c] += double(glow[c]) / N, met[c][1] += double(glowing[c]) / N;
@@ -2130,7 +2130,7 @@ int main(int argc, char** argv) {
             MediumRay ray = {false, 0, 0, 3};
             Medium at = camera_fog;
             const float along = track_0(&at, Vector<uint32_t, 2>(0, 0xFFFFFFFFu), V(0.5f, 0.5f, 3), V(0, 0, -1), 3, &state,
-                &weight, &glow, &ray, false, false, 0);
+                &weight, &glow, &ray, false, false);
             first += along < 1 ? double(weight.x) / N : 0;
         }
         const bool off = fabs(first - (1 - exp(-0.9))) > 0.002;
@@ -2355,6 +2355,9 @@ int main(int argc, char** argv) {
         };
         // 5a. The prism channel by channel, the wavelength drawn at its caster; and undispersed
         check("dispersive prism by channel", prism_cam, prism_dir, 3, 1 << 16);
+        mesh_mat.albedo = V(0.8f, 0.4f, 0.1f);
+        check("tinted dispersive prism by channel", prism_cam, prism_dir, 3, 1 << 16);
+        mesh_mat.albedo = ONE;
         mesh_mat.dispersion = 0;
         check("prism, dispersion off", prism_cam, prism_dir, 3);
         // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period
@@ -3018,6 +3021,30 @@ int main(int argc, char** argv) {
         failed += !told, camera_fog = none;
         printf("  the sky at depth %u past skin, of %u, and %u from within, of 0%s\n", deepest[1], deepest[0], deepest[2],
             told ? "" : "  FAILED");
+        // Skin, fog of it, a body that only absorbs and glass of two tints, a white sky about them, seen through a ball of
+        // glass that parts light as through one that parts none: colours part by the indices alone, no tint and no medium is
+        // another past the parting
+        Material parting = dielectric(1.5f), tinted = dielectric(1.5f);
+        tinted.albedo = V(0.75f, 0.4f, 0.05f);
+        Medium within[4] = {scene[0].volume, scene[0].volume, {ZERO, V(0.1f, 0.5f, 2)}, none};
+        within[0] = {V(18, 9, 9), V(20, 20, 50), 0x1p-11f}, within[1] = {V(3.6f, 1.8f, 1.8f), V(4, 4, 10), 0};
+        for (int body = 0; body < 4; body++) for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
+            const char* names[4] = {"skin", "fog", "absorbing", "tinted"};
+            double due = 0, due_se = 0;
+            for (const float spread : {0.0f, 0.1f}) {
+                parting.dispersion = spread;
+                scene = {{V(0, 0, 3), 0.8f, false, parting, 1, true, none},
+                    {ZERO, 1, false, body == 3 ? tinted : dielectric(1.4f), 1, body < 3, within[body]}};
+                const double got = furnace(spread == 0 ? "through a ball of glass" : "  that parts light", V(0, 0, 6),
+                    V(0, 0, 3), 0.1f, NAN, failed);
+                if (spread == 0) { due = got, due_se = furnace_se; continue; }
+                const bool same = fabs(got - due) < 0.015 * due + 4 * hypot(due_se, furnace_se);
+                failed += !same;
+                printf("%s behind it, %c: %.4f +- %.4f of %.4f%s\n", names[body], "rgb"[furnace_channel], got, furnace_se,
+                    due, same ? "" : "  FAILED");
+            }
+        }
+        furnace_channel = 0;
         // and behind a rough face, whose facets' bounces hold what it stops
         Material frosted = dielectric(1.4f);
         frosted.roughness = 0.5f;
