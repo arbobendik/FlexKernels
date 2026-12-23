@@ -839,7 +839,6 @@ static const uint RELIEF_MOST = 1024u;
 // while glass' smooth_n points out as ever
 [ForceInline] func reliefMet(inout surface: Surface, dir: float3, clear: bool = false) {
     __target_switch {
-    case wgsl: break;
     default:
         var G: float3;
         var shown: float;
@@ -900,8 +899,11 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
 SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
 SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
-SURFACE_FIELD(float3, relief_n, surfaceRelief, float3(0.0f))
-SURFACE_FIELD(float, groove, surfaceGroove, 0.0f)
+// On wgsl by the scene's switch
+#define RELIEF_FIELD(T, field, F, none) [ForceInline] func F(surface: Surface) -> T { \
+    __target_switch { case wgsl: if (!reliefFeature()) return none; return surface.field; default: return surface.field; } }
+RELIEF_FIELD(float3, relief_n, surfaceRelief, float3(0.0f))
+RELIEF_FIELD(float, groove, surfaceGroove, 0.0f)
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
 #define SCENE_DECL_CUDA(T, N, P, C) public T N P;
 #ifdef FK_BDPT
@@ -920,7 +922,7 @@ SURFACE_FIELD(float, groove, surfaceGroove, 0.0f)
     /* sample's ray to the sky for a lobe: past what is hidden from its kind, for a diffuse one from shadow rays */ \
     XB(bool, veiledUsed, (), false, "fcptVeiledUsed()") \
     /* Whether any surface has a bump or a normal map (Surface's relief_n) */ \
-    XB(bool, reliefUsed, (), false, "fcptReliefUsed()") \
+    XB(bool, reliefUsed, (), reliefFeature(), "fcptReliefUsed()") \
     X(float3, veilTransmittance, (Ray ray, float l, uint kind, uint lobe, uint depth, Hit light, uint random_state), \
         "vec3<f32>(1.0)", "fcptVeilTransmittance($0, $1, $2, $3, $4, $5, $6)") \
     /* Whether a ray starts within a body, a medium's or a transmitting one, hidden from its kind: it is outside it */ \

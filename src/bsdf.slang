@@ -461,6 +461,8 @@ FEATURE(coatUsed, ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT tr
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
 FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
+// Bumps lit as the relief they stand for: a constant on wgsl, elsewhere the scene's own word (reliefUsed)
+[ForceInline] public bool reliefFeature() { __target_switch { ON_WGSL("(RELIEF)") default: return false; } }
 // Whether some surface is rough and clear or a metal of anisotropy: a walk's consumer without any leaves out what their
 // facets bounce on, so that a wrong no loses that light
 #ifdef FK_NOISE_LINKED
