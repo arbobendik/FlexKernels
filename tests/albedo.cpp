@@ -769,6 +769,21 @@ int main() {
         failed |= bad > 0;
         printf("smallest glossy toons: %d of 3000 draws without a density%s\n", bad, bad > 0 ? "  FAILED" : "");
     }
+    // Glass of a specular level that isn't 1 passes the same along one path from either side, F at the angle outside:
+    // level 2, index 1.5, 36 degrees within, 61.8 outside: 1 - F = 0.856943, by Schlick's F0 and Fresnel apart from this code
+    for (const bool inside : {true, false}) {
+        const Material glass = {WHITE, BLACK, 0, 0, 1, 1.5f, BLACK, WHITE, 2};
+        const float s = 0.5877853f * (inside ? 1 : 1.5f);
+        const V d(-s, 0, sqrtf(1 - s * s) * (inside ? 1 : -1));
+        double passed = 0;
+        for (unsigned i = 0; i < 1u << 18; i++) {
+            const SampleBSDF x = sampleBSDF(d, UP, glass, inside ? 1.5f : 1, inside ? 1 : 1.5f, hash(i), Vector<float, 2>(0, 0));
+            if (x.unit_direction.z * d.z > 0) passed += x.throughput.x / (1 << 18);
+        }
+        const bool bad = !(fabs(passed - 0.856943) < 4e-3);
+        failed |= bad;
+        printf("glass of specular level 2 passes from %s %.4f of 0.8569%s\n", inside ? "inside" : "outside", passed, bad ? "  FAILED" : "");
+    }
     // Light from one side
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
