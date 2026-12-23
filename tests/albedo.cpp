@@ -739,6 +739,14 @@ int main() {
             off, replayed, lobes[0], lobes[1], lobes[2], lobes[5], off > 0 ? "  FAILED" : "");
     }
     {
+        // A metal nearly black, its F82 tint 0, straight on: by definition its albedo of the light, however little
+        Material metal = {V(1e-6f), BLACK, 0, 1, 0, 1.5f, BLACK, BLACK, 1};
+        const float x = sampleBSDF(-UP, UP, metal, 1, 1.5f, 7, Vector<float, 2>(0, 0)).throughput.x;
+        const bool bad = !(fabs(x / 1e-6 - 1) < 0.01);
+        failed |= bad;
+        printf("metal of albedo 1e-6 returns %.3g%s\n", x, bad ? "  FAILED" : "");
+    }
+    {
         // Half a brushed metal of albedo 0: what its facets return in front is the same whether the other half, black in
         // front, lets light through behind or not
         double front[2] = {};
