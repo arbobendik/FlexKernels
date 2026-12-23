@@ -473,6 +473,12 @@ V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, 
     sms_sum += lit.x, sms_sum2 += double(lit.x) * lit.x;
     return lit;
 }
+bool HookScene_manifoldRefound_0(ManifoldTrail_0 trail, V light, Hit lit, uint32_t seed) {
+    chained = true;
+    const bool found = manifold_refound_hook(trail, light, lit, seed);
+    chained = false;
+    return found;
+}
 // The last, to the light or the sky, as a shadow ray's, but blocked by what shadow rays alone pass
 V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fill, uint32_t state, uint32_t depth, uint32_t lobe,
     bool surface, float length, float width, Hit left, Hit light) {
@@ -747,6 +753,9 @@ void HookScene_waveSave_0(uint32_t path, WaveState_0 s, uint32_t key) {
 }
 void HookScene_waveLoad_0(uint32_t path, WaveState_0* s) { *s = wave_states[path]; }
 static WaveRestir_0 wave_restirs[RP];
+static ManifoldTrail_0 wave_trails[RP];
+void HookScene_waveTrailSave_0(uint32_t path, ManifoldTrail_0 trail) { wave_trails[path] = trail; }
+void HookScene_waveTrailLoad_0(uint32_t path, ManifoldTrail_0* trail) { *trail = wave_trails[path]; }
 void HookScene_waveSaveRestir_0(uint32_t path, WaveRestir_0 s) { wave_restirs[path] = s; }
 void HookScene_waveLoadRestir_0(uint32_t path, WaveRestir_0* s) { *s = wave_restirs[path]; }
 uint32_t HookScene_waveKey_0(Hit hit) { return hit.instance_index == 0xFFFFFFFFu ? 1000u : hit.instance_index; }
