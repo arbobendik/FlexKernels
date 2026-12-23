@@ -2040,14 +2040,13 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
         sampled.pdf *= leaves;
         // Stopped, it goes on as a stretched metal's or as glass's by their shares of onward, a round metal's part ends
         let share: float = rgb_to_greyscale(w.brushed) / max(rgb_to_greyscale(w.onward), LEAST_NORMAL);
-        let metal: bool = !refracts && pcg(stream(random_state, STREAM_FACETS + 3u)).value < share;
+        let metal: bool = true;
         let onward: float3 = select((w.onward - w.brushed) / (1.0f - share), w.brushed / share, metal);
         sampled.throughput = select(select(w.F * carried, onward, stopped) / w.p_reflect, refractBSDF(1.0f, material, w),
             refracts);
         if (!stopped) return sampled;
         let height: float = facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), refracts);
-        if (metal) return bounceOn<true>(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
-        return bounceOn<false>(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
+        return bounceOn<true>(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
     }
     // Refractive case
     if (u - toon_share < w.p_diffuse + w.p_refract) {
@@ -2062,8 +2061,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // Rough glass and stretched metals: a bounce that another facet stops bounces on there, not lost: Smith's microsurface
 static const uint STREAM_FACETS = 640u;
 [CudaDeviceExport] public func bouncesOn(material: Material, eta_i: float, eta_o: float) -> bool {
-    return roughGlassUsed() && ((material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f
-        && eta_i != eta_o && !isThin(material)) || brushedMetal(material));
+    return roughGlassUsed() && brushedMetal(material);
 }
 // Whether anisotropicFrame stretches a metal's facets
 [ForceInline] func brushedMetal(material: Material) -> bool {
