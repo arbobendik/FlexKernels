@@ -1171,21 +1171,22 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         e = scene.majorantCells(keyed, origin + direction);
     }
     const float3 d = e.xyz - c.xyz, delta = abs(1 / d);
-    const int n = int(c.w);
     const int3 step = int3(sign(d));
     const float2 grid = cellsSpan(c, d);
+    const int n = int(select(0.0f, c.w, grid.y > grid.x));  // No cells for a ray that misses them
     int3 cell = clamp(int3(floor(c.xyz + d * grid.x)), int3(0), int3(n - 1));
     float3 next = select(delta, (float3(cell) + float3(d > 0) - c.xyz) / d, d != 0);
     // A varying volume alone adds only inside its own box, its cells' [0, w]: a face of it a ray misses (one within
     // MARGIN of a vertex) leaves its slot set past the box, where it adds nothing
     float enter = 0, leave = 1e30f;
     if (alone) {
-        const float4 a = scene.majorantCells(materials.y, origin);
-        const float4 b = scene.majorantCells(materials.y, origin + direction);
-        if (a.w > 0) {
-            const float2 box = cellsSpan(a, b.xyz - a.xyz);
-            enter = box.x, leave = box.y;
+        float2 box = grid;  // Its cells the ones walked, asked already
+        if (keyed != materials.y) {
+            c = scene.majorantCells(materials.y, origin);
+            e = scene.majorantCells(materials.y, origin + direction);
+            box = cellsSpan(c, e.xyz - c.xyz);
         }
+        if (c.w > 0) enter = box.x, leave = box.y;
     }
     // passing a constant volume alone: weight *= exp(-extinction * its length in the box), by channel, its majorant but
     // the largest of them (a volume's around, stored negative, is gray); exact at once where the medium around is
@@ -1204,7 +1205,7 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     }
     float along = 0;
     for (float depth = -log(1 - random(state));;) {
-        const bool within = along >= grid.x && grid.y > grid.x && all(cell >= 0) && all(cell < n);
+        const bool within = along >= grid.x && all(uint3(cell) < uint(n));  // A cell below 0 wraps past n
         const bool adds = along >= enter && along < leave;
         const float first = min(next.x, min(next.y, next.z));
         // Each cell's bound, and the whole's past them, with the volume alone's majorant added inside its box
