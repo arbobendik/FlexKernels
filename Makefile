@@ -159,7 +159,10 @@ build/cpp-bdpt/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 $< -target cpp -o $@
 
 # A test's program: its source, the kernels it includes and their hooks' defaults
-PROGRAM = $(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -I$(dir $(filter %.o,$^)) $^ -o $@
+define PROGRAM
+$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections $(1) -I$(dir $(filter %.o,$^)) $^ -o $@
+@echo "$@ leaves to tests/defaults.mjs:" $$(nm -C $@ | sed -nE 's/^\S+ [WV] (HookScene_(\w+)_0|(fcpt\w+))\(.*/\2\3/p' | sort -u)
+endef
 build/dispersion-cpu build/summing-cpu build/scatternee-cpu build/flight-cpu \
 		build/shadowmedia-cpu build/media-cpu build/pathray-cpu build/closures-cpu: build/%-cpu: tests/%.cpp build/cpp-restir/hooks.o
 	$(PROGRAM)
@@ -177,7 +180,7 @@ build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: \
 		-DFK_BDPT_STRATEGY=$* $< -target cpp -o $@
 
 build/bdpt-s1-cpu build/bdpt-s3-cpu: build/bdpt-s%-cpu: tests/bdpt.cpp build/cpp-bdpt-s%/hooks.o
-	$(PROGRAM) -DBDPT_STRATEGY=$*
+	$(call PROGRAM,-DBDPT_STRATEGY=$*)
 
 build/noise-cpu: tests/noise.cpp build/cuda-restir/noise.cpp
 	$(CXX) -std=c++20 -O2 -Ibuild/cuda-restir -I$(SLANG_PATH)/include $< -o $@
