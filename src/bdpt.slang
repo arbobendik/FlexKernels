@@ -1495,11 +1495,11 @@ struct BdptJoining {
 
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media, RGB up to its first dispersive vertex and at the sample's wavelength hero past it as
-// the path tracer's, every strategy's contribution and the emission seen directly to color, splats to the
-// film
+// the path tracer's, every strategy's contribution and the emission seen directly to color, that to glow as well,
+// splats to the film
 func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
     inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, spectral_weight: float3,
-    inout parts: uint, inout color: float3) {
+    inout parts: uint, inout color: float3, inout glow: float3) {
     // The camera: dVCM = Mis(1 / PDF_camera), dVC = 0, its segment from the near plane in the camera's medium
     var ray: Ray = Ray(dom.x0, normalize(dom.x1 - dom.x0));
     let camera: CameraPdf = scene.cameraPdf(dom.x0, ray.unit_direction);
@@ -1636,7 +1636,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             lamps_t = t;
             if (!left && any(emission > float3(0.0f))) {
                 if (t == 1u) {
-                    color += bdptColor(beta * emission, wavelength, spectral_weight);
+                    let met: float3 = bdptColor(beta * emission, wavelength, spectral_weight);
+                    color += met;
+                    glow += met;
                 } else if (t <= last && lit) {
                     color += bdptColor(beta * emission, wavelength, spectral_weight)
                         * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share);
@@ -1678,7 +1680,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             surface.smooth_n);
         if (any(emission > float3(0.0f))) {
             if (t == 1u) {
-                color += bdptColor(beta * emission, wavelength, spectral_weight);
+                let met: float3 = bdptColor(beta * emission, wavelength, spectral_weight);
+                color += met;
+                glow += met;
             } else if (t <= last && lit) {
                 color += bdptColor(beta * emission, wavelength, spectral_weight)
                     * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share);
@@ -1936,9 +1940,12 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
                 spectral_weight, parts, lights, start);
             if (begun) {
                 var met: float3 = float3(0.0f);
+                var glow: float3 = float3(0.0f);
                 bdptSample(scene, path, seed, last, share, count, lights, start, hero, spectral_weight,
-                    parts, met);
+                    parts, met, glow);
                 color += by * met;
+                // Once a sample, its other parts seeing directly the same
+                if (scene.passUsed() && part == 0u) scene.viewedLight(UINT_MAX, glow * scale);
             }
         }
     }
