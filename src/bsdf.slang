@@ -875,7 +875,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 #endif
 
-[CudaDeviceExport] public func coatFrame(material: Material, n: float3) -> CoatFrame {
+// Without what its inner face returns, which the weights alone read
+[ForceInline] func coatFace(material: Material, n: float3) -> CoatFrame {
     var frame: CoatFrame = CoatFrame(float3(0.0f), 0.0f, 0.0f, 0.0f);
     if (coatUsed() && material.coat > 0.0f) {
         let given: bool = dot(material.coat_normal, material.coat_normal) > 0.0f;
@@ -884,8 +885,13 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             n_c = normalize(material.coat_normal);
         }
         let ior: float = max(material.coat_ior, 1.01f);
-        frame = CoatFrame(facing(n_c, n), material.coat_roughness * material.coat_roughness, ior, coatInner(ior));
+        frame = CoatFrame(facing(n_c, n), material.coat_roughness * material.coat_roughness, ior, 0.0f);
     }
+    return frame;
+}
+[CudaDeviceExport] public func coatFrame(material: Material, n: float3) -> CoatFrame {
+    var frame: CoatFrame = coatFace(material, n);
+    if (coatUsed() && material.coat > 0.0f) frame.inner = coatInner(frame.ior);
     return frame;
 }
 
@@ -1155,6 +1161,13 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return above * (1.0f - coat.x) * layerAgain(float3(coat.x), under) * (1.0f - gloss.x) * layerAgain(float3(gloss.x), over);
 }
 
+// A stretched gloss's alphas for a mean over the azimuth, by the two of Gauss and Chebyshev, cos^2 = (1 +- sqrt(1/2)) / 2,
+// at a cosine of 0.5; an even one's own
+[ForceInline] func evenAlphas(frame: AnisotropicFrame, alpha: float) -> float2 {
+    if (!(frame.alphas.x > 0.0f)) return float2(alpha);
+    return float2(stretchedAlpha(frame.alphas, 0.8535534f, 0.5f), stretchedAlpha(frame.alphas, 0.1464466f, 0.5f));
+}
+
 // A white diffuse under a gloss takes what it leaves of the light coming in, a(l) = 1 - E(l), as of that going out, a(v), which
 // lobeWeights draws: BSDF = a(v) * a(l) / (PI * A), A = 2 * integral_0^1 mu * a(mu) dmu
 // => toward v integral BSDF * n_dot_l dl = a(v), and of one light from l a(l) leaves: with what the gloss returns, 1 each
@@ -1170,10 +1183,7 @@ static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.92
 static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
 [noinline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
     let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
-    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
-    var even: float2 = float2(material.roughness * material.roughness);
-    if (frame.alphas.x > 0.0f)
-        even = float2(stretchedAlpha(frame.alphas, 0.8535534f, 0.5f), stretchedAlpha(frame.alphas, 0.1464466f, 0.5f));
+    let even: float2 = evenAlphas(anisotropicFrame(material, n_i), material.roughness * material.roughness);
     let first: uint = select(0u, 4u, rgb_to_greyscale(material.sheen) > 0.0f);
     var mean: float3 = float3(0.0f);
     for (var i: uint = first; i < first + 4u; i++) {
@@ -1194,14 +1204,12 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let alpha: float = material.roughness * material.roughness;
     var toward: float = alpha;
-    var even: float2 = float2(alpha);
+    let even: float2 = evenAlphas(frame, alpha);
     if (frame.alphas.x > 0.0f) {
-        // Stretched: its alpha toward l, and the mean over the azimuth by the two of Gauss and Chebyshev,
-        // cos^2 = (1 +- sqrt(1/2)) / 2, at a cosine of 0.5
+        // Stretched: its alpha toward l
         let w: float3 = anisotropicLocal(l, frame.tangent, n_i);
         let x2: float = w.x * w.x;
         toward = stretchedAlpha(frame.alphas, x2 / max(x2 + w.y * w.y, LEAST_NORMAL), mu);
-        even = float2(stretchedAlpha(frame.alphas, 0.8535534f, 0.5f), stretchedAlpha(frame.alphas, 0.1464466f, 0.5f));
     }
     if (sheenUsed() || coatUsed()) {
         var coat_frame: CoatFrame = coatFrame(material, n_i);
@@ -1264,11 +1272,16 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 }
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v)
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, material: Material) -> float3 {
-    let coat_frame: CoatFrame = coatFrame(material, n_i);
+    let coat_frame: CoatFrame = coatFace(material, n_i);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let mean: float3 = layersMean(0.0f, n_i, material, coat_frame);
     return metalSeen(v, n_i, mean, material, coat_frame, frame, false)
         * metalSeen(l, n_i, mean, material, coat_frame, frame, true);
+}
+
+// r = sqrt(specular_level) * |eta_i - eta_o| / (eta_i + eta_o)
+[ForceInline] func glossR(material: Material, eta_i: float, eta_o: float) -> float {
+    return min(sqrt(material.specular_level) * abs(eta_i - eta_o) / (eta_i + eta_o), 1.0f - BIAS);
 }
 
 // The weights and shares of the lobes at a vertex, each by the facets reaching out_dir through it
@@ -1279,11 +1292,11 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 [CudaDeviceExport] public func lobeWeights(in_dir: float3, v: float3, n_i: float3, h: float3, coat_h: float3,
     ggx_n: float3, coat_n: float3, frame: AnisotropicFrame, sheen_profile: SheenProfile, coat_frame: CoatFrame,
     material: Material, eta_i: float, eta_o: float) -> Weights {
-    // r = sqrt(specular_level) * |eta_i - eta_o| / (eta_i + eta_o)
+    // r = glossR
     // F0 = r^2
     // F0 = ((eta_level - 1) / (eta_level + 1))^2
     // => eta_level = (1 + r) / (1 - r)
-    let r: float = min(sqrt(material.specular_level) * abs(eta_i - eta_o) / (eta_i + eta_o), 1.0f - BIAS);
+    let r: float = glossR(material, eta_i, eta_o);
     let f0: float = r * r;
     let eta_level: float = (1.0f + r) / (1.0f - r);
     // Sheen: albedo, sheen_profile's
@@ -2084,7 +2097,7 @@ struct Toward {
 // Its pdf is minus the last bounce's density, for its weight against a light sample alone: BSDF() holds the first bounce
 [noinline] func bounceOn<let METAL: bool>(first: SampleBSDF, start: float, stopped: Random, n_i: float3, alpha: float,
     frame: AnisotropicFrame, material: Material, eta_i: float, eta_o: float, inout toward: Toward) -> SampleBSDF {
-    let r: float = min(sqrt(material.specular_level) * abs(eta_i - eta_o) / (eta_i + eta_o), 1.0f - BIAS);
+    let r: float = glossR(material, eta_i, eta_o);
     let eta_level: float = (1.0f + r) / (1.0f - r);
     var ray: SampleBSDF = first;
     var height: float = start;
@@ -2152,7 +2165,7 @@ struct Toward {
     let n_i: float3 = facing(n, v);
     var state: uint = random_state;
     return Facets(sampleHalfVector(v, n_i, material.roughness * material.roughness, anisotropicFrame(material, n_i),
-        state, NOISE_HALF_1), coatHalf(v, coatFrame(material, n_i), random_state));
+        state, NOISE_HALF_1), coatHalf(v, coatFace(material, n_i), random_state));
 }
 
 // sampleBSDF's coat microfacet, drawn from random_state as sampleBSDF draws it: the VNDF's of alpha_c about n_c, 0
