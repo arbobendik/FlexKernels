@@ -6,5 +6,5 @@ const TRUE = ["MediaUsed", "CameraMediaUsed", "ShadowFirst", "ReservoirsKept", "
 console.log('#include "pathtracer.cpp"');
 for (const [, result, call, name] of readFileSync(process.argv[2], "utf8").matchAll(/^(\S.*?) +(HookScene_(\w+)_0\(.*\));$/gm))
   console.log(`${result} ${call} { ${result === "void" ? "" : `return ${NONE.includes(name) ? "0xFFFFFFFFu" : "{}"};`} }`);
-for (const [, name] of readFileSync("tests/hooks.h", "utf8").matchAll(/fcpt(\w+)/g))
-  console.log(`bool fcpt${name}() { return ${TRUE.includes(name)}; }`);
+for (const [, name, given] of readFileSync("tests/hooks.h", "utf8").matchAll(/fcpt(\w+)\((.*?)\)/g))
+  console.log(`bool fcpt${name}(${given}) { return ${TRUE.includes(name)}; }`);
