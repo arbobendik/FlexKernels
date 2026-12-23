@@ -1999,8 +1999,10 @@ func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
-            // A groove's further bounce by the kind it leaves by: through glass where it ends past the face
-            let kind: uint = select(slotKind(i, surface.material, refracted), BOUNCE_TRANSMISSION, further && past);
+            // A groove's further bounce by the kind it leaves by: through glass where it ends past the face, glossy where glass
+            // lets it back out
+            var kind: uint = slotKind(i, surface.material, refracted);
+            if (further && (past || i == 1u)) kind = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
             let rival: bool = competing && metAlso(hidden >> 4u, kind);
             let ratio: float = select(0.0f, mis[i] / density, rival && density != 0.0f);
             if (((hidden >> (kind / 6u)) & 1u) != 0u) terms[i] = float3(0.0f);
