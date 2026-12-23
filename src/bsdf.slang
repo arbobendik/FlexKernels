@@ -750,7 +750,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let s: float = clamp(material.toon.z / material.toon.x, 0.0f, 1.0f) * PI / 2.0f;
     let b: float = min(a + s, PI / 2.0f);
     // view = P(theta_v)
-    let view: float = toonP(acos(min(dot(n_i, v), 1.0f)), a, s);
+    let view: float = toonP(angleTo(n_i, v), a, s);
     var axis: float3 = n_i;
     if (glossy) {
         axis = normalize(2.0f * dot(n_i, v) * n_i - v);
@@ -761,6 +761,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [ForceInline] public func isToon(material: Material) -> bool {
     return abs(material.toon.x) > 0.0f;
 }
+// The angle between two directions, by its sine too, as the cosine of one under 3e-4 rounds to 1
+[ForceInline] func angleTo(a: float3, b: float3) -> float { return atan2(length(cross(a, b)), dot(a, b)); }
 // P(t) = 1 below a, 1 - (t - a) / s up to a + s, 0 beyond
 [CudaDeviceExport] public func toonP(t: float, a: float, s: float) -> float {
     return select(max(1.0f - (t - a) / max(s, BIAS), 0.0f), 1.0f, t < a);
@@ -770,7 +772,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // H(t) = integral_0^t P sin = 1 - cos(min(t, a)) + (1 + a / s) * (cos(a) - cos(t))
 //      - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s beyond a, glossy
 [CudaDeviceExport] public func toonIntegral(t: float, a: float, s: float, glossy: bool) -> float {
-    var integral: float = select(sin(min(t, a)) * sin(min(t, a)) / 2.0f, 1.0f - cos(min(t, a)), glossy);
+    // 1 - cos(x) = 2 * sin(x / 2)^2, no 0 for the least toon
+    let half: float = sin(min(t, a) / 2.0f);
+    var integral: float = select(sin(min(t, a)) * sin(min(t, a)) / 2.0f, 2.0f * half * half, glossy);
     if (t > a && s > 0.0f) {
         if (glossy) integral += (1.0f + a / s) * (cos(a) - cos(t)) - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s;
         else integral += (1.0f + a / s) * (cos(2.0f * a) - cos(2.0f * t)) / 4.0f
@@ -1332,7 +1336,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // => PDF = p_toon * P(theta_l) * n_dot_l / K
     // Glossy: PDF = p_toon * P(alpha) / W, cos(alpha) = l . axis
     let n_i_dot_l: float = dot(n_i, l);
-    let t: float = acos(clamp(select(n_i_dot_l, dot(l, profile.axis), profile.glossy), -1.0f, 1.0f));
+    let t: float = angleTo(l, select(n_i, profile.axis, profile.glossy));
     return select(0.0f, w.p_toon * toonP(t, profile.a, profile.s) * select(n_i_dot_l, 1.0f, profile.glossy)
         / profile.norm, profile.glossy || n_i_dot_l > 0.0f);
 }
