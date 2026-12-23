@@ -1241,10 +1241,20 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
     if (passing) crossing.lobe |= LOBE_PASSING;
     // The light tree's sample
     let light: TreeSample = sampleLightTree(scene, p, select(nee.smooth_n, float3(0.0f), medium),
-        select(nee.geometry_n, float3(0.0f), medium), nee.offset, nee.sided, address, crossing);
+        select(nee.geometry_n, float3(0.0f), medium), nee.offset, nee.sided, address, crossing, false);
     if (scene.shadowsApart() && any(light.radiance > float3(0.0f))) {
-        color = select(1.0f, -1.0f, passing) * beta * bdptWalked(scene, surface, medium, g, in_dir, light, hero, competing)
-            * bdptStrategy(1.0f, 2u);
+        // Whole past what shadow rays pass by and paths meet, as the path tracer's (metBy)
+        var met: uint = 0u;
+        if (scene.shadowlessUsed() && light.density > 0.0f) {
+            let start: float3 = p + nee.offset * select(nee.smooth_n * select(1.0f, sign(dot(nee.geometry_n, light.dir)), nee.sided),
+                float3(0.0f), medium);
+            var left: Hit = noHit();
+            if (hair) left = context.own;
+            met = metBy(scene, Ray(start, light.dir), shadowLength(light.emitter_point - start), !medium && !hair,
+                left, light.emitter);
+        }
+        color = select(1.0f, -1.0f, passing) * beta * bdptWalked(scene, surface, medium, g, in_dir, light, hero, competing && met == 0u)
+            * bdptStrategy(select(0.0f, 1.0f, met < MET_GLOW), 2u);
     }
     if (weighed && any(light.radiance > float3(0.0f))) {
         var f: float3x3;
@@ -1315,11 +1325,16 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
             // The path tracer samples no sky at hair, nor in a medium without fogSkyUsed
             if (scene.shadowsApart() && !hair && (scene.fogSkyUsed() || !medium) && any(radiance > float3(0.0f))) {
                 var walked: float3 = radiance;
+                var met: uint = 0u;
+                if (scene.shadowlessUsed() && competing) {
+                    if (medium) met = metBy(scene, Ray(p, dir), POW32, false, noHit(), noHit());
+                    else met = skyPast(scene, p, surface, is_inside, dir);
+                }
                 if (scene.fogSkyUsed() && medium) {
-                    walked *= skyPhase(scene, g, in_dir, dir, competing);
+                    walked *= skyPhase(scene, g, in_dir, dir, competing && met == 0u);
                     if (scene.worldReadsPath()) walked *= scene.env_map_sample(dir, b, LOBE_DIFFUSE);
                 } else {
-                    walked *= bdptWalkedSky(scene, surface, in_dir, dir, pdf, hero, is_inside, competing,
+                    walked *= bdptWalkedSky(scene, surface, in_dir, dir, pdf, hero, is_inside, competing && met == 0u,
                         context.depth);
                 }
                 color += select(1.0f, -1.0f, passing) * beta * walked * bdptStrategy(1.0f, 2u);
