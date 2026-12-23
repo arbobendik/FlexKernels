@@ -1649,7 +1649,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         return ior;
     }
     let b: float = (ior - 1.0f) * dispersion / (1.0f / (LINE_F * LINE_F) - 1.0f / (LINE_C * LINE_C));
-    return ior + b * (1.0f / (wavelength * wavelength) - 1.0f / (LINE_D * LINE_D));
+    let n: float = ior + b * (1.0f / (wavelength * wavelength) - 1.0f / (LINE_D * LINE_D));
+    // Cauchy's curve falls below 1, and below 0, at Abbe numbers under 0.66
+    return select(n, max(n, 1.0f), ior >= 1.0f);
 }
 
 // w(λ), linear between the nodes
