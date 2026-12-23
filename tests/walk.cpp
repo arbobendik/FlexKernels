@@ -75,6 +75,7 @@ static int sides = 0, side_misfits = 0;
 // A lamp of this radius and radiance no light sample picks, which rays pass, shadow rays without meeting it
 static float lamp_radius = 0, lamp_glow = 0;
 static const V LAMP(3, 0, 0);
+static V lamp_pos = LAMP;
 static bool lamp_soft = false;  // Or a soft one, a disk facing where the ray was last bent
 static uint32_t lamp_veiled = 0;  // The kinds of rays it is hidden from
 static bool lamp_sampled = false;  // Light samples pick it
@@ -137,9 +138,9 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
         }
     }
     if (lamps && lamp_radius > 0 && !(kind < 24 && lamp_veiled >> kind / 6 & 1) && !left.is_point_light) {  // The one lamp, left out where the ray goes on past it
-        const V to = LAMP - ray.origin, faced = to + scaled(ray.unit_direction, gone);
+        const V to = lamp_pos - ray.origin, faced = to + scaled(ray.unit_direction, gone);
         const float t = lamp_soft ? dotv(to, faced) / dotv(ray.unit_direction, faced)
-            : raySphere_0(LAMP, lamp_radius, &ray, hit.distance);
+            : raySphere_0(lamp_pos, lamp_radius, &ray, hit.distance);
         const V on = scaled(ray.unit_direction, t) - to;
         if (!lamp_soft || t > 0 && dotv(on, on) <= lamp_radius * lamp_radius)
         if (t < hit.distance) hit = {Vector<float, 2>(0, 0), 1000000u, 0, 1, t};
@@ -165,6 +166,26 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
     }
     return hit;
 }
+// A mesh's normal mapped as a host maps it, the same to its paths and to SMS: tilted along x by map_amp sin(map_freq x),
+// by map_tilt and by map_len per unit of the length of the segment arriving past 1, as a bump's step grows; none at
+// map_amp 0
+static float map_amp = 0, map_freq = 0, map_tilt = 0, map_len = 0;
+bool fcptManifoldNormalUsed() { return true; }
+static V mappedRaw(V p, float length) {
+    return V(-map_amp * sinf(map_freq * p.x) - map_tilt - map_len * (length - 1), 0, 1);
+}
+Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit hit, float length) {
+    if (map_amp == 0 || hit.instance_index != MESH_INST) return Matrix<float, 4, 4>(0.0f);
+    const Tri& tr = mesh[hit.triangle_index];
+    const V e1 = tr.p[1] - tr.p[0], e2 = tr.p[2] - tr.p[0], p = tr.p[0] + scaled(e1, hit.uv.x) + scaled(e2, hit.uv.y);
+    const float inv = 1 / sqrtf(dotv(mappedRaw(p, length), mappedRaw(p, length)));
+    const float face = e1.x * e2.y - e1.y * e2.x < 0 ? -1 : 1;  // On the side the triangle faces
+    const V n = scaled(mappedRaw(p, length), face * inv);
+    const auto d = [&](V raw) { return scaled(raw - scaled(n, dotv(n, raw)), face * inv); };  // Of the unit normal
+    const V dx = d(V(-map_amp * map_freq * cosf(map_freq * p.x), 0, 0)), dl = d(V(-map_len, 0, 0));
+    return Matrix<float, 4, 4>(n.x, n.y, n.z, 0, dx.x * e1.x, dx.y * e1.x, dx.z * e1.x, 0, dx.x * e2.x,
+        dx.y * e2.x, dx.z * e2.x, 0, dl.x, dl.y, dl.z, 0);
+}
 static V handed_direction;
 static int shaded_misfits = 0;
 static bool unit_normals = true;
@@ -173,7 +194,8 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     if (hit.instance_index == MESH_INST) {
         const Tri& tr = mesh[hit.triangle_index];
         const V ng = scaled(normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0])), mesh_mirrored ? -1 : 1);
-        const V ns = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
+        const Vector<float, 4> mapped = HookScene_manifoldNormal_0(hit, hit.distance).rows[0];
+        const V ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z) : normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
         Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
         if (mesh_halved && tr.p[0].x < 0) surface.material.ior = 1.2f;
         if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
@@ -251,7 +273,7 @@ Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
 }
 LightBounds HookScene_lightBounds_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), tree_empty ? 0.0f : 1.0f, -1};
-    return lamp_sampled ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
+    return lamp_sampled ? LightBounds{lamp_pos, lamp_pos, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
 uint32_t HookScene_lightSlot_0(Hit hit) {
@@ -260,7 +282,7 @@ uint32_t HookScene_lightSlot_0(Hit hit) {
 static bool slot_leaf = false;
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return !tree_empty && (slot_leaf || lamp_sampled || mesh_light != 0xFFFFFFFFu); }
 Light HookScene_light_0(uint32_t) {
-    return lamp_sampled ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
+    return lamp_sampled ? Light{lamp_pos, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
@@ -439,9 +461,14 @@ static int path_draws = 0;
 // The most seeds of one solve and of one check of a path's light, the checks and those that kept it, and the trials and finds of the solves that
 // lit, one of solve_cap seeds having found nothing again
 static long solve_draws_max = 0, check_draws_max = 0, checks = 0, checks_kept = 0, solve_trials = 0, solve_finds = 0, solve_cap = 1L << 40;
+static bool seeds_spread = false;  // Or anywhere on the mesh, which a cone would hardly meet
 Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
     caster_draws++, path_draws++;
     if (mesh.empty() || fmodf(4096 * u.z, 1) * seed_thinning >= 1 || (seeds_once && path_draws > 1)) return NO_HIT;
+    if (seeds_spread) {
+        const float r = sqrtf(u.y);
+        return Hit{Vector<float, 2>(r * (1 - u.z), r * u.z), MESH_INST, std::min(uint32_t(u.x * mesh.size()), uint32_t(mesh.size() - 1)), 0, 1};
+    }
     const V up = fabsf(axis.z) < 0.999f ? V(0, 0, 1) : V(1, 0, 0);
     const V t1 = normv(crossv(up, axis)), t2 = crossv(axis, t1);
     const float cos_max = u.x < 0.5f ? 0.94f : u.x < 0.85f ? 0.57f : -1.0f;
@@ -462,6 +489,7 @@ Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
     return NO_HIT;
 }
 static Medium world = {ZERO, ZERO};
+static double sms_sum = 0, sms_sum2 = 0;  // Of its light
 // SMS at a vertex: FK's own, as the host's direct callable runs it on CUDA
 V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, V spectral_weight) {
     if (mesh.empty()) return ZERO;
@@ -472,6 +500,7 @@ V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, 
     solve_draws_max = std::max(solve_draws_max, caster_draws - drawn);
     // Of a solve that found light: its trials past the first, and whether one of them found it again
     if (lit.x > 0) solve_trials += caster_draws - drawn - 1, solve_finds += caster_draws - drawn < solve_cap;
+    sms_sum += lit.x, sms_sum2 += double(lit.x) * lit.x;
     return lit;
 }
 bool HookScene_manifoldRefound_0(ManifoldTrail_0 trail, V light, Hit lit, uint32_t seed) {
@@ -3208,6 +3237,51 @@ int main(int argc, char** argv) {
         scene[0].tilt = 1.5f, sun_row = 2, sun_col = 8;
         check("floor's smooth normal tilted 86 degrees off its face", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17);
         scene[0].tilt = 0, sun_row = 0, sun_col = 4, mesh_mat.roughness = 0;
+        // 5b''. A flat sheet's normal mapped as a host maps it: waving as sin(8 x), then tilted by the length of the
+        // segment arriving, as a bump's step grows with it. Due: what the floor's directions bring from the sun's pixel,
+        // each bent by the normal it meets, less what that reflects
+        auto bent = [](int n) {
+            double sum = 0;
+            for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
+                const double r = sqrt((i + 0.5) / n), a = 6.283185307179586 * (j + 0.5) / n, z = sqrt(1 - r * r);
+                const V d(r * cos(a), r * sin(a), z), raw = mappedRaw(scaled(d, 1 / z), 1 / z);
+                const V m = scaled(raw, 1 / sqrtf(dotv(raw, raw)));
+                const double c = dotv(d, m), sin2 = 2.25 * (1 - c * c);
+                if (sin2 >= 1 || c <= 0) continue;
+                const double o = sqrt(1 - sin2), rs = (1.5 * c - o) / (1.5 * c + o), rp = (c - 1.5 * o) / (c + 1.5 * o);
+                sum += (1 - 0.5 * (rs * rs + rp * rp))
+                    * HookScene_env_map_sample_0(scaled(d, 1.5f) + scaled(m, o - 1.5 * c), 0, 0).x;
+            }
+            return 0.8 * sum / n / n;
+        };
+        buildSheet(96, 1, -2.0f, 2.0f, -2.0f, 2.0f, [](float, float) { return 1.0f; },
+            [](float, float) { return Vector<float, 2>(0.0f, 0.0f); });
+        const auto kept_bounces = bounces;
+        bounces = 1, map_amp = 0.15f, map_freq = 8.0f;
+        check("mapped normal waving along x", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
+        map_amp = 1e-6f, map_len = 2, sun_row = 1;
+        check("mapped normal tilted by the length arriving", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
+        // A map so fine that its solutions lie under 1e-4 of their distance apart: all the light of a sheet of 8 waves
+        const float half = 6e-4f, wave = 1.5e-4f;
+        buildSheet(1, 1, -half, half, -half, half, [](float, float) { return 1.0f; },
+            [](float, float) { return Vector<float, 2>(0.0f, 0.0f); });
+        map_amp = 0.15f, map_len = 0, map_freq = 6.2831853f / wave, sun_row = 0, seeds_spread = true;
+        {
+            double fine = 0, mean[3], se[3], sd[3];
+            for (int i = 0; i < 4000; i++) {
+                const V raw = mappedRaw(V(half * ((i + 0.5f) / 2000 - 1), 0, 1), 1), n = scaled(raw, 1 / sqrtf(dotv(raw, raw)));
+                const double c = n.z, o = sqrt(1 - 2.25 * (1 - c * c)), rs = (1.5 * c - o) / (1.5 * c + o), rp = (c - 1.5 * o) / (c + 1.5 * o);
+                fine += (1 - 0.5 * (rs * rs + rp * rp)) * HookScene_env_map_sample_0(V(0, 0, 1.5f) + scaled(n, o - 1.5 * c), 0, 0).x / 4000;
+            }
+            fine *= 0.8 / 3.141592653589793 * 4 * half * half;  // Of its solid angle, 1 off and faced
+            sms_sum = sms_sum2 = 0;  // The solver's alone, apart from the sun beside the sheet
+            manifold_on = true, runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, mean, se, sd);
+            const double lit = sms_sum / (1 << 14), error = sqrt(fmax(sms_sum2 / (1 << 14) - lit * lit, 0) / (1 << 14));
+            const bool ok = fabs(lit - fine) <= 3 * error;
+            failed += !ok;
+            printf("manifold mapped normal finer than 1e-4 of the distance: SMS %.4e +- %.1e of %.4e%s\n", lit, error, fine, ok ? "" : "  FAILED");
+        }
+        map_amp = 0, map_len = 0, sun_row = 0, bounces = kept_bounces, seeds_spread = false;
         // 5c. Delta arming: a floor of a smooth specular lobe (IOR 1.5, roughness 0), then of a smooth clear coat, over
         // its diffuse one under the lens and the sun, seen obliquely so its mirror path refracts by the lens toward
         // the sun pixel
@@ -3536,6 +3610,72 @@ int main(int argc, char** argv) {
             failed += !ok;
             printf("manifold sky past a clear slab onto a white floor: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)%s\n",
                 e_off, e_sd, e_on, o_sd, ok ? "" : "  FAILED");
+        }
+        // 5k. G3 SMS fixes: (a) zero-radius lamp through mapped-normal casters, (b) huge sun sphere cone sampling,
+        // (c) skipping pass-1 HDRI SMS at volume vertices when fog_sky is false
+        {
+            // (a) Zero-radius point lamp through a mapped-normal slab (analytic paraxial) and waving bumped sheet
+            buildBox(V(-0.3f, -0.4f, 0.6f), V(0.5f, 0.4f, 1.0f));
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            bounces = 3, cdf = false, sun_rad = 0, sun = true, sun_pos = V(0, 0, 5), sun_intensity = 10;
+            map_amp = 1e-6f, map_freq = 0;
+            const double truth = 0.8 / 3.141592653589793 * 0.96 * 0.96 * 10 / pow(4 + 0.4 / 1.5 + 0.6, 2);
+            double m[3], se[3], sd[3];
+            manifold_on = true; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, m, se, sd, 1u << 20);
+            bool ok = fabs(m[0] - truth) <= fmax(3 * se[0], 1e-3 * truth);
+            failed += !ok;
+            printf("manifold mapped slab, zero-radius lamp: analytic %.5f, SMS %.5f +- %.5f%s\n", truth, m[0], se[0], ok ? "" : "  FAILED");
+            buildSheet(4, 4, -2, 2, -2, 2, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            map_amp = 0.15f, map_freq = 8.0f, bounces = 1, caster_draws_max = 0;
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 12, m, se, sd, 1u << 20);
+            ok = m[0] > 0.03 && m[0] < 0.06 && caster_draws_max < 2000;
+            failed += !ok;
+            printf("manifold bumped sheet, zero-radius lamp: SMS %.5f +- %.5f, max seeds %ld%s\n", m[0], se[0], caster_draws_max, ok ? "" : "  FAILED");
+            sun = false, sun_pos = SUN, sun_intensity = 1e8f, map_amp = map_freq = 0;
+            // (b) Huge sun sphere (R >= MANIFOLD_SUN at z = 1e9) through 1-face sheet, 2-face slab, bumped sheet
+            const float sr = 4.59e6f, ssin = sr / 1e9f;
+            lamp_pos = V(0, 0, 1e9f), lamp_radius = sr, lamp_glow = 1.0f / (3.14159265f * ssin * ssin), lamp_sampled = true;
+            bounces = 1, caster_draws = sms_lit = 0;
+            const double sun1 = 0.8 / 3.141592653589793 * 0.96 / 2.25;
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, m, se, sd, 1u << 20);
+            ok = fabs(m[0] - sun1) <= fmax(3 * se[0], 2e-3 * sun1) && sms_lit > 8000;
+            failed += !ok;
+            printf("manifold huge sun sphere, 1-face sheet: analytic %.5f, SMS %.5f +- %.5f, lit %ld%s\n", sun1, m[0], se[0], sms_lit, ok ? "" : "  FAILED");
+            buildBox(V(-6, -6, 0.6f), V(6, 6, 1.0f));
+            bounces = 2, sms_lit = 0;
+            const double sun2 = 0.8 / 3.141592653589793 * 0.96 * 0.96;
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, m, se, sd, 1u << 20);
+            ok = fabs(m[0] - sun2) <= fmax(3 * se[0], 2e-3 * sun2) && sms_lit > 8000;
+            failed += !ok;
+            printf("manifold huge sun sphere, 2-face slab: analytic %.5f, SMS %.5f +- %.5f, lit %ld%s\n", sun2, m[0], se[0], sms_lit, ok ? "" : "  FAILED");
+            buildSheet(16, 4, -2, 2, -2, 2, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            map_amp = 0.15f, map_freq = 8.0f, bounces = 1, sms_lit = 0;
+            const float wsr = 1e8f, wsin = wsr / 1e9f;
+            lamp_radius = wsr, lamp_glow = 1.0f / (3.14159265f * wsin * wsin);
+            double pm[3], pse[3], psd[3];
+            manifold_on = false; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 16, pm, pse, psd, 1u << 20);
+            manifold_on = true; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, m, se, sd, 1u << 21);
+            const double zb = zOf(m[0], se[0], pm[0], pse[0]);
+            ok = m[0] > 0.05 && zb <= 3 && sms_lit > 8000;
+            failed += !ok;
+            printf("manifold huge sun sphere, bumped sheet: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f), lit %ld%s\n", pm[0], pse[0], m[0], se[0], zb, sms_lit, ok ? "" : "  FAILED");
+            lamp_pos = LAMP, lamp_radius = lamp_glow = 0, lamp_sampled = false, map_amp = map_freq = 0;
+            // (c) Volume vertex skips pass-1 HDRI SMS when fog_sky is false and preserves sky escape energy
+            const Medium haze = {scaled(ONE, 0.5f), scaled(ONE, 0.5f), 0};
+            buildSheet(4, 4, -4, 4, -4, 4, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            scene = {{V(0, 0, 0), 4, false, dielectric(1.0f), 1, true, haze}};
+            camera_fog = haze, cdf = true, sun_rad = 50, sky = 0, fog_sky = false, bounces = 2;
+            for (const float rough : {0.0f, 0.05f}) {
+                mesh_mat.roughness = rough;
+                double f_off, f_on, o_se2, e_se2, o_sd2, e_sd2;
+                manifold_on = false; f_off = runRay(V(0, 0, 0.2f), V(0, 0, -1), 1 << 13, e_se2, e_sd2);
+                caster_draws = 0, manifold_on = true; f_on = runRay(V(0, 0, 0.2f), V(0, 0, -1), 1 << 13, o_se2, o_sd2);
+                ok = f_off > 0 && f_on == f_off && caster_draws == 0;
+                failed += !ok;
+                printf("manifold fog_sky=false rough %.2f skips HDRI SMS: off %.5f, on %.5f, draws %ld%s\n", rough, f_off, f_on, caster_draws, ok ? "" : "  FAILED");
+            }
+            mesh_mat.roughness = 0, camera_fog = none, fog_sky = true, bounces = 8;
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
         // A clear ball of 320 faces with the round ball's normals gives each ray that meets it, by its outline too, all of
         // an even sky, but for what circles within past a path's last vertex
