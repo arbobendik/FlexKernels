@@ -70,7 +70,11 @@ int main() {
     const std::vector<uint32_t> start[2] = {layers(0), layers(1)};
     bool distinct = true;
     for (int c = 0; c < 2; c++) for (uint32_t i = 0; i < S * S * T; i++)
-        distinct &= start[c][i] == i % (S * S) * (65536 / (S * S));
+        distinct &= start[c][i] == i % (S * S) * (65536 / (S * S)) + 32768 / (S * S);
+    // Each layer's numbers of mean 0.5, to half a rank
+    double mean = 0;
+    for (uint32_t i = 0; i < S * S; i++) mean += (start[0][i] + 0.5) / 65536 / (S * S);
+    distinct &= fabs(mean - 0.5) < 1e-5;
     // No texel reads as unbound, 0xFFFFFFFF
     for (uint32_t i = 0; i < S * S * T; i++) distinct &= tensor[i] != 0xFFFFFFFFu;
     const double white[4] = {blurred(true, 0), blurred(true, 1), blurred(false, 0), blurred(false, 1)};
