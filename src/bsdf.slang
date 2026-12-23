@@ -929,8 +929,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let received: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
         * (1.0f - half.F_dielectric * half.G1_l) * scale;
     let diffuse_weight: float3 = received * layer.up;
-    let translucent_weight: float3 = received * layer.down + (1.0f - material.transmission) * (1.0f - material.metallic)
-        * half.F_dielectric * half.G1_l * scale * layer.again;
+    var translucent_weight: float3 = float3(0.0f);
     let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * scale
         * layer.through;
     let rebound_weight: float3 = rebound * scale * layer.up;
@@ -939,6 +938,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
     var share: float = translucentShare(material);
     if (share > 0.0f) {
+        translucent_weight = received * layer.down + (1.0f - material.transmission) * (1.0f - material.metallic)
+            * half.F_dielectric * half.G1_l * scale * layer.again;
         // Its two sides' weights, a metal's rebounces in both, by translucentShare, the share of the one behind
         // weighted alike
         let front: float = diffuse_component;
