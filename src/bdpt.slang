@@ -162,7 +162,7 @@ extern public bool fkReliefUsed();
 func bdptFaced(surface: Surface, in_dir: float3, wavelength: float, out eta: float2) -> Surface {
     var faced: Surface = surface;
     facingRay(faced, in_dir);
-    if (bdptRelief()) reliefMet(faced, in_dir);
+    if (bdptRelief()) reliefMet(faced, in_dir, true);
     eta = wavelengthEta(faced.material, dot(faced.smooth_n, - in_dir), wavelength);
     return faced;
 }
@@ -239,6 +239,7 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
 func bdptOnward(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float, direct: float) -> float3 {
     var eta: float2;
     let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
+    if (bdptRelief() && reliefStops(faced, out_dir)) return float3(0.0f);
     let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
     return facetsToward(in_dir, out_dir, faced, wavelength, eta, refracted,
         drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state),
@@ -289,9 +290,9 @@ func bdptDensity(surface: Surface, in_dir: float3, out_dir: float3, wavelength: 
     facingRay(faced, in_dir);
     var G: float3;
     var shown: float;
-    if (!bdptRelief() || !reliefShown(faced, in_dir, G, shown)) return bdptSideDensity(faced, in_dir, out_dir, wavelength);
+    if (!bdptRelief() || !reliefShown(faced, in_dir, G, shown, true)) return bdptSideDensity(faced, in_dir, out_dir, wavelength);
     let density: float3 = clamp(shown, 0.0f, 1.0f) * bdptSideDensity(faced, in_dir, out_dir, wavelength);
-    faced.smooth_n = G - faced.smooth_n;
+    faced.smooth_n = reliefOther(faced.smooth_n, G);
     return density + (1.0f - clamp(shown, 0.0f, 1.0f)) * bdptSideDensity(faced, in_dir, out_dir, wavelength);
 }
 
@@ -305,11 +306,11 @@ func bdptGrooved(surface: Surface, camera: Surface, l: float3, o: float3, side_n
     facingRay(faced, - l);
     var G: float3;
     var shown: float;
-    if (!reliefShown(faced, - l, G, shown)) return 1.0f;
+    if (!reliefShown(faced, - l, G, shown, true)) return 1.0f;
     if (delta) {
-        let first: bool = dot(side_n, faced.smooth_n) > dot(side_n, G - faced.smooth_n);
+        let first: bool = dot(side_n, faced.smooth_n) > dot(side_n, reliefOther(faced.smooth_n, G));
         return select(0.0f, 1.0f / select(1.0f - clamp(shown, 0.0f, 1.0f), clamp(shown, 0.0f, 1.0f), first),
-            dot(side_n, camera.smooth_n) > dot(side_n, G - camera.smooth_n));
+            dot(side_n, camera.smooth_n) > dot(side_n, reliefOther(camera.smooth_n, G)));
     }
     faced.smooth_n = side_n;
     let drawn: float = bdptSideDensity(faced, - l, o, wavelength)[kind];
@@ -378,14 +379,15 @@ func bdptNeePdf<S: IScene>(scene: S, nee: BdptNee, j: uint, light_point: float3)
 
 // The normal a surface faced lifts its rays along, a groove's sides seeing what stands above the mesh
 [ForceInline] func bdptLift(faced: Surface) -> float3 {
-    return select(faced.smooth_n, normalize(surfaceRelief(faced)), bdptRelief() && surfaceGroove(faced) != 0.0f);
+    if (!(bdptRelief() && surfaceGroove(faced) != 0.0f)) return faced.smooth_n;
+    return reliefNormal(faced);
 }
 
 // A surface vertex's light sampling as the ray arriving along in_dir faces it
 func bdptSurfaceNee(surface: Surface, p: float3, in_dir: float3) -> BdptNee {
     var faced: Surface = surface;
     facingRay(faced, in_dir);
-    if (bdptRelief()) reliefMet(faced, in_dir);
+    if (bdptRelief()) reliefMet(faced, in_dir, true);
     return BdptNee(p, bdptLift(faced), faced.geometry_n, faced.geometry_offset, bdptSided(surface));
 }
 
