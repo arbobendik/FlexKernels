@@ -346,9 +346,13 @@ bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instanc
 // 0.94, 0.57 or -1 (the sphere) for u.x < 0.5, < 0.85, else; the first caster along it, past up to 31 clear surfaces.
 // Seeds drawn, the reference and the trials one each, and the most of one path's; SMS paths lit
 static long caster_draws = 0, caster_draws_max = 0, sms_lit = 0;
+// Seeds thinned to one in so many, or all of a path's past its first lost
+static float seed_thinning = 1;
+static bool seeds_once = false;
+static int path_draws = 0;
 Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
-    caster_draws++;
-    if (mesh.empty()) return NO_HIT;
+    caster_draws++, path_draws++;
+    if (mesh.empty() || fmodf(4096 * u.z, 1) * seed_thinning >= 1 || (seeds_once && path_draws > 1)) return NO_HIT;
     const V up = fabsf(axis.z) < 0.999f ? V(0, 0, 1) : V(1, 0, 0);
     const V t1 = normv(crossv(up, axis)), t2 = crossv(axis, t1);
     const float cos_max = u.x < 0.5f ? 0.94f : u.x < 0.85f ? 0.57f : -1.0f;
@@ -1960,6 +1964,7 @@ int main() {
                 Reservoir path = {}; path.seed = hash(3 * k + 101);
                 Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = mode == 0;
                 const long drawn = caster_draws;
+                path_draws = 0;
                 walk_hook(dom, path, false, 1, &sel);
                 caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
                 sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
@@ -2347,6 +2352,26 @@ int main() {
         contact("contact 1e-3 below a sheet at the origin", ZERO, 1e-3f);
         contact("contact 1e-2 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-2f);
         contact("0.5 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 0.5f);
+        // One in 128 of its seeds left, the sheet passes the light it did: each solution found so much rarer counts so
+        // much more. Its trials end where no seed finds the first one's solution again
+        {
+            double am[3], ase[3], asd[3], bm[3], bse[3], bsd[3];
+            runRay3(V(1000, 1000, 5e-4f), V(0, 0, -1), 1 << 14, am, ase, asd, 1u << 20);
+            seed_thinning = 128;
+            runRay3(V(1000, 1000, 5e-4f), V(0, 0, -1), 1 << 20, bm, bse, bsd, 1u << 21);
+            seed_thinning = 1, seeds_once = true, caster_draws = caster_draws_max = sms_lit = 0;
+            const double z = zOf(am[0], ase[0], bm[0], bse[0]);
+            double lost[3], lse[3], lsd[3];
+            runRay3(V(1000, 1000, 5e-4f), V(0, 0, -1), 1 << 14, lost, lse, lsd, 1u << 20);
+            seeds_once = false;
+            const bool ok = am[0] > 0 && z <= 3 && bse[0] < 0.15 * am[0] && sms_lit > 1000, ends = caster_draws_max < 1 << 18;
+            failed += !ok + !ends;
+            printf("manifold seeds thinned to 1 / 128: %.5f +- %.5f of %.5f (z=%.2f)%s\n", bm[0], bse[0], am[0], z,
+                ok ? "" : "  FAILED");
+            printf("manifold solutions never found again: most trials of a path %ld%s\n", caster_draws_max,
+                ends ? "" : "  FAILED");
+            seeds();
+        }
         // The float32 geometry limit: 1e-3 below it there, 8-16 ulps, measured alone
         contact("float32 geometry limit, contact 1e-3 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-3f, true);
         // 5j. A chain of 2 with d2 >> d1: x 1e-3 below a glass slab 1 thick (its faces' diagonals clear of x's

@@ -55,8 +55,8 @@ public static const uint STREAM_MANIFOLD = 448u;
 // Whether a reflection the facets stop meets them again
 public static const uint STREAM_ONWARD = 576u;
 static const uint MANIFOLD_MAX_ITER = 20u;
-// Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M / t, w_t = t / M
-static const uint MANIFOLD_SURE_TRIALS = 64u;
+// Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M (M - 1) / (t (t - 1)), at most 2 M trials expected
+static const uint MANIFOLD_SURE_TRIALS = 256u;
 // Same solution: |p_i - p_i*| < max(MANIFOLD_SAME d_i, MANIFOLD_ULPS r_i), d_i = |p_i - p_i-1|,
 // r_i = |p_i| + |dp/du| + |dp/dv| >= |corners|; converged: sum |C_i|^2 < sum (MANIFOLD_EPS + MANIFOLD_ULPS r_i / d_i)^2
 static const float MANIFOLD_SAME = 1e-4f;
@@ -2119,9 +2119,10 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
 
 // Unbiased SMS solver connecting vertex v through a refractive/reflective caster, or a chain of them, to light L
 // p(p*) = p D(m) |det dC/dA|, p the share of seeds whose walk reaches p*; K the first fresh trial that re-finds it,
-// M = MANIFOLD_SURE_TRIALS, n_t = min(t, 2^32 - 1), R_t = R_t-1 [u_t mod n_t != 0] past M, u_t uniform in
-// 0..floor(2^32 / n_t) n_t - 1: E[R_t] = prod_{s=M+1..t} (n_s - 1) / n_s, w_t = 1 / E[R_t] = max(t / M, 1) till 2^32 - 1
+// M = MANIFOLD_SURE_TRIALS, R_t = R_t-1 [u_t mod t >= 2] past M, u_t uniform in 0..floor(2^32 / t) t - 1:
+// E[R_t] = prod_{s=M+1..t} (s - 2) / s = M (M - 1) / (t (t - 1)), w_t = 1 / E[R_t], 1 up to M
 // E[N] = 1 + sum_{t>=1} P(K > t) E[R_t] w_t = sum_{t>=0} (1 - p)^t = 1 / p
+// E[trials] <= 1 + M + sum_{t>M} E[R_t-1] = 2 M + 1 whatever p, by R_t of 1 / t^2, not 1 / t; t meets 2^32 at P < 4e-15
 // => contrib N
 // A one-sided light shines from its back -L_n; a sphere of radius L_r from within as well, as the path tracer sees it:
 // p = L - d wo inside it iff |p - c|^2 = L_r^2 + 2 L_r d L_n.wo + d^2 < L_r^2 <=> d < -2 L_r L_n.wo
@@ -2143,8 +2144,8 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
     var slots: uint = 0u;
     var c: ManifoldChain = {};
     c.wavelength = v.wavelength; c.spectral_weight = spectral_weight; c.drawn = select(MANIFOLD_CHAIN, 0u, v.wavelength > 0.0f);
-    var counted: uint = 0u; var weight: float = 0.0f; var tail: float = 0.0f;
-    for (var t: uint = 0u; ; t = select(t + 1u, t, t == 0xFFFFFFFFu)) {
+    var counted: uint = 0u;
+    for (var t: uint = 0u; ; t++) {
         let x_seed: float3 = select(x_proj, x_back, sided && random(rng) < 0.5f);
         let seed_hit: Hit = scene.sampleManifoldCaster(x_seed, axis, float3(random(rng), random(rng), random(rng)));
         if (t == 0u && seed_hit.instance_index == UINT_MAX) return float3(0.0f);
@@ -2178,12 +2179,9 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             if (t > MANIFOLD_SURE_TRIALS) {
                 rng = hash(rng);
                 while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
-                if (rng % t == 0u) break;
+                if (rng % t < 2u) break;
             }
-            if (t == 0xFFFFFFFFu) {
-                weight = select(float(t) / float(MANIFOLD_SURE_TRIALS), weight * float(t) / float(t - 1u), tail > 0.0f);
-                tail += weight;
-            } else counted = t;
+            counted = t;
             continue;
         }
         if (!walked || !(det_area > 0.0f)) return float3(0.0f);
@@ -2275,9 +2273,10 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             dup_tol2[i] = dup_tol * dup_tol;
         }
     }
-    // sum_{s=1..counted} max(s / M, 1) = min(counted, M) + max(counted (counted + 1) - M (M + 1), 0) / 2M
+    // sum_{s=1..n} w_s = min(n, M) + max(n (n^2 - 1) - M (M^2 - 1), 0) / (3 M (M - 1)), as sum_{s=1..n} s (s - 1) =
+    // n (n^2 - 1) / 3
     let m: float = float(MANIFOLD_SURE_TRIALS); let n: float = float(counted);
-    return contrib * (1.0f + min(n, m) + max(n * (n + 1.0f) - m * (m + 1.0f), 0.0f) / (2.0f * m) + tail);
+    return contrib * (1.0f + min(n, m) + max(n * (n * n - 1.0f) - m * (m * m - 1.0f), 0.0f) / (3.0f * m * (m - 1.0f)));
 }
 
 // cos_theta_o = -1: no cone culling, casters bend light from any side
