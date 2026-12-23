@@ -339,6 +339,7 @@ bool fcptWorldReadsPath() { return lobe_world; }
 bool fcptPassesSeen() { return passes_seen; }
 bool fcptFlagsEscapes() { return true; }
 static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
+static uint32_t sky_deepest = 0;  // The most bounces the sky was told of
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (sun_rad > 0) {
         const float s = atan2f(-dir.y, dir.x) / 6.283185307f + 0.5f, t = acosf(fmaxf(-1.0f, fminf(1.0f, dir.z))) / 3.141592654f;
@@ -346,6 +347,7 @@ V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
         return scaled(ONE, c == sun_col && r == sun_row ? sun_rad : 0.0f);
     }
     lobe &= ~8u;  // An escape's flag, bsdf.slang's LOBE_ESCAPE
+    sky_deepest = std::max(sky_deepest, depth & 65535);
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
     return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 && !lobes_alike ? 0.5f : 1)
         * halved(depth + 2));
@@ -2955,6 +2957,11 @@ int main(int argc, char** argv) {
             }
             furnace_channel = 0;
         }
+        // However many steps the light took, the sky past the wax is told of 1 vertex before it, the face it came in by
+        scene[0].material = dielectric(1), resampled = false, summing = true, sky_deepest = 0;
+        furnace("skin the sky's depth is read past", camera, center, 0.3f, NAN, failed);
+        failed += sky_deepest != 1;
+        printf("  the sky at depth %u at most, of 1%s\n", sky_deepest, sky_deepest != 1 ? "  FAILED" : "");
         // and one 333 mean free paths wide, whose steps double past 4096: 0.99453 with their albedo kept as it is
         const float dense = 0.99997f / 0.003f;
         scene[0] = {center, 1, false, dielectric(1), 1, true, {scaled(ONE, dense), scaled(ONE, 1 / 0.003f), 0x1p-11f}};
