@@ -251,8 +251,8 @@ __extern_cpp public struct Surface {
     __extern_cpp public uint closure_count = 0u;
     // Of a volume alone, no surface around it: its faces change the ray's second slot alone, the medium kept
     __extern_cpp public bool alone = false;
-    // The mesh's smooth normal before a bump or normal map, on geometry_n's side: 0 without one; and where on its groove
-    // the view meets it (reliefMet), 0 without
+    // The mesh's smooth normal before a bump or normal map, on geometry_n's side: 0 without one; and the height at which
+    // the view meets its groove (reliefMet), 0 without, below 0 where the ray drawn there leaves it at once
     __extern_cpp public float3 relief_n = float3(0.0f);
     __extern_cpp public float groove = 0.0f;
 }
@@ -807,8 +807,8 @@ func reliefAhead(m: float3, g: float3, height: float, d: float3) -> float {
     return select(0.0f, max(ahead, LEAST_NORMAL), toward > 0.0f && ahead <= 1.0f);
 }
 [ForceInline] func reliefStops(surface: Surface, d: float3) -> bool {
-    return surfaceGroove(surface) > 0.0f
-        && reliefAhead(surface.smooth_n, surfaceRelief(surface), surfaceGroove(surface), d) > 0.0f;
+    return surfaceGroove(surface) != 0.0f
+        && reliefAhead(surface.smooth_n, surfaceRelief(surface), abs(surfaceGroove(surface)), d) > 0.0f;
 }
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
@@ -1630,22 +1630,35 @@ func facetsToward(in_dir: float3, dir: float3, surface: Surface, wavelength: flo
 // numbers the ray leaves with
 [noinline] func reliefToward(in_dir: float3, l: float3, surface: Surface, wavelength: float, eta: float2, facets: Facets,
     density: float, competing: bool, sky: bool) -> float3 {
-    let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
-    if (!(surfaceGroove(surface) > 0.0f) || (mixed && competing) || !(dot(surfaceRelief(surface), l) > 0.0f)) {
+    if (!(surfaceGroove(surface) > 0.0f) || (fullTarget() && surfaceClosureCount(surface) >= 2u && competing)
+        || !(dot(surfaceRelief(surface), l) > 0.0f)) {
         return float3(0.0f);
     }
     var toward: Toward = Toward(l, density, competing, sky, float3(0.0f));
-    var first: SampleBSDF;
-    if (mixed) {
-        let picked: ClosurePick = closuresPick(in_dir, surface.smooth_n, surfaceClosureOffset(surface),
-            surfaceClosureCount(surface), wavelength, surface.random_state);
-        first = sampleBSDF(in_dir, surface.smooth_n, picked.material, picked.eta.x, picked.eta.y, picked.facets,
-            surface.random_state, float2(0.0f));
-        first.throughput *= picked.total;
-    } else first = sampleBSDF(in_dir, surface.smooth_n, pathMaterial(surface.material, wavelength), eta.x, eta.y, facets,
-        surface.random_state, float2(0.0f));
+    var first: SampleBSDF = reliefFirst(in_dir, surface, wavelength, eta, facets);
     if (any(first.throughput != float3(0.0f))) reliefOn(surface, first, wavelength, toward);
     return toward.lit;
+}
+
+// The ray off the side of a groove the view meets
+[noinline] func reliefFirst(in_dir: float3, surface: Surface, wavelength: float, eta: float2, facets: Facets) -> SampleBSDF {
+    if (!(fullTarget() && surfaceClosureCount(surface) >= 2u)) return sampleBSDF(in_dir, surface.smooth_n,
+        pathMaterial(surface.material, wavelength), eta.x, eta.y, facets, surface.random_state, float2(0.0f));
+    let picked: ClosurePick = closuresPick(in_dir, surface.smooth_n, surfaceClosureOffset(surface),
+        surfaceClosureCount(surface), wavelength, surface.random_state);
+    var first: SampleBSDF = sampleBSDF(in_dir, surface.smooth_n, picked.material, picked.eta.x, picked.eta.y, picked.facets,
+        surface.random_state, float2(0.0f));
+    first.throughput *= picked.total;
+    return first;
+}
+// It first, before the light samples, which its further bounces concern only where it doesn't leave at once
+func reliefLeave(in_dir: float3, inout surface: Surface, wavelength: float, eta: float2, facets: Facets) -> SampleBSDF {
+    let first: SampleBSDF = reliefFirst(in_dir, surface, wavelength, eta, facets);
+    __target_switch {
+    case wgsl: break;
+    default: if (!reliefStops(surface, first.unit_direction)) surface.groove = - surface.groove;
+    }
+    return first;
 }
 
 // A light sample by the surface's lobes, those that don't reach it left out, each weighed against its density where
@@ -3347,6 +3360,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var facets: Facets = Facets(float3(0.0f), float3(0.0f));
         if (!hair && !mixed && scatter && (live || passing)) facets = drawFacets(ray.unit_direction, surface.smooth_n,
             material, surface.random_state);
+        var grooved: SampleBSDF = SampleBSDF();
+        if (scene.reliefUsed() && live && surfaceGroove(surface) > 0.0f) {
+            grooved = reliefLeave(ray.unit_direction, surface, wavelength, eta, facets);
+        }
         var nee: bool = scatter && live;
         if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
             n_dot_v);
@@ -3417,7 +3434,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         // A groove's two sides see what stands above the mesh
         var lit_n: float3 = surface.smooth_n;
-        if (scene.reliefUsed() && surfaceGroove(surface) > 0.0f) lit_n = surfaceRelief(surface);
+        if (scene.reliefUsed() && surfaceGroove(surface) != 0.0f) lit_n = surfaceRelief(surface);
         if (samples_light) {
             let light_n: float3 = select(lit_n, float3(0.0f), hair);
             light = sampleLightTree(scene, ray.origin, light_n, surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
@@ -3427,7 +3444,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 let competing: bool = b < last_b;
                 if (hair) lit = hairLight(scene, surface, ray.unit_direction, light, competing);
                 else lit = lightSeen(ray.unit_direction, light, surface, wavelength, eta, competing, facets, skip_slot);
-                if (scene.reliefUsed() && surfaceGroove(surface) > 0.0f) {
+                if (scene.reliefUsed() && surfaceGroove(surface) != 0.0f) {
                     lit = select(lit, float3(0.0f), reliefStops(surface, light.dir)) + light.radiance * reliefToward(
                         ray.unit_direction, light.dir, surface, wavelength, eta, facets,
                         select(1.0f, light.density, light.density > 0.0f), competing && light.density > 0.0f, false);
@@ -3578,12 +3595,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 var bsdf_sampled: SampleBSDF;
                 if (hair) bsdf_sampled = scene.sampleHair(surfaceHair(surface), material.albedo,
                     material.specular_tint, ray.unit_direction, surface.random_state); else
+                if (scene.reliefUsed() && surfaceGroove(surface) != 0.0f) {
+                    bsdf_sampled = grooved;
+                    closure_total = float(closure_total > 0.0f);  // Within its throughput already
+                    if (surfaceGroove(surface) > 0.0f) {
+                        var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
+                        bsdf_sampled = reliefOn(surface, grooved, wavelength, none);
+                    }
+                } else
                 bsdf_sampled = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
                     surface.random_state, float2(0.0f));
-                if (scene.reliefUsed() && !hair && reliefStops(surface, bsdf_sampled.unit_direction)) {
-                    var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
-                    bsdf_sampled = reliefOn(surface, bsdf_sampled, wavelength, none);
-                }
                 // No closure of any weight, or a hair sample of no density: the path ends
                 if (!(select(closure_total, bsdf_sampled.pdf, hair) > 0.0f)) {
                     END_PATH(fail);
