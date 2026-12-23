@@ -223,6 +223,52 @@ int main() {
             sum / (1 << 18), through / (1 << 18), worst);
         failed |= fabs(sum / (1 << 18) - 1) > 0.002f || fabs(through / (1 << 18) - (m ? 0.5f : 1)) > 0.01f || worst > 1e-5;
     }
+    // The same sheet under a smooth coat, and a sheen over it: returns and passes at most all; the coat, met from the air on
+    // both sides, passes as much from behind as from in front, 1 - F(mu)
+    for (const bool sheened : {false, true}) for (const float mu : COSINES) for (const float side : {1.0f, -1.0f}) {
+        Material sheet = {ONE, ZERO, 0.3f, 0, 1, 1.5f, ZERO, ONE, 1};
+        sheet.dispersion = -1, sheet.coat = 1, sheet.coat_roughness = 0, sheet.coat_ior = 1.5f, sheet.coat_tint = ONE;
+        if (sheened) sheet.sheen = ONE, sheet.sheen_roughness = 0.3f;
+        const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, -mu * side);
+        double sum = 0, passed = 0, squares = 0;
+        for (unsigned i = 0; i < 1u << 18; i++) {
+            const SampleBSDF s = sampleBSDF(in_dir, n, sheet, side > 0 ? 1 : 1.5f, side > 0 ? 1.5f : 1, hash(i), Vector<float, 2>(0, 0));
+            sum += s.throughput.x / (1 << 18), squares += double(s.throughput.x) * s.throughput.x / (1 << 18);
+            if (s.unit_direction.z * side < 0) passed += s.throughput.x / (1 << 18);
+        }
+        const double error = 4 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18)) + 1e-3, due = 1 - fresnel(mu, 1, 1.5f);
+        const bool bad = !(sum <= 1 + error) || (!sheened && (fabs(sum - 1) > error || fabs(passed - due) > 4e-3));
+        printf("coated thin sheet%s, cosine %g, side %g: all %.4f of 1, passed %.4f, by Fresnel %.4f%s\n", sheened ? ", sheen over it" : "",
+            mu, side, sum, passed, due, bad ? "  FAILED" : "");
+        failed |= bad;
+    }
+    // A sheet of no thickness (dispersion below 0) of index 1.5, white, from either side: all light goes on behind it, none
+    // of it bent on the mean at little roughness, sampled as evaluated, and its density's integral over what lies behind 1
+    for (const float r : {0.1f, 0.5f, 1.0f}) for (const float mu : COSINES) for (const float side : {1.0f, -1.0f}) {
+        Material sheet = {ONE, ZERO, r, 0, 1, 1.5f, ZERO, ONE, 1};
+        sheet.dispersion = -1;
+        const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, -mu * side);
+        const float index = side > 0 ? 1 : 1.5f, other = side > 0 ? 1.5f : 1;
+        double sum = 0, worst = 0, along_ray = 0, spread = 0;
+        for (unsigned i = 0; i < 1u << 16; i++) {
+            const SampleBSDF s = sampleBSDF(in_dir, n, sheet, index, other, hash(i), Vector<float, 2>(0, 0));
+            const float f = faceBSDF(in_dir, s.unit_direction, n, n, sheet, index, other, hash(i)).x;
+            sum += s.throughput.x / (1 << 16);
+            along_ray += (s.unit_direction.x * in_dir.x + s.unit_direction.y * in_dir.y + s.unit_direction.z * in_dir.z) / (1 << 16);
+            failed |= !s.refracted || s.unit_direction.z * side >= 0;
+            worst = fmax(worst, fabs(f / (s.throughput.x * s.pdf) - 1));
+        }
+        for (unsigned i = 0; r > 0.1f && i < 1u << 20; i++) {
+            const Random u = pcg(hash(i)), v = pcg(u.state);
+            const float z = u.value, w = sqrtf(1 - z * z), phi = v.value * float(TAU);
+            spread += TAU / (1 << 20) * faceBSDF(in_dir, Vector<float, 3>(w * cosf(phi), w * sinf(phi), -z * side), n, n, sheet, index,
+                other, hash(i)).x;
+        }
+        const bool bad = fabs(sum - 1) > 1e-4 || worst > 1e-3 || (r > 0.1f ? fabs(spread - 1) > 0.02 : along_ray < 0.99);
+        printf("thin sheet, roughness %g, cosine %g, side %g: sends on %.5f, evaluated %.4f, along its ray %.4f, worst mismatch %.2g%s\n",
+            r, mu, side, sum, spread, along_ray, worst, bad ? "  FAILED" : "");
+        failed |= bad;
+    }
     const Vector<float, 3> tilted(0.95f, 0, 0.3122499f), above(0.3f / 1.044f, 0, -1 / 1.044f);
     constexpr float PI = 3.14159265f;
     const auto dot = [](Vector<float, 3> a, Vector<float, 3> b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
