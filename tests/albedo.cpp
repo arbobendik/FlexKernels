@@ -803,6 +803,20 @@ int main() {
         failed |= bad;
         printf("densities behind a coated face: %.3g to %.3g of 0%s\n", least, most, bad ? "  FAILED" : "");
     }
+    {
+        // Light straight behind the view has no half vector: 0, to which no lobe has a density, not a number that is none
+        const V d(0.6f, 0, -0.8f), h = reflectedHalf(d, d), t = refractedHalf(-d, d, UP, 1, 1);
+        int bad = !(::along(h, h) == 0 && ::along(t, t) == 0);
+        for (const float metal : {0.0f, 1.0f}) for (const float clear : {0.0f, 1.0f}) for (const bool refracted : {false, true}) {
+            Material m = {WHITE, BLACK, 0.3f, metal, clear, 1, BLACK, WHITE, 1};
+            m.coat = 1, m.coat_roughness = 0.3f, m.coat_ior = 1.5f, m.coat_tint = WHITE;
+            FixedArray<V, 6> f; FixedArray<float, 6> p;
+            BSDF(d, d, UP, m, 1, 1, refracted, drawFacets(d, UP, m, 7), 7, &f, &p);
+            for (int k = 0; k < 6; k++) bad += !(p[k] == 0);
+        }
+        failed |= bad > 0;
+        printf("light straight behind the view: %d densities or halves off 0%s\n", bad, bad > 0 ? "  FAILED" : "");
+    }
     // Light from one side
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
