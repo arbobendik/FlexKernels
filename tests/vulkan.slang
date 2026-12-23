@@ -50,6 +50,7 @@ struct TestScene : IScene {
     bool dispersionUsed() { return true; }
     bool fogSkyUsed() { return true; }
     bool shadowlessUsed() { return true; }
+    uint passingKind(Hit light) { return light.instance_index == UINT_MAX ? 36u : 30u; }
     uint shadowless(Hit hit, Hit light) { return hit.instance_index == light.instance_index ? 16u : 15u; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
