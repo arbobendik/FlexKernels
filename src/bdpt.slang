@@ -641,7 +641,7 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
             * bdptSky(scene, start, vertex, k, vertex.index - 1u), vertex, f[k], hero, spectral_weight)
             * bdptStrategy(1.0f / (1.0f + w_light), 3u);
     }
-    scene.splat(seen.raster, color * scale);
+    scene.splat(seen.raster, finite(color * scale));
 }
 
 // A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares. An emitter's uniform
@@ -1496,7 +1496,7 @@ struct BdptJoining {
 // Hands a renderer's pass the emission seen directly: once a sample, by its part of three colours (hero 0), its others
 // seeing the same
 [ForceInline] func bdptView<S: IScene>(scene: S, light: float3, hero: float) {
-    if (hero == 0.0f) scene.viewedLight(UINT_MAX, light / float(scene.samples()));
+    if (hero == 0.0f) scene.viewedLight(UINT_MAX, finite(light) / float(scene.samples()));
 }
 
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
@@ -1946,7 +1946,7 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
                 var met: float3 = float3(0.0f);
                 bdptSample(scene, path, seed, last, share, count, lights, start, hero, spectral_weight,
                     parts, met);
-                color += by * met;
+                color += by * finite(met);
             }
         }
     }
