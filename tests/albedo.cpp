@@ -738,6 +738,17 @@ int main() {
         }
         failed |= worst > 1 + FIT_REST;
     }
+    // White glass, matte in part, under a rough coat, an even sky from either side: from inside the matte has no light side
+    for (const float clear : {0.1f, 0.5f, 1.0f}) for (const float rough : {0.3f, 0.6f, 1.0f}) for (const bool inside : {false, true}) {
+        Material m = {WHITE, BLACK, 0.5f, 0, clear, 1.5f, BLACK, WHITE, 1};
+        m.coat = 1, m.coat_roughness = rough, m.coat_ior = 1.5f, m.coat_tint = WHITE;
+        double all = 0;
+        for (unsigned i = 0; i < 1u << 17; i++)
+            all += sampleBSDF(V(-0.6f, 0, inside ? 0.8f : -0.8f), UP, m, inside ? 1.5f : 1, inside ? 1 : 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 17);
+        const bool bad = !(fabs(all - 1) < FIT_REST);
+        failed |= bad;
+        printf("white, %g of it rough glass, under a coat of roughness %g from %s: %.4f of 1%s\n", clear, rough, inside ? "inside" : "outside", all, bad ? "  FAILED" : "");
+    }
     {
         // Coat normal tilted 20 degrees, the view at cosine 0.5 to it: E_c as about the shading normal; coated glass
         // seen from inside returns all

@@ -969,14 +969,20 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     if (material.metallic > 0.0f) {
         F_metal = metalFresnel(material, half.v_dot_h);
     }
-    // A dielectric's under what lies above it: out and below of layerAgain, r = F_dielectric * G1_l, times coat_tint^2 of
-    // a coat, which what comes back crosses twice
+    // A dielectric's under what lies above it: out and below of layerAgain, r = F_dielectric * G1_l, glass's own r
+    // F_dielectric, as what its facets stop bounces on (bounceOn), times coat_tint^2 of a coat, which what comes back
+    // crosses twice
     var again: float3 = float3(1.0f);
+    var clear: float3 = float3(1.0f);
+    var F_gloss: float3 = half.F_dielectric;
+    var F_clear: float3 = half.F_dielectric;
     if (layered) {
         let crossed: float3 = select(float3(1.0f), material.coat_tint * material.coat_tint, coatUsed() && material.coat > 0.0f);
         again = layerAgain(half.F_dielectric * half.G1_l * crossed, half.over);
+        if (material.transmission > 0.0f) clear = layerAgain(half.F_dielectric * crossed, half.over);
+        F_clear *= half.over * layer.gloss * clear;
+        F_gloss = mix(F_gloss * half.over * layer.gloss * again, F_clear, material.transmission);
     }
-    let F_gloss: float3 = half.F_dielectric * half.over * again * layer.gloss;
     var F: float3 = mix(F_gloss, F_metal * layer.metal, material.metallic) * scale;
     let brushed: float3 = select(0.0f, material.metallic, brushedMetal(material)) * F_metal * layer.metal * scale;
     let F_greyscale: float = rgb_to_greyscale(F);
@@ -987,7 +993,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         * (1.0f - half.F_dielectric * half.G1_l) * again * scale;
     let diffuse_weight: float3 = received * layer.diffuse;
     let translucent_weight: float3 = received * layer.down;
-    let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * again
+    let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * clear
         * scale * layer.through;
     let rebound_weight: float3 = rebound * scale * layer.metal;
     // Add fresnel term for improved sampling performance
@@ -1019,7 +1025,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
         coat_component * base_component_inv, share, rebound_weight, float2(0.0f), translucent_weight,
-        F_gloss * (material.transmission * (1.0f - material.metallic)) * scale + brushed, brushed, 0.0f, half.over, float3(0.0f));
+        F_clear * (material.transmission * (1.0f - material.metallic)) * scale + brushed, brushed, 0.0f, half.over, float3(0.0f));
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -1453,9 +1459,8 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let toward: float = select(cosine_hemisphere.y, - cosine_hemisphere.y, through);
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
     // w toward dir, not toward its half vector's reflection
-    var toward_dir: Weights = w;
-    if (w.mean.x > 0.0f && !through) toward_dir.over = layersOver(dir, n_i, sheenRow(material), material, coatFace(material, n_i));
-    return SampleBSDF(dir, diffuseBSDF(dir, v, n_i, material, toward_dir), random_state, through,
+    if (w.mean.x > 0.0f && !through) w.over = layersOver(dir, n_i, sheenRow(material), material, coatFace(material, n_i));
+    return SampleBSDF(dir, diffuseBSDF(dir, v, n_i, material, w), random_state, through,
         select(diffuseLobe(material), LOBE_DIFFUSE, through),
         diffusePDF(toward, n_i_dot_v, material, w));
 }
@@ -2012,7 +2017,7 @@ struct Toward {
             / -max(facetArea(v, n, alpha, frame), LEAST_NORMAL)), 1.0f);
         if (toward.density > 0.0f) {
             let beyond: bool = dot(n, toward.l) < 0.0f;
-            var h: float3 = select(normalize(v + toward.l), refractedHalf(v, toward.l, n, eta_a, eta_b), beyond);
+            var h: float3 = select(reflectedHalf(ray.unit_direction, toward.l), refractedHalf(v, toward.l, n, eta_a, eta_b), beyond);
             h *= sign(dot(h, n));
             let half: HalfTerms = halfTerms(ray.unit_direction, v, n, h, frame, material, eta_a, eta_b, r * r, eta_level, float3(1.0f), false);
             if (half.v_dot_h > 0.0f && beyond == (dot(toward.l, h) < 0.0f) && !(METAL && beyond)) {
