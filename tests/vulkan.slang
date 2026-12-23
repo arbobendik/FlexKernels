@@ -49,6 +49,16 @@ struct TestScene : IScene {
     bool worldReadsPath() { return false; }
     bool passesSeen() { return false; }
     float4 sceneSphere() { return float4(0.0f, 0.0f, 0.0f, 10.0f); }
+    bool veiledUsed() { return true; }
+    float3 veilTransmittance(Ray ray, float l, uint kind, uint lobe, uint depth, Hit light, uint random_state) {
+        return shadowTransmittance(ray, l) * float(kind + lobe + depth + random_state);
+    }
+    bool insideVeiled(Ray ray, uint kind) { return ray.origin.x > float(kind); }
+    float3 lobeTransmittance(Ray ray, float3 extinction, uint2 filling, uint random_state, uint depth, uint lobe,
+        uint sampled, uint kind, bool surface, float length, float width) {
+        return shadowTransmittanceIn(ray, POW32, extinction, filling, random_state, depth, lobe + sampled + kind, surface, length,
+            width, Hit(float2(0.0f), 0xFFFFFFFFu, 0u, 0u, 0.0f), Hit(float2(0.0f), 0xFFFFFFFFu, 0u, 0u, 0.0f));
+    }
     bool shadowsApart() { return false; }
     bool flagsEscapes() { return true; }
     bool reliefUsed() { return true; }
