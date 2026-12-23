@@ -485,13 +485,15 @@ func bdptCross<S: IScene>(scene: S, surface: Surface, hit: Hit, in_dir: float3, 
     if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
 }
 
-// The medium a light subpath starts in: that past the first face along its first ray bounding a volume, its volume
-// arrived at from behind, the medium outside it from in front; none past every face
+// The medium a light subpath starts in: that past the first face along its first ray arrived at from behind and not
+// entered on the way, its volume's, and a volume alone's around it; none past every face
 func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, out filling: uint2) -> Medium {
     var medium: Medium = Medium(float3(0.0f), float3(0.0f), 0.0f);
     filling = uint2(UINT_MAX);
     var probe: Ray = ray;
     var skip: Hit = left;
+    // The volumes and the volumes alone entered on the way and not left
+    var entered: uint2 = uint2(0u);
     for (var i: uint = 0u; i < BDPT_SURFACES; i++) {
         let hit: Hit = scene.traverseInstanceBVH(probe, false, POW32, true, skip, false);
         if (hit.instance_index == UINT_MAX) {
@@ -501,16 +503,19 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, out filling: uint
             let surface: Surface = scene.surfaceAtPath(hit, probe.origin, 0u, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
                 probe.unit_direction, float2(-1.0f));
             if (surfaceEncloses(surface)) {
-                if (arrivesBehind(probe.unit_direction, surface.geometry_n)) {
-                    let sides: MediumSides = mediumSides(scene, surface, surface.geometry_n, medium, filling,
-                        probe.unit_direction, hit);
-                    medium = sides.behind;
-                    filling = sides.fillings.xy;
-                } else {
-                    medium = scene.outsideMedium(hit);
-                    filling = uint2(UINT_MAX, scene.outsideAlone(hit));
+                let kind: uint = uint(surface.alone);
+                if (!arrivesBehind(probe.unit_direction, surface.geometry_n)) {
+                    entered[kind]++;
+                } else if (entered[kind] > 0u) {
+                    entered[kind]--;
+                } else if (!surface.alone) {
+                    medium = surfaceVolume(surface);
+                    filling = uint2(surfaceFills(surface), select(filling.y, scene.outsideAlone(hit),
+                        filling.y == UINT_MAX));
+                    break;
+                } else if (filling.y == UINT_MAX) {
+                    filling.y = surfaceFills(surface);
                 }
-                break;
             }
         }
         probe.origin += hit.distance * probe.unit_direction;
