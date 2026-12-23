@@ -1470,7 +1470,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
 // metBy of the sky toward dir from a surface
 func skyPast<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3) -> uint {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
-    return metBy(scene, Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir),
+    return metBy(scene, Ray(origin + surface.geometry_offset * select(liftNormal(scene, surface), - liftNormal(scene, surface), inside), dir),
         POW32, true, noHit(), noHit());
 }
 // Whether paths of a kind of rays bring a light too, by metBy
