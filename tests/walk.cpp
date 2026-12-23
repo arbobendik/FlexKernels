@@ -251,15 +251,15 @@ Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
     return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, lamp_sampled ? 1000000u : 0, 0, lamp_soft ? 3 : 0);
 }
 LightBounds HookScene_lightBounds_0(uint32_t) {
-    if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), 1, -1};
+    if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), tree_empty ? 0.0f : 1.0f, -1};
     return lamp_sampled ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
 uint32_t HookScene_lightSlot_0(Hit hit) {
     return mesh_light == 0xFFFFFFFFu || (hit.instance_index == MESH_INST && hit.triangle_index == mesh_light) ? 0 : 0xFFFFFFFFu;
 }
-static bool slot_leaf = false;
-bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf || lamp_sampled || mesh_light != 0xFFFFFFFFu; }
+static bool slot_leaf = false, tree_empty = false;  // The mesh's light in no leaf of the tree, which draws none
+bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return !tree_empty && (slot_leaf || lamp_sampled || mesh_light != 0xFFFFFFFFu); }
 Light HookScene_light_0(uint32_t) {
     return lamp_sampled ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
@@ -434,7 +434,7 @@ bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instanc
 static long caster_draws = 0, caster_draws_max = 0, sms_lit = 0;
 // Seeds thinned to one in so many, or all of a path's past its first lost
 static float seed_thinning = 1;
-static bool seeds_once = false;
+static bool seeds_once = false, seeds_stopped = false;  // Or stopped by a half clear sheet
 static int path_draws = 0;
 // The most seeds of one solve and of one check of a path's light, the checks and those that kept it, and the trials and finds of the solves that
 // lit, one of solve_cap seeds having found nothing again
@@ -461,7 +461,7 @@ Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
         total += h.distance;
         if (h.instance_index == MESH_INST) return Hit{h.uv, MESH_INST, h.triangle_index, 0, total};
         const Shape& s = scene[h.instance_index];
-        if (!((refracted_share ? s.material.transmission > 0 : s.material.transmission == 1) && s.material.ior == 1)) return NO_HIT;
+        if (!((refracted_share && !seeds_stopped ? s.material.transmission > 0 : s.material.transmission == 1) && s.material.ior == 1)) return NO_HIT;
         pos = pos + scaled(dir, h.distance), left = h;
     }
     return NO_HIT;
@@ -2850,6 +2850,10 @@ int main(int argc, char** argv) {
         mesh_mat.albedo = V(0.8f, 0.4f, 0.1f);
         check("tinted dispersive prism by channel", prism_cam, prism_dir, 3, 1 << 16);
         mesh_mat.albedo = ONE;
+        // Its coloured light part by solves, part by the paths that meet it, under a wide sun
+        seed_thinning = 40, sun_w = sun_h = 4, sun_col = 1;
+        check("dispersive prism of rare seeds", prism_cam, prism_dir, 3, 1 << 17);
+        seed_thinning = 1, sun_w = 16, sun_h = 8, sun_col = 4;
         mesh_mat.dispersion = 0;
         check("prism, dispersion off", prism_cam, prism_dir, 3);
         // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period
@@ -3041,6 +3045,8 @@ int main(int argc, char** argv) {
                     closure_mats[0] = lambert(0.8f, 0), closure_mats[1] = dielectric(1), closure_weights[0] = closure_weights[1] = 0.5f;
                     closure_count = 2;
                     waves(0.25f, 8), capped("past a half clear sheet", 0, 1 << 17, V(0, 0, 0.3f));
+                    seeds_stopped = true, capped("past a half clear sheet no seed passes", 0, 1 << 17, V(0, 0, 0.3f));
+                    seeds_stopped = false;
                     closure_count = 0, refracted_share = false;
                 }
                 // A curved receiver whose rays start well off it, under a steep fine wave, smooth and rough
@@ -3061,7 +3067,7 @@ int main(int argc, char** argv) {
                     waves(slope, 12, -0.5f, 3), capped(slope < 0.2f ? "near soft lamp" : "near soft lamp past a steep wave", 0, 1 << 17,
                         V(3, 0, -0.8f), V(0, 0, -1));
                 // The wave within the lamp's own sphere
-                waves(0.1f, 12, -0.2f, 3), capped("wave within a soft lamp", 0, 1 << 17, V(3, 0, -0.8f), V(0, 0, -1));
+                waves(0.1f, 12, -0.05f, 3), capped("wave within a soft lamp", 0, 1 << 17, V(3, 0, -0.8f), V(0, 0, -1));
                 lamp_radius = lamp_glow = 0, lamp_sampled = lamp_soft = false, sun_rad = rad, cdf = true, scene = floor;
             }
             sun_w = 16, sun_h = 8, sun_col = 4;
@@ -3271,6 +3277,11 @@ int main(int argc, char** argv) {
                 check(clears ? "half clear veil in a pane" : "half covering veil in a pane", under, down, 1, 1 << 14, false, false,
                     0.5 * exact({1, 2}));
             }
+            // The light in no leaf of the tree, which no solve draws: its paths' alone
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            tree_empty = true;
+            check("light no tree holds past a pane", under, down, 1, 1 << 17, false, false, exact({1, 2}));
+            tree_empty = false;
             // The pane coloured by each ray's length to it and by its side, as glass reading Ray Length and Backfacing
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
             mesh_tinted = true;
