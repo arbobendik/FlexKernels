@@ -2915,8 +2915,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let part: bool = !replay && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u;
             let past_k: bool = select(RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
                 rc == RC_SURFACE && b > k, replay);
-            let alone: bool = !part && !any(parting != float3(0.0f))
-                && (past_k || (counts & (31u << BOUNCE_VOLUME | 31u << BOUNCE_DIFFUSE)) != 0u);
+            let alone: bool = !part;
             if (!alone) {
                 if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
                 if (!replay) fail.jac = 1.0f;
