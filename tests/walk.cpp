@@ -25,7 +25,8 @@ static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, 
 static int kind_glowing = -1;  // The sphere that glows by the ray meeting it: 1 a camera's, 0.5 a diffuse, else 0
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2;
-    bool unshadowed = false; float opens = 0; };  // Hidden from shadow rays alone; clear to rays longer than opens
+    bool unshadowed = false; float opens = 0;  // Hidden from shadow rays alone; clear to rays longer than opens
+    uint32_t veiled = 0; };  // Hidden from diffuse (bit 0), glossy, transmitted and a medium's rays
 static float covers(const Shape& s, float length) { return s.opens > 0 ? !(length > s.opens) : s.coverage; }
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
@@ -76,7 +77,11 @@ static bool lamp_soft = false;  // Or a soft one, a disk facing the ray's origin
 static bool lamp_sampled = false;  // Light samples pick it
 // Every ray but the camera's goes past all to the sky: one meeting with a surface
 static bool met_once = false;
-Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed) {
+// Objects hidden from kinds of rays; within a hook's shadow ray, a kind's, or past all but those hidden from it
+static bool veils = false, veils_alone = false; static uint32_t shadow_kind = 30;
+bool fcptVeiledUsed() { return veils; }
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed,
+    uint32_t kind = 30) {
     if (met_once) return NO_HIT;
     if (sides_checked && last_shaded.instance_index != 0xFFFFFFFFu) {
         const Shape& s = scene[last_shaded.instance_index];
@@ -95,6 +100,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
     const float near = surface ? 1e-4f : 0.0f;
     for (unsigned i = 0; i < scene.size(); i++) {
         if (viewed && scene[i].hidden) continue;
+        if (kind < 24 && (scene[i].veiled >> kind / 6 & 1) != veils_alone) continue;
         // In double: |oc|^2 of a radius 1000 sphere loses a 1e-4 offset in float
         const double ox = double(ray.origin.x) - scene[i].center.x, oy = double(ray.origin.y) - scene[i].center.y,
             oz = double(ray.origin.z) - scene[i].center.z, r = scene[i].radius;
@@ -251,12 +257,12 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
     float share = 1;
     V passed = ONE;
     for (float along = 0;; surface = true, left = NO_HIT) {
-        const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false);
+        const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false, shadow_kind);
         if (hit.instance_index == 0xFFFFFFFFu) return scaled(passed, share);
         if (hit.instance_index == MESH_INST) return ZERO;
         const Shape& s = scene[hit.instance_index];
         const Material& m = s.material;
-        if (s.unshadowed) { along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance); continue; }
+        if (s.unshadowed && (shadow_kind == 30 || veils_alone)) { along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance); continue; }
         // The normal HookScene_surfaceAtPath_0 shades it by
         const V o = ray.origin + scaled(ray.unit_direction, hit.distance) - s.center;
         const V n = scaled(o, (s.inward ? -1 : 1) / s.radius), x = V(1, 0, 0) - scaled(n, n.x);
@@ -273,6 +279,27 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
         if (!(share > 0)) return ZERO;
         along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
     }
+}
+V HookScene_veilTransmittance_0(Ray ray, float l, uint32_t kind, uint32_t, uint32_t, Hit, uint32_t) {
+    shadow_kind = kind, veils_alone = true;
+    const V through = shadowThrough(ray, l, true);
+    shadow_kind = 30, veils_alone = false;
+    return through;
+}
+bool HookScene_insideVeiled_0(Ray ray, uint32_t kind) {
+    for (const Shape& s : scene) {
+        const V o = ray.origin - s.center;
+        if ((s.veiled >> kind / 6 & 1) && (s.encloses || s.material.transmission > 0) && dotv(o, o) < s.radius * s.radius)
+            return true;
+    }
+    return false;
+}
+V HookScene_lobeTransmittance_0(Ray ray, V, Vector<uint32_t, 2>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t kind, bool,
+    float, float) {
+    shadow_kind = kind == 0 ? 30 : kind;  // A diffuse lobe's as shadow rays
+    const V through = shadowThrough(ray, 4294967296.0f, true);
+    shadow_kind = 30;
+    return through;
 }
 // A world reading the ray's kind: half as bright to rays leaving by any lobe but the diffuse one
 static bool lobe_world = false;
@@ -293,6 +320,11 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint3
     const float inside = first.instance_index == 0xFFFFFFFFu && !(l < 4294967296.0f)
         ? (left.instance_index == MESH_INST ? 100.0f : 0.0f) : fminf(first.distance, l);
     const V through = scaled(shadowThrough(ray, l, surface, left), lobe_world && !(l < 4294967296.0f) ? 1 : halved(depth));
+    // Fog that casts no shadow passes them whole, those that start within it too
+    for (const Shape& s : scene) {
+        const V o = ray.origin - s.center;
+        if (veils && s.unshadowed && s.encloses && dotv(o, o) < s.radius * s.radius) return through;
+    }
     return V(through.x * expf(-extinction.x * inside), through.y * expf(-extinction.y * inside),
         through.z * expf(-extinction.z * inside));
 }
@@ -701,8 +733,88 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     return !ok;
 }
 
-int main() {
+// Objects hidden from kinds of rays, met by the others alone: a lamp's light behind them by the shadow rays' switch, the
+// sky's by it for diffuse rays and a medium's, else by their own, whichever samples bring it
+static void hiddenKinds(int& failed) {
+    const V camera(0, 0, 3);
+    const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
+    double camera_passes = 0, glass[2];  // Of the fog's chords, over the cone furnace aims into
+    for (int i = 0; i < 100000; i++) {
+        const double z = 1 - (i + 0.5) / 100000 * (1 - cos(0.3)), chord = 1 - 9 * (1 - z * z);
+        camera_passes += exp(-4 * sqrt(fmax(chord, 0))) / 100000;
+    }
+    veils = true;
+    for (int way = 0; way < 6; way++) {  // Summed and resampled, the sky sampled and not, and the last vertex's
+        resampled = way % 2, summing = !resampled, cdf = way / 2 != 1, bounces = way < 4 ? 64 : 0;
+        printf("hidden from kinds of rays, %s, the sky %ssampled, %u bounces\n", resampled ? "resampled" : "summed",
+            cdf ? "" : "un", bounces);
+        // A black shell about a grey ball under a sky, by the kinds it is hidden from and whether it casts shadows
+        const auto shelled = [&](const char* name, const Shape& ball, uint32_t veiled, bool unshadowed, double due,
+            float coverage = 1) {
+            scene = {ball, {ZERO, 5, false, lambert(0, 0), coverage, false, none}};
+            scene[1].veiled = veiled, scene[1].unshadowed = unshadowed;
+            return furnace(name, camera, ZERO, 0.3f, due, failed);
+        };
+        const Shape grey = {ZERO, 1, false, lambert(0.6f, 0), 1, false, none};
+        shelled("  grey ball, all", grey, 1, true, 0.6);
+        shelled("  grey ball, Shadow on", grey, 1, false, 0);
+        shelled("  grey ball, a half clear shell", grey, 1, false, 0.3, 0.5f);
+        shelled("  grey ball, hidden from glossy", grey, 2, false, 0);
+        for (const float roughness : {0.0f, 0.05f, 0.5f}) {
+            Shape metal = grey;
+            metal.material = lambert(0.6f, 0), metal.material.metallic = 1, metal.material.roughness = roughness;
+            printf("  roughness %.2f\n", roughness);
+            const double bare = shelled("  metal, bare", metal, 15, true, NAN);
+            failed += !(bare > 0.3);
+            shelled("  metal, Shadow on", metal, 2, false, bare);
+            shelled("  metal, a half clear shell", metal, 2, false, bare, 0.5f);
+            shelled("  metal, hidden from diffuse", metal, 1, false, 0);
+            shelled("  metal, seen, Shadow off", metal, 1, true, 0);
+        }
+        if (bounces) {
+            // Fog in a clear ball: its light by the sky is its phase rays', by the shadow rays' switch
+            Shape cloud = {ZERO, 1, false, dielectric(1), 1, true, fog};
+            const double bare = shelled("  fog, bare", cloud, 15, true, NAN);
+            failed += !(bare > 0.3);
+            shelled("  fog, Shadow on, seen through", cloud, 12, false, 0);
+            // Fog hidden from its own scattered rays, which leave it at once: what scatters meets the sky, what passes a
+            // black shell. And dark glass hidden from the rays it reflects and transmits, as clear as without it
+            scene = {cloud, {ZERO, 5, false, lambert(0, 0), 1, false, none}};
+            scene[0].veiled = 8, scene[0].unshadowed = scene[1].unshadowed = true, scene[1].veiled = 8;
+            furnace("  fog, once scattered", camera, ZERO, 0.3f, 1 - camera_passes, failed, 0, 0.02);
+            for (const bool hidden : {false, true}) {
+                scene = {{ZERO, 1, false, dielectric(1.5f), 1, true, {ZERO, scaled(ONE, 5)}}};
+                scene[0].veiled = hidden ? 6 : 0;
+                glass[hidden] = furnace(hidden ? "  dark glass, never inside" : "  dark glass", camera, ZERO, 0.3f, NAN, failed);
+            }
+            failed += !(glass[0] < 0.1 && glass[1] > 0.99);
+            // A glowing shell is met by the kinds it isn't hidden from alone
+            sky = 0;
+            for (const uint32_t veiled : {1u, 2u}) {
+                scene = {grey, {ZERO, 5, true, lambert(0, 1), 1, false, none}};
+                scene[1].veiled = veiled, scene[1].unshadowed = true;
+                furnace("  grey ball, a glowing shell", camera, ZERO, 0.3f, veiled == 1 ? 0 : 0.6, failed);
+            }
+            sky = 1;
+        }
+        // A grey room about a lamp within a black globe: by the shadow rays' switch however small the lamp
+        sky = 0, lamp_sampled = true;
+        for (const float radius : {4.0f, 0.2f, 0.02f}) for (const bool unshadowed : {true, false}) {
+            lamp_radius = radius, lamp_glow = 25 / (radius * radius);  // The largest met by as many rays as sampled
+            scene = {{LAMP, 5, true, lambert(0.6f, 0), 1, false, none}, {LAMP, 4.5f, false, lambert(0, 0), 1, false, none}};
+            scene[1].veiled = 1, scene[1].unshadowed = unshadowed;
+            printf("  radius %.2f\n", radius);
+            furnace("  lamp in a globe", LAMP + V(0, 0, 4.8f), LAMP + V(0.1f, 0, 5.8f), 0.3f,
+                !unshadowed ? 0 : bounces ? 1.5 : 0.6, failed);
+        }
+        sky = 1, lamp_sampled = false, lamp_radius = lamp_glow = 0;
+    }
+    veils = resampled = summing = false, cdf = true, bounces = 64;
+}
+
+int main(int argc, char** argv) {
     int failed = 0;
+    if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
     scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
@@ -2770,5 +2882,6 @@ int main() {
         printf("  %d fog shadow rays, %d of another length%s\n", segments, misfits, segments == 0 || misfits > 0 ? "  FAILED" : "");
         checking = sun = passes_seen = false, sky = 1, camera_fog = none;
     }
+    hiddenKinds(failed);
     return failed;
 }

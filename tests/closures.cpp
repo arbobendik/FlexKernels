@@ -66,7 +66,7 @@ static Hit behind(Ray ray, float max_len, Hit left) {
     }
     return hit;
 }
-Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool) {
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool, uint32_t = 30) {
     if (BEHIND) return behind(ray, max_len, left);
     Hit hit = {F2(0, 0), 0xFFFFFFFFu, 0, 0, max_len};
     float near = 0.0f;
