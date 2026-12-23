@@ -3388,6 +3388,13 @@ int main(int argc, char** argv) {
             mesh_light = 0xFFFFFFFFu, mesh_mat = dielectric(1.5f), scene = {{V(3, 0, -101), 100, false, lambert(0.8f, 0), 1, false, none}};
             sun_rad = 0, cdf = false, lamp_radius = 0.4f, lamp_glow = 1, lamp_sampled = true, bounces = 4;
             check("pane through a sphere lamp", V(3, 0, -0.5f), V(0, 0, -1), 1, 1 << 16);
+            // Of a pane of two faces that ends under the lamp, touches it, cuts it, reaches past its middle, or lies within it
+            struct Cut { const char* name; float low, high; };
+            for (const Cut& c : {Cut{"pane under a sphere lamp", -0.75f, -0.45f}, Cut{"pane cut a little by a sphere lamp", -0.7f, -0.35f},
+                Cut{"pane cut by a sphere lamp", -0.6f, -0.2f}, Cut{"pane cut deep by a sphere lamp", -0.6f, 0.1f}, Cut{"pane within a sphere lamp", -0.2f, 0.2f}}) {
+                buildBox(V(1.7f, -1.3f, c.low), V(4.2f, 1.2f, c.high));
+                check(c.name, V(3, 0, -0.9f), V(0, 0, -1), 1, 1 << 18);
+            }
             lamp_radius = lamp_glow = 0, lamp_sampled = false;
             refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
