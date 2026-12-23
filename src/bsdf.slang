@@ -1175,13 +1175,13 @@ func layersOver(l: float3, n_i: float3, row: SheenRow, material: Material, coat_
 // lobeWeights draws: BSDF = a(v) * a(l) / (PI * A), A = 2 * integral_0^1 mu * a(mu) dmu
 // => toward v integral BSDF * n_dot_l dl = a(v), and of one light from l a(l) leaves: with what the gloss returns, 1 each
 // layersLight = a(l) / A, A the mean of the very a(l) above, not of what it fits
-// Under a coat: Gauss' four points in t, mu = t^(3/2), for A: 2 mu dmu = 3 t^2 dt
+// Under a coat: Gauss' four points for the weight t^3, mu = t^2, for A: 2 mu dmu = 4 t^3 dt
 // Under a sheen or a velvet, whose tables bend at every node, four of their own: as near to A as can be for all roughnesses
 // and never below it, as a return below its table and a mean above its integral send back at most what arrives
 // Under a coat tilted by theta, n_c.n_i = cos(theta): what it returns at each, the mean of four azimuths about n_i,
 // mu_l = mu * cos(theta) + sqrt(1 - mu^2) * sin(theta) * cos(phi), phi = (j + 1/2) * PI / 4
-static const float LAYER_NODES[8] = {0.018295f, 0.189579f, 0.548407f, 0.897682f, 0.065009f, 0.225064f, 0.511959f, 0.864545f};
-static const float LAYER_WEIGHTS[8] = {0.002515f, 0.106534f, 0.439110f, 0.451841f, 0.013621f, 0.100178f, 0.349875f, 0.536326f};
+static const float LAYER_NODES[8] = {0.068371f, 0.287131f, 0.624548f, 0.917471f, 0.065009f, 0.225064f, 0.511959f, 0.864545f};
+static const float LAYER_WEIGHTS[8] = {0.018633f, 0.170167f, 0.436017f, 0.375182f, 0.013621f, 0.100178f, 0.349875f, 0.536326f};
 static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.9238795f};
 static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
 #ifdef FK_NOISE_LINKED
