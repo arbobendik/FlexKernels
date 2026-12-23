@@ -761,11 +761,6 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
     return select(POW32, t, select(max(uv.x * uv.x, uv.y * uv.y), dot(uv, uv), a_row.w > 0.0f) <= 1.0f);
 }
 
-// Whether the material is a thin surface transmitting diffusely
-func isTranslucent(material: Material) -> bool {
-    return rgb_to_greyscale(material.translucent) > 0.0f;
-}
-
 // Uncovered: straight through at IOR 1, no closure or hair of its own, emission and absorption kept
 func uncovered(inout surface: Surface, u: float) {
     if (!fullTarget() || u < surfaceCoverage(surface)) {

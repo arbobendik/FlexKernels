@@ -2650,6 +2650,16 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
     return through * coverage + (1.0f - coverage);
 }
 
+// Whether the material is a thin surface transmitting diffusely
+func isTranslucent(material: Material) -> bool {
+    return rgb_to_greyscale(material.translucent) > 0.0f;
+}
+// Whether light from below the shading normal may reach a material: what passes light, or a coat of its own normal
+func takesAround(material: Material) -> bool {
+    return isTranslucent(material) || material.transmission > 0.0f
+        || (coatUsed() && material.coat > 0.0f && dot(material.coat_normal, material.coat_normal) > 0.0f);
+}
+
 // A surface's closures as Cycles keeps them, its Mix and Add Shaders flattened: count materials and their weights,
 // closure k the consumer's fkClosureMaterial(offset, k) and fkClosureWeight(offset, k). Producers give count >= 2
 // closures, each of weight > 0, each refracting by its own IOR
@@ -2792,11 +2802,6 @@ struct ClosurePick {
     return picked;
 }
 
-// Whether light from below the shading normal may reach a material: what passes light, or a coat of its own normal
-func takesAround(material: Material) -> bool {
-    return isTranslucent(material) || material.transmission > 0.0f
-        || (coatUsed() && material.coat > 0.0f && dot(material.coat_normal, material.coat_normal) > 0.0f);
-}
 // Light sampling where any closure takes it: a rough closure's lobe is too wide for BSDF sampling alone to find small
 // lights, whatever the others. around: also where any takes light from below its shading normal (takesAround)
 [CudaDeviceExport] public func closuresNEE(offset: uint, count: uint, wavelength: float, n_dot_v: float, inout around: bool)
