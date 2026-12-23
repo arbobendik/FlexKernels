@@ -37,7 +37,9 @@ public static const uint PATH_LOBE_PREV = 15u;
 public static const uint PATH_LOBE = 18u;
 public static const uint PATH_NEE = 21u;
 public static const uint PATH_INSIDE = 22u;
-// Of a path's parts past dispersive glass (DISPERSION_EVERY): one of a wavelength, its indices flat
+// Of a stored path 2 bits past dispersive glass: 1 of one wavelength at x_k, 2 of none there, 3 of one past x_k alone
+public static const uint PATH_SPECTRAL = 23u;
+// Of a path's parts, which no reservoir holds (DISPERSION_EVERY): one of a wavelength, its indices flat
 public static const uint PATH_FLAT = 23u;
 // and their n 1, else DISPERSION_EVERY
 public static const uint PATH_PARTED = 22u;
@@ -102,6 +104,8 @@ public static const uint KIND_CAMERA = 30u;
 // E_l[w / p F(P_d)(l)] = F(P_d): unbiased for any n(s) not of l. The difference is small where the colors leave the
 // glass side by side, as through a wall; where they part by more than DISPERSION_APART, the angle between the d and the F
 // line, P_d ends there and n = 1, so that nothing but P_l lights what lies past.
+// A path that meets the glass after a scattering in a volume, a diffuse bounce or x_k takes w(l) / p(l) F(P_l)(l) there for
+// all its light, without parts: as unbiased, for which way it goes hangs on what they share, and one path, not up to three.
 // Every 4th: from 1 to 8 at walls of 3.5 mm each less noise by the rays traced, but 8 leaves five times 4's colored specks
 public static const uint DISPERSION_EVERY = 4u;
 // The sun's diameter is 0.0093: past it P_d and P_l seldom meet one light, and their difference is noise
@@ -2710,8 +2714,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             // Delta lights and the last bounce: no competing phase sample, w_light = 1
             let phase: float = phaseHG(g_in, dot(ray.unit_direction, light.dir));
             let competing: float = select(0.0f, phase, b < last_b && light.density > 0.0f);
-            f = pathColor(throughput * light.radiance * (phase * powerHeuristic(light.density, competing)),
-                spectral_weight, wavelength);
+            f = throughput * light.radiance * (phase * powerHeuristic(light.density, competing));
         }
         // The sky sampled too, or replaying a path that sample ends, by its CDF as at a surface, through what is clear
         // to shadow rays: sky_f = throughput * T * L * p(mu) / (PDF_env + p(mu)), what escapeWeight leaves it
@@ -2725,13 +2728,13 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                 sky_f = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
                     seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(),
                     noHit());
-                if (any(sky_f != float3(0.0f))) sky_f = pathColor(throughput * (scattered * sky_f
-                    * scene.env_map_sample(dir, seenDepth(scene, b, spared, counts), LOBE_DIFFUSE)), spectral_weight,
-                    wavelength);
+                if (any(sky_f != float3(0.0f))) sky_f = throughput * (scattered * sky_f
+                    * scene.env_map_sample(dir, seenDepth(scene, b, spared, counts), LOBE_DIFFUSE));
             }
             if (replay) f = sky_f;
         }
         if (replay && b == stop) {
+            f = pathColor(f, spectral_weight, wavelength);
             if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
             return true;
         }
@@ -2739,11 +2742,11 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         if (scene.manifoldUsed()) manifold_state = select(0u, 1u, manifolds);
         if (!replay) {
             offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, b, counts,
-                chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density);
+                chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density, spectral_weight, wavelength);
             if (scene.fogSkyUsed() && any(sky_f != float3(0.0f)))
                 offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
                 chain, chain, false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), sky_f, END_SKY, scale,
-                density);
+                density, spectral_weight, wavelength);
             if (scene.manifoldUsed()) {
                 if (manifolds) {
                     var mv: ManifoldVertex = {};
@@ -2759,7 +2762,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                         if (RESAMPLE && !sel.sums) sel.glow += finite(mf / density);
                         else offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain,
                             false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale,
-                            density);
+                            density, float3(1.0f), 0.0f);
                     }
                 }
             }
@@ -2817,9 +2820,11 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         if (w > 0.0f && w < 3.0e38f) sel.color += weight;
     }
 }
+// f of the scene's three colours, which a reservoir's radiance past x_k holds: another T_k' turns it into w up(T_k' S L, λ)
 [ForceInline] func offerLit<S: IScene, let RESAMPLE: bool>(scene: S, inout sel: Selection, chain_found: bool, chain: Reservoir,
     here: Reservoir, footprint: bool, b: uint, counts: uint, chain_throughput: float3, dir: float3,
-    radiance: float3, f: float3, end_type: uint, scale: float, density: float) {
+    radiance: float3, f: float3, end_type: uint, scale: float, density: float, spectral_weight: float3,
+    wavelength: float) {
     var candidate: Reservoir = chain;
     if (RESAMPLE && chain_found) {
         candidate.radiance = safeDivide(f, chain_throughput);
@@ -2834,7 +2839,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         // Forced reconnection to the environment direction
         candidate.path = insertBits(insertBits(chain.path, b + 1u, PATH_K, 5u), RC_LIGHT, PATH_RC, 2u);
     }
-    offerEnd<S, RESAMPLE>(scene, sel, candidate, end_type, b, f, scale, density);
+    offerEnd<S, RESAMPLE>(scene, sel, candidate, end_type, b, pathColor(f, spectral_weight, wavelength), scale, density);
 }
 
 [ForceInline] func toHit<S: IScene>(scene: S, hit: Hit, replay: bool, filling: uint2, scatter_in: float3,
@@ -2889,11 +2894,12 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     }
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
-    var f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
+    var met: float3 = throughput * environment(scene, ray.unit_direction
         , seenDepth(scene, b, spared, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
-        ), spectral_weight, wavelength);
-    if (scene.veiledUsed() && any(f != float3(0.0f)))
-        f *= veiled(scene, nee_vertex, ray.unit_direction, POW32, noHit(), true, noiseAddress(r.seed, b));
+        );
+    if (scene.veiledUsed() && any(met != float3(0.0f)))
+        met *= veiled(scene, nee_vertex, ray.unit_direction, POW32, noHit(), true, noiseAddress(r.seed, b));
+    let f: float3 = pathColor(met, spectral_weight, wavelength);
     if (replay) {
         if (b == stop && rc == RC_ENV) {
             return Shift(f * weight / r.jac, density / r.jac);
@@ -2906,7 +2912,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     var candidate: Reservoir = chain;
     if (RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE) {
         // Escaping right after x_k, the shift evaluates the weight with the new incoming direction
-        candidate.radiance = safeDivide(f * select(weight, 1.0f, extractBits(chain.path, PATH_K, 5u) == b), chain_throughput);
+        candidate.radiance = safeDivide(met * select(weight, 1.0f, extractBits(chain.path, PATH_K, 5u) == b), chain_throughput);
         candidate.bounces = suffixBounces(counts, chain.bounces, true);
     } else if (RESAMPLE && prev.pdf > 0.0f) {
         // Reconnection to the environment direction, guarded by the roughness threshold only (Sec. 4.2)
@@ -3015,6 +3021,14 @@ func partingPast(parting: float3, d: float3, dir: float3, refracted: bool, eta: 
     return ratio * v + (ratio * c - sqrt(k)) * h - dir;
 }
 
+// The λ a path takes past dispersive glass, from its seed and its sample's stratum, which every replay draws again:
+// f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ), u = (stratum + jitter) / 128, jitter uniform: u is uniform, its
+// strata spread over the pixel's samples => (λ, p(λ))
+func pathWavelength(r: Reservoir) -> float2 {
+    return sampleWavelength((float(extractBits(r.path, PATH_STRATUM, 7u))
+        + pcg(stream(r.seed, STREAM_WAVELENGTH)).value) / 128.0f);
+}
+
 // Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1).
 // Replaying, the hybrid shift maps r into dom (Sec. 2.3) and returns f * |J| (Eq. 2), 0 outside its image.
 [ForceInline] public func walk<S: IScene, let RESAMPLE: bool = true, let REGEN: bool = false>(scene: S, dom: Domain,
@@ -3038,7 +3052,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     let replay: bool = REPLAY && replay;
     var dom: Domain = first;
     var r: Reservoir = first_r;
-    // Of a path not replayed its jac: 0, 1 once it met dispersive glass, 2 where its colours parted
+    // Of a path not replayed its jac: 0, 1 once it met dispersive glass and drew no wavelength, 2 where its colours parted
     var fail: Shift = Shift(float3(0.0f), 0.0f);
     let end: uint = extractBits(r.path, PATH_END, 5u);
     let k: uint = extractBits(r.path, PATH_K, 5u);
@@ -3261,17 +3275,22 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let footprint: bool = scatter && prev.pdf > 0.0f && prev.pdf * geometry_density * threshold <= 1.0f
             && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
-        // First dispersive hit: P_d keeps the d line's indices; its parts draw λ from the seed and the sample's stratum
-        // f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ)
-        // u = (stratum + jitter) / 128, jitter uniform: u is uniform, its strata spread over the pixel's samples
+        // First dispersive hit: P_d keeps the d line's indices; its parts draw λ, as does a path scattered widely before
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && dispersive(surface.material)) {
-            if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
-            if (!replay) fail.jac = 1.0f;
-            if (extractBits(r.path, PATH_STRATIFIED, 1u) == 1u) {
-                let drawn: float2 = sampleWavelength((float(extractBits(r.path, PATH_STRATUM, 7u))
-                    + pcg(stream(r.seed, STREAM_WAVELENGTH)).value) / 128.0f);
-                wavelength = drawn.x + float(extractBits(r.path, PATH_FLAT, 1u));
+            let part: bool = !replay && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u;
+            let past_k: bool = select(RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
+                rc == RC_SURFACE && b > k, replay);
+            let alone: bool = !part && !any(parting != float3(0.0f))
+                && (past_k || (counts & (31u << BOUNCE_VOLUME | 31u << BOUNCE_DIFFUSE)) != 0u);
+            if (!alone) {
+                if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
+                if (!replay) fail.jac = 1.0f;
+            }
+            if (part || alone) {
+                let drawn: float2 = pathWavelength(r);
+                wavelength = drawn.x + select(0.0f, float(extractBits(r.path, PATH_FLAT, 1u)), part);
                 spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
+                if (RESAMPLE && past_k) chain.path = insertBits(chain.path, 3u, PATH_SPECTRAL, 2u);
             }
         }
         var material: Material = surface.material;
@@ -3335,11 +3354,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             return Shift(pathColor(throughput * emission, spectral_weight, wavelength) / r.jac, density / r.jac);
         }
+        // At x_k: 1 of one wavelength, 2 of none past dispersive glass, 0 before any
+        let spectral: uint = select(select(0u, 2u, any(parting != float3(0.0f))), 1u, wavelength > 0.0f);
         let chain_found: bool = RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE;
         // Reconnection at this vertex for paths ending here
         var here: Reservoir = chain;
         if (RESAMPLE && !replay && !sel.sums && !chain_found && footprint) {
             here.path = insertBits(insertBits(insertBits(insertBits(chain.path, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
+            here.path = insertBits(here.path, spectral, PATH_SPECTRAL, 2u);
             here.jac = prev.pdf * geometry_density;
             // The sky stored there came past shadows that may read the passes before it
             if (scene.passesSeen()) here.bounces = counts & ~BOUNCE_GUARDS;
@@ -3379,6 +3401,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (arrived) {
             // The stored path takes over at the reconnection vertex
             if (!footprint) {
+                return fail;
+            }
+            // The stored path goes on as it did only from the same spectral state at x_k
+            if (scene.dispersionUsed() && extractBits(r.path, PATH_SPECTRAL, 2u) % 3u != spectral) {
                 return fail;
             }
             throughput *= geometry_density;
@@ -3453,14 +3479,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (nee && any(lit != float3(0.0f))) {
                 offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput, light.dir,
-                    light.radiance, pathColor(throughput * lit, spectral_weight, wavelength), END_NEE, scale, density);
+                    light.radiance, throughput * lit, END_NEE, scale, density, spectral_weight, wavelength);
             }
             if (nee && !hair && environmentMapped(scene)) {
                 let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
                     b < last_b, context, sky_skip);
                 if (any(sky.color != float3(0.0f))) offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint,
-                    b, counts, chain_throughput, sky.dir, sky.radiance, pathColor(throughput * sky.color,
-                    spectral_weight, wavelength), END_SKY, scale, density);
+                    b, counts, chain_throughput, sky.dir, sky.radiance, throughput * sky.color, END_SKY,
+                    scale, density, spectral_weight, wavelength);
             }
             if (scene.manifoldUsed() && nee && !hair && !at_caster && b < last_b) {
                 var mv: ManifoldVertex = {};
@@ -3474,7 +3500,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (any(mf != float3(0.0f))) {
                     if (RESAMPLE && !sel.sums) sel.glow += finite(mf / density);
                     else offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts,
-                        chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale, density);
+                        chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale, density,
+                            float3(1.0f), 0.0f);
                 }
             }
         }
@@ -3630,7 +3657,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     if ((k < end || scene.passesSeen()) && !suffixWithin(counts, r.bounces, limits)) {
                         return fail;
                     }
-                    return Shift(throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight / r.jac, density * lobe.pdf / r.jac);
+                    var f: float3 = throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight;
+                    if (scene.dispersionUsed() && extractBits(r.path, PATH_SPECTRAL, 1u) == 1u) {
+                        let drawn: float2 = pathWavelength(r);
+                        f = pathColor(f, wavelengthWeights(drawn.x) / drawn.y, drawn.x);
+                    }
+                    return Shift(f / r.jac, density * lobe.pdf / r.jac);
                 }
                 // The weight of emission depends on the reconnected BSDF, the suffix replays instead of its radiance
                 throughput *= lobe.pdf;
