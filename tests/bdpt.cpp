@@ -24,7 +24,7 @@
 // tells, its rays met in single precision, as L's and M's; O a rectangle, a ball lamp and another in a row, V the first
 // two in one another, a ball lamp cutting them and one about all and the camera, before a mirror; S a floor below a
 // tinted pane that parts light a little, below one of another tint, below a ball lamp; R a ball of glass that parts
-// light before a tinted one, under an even sky; W a ball lamp of a limit of bounces of its own, none, 0, 1 and 3, beside a rectangle of none, X j's sky limited so, a clear pane in both, no
+// light before an absorbing one, under an even sky; W a ball lamp of a limit of bounces of its own, none, 0, 1 and 3, beside a rectangle of none, X j's sky limited so, a clear pane in both, no
 // bounce; Q a plate in fog thinning toward its lamp, past a clear body, its image known; F a flat matte sheet of 1 along
 // no axis, 1e-4 below a tinted pane under an even sky, lifted by its corners; Y a matte plate below a rectangle lying in
 // a tilted black ceiling of edge 100, met in single precision.
@@ -523,7 +523,9 @@ static void buildScene(char id) {
             tris.clear(), offsets.clear(), environment_color = ONE;
             Material m = glass(1.5f);
             m.dispersion = 0.1f;
-            addBall(0, V(0, 0, 1), 0.7f, 2, m, 1), addBall(1, V(0, 0, -1), 1, 2, glass(1.5f, V(0.75f, 0.4f, 0.05f)), 1);
+            Material within = glass(1.5f);
+            within.absorption = V(0.9f, 0.6f, 0.14f);
+            addBall(0, V(0, 0, 1), 0.7f, 2, m, 1), addBall(1, V(0, 0, -1), 1, 2, within, 1);
             camera = Camera{V(0, 0, 3), V(0.1f, 0, 0), V(0, 0.1f, 0), V(0, 0, -1)};
         }
         if (id == 'S') {
@@ -1703,18 +1705,28 @@ int main(int argc, char** argv) {
                 }
             }
             if (scene == 'S' || scene == 'R') {
-                // Parting leaves each colour that of the same glass parting none: S's panes by so little, R's ball as the even
-                // sky lights the tinted one alike from all sides
-                dispersion_on = false;
-                for (Tri& t : tris) t.m.dispersion = 0;
+                // Parting leaves each colour that of the same glass parting none: S's panes by so little; R's ball but for
+                // what it reflects itself by its index at each wavelength, as a black ball behind it tells; all by the same
+                // random numbers
+                const auto again = [&](int kernel, bool parts, bool black) {
+                    dispersion_on = parts;
+                    for (Tri& t : tris) {
+                        t.m.dispersion = parts && t.instance == 0 ? 0.1f : 0;
+                        if (scene == 'R' && t.instance == 1) t.m.absorption = black ? ZERO : V(0.9f, 0.6f, 0.14f);
+                    }
+                    return render(kernel, spp);
+                };
                 for (const int kernel : {0, 1}) {
                     const Image& image = kernel ? bd : pt;
                     if (!image.frames) continue;
-                    const Image whole = render(kernel, spp);
+                    const Image whole = again(kernel, false, false);
+                    const Image more = scene == 'R' ? again(kernel, true, true) : whole;
+                    const Image less = scene == 'R' ? again(kernel, false, true) : whole;
                     for (int c = 1; c < 4; c++) {
-                        const double mean = image.whole[c].mean(), due = whole.whole[c].mean(), error = image.whole[c].se();
+                        const double mean = image.whole[c].mean(), error = image.whole[c].se(),
+                            due = whole.whole[c].mean() + more.whole[c].mean() - less.whole[c].mean();
                         failed += line(kernel ? "bdpt as glass parting none" : "pt as glass parting none", mean, error, due,
-                            fabs(mean - due) < 0.05 * due + (scene == 'R') * 3 * hypot(error, whole.whole[c].se()));
+                            fabs(mean - due) < (scene == 'R' ? 0.015 * due + 3 * error : 0.05 * due));
                     }
                 }
             }
