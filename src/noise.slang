@@ -76,9 +76,10 @@ __extern_cpp public struct Random {
 }
 
 // The start: texel (x, y) of layer t takes its index's place in a permutation of the layer's S^2 texels per channel c,
-// a Feistel network of four rounds over (x, y) keyed by t and c, scaled to 16 bits, so every channel of every layer is
-// exactly uniform; S a power of two. A texel whose ranks both came out 65535, which reads as NOISE_UNBOUND, trades its
-// channel 1 with the texel S / 2 across, which keeps every channel a permutation
+// a Feistel network of four rounds over (x, y) keyed by t and c, scaled to 16 bits, below S = 256 to the middle of each
+// index's share, so every channel of every layer is exactly uniform; S a power of two. A texel whose ranks both came out
+// 65535, which reads as NOISE_UNBOUND, trades its channel 1 with the texel S / 2 across, which keeps every channel a
+// permutation
 [CudaDeviceExport] public func noiseWhite(x: uint, y: uint, t: uint, size: uint) -> uint {
     // Channels 0 and 1 of (x, y), then of the texel across
     var ranks: uint[4];
@@ -92,7 +93,7 @@ __extern_cpp public struct Random {
         }
         let index: uint = l + r * size;
         if (size * size >= 65536u) ranks[i] = index / (size * size / 65536u);
-        else ranks[i] = index * (65536u / (size * size));
+        else ranks[i] = index * (65536u / (size * size)) + 32768u / (size * size);
     }
     let unbound: bool = ranks[0] == 0xFFFFu && ranks[1] == 0xFFFFu;
     let across_unbound: bool = ranks[2] == 0xFFFFu && ranks[3] == 0xFFFFu;
