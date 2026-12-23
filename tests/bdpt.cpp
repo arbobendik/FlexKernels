@@ -17,7 +17,8 @@
 // transparent pass, as each path to the light takes 2; K two hollow balls of glass as good as smooth, of roughness
 // 0.003 and 0.01; B under j's sky, below a slab of glass that passes shadow rays straight, tinted; D thin fog and E a
 // matte floor under a small bright sky, below a pane black to all but shadow rays, their light known; G p's fog over a
-// plate with a clear volume under it.
+// plate with a clear volume under it; H j with a rough metal block, its sky by the ray's kind and depth; N D with that
+// sky.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -95,6 +96,7 @@ static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
 static bool apart = false;          // Whether a shadow ray passes what a path's ray doesn't (scenes B, D, E)
 static bool covered = true;         // Whether D and E have their pane
+static bool by_path = false;        // Whether the world reads Light Path (H)
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
@@ -230,7 +232,7 @@ static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q' || id == 'G', dispersion_on = id == 'r';
-    backfacing_black = id == 't', apart = strchr("BDE", id);
+    backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN", id);
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -282,7 +284,7 @@ static void buildScene(char id) {
     } else {
         const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
             green = wall(V(0.1f, 0.5f, 0.1f));
-        const bool open = strchr("jlB", id);
+        const bool open = strchr("jlBH", id);
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
         if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
@@ -340,7 +342,8 @@ static void buildScene(char id) {
             if (i % 2) for (Tri& t : tris) if (t.instance == uint32_t(2 + i))
                 std::swap(t.b, t.c), t.n = t.na = t.nb = t.nc = scaled(t.n, -1);
         }
-        if (id == 'j' || id == 'B') {
+        if (id == 'H') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.4f));
+        if (id == 'j' || id == 'B' || id == 'H') {
             // The sky alone, bright about +y above the open ceiling
             setSky(16, 8, V(0.25f, 0.3f, 0.45f));
             sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
@@ -458,14 +461,14 @@ static void buildScene(char id) {
                 V(1e8f, 1e8f, 1e8f)});
             sun = 0, p_sun = 1;
         }
-        if (id == 'D' || id == 'E') {
+        if (id == 'D' || id == 'E' || id == 'N') {
             // Four cells of a sky about +y alone, over thin fog or a matte floor, below a pane black to a path's ray
             tris.clear(), offsets.clear(), setSky(16, 8, V(1e-4f, 1e-4f, 1e-4f)), p_sky = 1;
             for (const int cell : {51, 52, 67, 68}) sky_texels[cell] = V(20, 20, 20);
             addQuad(0, V(-3, -3, -2), V(3, -3, -2), V(3, 3, -2), V(-3, 3, -2), lambert(ZERO), V(0, 0, 1));
             if (id == 'E') addQuad(1, V(-3, -1, -2), V(3, -1, -2), V(3, -1, 1), V(-3, -1, 1), lambert(V(0.7f, 0.7f, 0.7f)),
                 V(0, 1, 0));
-            if (id == 'D') {
+            if (id != 'E') {
                 addBox(1, V(0, 0, 0), V(0.99f, 0.99f, 0.99f), 0, glass(1.0f)), volumes = true;
                 for (Tri& t : tris) if (t.instance == 1) t.encloses = true, t.volume = Medium{V(0.05f, 0.05f, 0.05f),
                     V(0.05f, 0.05f, 0.05f)};
@@ -847,7 +850,10 @@ Light HookScene_light_0(uint32_t k) {
     return Light{l.c, 0, l.r > 0 ? ZERO : l.L, 1, l.r};
 }
 uint32_t HookScene_triangleOffset_0(uint32_t instance) { return offsets[instance]; }
-V HookScene_env_map_sample_0(V dir, uint32_t, uint32_t) { return sky(dir); }
+// H's sky by the ray's kind and depth, as a world reading Light Path: camera rays (LOBE_NONE) 5 times, glossy ones half
+V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
+    return scaled(sky(dir), !by_path ? 1 : (lobe == 3 ? 5 : lobe == 2 || lobe == 5 ? 0.5f : 1) / (1 + depth));
+}
 Vector<float, 4> HookScene_environmentCdf_0(U2 cell) {
     return sky_w ? sky_cdf[cell.y * (sky_w + 1) + cell.x] : Vector<float, 4>(0, 0, 0, 0);
 }
@@ -859,6 +865,7 @@ uint32_t HookScene_maxBounces_0() { return bounces; }
 bool fcptDispersionUsed() { return dispersion_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
 bool fcptShadowsApart() { return apart; }
+bool fcptWorldReadsPath() { return by_path; }
 // SMS's hooks, none of which a bidirectional path takes
 
 // ---- Camera: FCPT's pinhole, plane = x (2u / W - 1) + y (1 - 2v / H) + z, looking down -z into the box
@@ -1314,7 +1321,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGK" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGHKN" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1338,7 +1345,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = ranks() + densities();
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGK", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGHKN", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
