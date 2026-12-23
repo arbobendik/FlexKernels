@@ -792,6 +792,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, veiledUsed, (), false, "fcptVeiledUsed()") \
     X(float3, veilTransmittance, (Ray ray, float l, uint kind, uint lobe, uint depth, Hit light, uint random_state), \
         "vec3<f32>(1.0)", "fcptVeilTransmittance($0, $1, $2, $3, $4, $5, $6)") \
+    /* Whether a ray starts within a body, a medium's or a transmitting one, hidden from its kind: it is outside it */ \
+    X(bool, insideVeiled, (Ray ray, uint kind), "false", "fcptInsideVeiled($0, $1)") \
     X(float3, lobeTransmittance, (Ray ray, float3 extinction, uint2 filling, uint random_state, uint depth, uint lobe, \
         uint sampled, uint kind, bool surface, float length, float width), "vec3<f32>(1.0)", \
         "fcptLobeTransmittance($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)") \
@@ -2523,7 +2525,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 }
 
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
-    chain: Reservoir, chain_throughput: float3, is_inside: bool, filling: uint2, inout b: uint, inout ray: Ray,
+    chain: Reservoir, chain_throughput: float3, is_inside: bool, inout filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
     inout prev: Vertex, inout nee_vertex: NEEVertex, inout sel: Selection, wavelength: float,
@@ -2682,6 +2684,11 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             phase_pdf, ray.origin, float3(0.0f), 0.0f);
         if (scene.veiledUsed()) {
             nee_vertex.flags |= vertexTold(BOUNCE_VOLUME, arrivalLobe(b, prev.lobe), seenDepth(scene, b, spared, counts));
+            if (!subsurface && scene.insideVeiled(ray, BOUNCE_VOLUME)) {
+                scatter_in = float3(0.0f);
+                extinction_in = float3(0.0f);
+                filling = uint2(UINT_MAX);
+            }
         }
         // Scattering vertex: never reconnected, its sky weighed by nee_vertex alone
         prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
