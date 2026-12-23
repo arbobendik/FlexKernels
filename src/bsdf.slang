@@ -1251,7 +1251,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 }
 [noinline] func layersLight(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
     let r: float = max(w.gloss, 0.0f);
-    let layered: bool = (sheenUsed() || coatUsed()) && w.mean.x > 0.0f;
+    let layered: bool = false;
     if (!(r > 0.0f)) {
         // A matte under a coat or a sheen alone
         if (!(w.gloss < 0.0f) && (!coatUsed() || !(material.coat > 0.0f) || !(rgb_to_greyscale(material.sheen) > 0.0f)))
@@ -1293,7 +1293,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     return Facets(h, coat_h, over, float3(0.0f));
 }
 [ForceInline] func layeredBy(material: Material, coat_frame: CoatFrame) -> bool {
-    return coat_frame.ior > 0.0f || (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f);
+    return false;
 }
 
 // r = sqrt(specular_level) * |eta_i - eta_o| / (eta_i + eta_o)
@@ -1362,7 +1362,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
             * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
-    let layered: bool = coat_frame.ior > 0.0f || sheen_profile.on;
+    let layered: bool = false;
     let behind: bool = eta_i > eta_o;
     let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level,
         select(facets.over, float3(1.0f), behind), layered);
@@ -1523,14 +1523,13 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let behind: bool = through && share > 0.0f;
     var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind)
         * (select(material.albedo, material.translucent, behind) / side);
-    if (!behind && (w.gloss > 0.0f || w.mean.x > 0.0f)) f *= layersLight(w, l, n_i, max(dot(n_i, l), 0.0f), material);
+    if (!behind && w.gloss > 0.0f) f *= layersLight(w, l, n_i, max(dot(n_i, l), 0.0f), material);
 #ifdef FK_TOON
     // Rough: * its BSDF over Lambert's, in front
     if (!through && roughDiffuseUsed() && material.diffuse_roughness > 0.0f) {
         var uneven: float3 = float3(0.0f);
-        if (w.gloss > 0.0f || w.mean.x > 0.0f) {
+        if (w.gloss > 0.0f) {
             var straight: Weights = w;
-            if (w.mean.x > 0.0f) straight.over = layersOver(n_i, n_i, sheenRow(material), material, coatFace(material, n_i));
             uneven = layersLight(straight, n_i, n_i, 1.0f, material) - 1.0f;
         }
         f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
@@ -1569,7 +1568,6 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
     // w toward dir, not toward its half vector's reflection
     var toward_dir: Weights = w;
-    if (w.mean.x > 0.0f && !through) toward_dir.over = layersOver(dir, n_i, sheenRow(material), material, coatFace(material, n_i));
     return SampleBSDF(dir, diffuseBSDF(dir, v, n_i, material, toward_dir), random_state, through,
         select(diffuseLobe(material), LOBE_DIFFUSE, through),
         diffusePDF(toward, n_i_dot_v, material, w));
