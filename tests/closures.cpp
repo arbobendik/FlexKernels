@@ -38,11 +38,10 @@ static V closuresBSDF(V in_dir, V out_dir, V n, uint32_t offset, uint32_t count,
 // => throughput = W * f_k / PDF_k, sampleBSDF's f_k / PDF_k
 static SampleBSDF sampleClosures(V in_dir, V n, uint32_t offset, uint32_t count, float wavelength,
     uint32_t random_init) {
-    const ClosurePick_0 picked = closuresPick_0(in_dir, n, offset, count, wavelength, random_init);
-    if (!(picked.total_0 > 0)) return SampleBSDF{};
-    SampleBSDF sample = sampleBSDF(in_dir, n, picked.material_1, picked.eta_1.x, picked.eta_1.y, picked.facets_1,
-        random_init, F2(0, 0));
-    sample.throughput = sample.throughput * V(picked.total_0, picked.total_0, picked.total_0);
+    const auto [material, facets, total, eta] = closuresPick_0(in_dir, n, offset, count, wavelength, random_init);
+    if (!(total > 0)) return SampleBSDF{};
+    SampleBSDF sample = sampleBSDF(in_dir, n, material, eta.x, eta.y, facets, random_init, F2(0, 0));
+    sample.throughput = sample.throughput * V(total, total, total);
     if (count > 1 && sample.pdf > 0) {
         float density;
         closuresBSDF(in_dir, sample.unit_direction, n, offset, count, wavelength, sample.refracted, random_init,
