@@ -248,7 +248,7 @@ static bool sun = false; static const V SUN(1e4f, 0, 0); static V sun_pos = SUN;
 static int light_reads = 0;
 Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return Vector<uint32_t, 4>(1, MESH_INST, mesh_light, 0);
-    return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, 0, 0, lamp_soft ? 3 : 0);
+    return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, lamp_sampled ? 1000000u : 0, 0, lamp_soft ? 3 : 0);
 }
 LightBounds HookScene_lightBounds_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), 1, -1};
@@ -2933,19 +2933,22 @@ int main(int argc, char** argv) {
         check("mapped normal waving along x", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
         map_amp = 1e-6f, map_len = 2, sun_row = 1;
         check("mapped normal tilted by the length arriving", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
-        // A map so fine that its solutions lie under 1e-4 of their distance apart: all the light of a sheet of 8 waves
-        const float half = 6e-4f, wave = 1.5e-4f;
-        buildSheet(1, 1, -half, half, -half, half, [](float, float) { return 1.0f; },
+        // A map so fine that its solutions lie under 1e-4 of their distance apart: all the light of a sheet of 8 waves, off
+        // to the side where they turn it to the sun
+        const float half = 6e-4f, wave = 1.5e-4f, aside = 0.2f;
+        buildSheet(1, 1, -half, half, aside - half, aside + half, [](float, float) { return 1.0f; },
             [](float, float) { return Vector<float, 2>(0.0f, 0.0f); });
         map_amp = 0.15f, map_len = 0, map_freq = 6.2831853f / wave, sun_row = 0, seeds_spread = true;
         {
+            const double away = 1 + aside * aside, z = 1 / sqrt(away);
+            const V d(0, aside * z, z);
             double fine = 0, mean[3], se[3], sd[3];
             for (int i = 0; i < 4000; i++) {
-                const V raw = mappedRaw(V(half * ((i + 0.5f) / 2000 - 1), 0, 1), 1), n = scaled(raw, 1 / sqrtf(dotv(raw, raw)));
-                const double c = n.z, o = sqrt(1 - 2.25 * (1 - c * c)), rs = (1.5 * c - o) / (1.5 * c + o), rp = (c - 1.5 * o) / (c + 1.5 * o);
-                fine += (1 - 0.5 * (rs * rs + rp * rp)) * HookScene_env_map_sample_0(V(0, 0, 1.5f) + scaled(n, o - 1.5 * c), 0, 0).x / 4000;
+                const V raw = mappedRaw(V(half * ((i + 0.5f) / 2000 - 1), aside, 1), 1 / z), n = scaled(raw, 1 / sqrtf(dotv(raw, raw)));
+                const double c = dotv(d, n), o = sqrt(1 - 2.25 * (1 - c * c)), rs = (1.5 * c - o) / (1.5 * c + o), rp = (c - 1.5 * o) / (c + 1.5 * o);
+                fine += (1 - 0.5 * (rs * rs + rp * rp)) * HookScene_env_map_sample_0(scaled(d, 1.5f) + scaled(n, o - 1.5 * c), 0, 0).x / 4000;
             }
-            fine *= 0.8 / 3.141592653589793 * 4 * half * half;  // Of its solid angle, 1 off and faced
+            fine *= 0.8 / 3.141592653589793 * 4 * half * half * z * z / away;  // By the sheet's solid angle and the cosine
             sms_sum = sms_sum2 = 0;  // The solver's alone, apart from the sun beside the sheet
             manifold_on = true, runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, mean, se, sd);
             const double lit = sms_sum / (1 << 14), error = sqrt(fmax(sms_sum2 / (1 << 14) - lit * lit, 0) / (1 << 14));
