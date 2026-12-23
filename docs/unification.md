@@ -20,11 +20,10 @@ is a deletion and the composition; flex-cuda-pt's adapts its call sites.
 | Name | CUDA | WGSL | Class | Status | Reason |
 |---|---|---|---|---|---|
 | `hash`, `stream` | cu:43, 586 | wgsl:1854, 1860 | 1 | **Shared** | Identical |
-| `Random`, `RandomSphere`, `RandomHemisphere` | cu:49-51 | wgsl:227-237 | 1 | **Shared** | Identical layouts |
+| `Random` | cu:49-51 | wgsl:227-237 | 1 | **Shared** | Identical layouts |
 | `pcg` | cu:53 | wgsl:246 | 3 | **Shared**, per target | The generators differ: CUDA advances to the hash and draws its 24 high bits, FlexLight advances the LCG state and draws the hash over `UINT_MAX`, which reaches 1. Each target keeps its consumer's exactly (`__target_switch`) |
-| `normal_distribution`, `random_sphere`, `random_hemisphere` | cu:67, 76, 83 | wgsl:257, 266, 273 | 1 | **Shared** | Same math on each target's `pcg`; CUDA has no caller |
 | `random` | cu:48 | – | 3 | Local | CUDA only, its draw is the CUDA branch of `pcg` |
-| `Random`, `RandomSphere`, `RandomHemisphere`, `rgb_to_greyscale`, `pcg`, `normal_distribution`, `random_sphere`, `random_hemisphere`, `normalMapTBN`, `tangentToWorldNormalMap` of the rasterizer | – | `rasterizer-compute.wgsl`:226-282 (`754e9a0`) | 1 | **Shared** | Identical copies; the rasterizer takes `pathtracer.wgsl` as the path tracer does |
+| `Random`, `rgb_to_greyscale`, `pcg`, `normalMapTBN`, `tangentToWorldNormalMap` of the rasterizer | – | `rasterizer-compute.wgsl`:226-282 (`754e9a0`) | 1 | **Shared** | Identical copies; the rasterizer takes `pathtracer.wgsl` as the path tracer does |
 | `trowbridgeReitz` of the rasterizer | – | `rasterizer-compute.wgsl`:424 | 1 | **Shared** | The shared one over two half vectors: called per vector, bit-identical on lavapipe, Intel and NVIDIA for 65536 pairs |
 | `fresnel`, `BSDF` of the rasterizer | – | `rasterizer-compute.wgsl`:440, 481 | 3 | Local | The rasterizer's direct lighting by Schlick's Fresnel, its own model; renamed `fresnelSchlick` and `directBSDF`, as WGSL has no overloads |
 | `rgb_to_greyscale`, `safeDivide` | cu:57, 748 | wgsl:242, 1944 | 1 | **Shared** | Identical outputs (`select` vs ternaries) |
