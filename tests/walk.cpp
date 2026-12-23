@@ -340,6 +340,10 @@ static V below(0, 0, 0);
 bool fcptWorldReadsPath() { return lobe_world; }
 bool fcptPassesSeen() { return passes_seen; }
 bool fcptFlagsEscapes() { return true; }
+// The emission the camera's own rays met, as a renderer's Emission pass is handed it, summed over the paths
+static double light_seen[3] = {};  // In doubles: a float's sum of so many rounds them off
+bool fcptPassUsed() { return true; }
+void HookScene_viewedLight_0(uint32_t, V light) { for (int c = 0; c < 3; c++) light_seen[c] += light[c]; }
 static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 static uint32_t sky_deepest = 0;  // The most bounces the sky was told of
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
@@ -1609,6 +1613,24 @@ int main(int argc, char** argv) {
             failed);
         furnace(restir ? "light shell from inside" : "light shell from inside, ReSTIR off", center, V(0, 0, 1), 0, 0.5,
             failed);
+        // A renderer's Emission pass is handed all a picture has where nothing scatters the camera's rays, through clear
+        // glowing shells and of a lamp, and none of what a white ball in a glowing shell scatters
+        const auto heard = [&](const char* name, V from, V aim, double picture, double due) {
+            std::fill(light_seen, light_seen + 3, 0.0);
+            furnace(name, from, aim, 0, picture, failed);
+            const double share = light_seen[0] / (1 << 17);
+            const bool ok = fabs(share - due) < 1e-4 * due;
+            failed += !ok;
+            printf("  handed to the pass          %.5f of %.5f%s\n", share, due, ok ? "" : "  FAILED");
+        };
+        scene = {{center, 2, false, glow, 1, false, none}, {center, 1.5f, false, glow, 1, false, none},
+            {center, 1, false, lambert(0, 3), 1, false, none}};
+        heard("glow past two clear shells", V(0, 0, 5), center, 4, 4);
+        scene = {{center, 2, false, glow, 1, false, none}, {center, 1, false, lambert(1, 0), 1, false, none}};
+        heard("white ball in a glowing shell", V(0, 0, 5), center, NAN, 0.5);
+        scene = {}, lamp_radius = 0.5f, lamp_glow = 2;
+        heard("a lamp seen", LAMP + V(0, 0, 3), LAMP, 2, 2);
+        lamp_radius = lamp_glow = 0;
     }
     summing = seen = false;
     // Light from below a face never reaches it: 0
