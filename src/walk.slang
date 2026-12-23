@@ -3520,6 +3520,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 else lit = lightSeen(ray.unit_direction, light, surface, wavelength, eta, competing, facets, skip_slot);
             }
         }
+        // A replayed path that ends by the sky's sample
+        var skyward: bool = false;
         if (arrived) {
             // The stored path takes over at the reconnection vertex
             if (!footprint) {
@@ -3546,21 +3548,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     != extractBits(r.bounces, BOUNCE_TRANSPARENT, 5u))) {
                     return fail;
                 }
-                if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
-                var sky_f: float3;
-                var met: uint = 0u;
-                if (scene.shadowlessUsed() && b < last_b) met = skyPast(scene, ray.origin, surface, is_inside, r.dir);
-                if (scene.veiledUsed()) {
-                    sky_f = skySeenPast(scene, ray.origin, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
-                        facets, environmentPdf(scene, r.dir), b < last_b, seen_b, sky_skip, context, noiseAddress(r.seed, b), met);
-                } else {
-                    sky_f = skySeen(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
-                        facets, environmentPdf(scene, r.dir), b < last_b, seen_b, sky_skip, met);
-                }
-                return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
-                    density / r.jac);
-            }
-            if (nee != (extractBits(r.path, PATH_NEE, 1u) == 1u)) {
+                skyward = true;
+            } else if (nee != (extractBits(r.path, PATH_NEE, 1u) == 1u)) {
                 return fail;
             }
         } else if (replay && b == stop && (!scatter || (rc != RC_SURFACE && rc != RC_ENV))) {
@@ -3568,13 +3557,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (hair) {
                     return fail;
                 }
-                // Forced reconnection to the environment direction, drawn independently of the vertex (unit Jacobian)
-                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
-                    b < last_b , context, sky_skip
-                    );
-                return Shift(pathColor(throughput * sky.color, spectral_weight, wavelength), 1.0f);
-            }
-            if (rc == RC_LIGHT && nee && !footprint) {
+                skyward = true;
+            } else if (rc == RC_LIGHT && nee && !footprint) {
                 // Forced reconnection to the light vertex of next event estimation (Sec. 6.2.3), the point its replayed
                 // random numbers pick again (unit Jacobian)
                 if (!(rgb_to_greyscale(light.radiance) > 0.0f)) {
@@ -3587,7 +3571,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 || (end_type == END_EMIT && scatter && !footprint))) {
                 return Shift(pathColor(throughput * emission, spectral_weight, wavelength), 1.0f);
             }
-            return fail;
+            if (!skyward) return fail;
         } else if (!replay && scatter) {
             if (scene.passUsed()) view<S, REGEN>(scene, r, nee_vertex, sel, pathColor(throughput * emission,
                 spectral_weight, wavelength) * scale / density);
@@ -3628,6 +3612,31 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                             float3(1.0f), 0.0f);
                 }
             }
+        }
+        if (replay && skyward) {
+            // The lobes toward it from this one place for both, as OptiX keeps their locals for each: the stored direction
+            // at x_k, or a forced reconnection to the one drawn independently of the vertex (unit Jacobian)
+            var dir: float3 = r.dir;
+            if (!arrived) dir = skyDirection(scene, noiseAddress(r.seed, b));
+            let pdf: float = environmentPdf(scene, dir);
+            if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
+            var sky_f: float3 = float3(0.0f);
+            var met: uint = 0u;
+            if (scene.shadowlessUsed() && b < last_b) met = skyPast(scene, ray.origin, surface, is_inside, dir);
+            if (arrived || pdf > 0.0f) {
+                if (scene.veiledUsed()) {
+                    sky_f = skySeenPast(scene, ray.origin, ray.unit_direction, dir, surface, wavelength, eta, is_inside,
+                        facets, pdf, b < last_b, seen_b, sky_skip, context, noiseAddress(r.seed, b), met);
+                } else {
+                    sky_f = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf,
+                        b < last_b, seen_b, sky_skip, met);
+                }
+            }
+            if (arrived) return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
+                density / r.jac);
+            if (any(sky_f != float3(0.0f)))
+                sky_f *= skyRadiance(scene, ray.origin, surface, is_inside, dir, context, noiseAddress(r.seed, b));
+            return Shift(pathColor(throughput * sky_f, spectral_weight, wavelength), 1.0f);
         }
         if (scatter && (live || passing)) {
             // Replaying, x_k-1 connects to the reconnection vertex and x_k leaves along the stored direction with the stored lobes
