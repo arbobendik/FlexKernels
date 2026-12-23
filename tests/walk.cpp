@@ -207,13 +207,11 @@ Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return Vector<uint32_t, 4>(1, MESH_INST, mesh_light, 0);
     return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, 0, 0, lamp_soft ? 3 : 0);
 }
-uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), 1, -1};
     return lamp_sampled ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
-Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit hit) {
     return mesh_light == 0xFFFFFFFFu || (hit.instance_index == MESH_INST && hit.triangle_index == mesh_light) ? 0 : 0xFFFFFFFFu;
 }
@@ -222,7 +220,6 @@ bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot
 Light HookScene_light_0(uint32_t) {
     return lamp_sampled ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
-uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
 V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return scaled(ONE, lamp_glow); }
@@ -330,13 +327,11 @@ static int majorants_of_none = 0;
 bool fcptVaryingUsed() { return true; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
-bool fcptCameraMediaUsed() { return true; }
 static bool media = true;  // Else glass absorbs by its material alone
 bool fcptMediaUsed() { return media; }
 static bool rough_glass = true;  // As a consumer without any may deny
 bool fcptRoughGlassUsed() { return rough_glass; }
 bool fcptDispersionUsed() { return true; }
-bool fcptShadowFirst() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
@@ -410,7 +405,6 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
 }
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
-uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_outsideMedium_0(Hit hit) {
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return world;
@@ -442,6 +436,23 @@ Vector<float, 4> HookScene_majorantCells_0(uint32_t filling, V p) {
     return Vector<float, 4>(p.x, p.y, p.z, celled ? 2 : 0);
 }
 float HookScene_majorantCell_0(uint32_t, uint32_t cell) { return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2)); }
+
+// Past dispersive glass sample i's path at a wavelength less the one at its flat index, as nextPart joins them, once the path
+// of its three colours ended as end tells: added to what that one brought, its glow apart
+struct Parts { V color = ZERO, glow = ZERO; };
+static Parts partsPast(const Domain& dom, Reservoir path, float end, int i) {
+    Parts parts;
+    if (!(end == 2 || (end == 1 && i / 128 % 4 == 0))) return parts;
+    for (const uint32_t bits : {2u, 3u}) {
+        path.path = bits << 23 | (i * 79u % 128) << 25;
+        Selection at = {};
+        at.sums = true;
+        walk_hook(dom, path, false, 1, &at);
+        const float n = (bits == 2 ? 1 : -1) * (end == 2 ? 1 : 4);
+        parts.color = parts.color + scaled(at.color, n), parts.glow = parts.glow + scaled(at.glow, n);
+    }
+    return parts;
+}
 
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
@@ -494,15 +505,17 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
         segment_start = camera;
-        walk_hook(dom, path, false, 1, &sel);
+        const float end = walk_hook(dom, path, false, 1, &sel).jac;
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
             || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;
+        const Parts parts = partsPast(dom, path, end, i);
+        const double apart = parts.color[furnace_channel] + parts.glow[furnace_channel];
         const Reservoir kept = finalize(sel, 1);
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
-        const double y = resampled ? kept.f[furnace_channel] * kept.w
-            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0);
+        const double y = apart + (resampled ? kept.f[furnace_channel] * kept.w
+            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0));
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
         if (furnace_ys) furnace_ys->push_back(y);
@@ -530,6 +543,22 @@ static void escapesReplayed(const char* name, const std::vector<std::pair<Domain
     failed += replayed == 0 || bad > 0;
     printf("%s, replayed: %d, %d differ, %d not shifted%s\n", name, replayed, bad, unshifted,
         replayed == 0 || bad > 0 ? "  FAILED" : "");
+}
+
+// The kept paths of a furnace, each replayed onto its own domain: those of another f; and those reconnected at a surface
+static int misreplayed(const std::vector<std::pair<Domain, Reservoir>>& paths) {
+    int bad = 0;
+    for (const auto& [dom, r] : paths) {
+        Selection sel = {};
+        const Shift shift = walk_hook(dom, r, true, 1, &sel);
+        bad += !(fabsf((shift.jac > 0 ? shift.f[0] / shift.jac : 0) - r.f[0]) <= 1e-4f * r.f[0]);
+    }
+    return bad;
+}
+static int reconnected(const std::vector<std::pair<Domain, Reservoir>>& paths) {
+    int surfaces = 0;
+    for (const auto& [dom, r] : paths) surfaces += (r.path >> 10 & 3) == 1;
+    return surfaces;
 }
 
 // Path regeneration: restir_initial over an RW x RH image at one path per pixel, ReSTIR off, each pixel's samples in
@@ -757,14 +786,7 @@ int main() {
         scene.push_back({center, 2, false, dielectric(1), 1, false, none});
         furnace("white sphere behind a clear shell", camera, center, 0.3f, 1, failed);
         keeping = nullptr;
-        int bad = 0;
-        for (const auto& [dom, r] : paths) {
-            Selection sel = {};
-            const Shift shift = walk_hook(dom, r, true, 1, &sel);
-            float f = 0;
-            if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-        }
+        int bad = misreplayed(paths);
         failed += bad > 0;
         printf("clear shell, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
         // A hole in a covering shell passes alike
@@ -796,16 +818,8 @@ int main() {
             {camera, 0.5f, false, dielectric(1), 1, false, none}};
         furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
         keeping = nullptr;
-        int surfaces = 0;
-        bad = 0;
-        for (const auto& [dom, r] : paths) {
-            surfaces += (r.path >> 10 & 3) == 1;
-            Selection sel = {};
-            const Shift shift = walk_hook(dom, r, true, 1, &sel);
-            float f = 0;
-            if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-        }
+        const int surfaces = reconnected(paths);
+        bad = misreplayed(paths);
         failed += surfaces == 0 || bad > 0;
         printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ%s\n", surfaces, bad,
             surfaces == 0 || bad > 0 ? "  FAILED" : "");
@@ -821,18 +835,8 @@ int main() {
         fkBounceLimits = 0x1F7DF7C1u;
         furnace("diffuse limit 1", camera, center, 0.3f, 0.75, failed);
         keeping = nullptr;
-        int bad = 0;
-        for (const auto& [dom, r] : paths) {
-            Selection sel = {};
-            const Shift shift = walk_hook(dom, r, true, 1, &sel);
-            float f = 0;
-            if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-        }
-        int surfaces = 0;
-        for (const auto& [dom, r] : paths) {
-            surfaces += (r.path >> 10 & 3) == 1;
-        }
+        const int bad = misreplayed(paths);
+        const int surfaces = reconnected(paths);
         failed += bad > 0 || surfaces == 0;
         printf("diffuse limit 1, replayed: %d of %zu differ, %d reconnected at a surface%s\n", bad, paths.size(),
             surfaces, bad > 0 || surfaces == 0 ? "  FAILED" : "");
@@ -934,6 +938,20 @@ int main() {
         furnace("sun in fog 0.2, volume limit 0", center, V(0, 0, -1), 0, 0.0123111280712487, failed);
         fkBounceLimits = 0x1F05F7DFu;
         furnace("sun in fog 0.2, volume limit 1", center, V(0, 0, -1), 0, 0.014264, failed);
+        // White fog under an even sky, which its vertices sample too: 1, and those samples replayed on their own domains
+        sun = false, sky = 1, bounces = 16, fkBounceLimits = 0x1F7DF7DFu;
+        std::vector<std::pair<Domain, Reservoir>> foggy;
+        keeping = &foggy;
+        furnace("white fog under the sky", center, V(0, 0, -1), 0, 1, failed);
+        keeping = nullptr;
+        int again = 0, off = 0;
+        for (const auto& [dom, r] : foggy) {
+            if ((r.path >> 12 & 7) != 4 || !(r.f[0] > 0)) continue;  // Its type END_SKY
+            Selection sel = {};
+            again++, off += !(fabsf(walk_hook(dom, r, true, 1, &sel).f[0] - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += again == 0 || off > 0;
+        printf("sky sampled in fog, replayed: %d, %d differ%s\n", again, off, again == 0 || off > 0 ? "  FAILED" : "");
         // Kinds as Cycles counts them, by lobe and passing through: diffuse, glossy, transmission
         const uint32_t table[][3] = {{0, 0, 0}, {0, 1, 12}, {1, 0, 12}, {2, 0, 6}, {4, 0, 0}, {5, 0, 6}, {6, 0, 0}};
         int wrong = 0;
@@ -1567,6 +1585,89 @@ int main() {
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on", &mixed);
     regen_restir = false;
+    // A sample past dispersive glass goes on by parts (DISPERSION_EVERY): the same ones by each of the three, a hollow
+    // rough sphere whose wall the colours leave side by side, before a solid one they part in
+    Material wall = dielectric(1.2f), prism = dielectric(1.5f);
+    wall.dispersion = prism.dispersion = 0.1f, wall.roughness = prism.roughness = 0.1f;
+    const std::vector<Shape> parted = {{center, 1, false, wall, 1, false, none}, {center, 0.95f, true, wall, 1, false, none},
+        {V(0, -0.2f, -2.5f), 1.2f, false, prism, 1, false, none}, {V(0, 0, -6), 2.5f, false, lambert(0.7f, 0), 1, false, none},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
+    failed += regenerated(center, none, " past dispersive glass", &parted);
+    failed += waved(center, none, " past dispersive glass", &parted);
+    regen_restir = true;
+    failed += waved(center, none, " with ReSTIR on past dispersive glass", &parted);
+    regen_restir = false;
+    {
+        // and in the mean what one path at each sample's wavelength brings, by channel, over grey surfaces
+        double sums[2][3] = {}, squares[3] = {};
+        int kinds[3] = {}, bad = 0;
+        bounces = 12;
+        const int N = 1 << 17;
+        // Then along the axis of a smooth wall, which leaves the colors exactly side by side, into glass they part in
+        for (const bool along : {false, true}) {
+            scene = parted;
+            if (along) scene[0].material.roughness = scene[1].material.roughness = 0, scene[2].center = V(0.6f, -0.5f, -2.5f);
+            memset(sums, 0, sizeof sums), memset(squares, 0, sizeof squares), memset(kinds, 0, sizeof kinds);
+            for (int i = 0; i < N; i++) {
+                Domain dom;
+                if (along) {
+                    const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, V(0, 0, -1)}, true, 1e30f, true, NO_HIT, true);
+                    dom = {camera, camera + V(0, 0, -hit.distance), hit};
+                } else HookScene_storedDomainInitial_0(Vector<int32_t, 2>(i % (RW - 1), i / RW % (RH - 1)), hash(2 * i), &dom);
+                const auto part = [&](uint32_t bits, V& color) {
+                    Reservoir r = {};
+                    r.seed = hash(2 * i + 1), r.path = bits << 23 | (i * 79u % 128) << 25;
+                    Selection sel = {};
+                    sel.sums = true;
+                    const float end = dom.hit.instance_index == 0xFFFFFFFFu ? 0 : walk_hook(dom, r, false, 1, &sel).jac;
+                    color = sel.color + sel.glow;
+                    return int(end);
+                };
+                V plain, at, flat = ZERO;
+                const int end = part(0, plain);
+                part(2, at);
+                kinds[end]++;
+                const float n = end == 2 ? 1 : end == 1 && i / 128 % 4 == 0 ? 4 : 0;
+                if (n > 0) part(3, flat);
+                for (int c = 0; c < 3; c++) {
+                    const double y = plain[c] + n * (at[c] - flat[c]);
+                    sums[0][c] += y, sums[1][c] += at[c], squares[c] += (y - at[c]) * (y - at[c]);
+                }
+            }
+            for (int c = 0; c < 3; c++) {
+                const double off = (sums[0][c] - sums[1][c]) / N, se = sqrt(squares[c] / N - off * off) / sqrt(N);
+                const bool ok = fabs(off) < 4 * se && se < 0.01 * sums[1][c] / N;
+                bad += !ok;
+                printf("dispersion apart%s, channel %d: %.5f, at each wavelength %.5f, off %.5f +- %.5f%s\n",
+                    along ? " along a wall's normal" : "", c, sums[0][c] / N,
+                    sums[1][c] / N, off, se, ok ? "" : "  FAILED");
+            }
+            bad += kinds[1] == 0 || kinds[2] == 0;
+            printf("paths by no dispersive glass %d, side by side %d, parted %d%s\n", kinds[0], kinds[1], kinds[2],
+                kinds[1] == 0 || kinds[2] == 0 ? "  FAILED" : "");
+        }
+        // Paths kept in three colors replayed onto their own domains: the same f, reconnected or not
+        scene = parted;
+        int replayed[4] = {}, differ = 0;
+        for (int i = 0; i < 1 << 15; i++) {
+            Domain dom;
+            if (!HookScene_storedDomainInitial_0(Vector<int32_t, 2>(i % (RW - 1), i / RW % (RH - 1)), hash(2 * i), &dom)) continue;
+            Reservoir r = {};
+            r.seed = hash(2 * i + 1);
+            Selection sel = {}, none_kept = {};
+            sel.random_state = hash(3 * i + 7);
+            if (!(walk_hook(dom, r, false, 1, &sel).jac > 0) || !(sel.w_sum > 0)) continue;
+            const Reservoir kept = finalize(sel, 1);
+            const Shift shift = walk_hook(dom, kept, true, 1, &none_kept);
+            replayed[kept.path >> 10 & 3]++;
+            for (int c = 0; c < 3; c++)
+                if (!(shift.jac > 0 && fabsf(shift.f[c] / shift.jac - kept.f[c]) <= 1e-3f * fmaxf(kept.f[0] + kept.f[1] + kept.f[2], 1e-6f))) { differ++; break; }
+        }
+        bad += differ > 0 || replayed[0] == 0 || replayed[1] == 0 || replayed[3] == 0;
+        printf("paths past dispersive glass replayed: %d without a reconnection, %d at a surface, %d at a light,"
+            " %d at the sky, %d differ%s\n", replayed[0], replayed[1], replayed[2], replayed[3], differ, differ > 0 || replayed[0] == 0 || replayed[1] == 0 || replayed[3] == 0 ? "  FAILED" : "");
+        failed += bad;
+    }
     {
         // A ray passed straight stays of its kind: through a clear shell a camera's meets the wall as one, and a white
         // sphere's in the shell as diffuse
@@ -1783,8 +1884,8 @@ int main() {
             for (int i = 0; i < N; i++) {
                 Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101));
                 Selection sel = {}; sel.random_state = hash(uint32_t(3 * i + 103)); sel.sums = true;
-                walk_hook(dom, path, false, 1, &sel);
-                const double y = sel.color.x;
+                const float end = walk_hook(dom, path, false, 1, &sel).jac;
+                const double y = sel.color.x + partsPast(dom, path, end, i).color.x;
                 sum += y; sum2 += y * y;
             }
             const double mean = sum / N, var = fmax(sum2 / N - mean * mean, 0.0);
@@ -1909,7 +2010,7 @@ int main() {
         buildPrism({V(0, 0, 1.3f), V(-0.4f, 0, 0.7f), V(0.4f, 0, 0.7f)}, -1.0f, 1.0f);
         const V prism_cam(2.0f, 0, 0.2f), prism_dir = normv(V(0.15f, 0, 0) - prism_cam);
         manifold_on = false; const double d_pt = runRay(prism_cam, prism_dir, 1 << 19, p_se, p_sd);
-        manifold_on = true; const double d_sms = runRay(prism_cam, prism_dir, 1 << 14, s_se, s_sd);
+        manifold_on = true; const double d_sms = runRay(prism_cam, prism_dir, 1 << 16, s_se, s_sd);
         const double d_z = fabs(d_sms - d_pt) / sqrt(s_se * s_se + p_se * p_se);
         const bool ok5 = d_pt > 0 && d_z <= 2.0;
         failed += !ok5;
@@ -1929,7 +2030,7 @@ int main() {
                 Reservoir path = {}; path.seed = hash(3 * k + 101);
                 Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = mode == 0;
                 const long drawn = caster_draws;
-                walk_hook(dom, path, false, 1, &sel);
+                const float end = walk_hook(dom, path, false, 1, &sel).jac;
                 caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
                 sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
                 const Reservoir kept = finalize(sel, 1);
@@ -1938,9 +2039,10 @@ int main() {
                     const Shift shift = walk_hook(dom, kept, true, 1, &again);
                     ++*replayed, *differ += !(fabsf(shift.f[0] - kept.f[0]) <= 1e-3f * kept.f[0]);
                 }
+                const Parts parts = partsPast(dom, path, end, i);
                 for (int c = 0; c < 3; c++) {
-                    const double y = mode == 0 ? sel.color[c]
-                        : (mode == 1 ? double(kept.f[c]) * kept.w : double(sel.color[c])) + sel.glow[c];
+                    const double y = parts.color[c] + (mode == 0 ? sel.color[c]
+                        : (mode == 1 ? double(kept.f[c]) * kept.w : double(sel.color[c])) + sel.glow[c] + parts.glow[c]);
                     sum[c] += y, sum2[c] += y * y;
                 }
             }
@@ -1978,7 +2080,7 @@ int main() {
             return ok;
         };
         // 5a. The prism channel by channel, the wavelength drawn at its caster; and undispersed
-        check("dispersive prism by channel", prism_cam, prism_dir, 3);
+        check("dispersive prism by channel", prism_cam, prism_dir, 3, 1 << 16);
         mesh_mat.dispersion = 0;
         check("prism, dispersion off", prism_cam, prism_dir, 3);
         // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period

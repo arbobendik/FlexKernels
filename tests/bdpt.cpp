@@ -15,7 +15,8 @@
 // wall with normals painted into it; A a wall alone under a pane of clear glass and a sun of 0.01 degrees, its image
 // known; C two clear panes before a glowing wall, seen past a diffuse wall's edge and lighting that wall by a mirror
 // alone: black with 1 transparent pass, as each path to the light takes 2; K two hollow balls of glass as good as
-// smooth, of roughness 0.003 and 0.01.
+// smooth, of roughness 0.003 and 0.01; B under j's sky, below a slab of glass that passes shadow rays straight, tinted; D thin fog
+// and E a matte floor under a small bright sky, below a pane black to all but shadow rays, their light known.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -91,6 +92,8 @@ static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is i
 static float at = 0;                // The scene's triangles and its camera moved by this along each axis
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
+static bool apart = false;          // Whether a shadow ray passes what a path's ray doesn't (scenes B, D, E)
+static bool covered = true;         // Whether D and E have their pane
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
@@ -226,7 +229,7 @@ static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
-    backfacing_black = id == 't';
+    backfacing_black = id == 't', apart = strchr("BDE", id);
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -278,7 +281,7 @@ static void buildScene(char id) {
     } else {
         const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
             green = wall(V(0.1f, 0.5f, 0.1f));
-        const bool open = id == 'j' || id == 'l';
+        const bool open = id == 'j' || id == 'l' || id == 'B';
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
         if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
@@ -317,6 +320,8 @@ static void buildScene(char id) {
         }
         if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
         if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
+        // B: under j's sky, a slab of glass that lets shadow rays pass tinted, as a Mix Shader by Is Shadow Ray does
+        if (id == 'B') addBox(3, V(0, 0.8f, 0), V(0.99f, 0.05f, 0.99f), 0, glass(1.333f));
         // Two hollow balls of glass: a light path through one meets four faces, each multiplying the last one's error
         if (id == 'K') for (int i = 0; i < 4; i++) {
             Material m = glass(1.185f);
@@ -325,7 +330,7 @@ static void buildScene(char id) {
             if (i % 2) for (Tri& t : tris) if (t.instance == uint32_t(2 + i))
                 std::swap(t.b, t.c), t.n = t.na = t.nb = t.nc = scaled(t.n, -1);
         }
-        if (id == 'j') {
+        if (id == 'j' || id == 'B') {
             // The sky alone, bright about +y above the open ceiling
             setSky(16, 8, V(0.25f, 0.3f, 0.45f));
             sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
@@ -442,6 +447,20 @@ static void buildScene(char id) {
             lamps.push_back({scaled(toward, far), ZERO, ZERO, far * sinf(0.01f * PI_F / 180), 0,
                 V(1e8f, 1e8f, 1e8f)});
             sun = 0, p_sun = 1;
+        }
+        if (id == 'D' || id == 'E') {
+            // Four cells of a sky about +y alone, over thin fog or a matte floor, below a pane black to a path's ray
+            tris.clear(), offsets.clear(), setSky(16, 8, V(1e-4f, 1e-4f, 1e-4f)), p_sky = 1;
+            for (const int cell : {51, 52, 67, 68}) sky_texels[cell] = V(20, 20, 20);
+            addQuad(0, V(-3, -3, -2), V(3, -3, -2), V(3, 3, -2), V(-3, 3, -2), lambert(ZERO), V(0, 0, 1));
+            if (id == 'E') addQuad(1, V(-3, -1, -2), V(3, -1, -2), V(3, -1, 1), V(-3, -1, 1), lambert(V(0.7f, 0.7f, 0.7f)),
+                V(0, 1, 0));
+            if (id == 'D') {
+                addBox(1, V(0, 0, 0), V(0.99f, 0.99f, 0.99f), 0, glass(1.0f)), volumes = true;
+                for (Tri& t : tris) if (t.instance == 1) t.encloses = true, t.volume = Medium{V(0.05f, 0.05f, 0.05f),
+                    V(0.05f, 0.05f, 0.05f)};
+            }
+            if (covered) addBox(3, V(0, 1.5f, 0), V(4, 0.05f, 4), 0, lambert(ZERO));
         }
         if (id == 'C') {
             tris.clear(), offsets.clear();
@@ -662,7 +681,8 @@ static V straight(const Material& m) {
         m.transmission * (1 - m.metallic)) : ZERO;
 }
 // A mix's: its closures' by their weights' shares, each by its own IOR
-static V occluder(const Tri& t) {
+static V occluder(const Tri& t, bool passing = true) {
+    if (apart && !passing && t.instance == 3) return t.m.transmission > 0 ? V(0.9f, 0.6f, 0.3f) : ONE;  // The slab to a shadow ray
     V through = straight(t.m);
     if (t.closures >= 2) {
         float total = 0;
@@ -698,8 +718,8 @@ static V attenuated(V through, V extinction, double d) {
     return V(through.x * float(exp(-extinction.x * d)), through.y * float(exp(-extinction.y * d)),
         through.z * float(exp(-extinction.z * d)));
 }
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t, uint32_t, uint32_t, bool surface,
-    float, float, Hit left, Hit) {
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t, uint32_t, uint32_t lobe,
+    bool surface, float, float, Hit left, Hit) {
     const double near = surface ? margin : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
         d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
     static std::vector<std::pair<double, uint32_t>> crossed;
@@ -710,7 +730,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t
         for (uint32_t i = offsets[instance]; i < end; i++) {
             double along, u, v;
             if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v) || !(along > near) || !(along < l)) continue;
-            const V t = occluder(tris[i]);
+            const V t = occluder(tris[i], lobe & 32u);
             if (t.x == 0 && t.y == 0 && t.z == 0) return ZERO;
             crossed.push_back({along, i});
         }
@@ -720,7 +740,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t
     double before = 0;
     for (const auto& [at, i] : crossed) {
         through = attenuated(through, extinction, at - before);
-        const V t = occluder(tris[i]);
+        const V t = occluder(tris[i], lobe & 32u);
         through = V(through.x * t.x, through.y * t.y, through.z * t.z);
         if (tris[i].encloses) extinction = dotv(tris[i].n, ray.unit_direction) > 0 ? ZERO : tris[i].volume.extinction;
         before = at;
@@ -772,16 +792,7 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
     // Seen along dir: from in front where dir runs against the face
     return sceneSurfaceAt(hit, point - dir, state);
 }
-SampleBSDF HookScene_connectHair_0(V, V, V, V, V) { return SampleBSDF{}; }
-SampleBSDF HookScene_sampleHair_0(V, V, V, V, uint32_t) { return SampleBSDF{}; }
-float HookScene_majorant_0(uint32_t) { return 0; }
-Vector<float, 4> HookScene_majorantCells_0(uint32_t, V) { return Vector<float, 4>(0, 0, 0, 0); }
-float HookScene_majorantCell_0(uint32_t, uint32_t) { return 0; }
-Medium HookScene_outsideMedium_0(Hit) { return Medium{ZERO, ZERO}; }
-uint32_t HookScene_outsideAlone_0(Hit) { return NONE; }
 Medium HookScene_cameraMedium_0(V, float, U2* filling) { *filling = U2(NONE, NONE); return camera_medium; }
-Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V* glow) { *glow = ZERO; return Medium{ZERO, ZERO}; }
-void HookScene_scattered_0(V, V) {}
 V HookScene_hitPosition_0(Hit hit) {
     const Tri& t = tris[hit.triangle_index];
     return scaled(t.a, 1 - hit.uv.x - hit.uv.y) + scaled(t.b, hit.uv.x) + scaled(t.c, hit.uv.y);
@@ -821,30 +832,10 @@ U2 HookScene_environmentMapSize_0() { return sky_w ? U2(sky_w, sky_h) : U2(1, 1)
 V HookScene_ambient_0() { return environment_color; }
 static uint32_t bounces = 8;
 uint32_t HookScene_maxBounces_0() { return bounces; }
-bool fcptVaryingUsed() { return false; }
-bool fcptHairUsed() { return false; }
 bool fcptDispersionUsed() { return dispersion_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
-bool fcptShadowFirst() { return true; }
-bool fcptWorldReadsPath() { return false; }
-bool fcptFlagsEscapes() { return false; }
-bool fcptSceneUnchanged() { return false; }
-bool fcptPreviousScenes() { return false; }
-bool fcptReservoirsKept() { return true; }
-bool fcptCameraMediaUsed() { return true; }
-bool fcptMediaUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
+bool fcptShadowsApart() { return apart; }
 // SMS's hooks, none of which a bidirectional path takes
-bool fcptManifoldUsed() { return false; }
-Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t) { return Matrix<float, 3, 3>(0.0f); }
-Surface HookScene_manifoldSurfaceAt_0(Hit, V, uint32_t, V, float) { return Surface{}; }
-bool HookScene_isManifoldCaster_0(Hit) { return false; }
-uint32_t HookScene_manifoldMaterial_0(Hit) { return 0; }
-Hit HookScene_sampleManifoldCaster_0(V, V, V) { return NO_HIT; }
-V HookScene_manifoldSegment_0(Ray, float, V*, U2*, uint32_t, uint32_t, uint32_t, bool, float, float, Hit, Hit) { return ONE; }
-V HookScene_manifoldCallable_0(ManifoldVertex_0, uint32_t, V, V) { return ZERO; }
-bool fcptTemporalQueued() { return false; }
-bool fcptRegenerates() { return false; }
 
 // ---- Camera: FCPT's pinhole, plane = x (2u / W - 1) + y (1 - 2v / H) + z, looking down -z into the box
 struct Camera { V origin, x, y, z; };
@@ -882,7 +873,6 @@ static Domain primary(V2 raster) {
 U2 HookScene_renderSize_0() { return U2(W, H); }
 uint32_t HookScene_frame_0() { return frame_index; }
 uint32_t HookScene_samples_0() { return paths; }
-bool HookScene_restirUsed_0() { return false; }
 // Every pixel is live; the passes draw its domain from the seed
 bool HookScene_currentDomain_0(I2 p, Domain* dom) {
     *dom = {};
@@ -1260,7 +1250,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ACK" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCDEK" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1284,7 +1274,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12389ACK", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEK", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1370,6 +1360,27 @@ int main(int argc, char** argv) {
                 if (bd.frames) {
                     const double mean = bd.whole[0].mean(), error = bd.whole[0].se();
                     failed += line("bdpt A of its closed form", mean, error, truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
+                }
+            }
+            if (scene == 'D' || scene == 'E') {
+                // Straight light by the sky's samples alone, whose weight against a path's own ray, which the pane stops, is
+                // PDF_env / (PDF_env + PDF_ray): of the light without the pane that weight's mean over the bright cells,
+                // PDF_env = 0.25 * 128 / (2 PI^2 sin(theta)), by the phase function 1 / (4 PI) and by the cosine over PI
+                double part = 0, all = 0;
+                for (int i = 0; i < 400; i++) for (int j = 0; j < 400; j++) {
+                    const double theta = M_PI * (3 + (i + 0.5) / 200) / 8, phi = M_PI * (3 + (j + 0.5) / 200) / 8,
+                        cosine = sin(theta) * sin(phi), env = 32 / (2 * M_PI * M_PI * sin(theta)),
+                        ray = scene == 'D' ? 1 / (4 * M_PI) : cosine / M_PI, light = ray * sin(theta);
+                    part += light * env / (env + ray), all += light;
+                }
+                covered = false, buildScene(scene);
+                const Image open = render(0, spp);
+                covered = true, buildScene(scene);
+                const double truth = open.whole[0].mean() * part / all;
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = hypot(image->whole[0].se(), open.whole[0].se());
+                    failed += line(image == &pt ? "pt through its pane" : "bdpt through its pane", mean, error, truth,
+                        fabs(mean - truth) < 0.01 * truth + 3 * error);
                 }
             }
             if (scene == '3') {

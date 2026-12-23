@@ -18,17 +18,11 @@ V HookScene_shadowTransmittanceIn_0(Ray, float, V extinction, Vector<uint32_t, 2
 // One point lamp at lamp_at, the light tree's root its leaf, its bounds the lamp's point lit all around
 static V lamp_at(0, 0, 1);
 Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return Vector<uint32_t, 4>(2, 0, 0, 0); }
-uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) { return LightBounds{lamp_at, lamp_at, lamp_at, 1, -1}; }
 Light HookScene_light_0(uint32_t) { return Light{lamp_at, 0, V(1, 1, 1), 1, 0}; }
 bool fcptLampsUsed() { return true; }
-bool fcptCameraMediaUsed() { return true; }
-bool fcptMediaUsed() { return true; }
-bool fcptRoughGlassUsed() { return true; }
-bool fcptShadowFirst() { return true; }
 static Medium outside = {V(0, 0, 0), V(0.7f, 0.8f, 0.9f)};  // Medium outside all volumes
 Medium HookScene_outsideMedium_0(Hit) { return outside; }
-uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 
 int main() {
     const V up(0, 0, 1), ZERO(0, 0, 0), ONE(1, 1, 1);
