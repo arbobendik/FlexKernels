@@ -229,6 +229,8 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
 	# surfaces scattering and passing rays straight on
 	build/bdpt-cpu scene=lnopqrstuvwxyz12389ACK spp=128 out=
+	# Glass clear to shadow rays alone: few paths light a pixel, whose errors 128 samples misjudge at 32 of 576, 2048 at 1
+	build/bdpt-cpu scene=B spp=2048 out=
 	# Media 4000 off the origin, where light scatters within a rounding of its start: every pixel finite
 	build/bdpt-cpu scene=pq mode=bdpt rows=default at=4000 spp=256 out=
 	build/bdpt-s1-cpu scene=a spp=256 out=
