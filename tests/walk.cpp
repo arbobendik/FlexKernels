@@ -853,6 +853,23 @@ static void hiddenKinds(int& failed) {
             }
             sky = 1;
         }
+        // What a rough face's facets bounce on of the sampled sky stops at a wall as all else does: rough glass and brushed
+        // metal under half a sky, the rest behind black, by the same light where a ball elsewhere is hidden from glossy rays
+        if (cdf) for (const bool brushed : {false, true}) {
+            Shape rough = grey, wall = {ZERO, 5, false, lambert(0, 0), 1, false, none}, elsewhere = grey;
+            rough.material = Material{ONE, ZERO, 0.8f, brushed ? 1.0f : 0.0f, brushed ? 0.0f : 1.0f, 1.5f, ONE, ONE, 1, ZERO,
+                ZERO, 0.5f, brushed ? 0.8f : 0.0f, 0, V(0, 0, 1)};
+            wall.cap = 0, elsewhere.center = V(40, 0, 0);
+            double seen_by[2];
+            for (const bool hidden : {false, true}) {
+                veils = hidden, elsewhere.veiled = 2 * hidden, scene = {rough, wall, elsewhere};
+                seen_by[hidden] = furnace(brushed ? "  brushed metal, half a sky" : "  rough glass, half a sky", V(2.1f, 0, 2.1f),
+                    ZERO, 0.3f, NAN, failed);
+            }
+            const bool ok = seen_by[0] > 0.1 && fabs(seen_by[1] - seen_by[0]) < 2e-3 * seen_by[0];
+            printf("  an object elsewhere hidden from glossy rays: %.5f, not hidden %.5f%s\n", seen_by[1], seen_by[0], ok ? "" : "  FAILED");
+            failed += !ok;
+        }
         // A grey room about a lamp within a black globe: by the shadow rays' switch however small the lamp
         sky = 0, lamp_sampled = true;
         for (const float radius : {4.0f, 0.2f, 0.02f}) for (const bool unshadowed : {true, false}) {
