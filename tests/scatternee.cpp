@@ -1,9 +1,6 @@
-#include <stdio.h>
-#include <math.h>
 #include <initializer_list>
-#include "pathtracer.cpp"
+#include "common.h"
 
-using V = Vector<float, 3>;
 static const V A(-0.5f, -0.4f, 1), B(0.7f, -0.3f, 1), C(0.1f, 0.6f, 1), DOWN(0, 0, -1);
 static uint32_t hook_filling;
 Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) { return Vector<uint32_t, 4>(1, 0, 0, 0); }

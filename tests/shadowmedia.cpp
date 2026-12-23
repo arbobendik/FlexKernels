@@ -1,9 +1,6 @@
-#include <stdio.h>
-#include <math.h>
 #include <initializer_list>
-#include "pathtracer.cpp"
+#include "common.h"
 
-using V = Vector<float, 3>;
 static V got_extinction(0, 0, 0);
 static uint32_t got_filling, got_state, got_depth, got_lobe;
 static float got_length, got_width;

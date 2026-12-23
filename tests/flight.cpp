@@ -1,11 +1,8 @@
-#include <stdio.h>
-#include <math.h>
 #include <initializer_list>
-#include "pathtracer.cpp"
+#include "common.h"
 
 int main() {
-    using V = Vector<float, 3>;
-    const V scatter(0.3f, 0.5f, 0.7f), extinction(0.8f, 0.9f, 1.4f);
+        const V scatter(0.3f, 0.5f, 0.7f), extinction(0.8f, 0.9f, 1.4f);
     const float d = 1.7f;
     const int N = 1 << 22;
     double pass[3] = {0, 0, 0}, pass2[3] = {0, 0, 0}, first[3] = {0, 0, 0}, first2[3] = {0, 0, 0};

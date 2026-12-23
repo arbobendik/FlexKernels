@@ -3,14 +3,11 @@
 // for gold, silver and blue and for a rough white dielectric and white metal, mixed by weights not summing to one; and
 // Lambert's directions follow closuresBSDF's density. Mixes of lobes sampleBSDF picks by its drawn half vector aren't
 // histogrammed: their density is MIS's approximation, the throughput not dividing by it
-#include <stdio.h>
-#include <math.h>
 #include <initializer_list>
-#include "pathtracer.cpp"
+#include "common.h"
 
-using V = Vector<float, 3>; using F2 = Vector<float, 2>; using U2 = Vector<uint32_t, 2>;
+using F2 = Vector<float, 2>; using U2 = Vector<uint32_t, 2>;
 using U4 = Vector<uint32_t, 4>; using F4 = Vector<float, 4>;
-static const V ZERO(0, 0, 0), ONE(1, 1, 1);
 static const Hit NO_HIT = {F2(0, 0), 0xFFFFFFFFu, 0, 0, 0};
 static Material MIX[4]; static float WEIGHTS[4];
 static Material mixed(uint32_t offset, uint32_t k) { return MIX[offset + k]; }
@@ -18,7 +15,6 @@ static float weight(uint32_t offset, uint32_t k) { return WEIGHTS[offset + k]; }
 struct Sphere { V center; float radius; Material mat; uint32_t offset, count; };
 static Sphere SPHERES[4]; static uint32_t SPHERE_COUNT = 0, MAX_BOUNCES = 2;
 static bool USE_CDF = true, LOBE_WORLD = false; static int SKY_SHADOWS = 0;
-static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 // The closures' lobes summed, and their one density
 static V closuresBSDF(V in_dir, V out_dir, V n, uint32_t offset, uint32_t count, float wavelength, bool refracted,
     uint32_t state, float* density) {
@@ -50,7 +46,6 @@ static SampleBSDF sampleClosures(V in_dir, V n, uint32_t offset, uint32_t count,
     }
     return sample;
 }
-static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
 // Instead of the spheres, a mix's plane z = 0 and an emitting triangle in z = -1 behind it
 static bool BEHIND = false;
 static const V CORNERS[3] = {V(-3, -3, -1), V(5, -3, -1), V(-3, 5, -1)};

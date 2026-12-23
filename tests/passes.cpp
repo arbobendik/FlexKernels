@@ -1,8 +1,7 @@
-#include <stdio.h>
 #include <string.h>
 #include <algorithm>
 #include <vector>
-#include "pathtracer.cpp"
+#include "common.h"
 
 static const int W = 16, H = 8, BINS = 40;
 static uint32_t bits(float f) { return *(const uint32_t*)&f; }

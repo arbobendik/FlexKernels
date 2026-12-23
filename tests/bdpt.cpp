@@ -36,10 +36,8 @@
 // splats' correlations between pixels included.
 // Built with -DBDPT_STRATEGY=1, 2 or 3 beside the walk's FK_BDPT_STRATEGY, BDPT is s = 0, s = 1 or t = 1 alone,
 // unweighted: each alone complete on the diffuse scene a. mode=ref (scenes a..i) checks both against a tracer of the test's own
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -49,26 +47,21 @@
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>
-#include "pathtracer.cpp"
+#include "common.h"
 #ifndef BDPT_STRATEGY
 #define BDPT_STRATEGY 0
 #endif
 static const char* const BDPT_NAME = BDPT_STRATEGY == 1 ? "bdpt s=0" : BDPT_STRATEGY == 2 ? "bdpt s=1"
     : BDPT_STRATEGY == 3 ? "bdpt t=1" : "bdpt";
 
-using V = Vector<float, 3>;
 using V2 = Vector<float, 2>;
 using I2 = Vector<int32_t, 2>;
 using U2 = Vector<uint32_t, 2>;
 using U4 = Vector<uint32_t, 4>;
 static const uint32_t NONE = 0xFFFFFFFFu;
 static const float PI_F = 3.14159265f;
-static const V ZERO(0, 0, 0), ONE(1, 1, 1);
 static const Hit NO_HIT = {V2(0, 0), NONE, 0, 0, 0};
 static V vec(double x, double y, double z) { return V(float(x), float(y), float(z)); }
-static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
-static V crossv(V a, V b) { return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
 static float lengthv(V a) { return sqrtf(dotv(a, a)); }
 static V unit(V a) { return scaled(a, 1 / lengthv(a)); }
 

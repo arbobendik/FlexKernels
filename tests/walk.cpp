@@ -1,5 +1,3 @@
-#include <stdio.h>
-#include <math.h>
 #include <string.h>
 #include <vector>
 #include <string>
@@ -7,14 +5,9 @@
 #include <time.h>
 #include <algorithm>
 #include <random>
-#include "pathtracer.cpp"
+#include "common.h"
 #include "terms.h"
 
-using V = Vector<float, 3>;
-static const V ZERO(0, 0, 0), ONE(1, 1, 1);
-static float dotv(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
-static V crossv(V a, V b) { return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
 static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
