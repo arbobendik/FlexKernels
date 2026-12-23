@@ -46,6 +46,8 @@ struct TestScene : IScene {
     bool mediaUsed() { return true; }
     bool dispersionUsed() { return true; }
     bool fogSkyUsed() { return true; }
+    bool shadowlessUsed() { return true; }
+    uint shadowless(Hit hit, Hit light) { return hit.instance_index == light.instance_index ? 16u : 15u; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
     bool passesSeen() { return false; }

@@ -312,6 +312,14 @@ public static const uint VERTEX_SKY = 8u;
 public static const uint VERTEX_VIEWED = 16u;
 // The ray went past a lamp since
 public static const uint VERTEX_LAMPS = 32u;
+// The ray passed a surface straight since, where shadow rays may pass one by (shadowlessUsed)
+static const uint VERTEX_PASSED = 64u;
+// What stands before a light that shadow rays pass by: a bit for each kind of rays, by bounce / 6, whose paths meet it, to
+// which the light sample then brings the light alone, or a glowing face of the light's own object, past which paths alone do
+static const uint MET_KINDS = 15u;
+static const uint MET_GLOW = 16u;
+// The kind of the ray that left the vertex, past this bit
+static const uint VERTEX_KIND = 8u;
 __extern_cpp public struct NEEVertex {
     __extern_cpp public uint flags;
     __extern_cpp public float pdf;
@@ -320,6 +328,7 @@ __extern_cpp public struct NEEVertex {
     // Its shadow rays start at origin + offset * smooth_n, offset negative through a translucent face
     __extern_cpp public float offset;
     public func has(flag: uint) -> bool { return (flags & flag) != 0u; }
+    public func kind() -> uint { return extractBits(flags, VERTEX_KIND, 5u); }
 }
 
 __extern_cpp public struct SkySample {
@@ -831,6 +840,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     XB(bool, mediaUsed, (), false, "fcptMediaUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
+    /* Whether shadow rays pass some object by that paths meet; and MET_* of the surface hit before a light, none the sky */ \
+    XB(bool, shadowlessUsed, (), false, "fcptShadowlessUsed()") \
+    X(uint, shadowless, (Hit hit, Hit light), "0u", "fcptShadowless($0, $1)") \
     XB(bool, worldReadsPath, (), false, "fcptWorldReadsPath()") \
     XB(bool, passesSeen, (), false, "fcptPassesSeen()") \
     /* Whether a surface may pass a shadow ray otherwise than a path's ray, as one reading Is Shadow Ray does */ \
@@ -1302,13 +1314,48 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     return select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
 }
 
+// MET_* of a light, noHit() for the sky, along ray at a length past which it lies: of every surface between, met one by one
+// as a path passes them, but lamps; SMS's casters too, as it brings their bent light alone. A light sample's weight against a path that
+// can't bring its light would be light lost, the more the brighter other lights are, by which the tree picks it; and light
+// twice, were it whole where the path keeps its share: so both ask here
+[noinline] func metBy<S: IScene>(scene: S, ray: Ray, length: float, surface: bool, own: Hit, light: Hit) -> uint {
+    var met: uint = 0u;
+    var from: Ray = ray;
+    var rest: float = length;
+    var off: bool = surface;
+    var left: Hit = own;
+    while (met < MET_GLOW) {
+        let hit: Hit = scene.traverseInstanceBVH(from, false, rest, off, left, false, 0.0f);
+        if (hit.instance_index == UINT_MAX || !(hit.distance < rest)) {
+            break;
+        }
+        if (hit.is_point_light == 0u) met |= scene.shadowless(hit, light);
+        from.origin += hit.distance * from.unit_direction;
+        rest -= hit.distance;
+        off = true;
+        left = hit;
+    }
+    return met;
+}
+// metBy of the sky toward dir from a surface
+func skyPast<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3) -> uint {
+    let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
+    return metBy(scene, Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir),
+        POW32, true, noHit(), noHit());
+}
+// Whether paths of a kind of rays bring a light too, by metBy
+[ForceInline] func metAlso(met: uint, kind: uint) -> bool {
+    return met < MET_GLOW && ((met >> (kind / 6u)) & 1u) == 0u;
+}
+
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
 // Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
 // PDF = solidAngle(P(light))
 // Sphere: uniform in its cone, PDF = P(light) * sphereDensity
+// alone: weighed against paths alone, not bidirectional tracing's strategies
 // radiance = L * T / PDF; sided: light all around, origin lifted to the light's side of the face
 [noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
-    , HELD context: ShadowContext
+    , HELD context: ShadowContext, alone: bool = true
     ) -> TreeSample {
     let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
     // The point's draws, a sphere's or a triangle's, past the descent
@@ -1402,12 +1449,23 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
-    // The kinds of rays the light is hidden from in its density's last four bits, a millionth of it, which lightVeils
-    // takes out again
+    var met: uint = 0u;
+    if (scene.shadowlessUsed() && alone && sample.density > 0.0f && any(sample.radiance != float3(0.0f))) {
+        var from: Hit = noHit();
+        if (context.fiber) from = context.own;
+        met = metBy(scene, Ray(origin + geometry_offset * lift_n, normalize(shadow)), shadowLength(shadow),
+            context.surface && !context.fiber, from, emitter);
+        if (met >= MET_GLOW) sample.radiance = float3(0.0f);
+        // No path competes with it, as with a delta light's
+        if (met != 0u && !scene.veiledUsed()) sample.density = 0.0f;
+    }
+    // The kinds of rays the light is hidden from in its density's last four bits, a millionth of it, and before them those
+    // that don't compete with it, all less than 2^-15 of it: lightVeils takes them out again
     if (scene.veiledUsed()) {
         var own: Hit = emitter;
         if (lamp) own = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);  // One without size has no hit
-        sample.density = asfloat((asuint(sample.density) & ~15u) | scene.lightHidden(own));
+        sample.density = asfloat((asuint(sample.density) & ~veilBits(scene)) | scene.lightHidden(own)
+            | ((met & MET_KINDS) << 4u));
     }
 #ifdef FK_BDPT
     sample.emitter_point = emitter_point;
@@ -1549,10 +1607,12 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD surface: Surface, wa
     HELD facets: Facets, skip_slot: uint) -> float3 {
     return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, 0u);
 }
-// The kinds of rays a sampled light is hidden from, where the scene hides any (veiledUsed), out of its density
-[ForceInline] func lightVeils(inout light: TreeSample) -> uint {
-    let hidden: uint = asuint(light.density) & 15u;
-    light.density = asfloat(asuint(light.density) & ~15u);
+[ForceInline] func veilBits<S: IScene>(scene: S) -> uint { return select(MET_KINDS, 255u, scene.shadowlessUsed()); }
+// The kinds of rays a sampled light is hidden from, where the scene hides any (veiledUsed), and from bit 4 on metBy's, out
+// of its density
+[ForceInline] func lightVeils<S: IScene>(scene: S, inout light: TreeSample) -> uint {
+    let hidden: uint = asuint(light.density) & veilBits(scene);
+    light.density = asfloat(asuint(light.density) & ~veilBits(scene));
     return hidden;
 }
 // And of a light hidden from kinds of rays, to the lobes whose rays would meet it
@@ -1569,16 +1629,16 @@ func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface
     surfaceLobes(in_dir, light.dir, surface, wavelength, eta, refracted, facets, skip_slot, terms, pdfs, mis);
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
-        let ratio: float = select(0.0f, mis[i] / light.density, competing && light.density != 0.0f);
-        let lobe: uint = select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !refracted);  // A metal's glossy
-        if (pdfs[i] > 0.0f && (hidden == 0u
-            || ((hidden >> (bounceKind(lobe, i == 0u && refracted) / 6u)) & 1u) == 0u))
+        let kind: uint = slotKind(i, surface.material, refracted);
+        let ratio: float = select(0.0f, mis[i] / light.density, competing && light.density != 0.0f && metAlso(hidden >> 4u, kind));
+        if (pdfs[i] > 0.0f && ((hidden >> (kind / 6u)) & 1u) == 0u)
             f += terms[i] / (1.0f + ratio * ratio);
     }
     // As leaving by the glossy or the transmitted lobe
-    if (roughGlassUsed() && ((hidden >> (select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, refracted) / 6u)) & 1u) == 0u)
+    let side: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, refracted);
+    if (roughGlassUsed() && ((hidden >> (side / 6u)) & 1u) == 0u)
         f += facetsToward(in_dir, light.dir, surface, wavelength, eta, refracted, facets,
-        select(1.0f, light.density, light.density > 0.0f), competing && light.density != 0.0f, false);
+        select(1.0f, light.density, light.density > 0.0f), competing && light.density != 0.0f && metAlso(hidden >> 4u, side), false);
     return f * light.radiance;
 }
 
@@ -1640,23 +1700,23 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 // => throughput * PDF_lobe / pdf * w_balance = throughput * PDF_lobe / (PDF_lobe + pdf); w_balance = 1 where no escape
 // competes (the last vertex, whose BSDF ray is not traced)
 func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float, eta: float2,
-    is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint) -> float3 {
+    is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint, met: uint = 0u) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
     var mis: float[6];
-    surfaceLobes(in_dir, dir, surface, wavelength, eta, wrongSide(is_inside, false, dir, surface.geometry_n), facets,
-        skip_slot, terms, pdfs, mis);
+    let far: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
+    surfaceLobes(in_dir, dir, surface, wavelength, eta, far, facets, skip_slot, terms, pdfs, mis);
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
-            terms[i] /= select(0.0f, mis[i], competing) + pdf;
+            terms[i] /= select(0.0f, mis[i], competing && metAlso(met, slotKind(i, surface.material, far))) + pdf;
             f += terms[i];
         }
     }
     if (roughGlassUsed()) {
         // As leaving by the lobe of that side
-        let far: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
-        let more: float3 = facetsToward(in_dir, dir, surface, wavelength, eta, far, facets, pdf, competing, true);
+        let more: float3 = facetsToward(in_dir, dir, surface, wavelength, eta, far, facets, pdf,
+            competing && metAlso(met, select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, far)), true);
         let slot: uint = select(2u, 1u, far);
         terms[slot] = select(float3(0.0f), terms[slot], pdfs[slot] > 0.0f) + more;
         pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
@@ -1677,9 +1737,11 @@ func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, wavele
     let dir: float3 = skyDirection(scene, init_random_state);
     let pdf: float = environmentPdf(scene, dir);
     var seen: float3 = float3(0.0f);
+    var met: uint = 0u;
+    if (scene.shadowlessUsed() && competing && pdf > 0.0f) met = skyPast(scene, ray.origin, surface, is_inside, dir);
     if (pdf > 0.0f) {
         seen = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
-            context.depth, skip_slot);
+            context.depth, skip_slot, met);
     }
     if (all(seen == float3(0.0f))) {
         return SkySample(dir, float3(0.0f), float3(0.0f));
@@ -1701,6 +1763,10 @@ func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, wavele
     return skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
 }
 
+// The kind of rays of a BSDF slot's, refracted those of the far side
+[ForceInline] func slotKind(i: uint, material: Material, refracted: bool) -> uint {
+    return bounceKind(select(slotLobe(i), diffuseLobe(material), i == 0u && !refracted), i == 0u && refracted);  // A metal's glossy
+}
 // The lobe of a BSDF slot
 [ForceInline] func slotLobe(i: uint) -> uint {
     return select(select(select(i, LOBE_COAT, i == 5u), LOBE_TOON, i == 4u), LOBE_SHEEN_VELVET, i == 3u);
@@ -2560,7 +2626,10 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width,
                 noHit(), false)
                 );
-            if (scene.veiledUsed() && ((lightVeils(light) >> (kind / 6u)) & 1u) != 0u) light.radiance = float3(0.0f);
+            var hidden: uint = 0u;
+            if (scene.veiledUsed()) hidden = lightVeils(scene, light);
+            if (((hidden >> (kind / 6u)) & 1u) != 0u) light.radiance = float3(0.0f);
+            if (!metAlso(hidden >> 4u, kind)) light.density = 0.0f;
             // radiance = L * T / PDF_light
             // f = throughput * p(mu) * radiance * w_light, w_light = powerHeuristic(PDF_light, p(mu))
             // Delta lights and the last bounce: no competing phase sample, w_light = 1
@@ -2575,7 +2644,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
             let address: uint = noiseAddress(r.seed, b);
             let dir: float3 = skyDirection(scene, address);
-            let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b);
+            let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b && !(scene.shadowlessUsed()
+                && !metAlso(metBy(scene, Ray(ray.origin, dir), POW32, false, noHit(), noHit()), kind)));
             if (scattered > 0.0f) {
                 sky_f = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
                     seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(),
@@ -2717,7 +2787,11 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     counts: uint, spared: uint, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     // BSDF sampled escapes share the environment with its next event estimation
-    let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
+    var weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
+    // Past what shadow rays pass by, the sky is its light sample's alone
+    if (scene.shadowlessUsed() && nee_vertex.has(VERTEX_PASSED) && weight < 1.0f && !metAlso(metBy(scene, Ray(nee_vertex.origin
+        + nee_vertex.offset * nee_vertex.smooth_n, ray.unit_direction), POW32, any(nee_vertex.smooth_n != float3(0.0f)), noHit(),
+        noHit()), nee_vertex.kind())) weight = 0.0f;
     let met: float3 = throughput * environment(scene, ray.unit_direction
         , seenDepth(scene, b, spared, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
         );
@@ -3178,10 +3252,19 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // Power heuristic of BSDF sampling at the vertex the ray left against light sampling of the point met; 0 past a
         // last vertex, whose light sample took all light at weight 1, its PDF 0
         if (used && nee_vertex.has(VERTEX_LIT) && rgb_to_greyscale(emission) > 0.0f) {
-            emission *= select(powerHeuristic(nee_vertex.pdf, lightPdf<S, REGEN>(scene, nee_vertex.origin,
-                select(nee_vertex.smooth_n, float3(0.0f), nee_vertex.has(VERTEX_AROUND)),
-                nee_vertex.origin + nee_vertex.offset * nee_vertex.smooth_n, scene.lightSlot(hit), ray.origin)), 0.0f,
+            let start: float3 = nee_vertex.origin + nee_vertex.offset * nee_vertex.smooth_n;
+            let light_pdf: float = lightPdf<S, REGEN>(scene, nee_vertex.origin,
+                select(nee_vertex.smooth_n, float3(0.0f), nee_vertex.has(VERTEX_AROUND)), start, scene.lightSlot(hit), ray.origin);
+            var share: float = select(powerHeuristic(nee_vertex.pdf, light_pdf), 0.0f,
                 nee_vertex.has(VERTEX_LAST) || nee_vertex.pdf == 0.0f);
+            // Past a surface shadow rays pass by, a light that light sampling picks is its sample's alone, past its own glow
+            // the path's; one it never picks stays the path's
+            if (scene.shadowlessUsed() && nee_vertex.has(VERTEX_PASSED) && !nee_vertex.has(VERTEX_LAST) && light_pdf > 0.0f) {
+                let met: uint = metBy(scene, Ray(start, ray.unit_direction), shadowLength(ray.origin - start),
+                    any(nee_vertex.smooth_n != float3(0.0f)), noHit(), hit);
+                if (!metAlso(met, nee_vertex.kind())) share = select(0.0f, 1.0f, met >= MET_GLOW);
+            }
+            emission *= share;
         }
         // Replaying the suffix after the reconnection vertex up to the emission it ends at
         if (replay && rc == RC_SURFACE && b > k && b == end && (end_type == END_EMIT || end_type == END_POINT)) {
@@ -3222,12 +3305,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 , context
                 );
             var hidden: uint = 0u;
-            if (scene.veiledUsed()) hidden = lightVeils(light);
-            if (inner) hidden = select(0u, 15u, (hidden & 1u) != 0u);
+            if (scene.veiledUsed()) hidden = lightVeils(scene, light);
+            if (inner) hidden = (hidden & 17u) * 15u;
             if (any(light.radiance != float3(0.0f))) {
                 let competing: bool = b < last_b;
                 if (hair) {
-                    lit = hairLight(scene, surface, ray.unit_direction, light, competing);
+                    lit = hairLight(scene, surface, ray.unit_direction, light, competing && metAlso(hidden >> 4u, BOUNCE_GLOSSY));
                     if ((hidden & 2u) != 0u) lit = float3(0.0f);
                 } else if (scene.veiledUsed()) lit = lightSeenPast(ray.unit_direction, light, surface, wavelength, eta,
                     competing, facets, skip_slot, hidden);
@@ -3261,8 +3344,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     return fail;
                 }
                 if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
+                var met: uint = 0u;
+                if (scene.shadowlessUsed() && b < last_b) met = skyPast(scene, ray.origin, surface, is_inside, r.dir);
                 let sky_f: float3 = skySeen(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
-                    facets, environmentPdf(scene, r.dir), b < last_b, seen_b, sky_skip);
+                    facets, environmentPdf(scene, r.dir), b < last_b, seen_b, sky_skip, met);
                 return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
                     density / r.jac);
             }
@@ -3573,8 +3658,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // Environment next event estimation never passes texels, escapes through them take the full weight; it passes
             // lamps, past which escapes keep theirs
             prev.pdf = 0.0f;
-            if (!point_light_lighting) nee_vertex.flags &= ~VERTEX_SKY;
+            if (!point_light_lighting && !(scene.shadowlessUsed() && scene.shadowless(hit, noHit()) != 0u))
+                nee_vertex.flags &= ~VERTEX_SKY;
         }
+        if (scene.shadowlessUsed() && (straight || !scatter) && !point_light_lighting) nee_vertex.flags |= VERTEX_PASSED;
         if ((!scatter || straight) && !inner) {
             counts = counted(counts, BOUNCE_TRANSPARENT);
             last_b = lastVertex(scene, counts, reservoirs) + spared;
