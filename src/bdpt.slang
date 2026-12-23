@@ -429,15 +429,42 @@ func bdptSunDensity<S: IScene>(scene: S, sun: uint, omega: float3) -> float {
         && dot(across, across) <= light.variance * light.variance / dot(to_sun, to_sun));
 }
 
-// Density of a light subpath from the sky toward omega: P_sky * PDF_environment(omega) / (PI R^2), its origin on the
-// disk of the scene's bounding sphere across omega
-func bdptSkyEmission<S: IScene>(scene: S, omega: float3) -> float {
+// The camera about which light from infinity starts more densely, its lens's centre, and the radius of its even middle
+func bdptEye<S: IScene>(scene: S, sphere: float4) -> float4 {
+    return float4(scene.sampleCamera(sphere.xyz, float2(0.0f)).origin, sphere.w / 1024.0f);
+}
+
+// The most a light subpath from infinity starts aside of the camera over the middle's radius, squared: past all of the
+// scene
+func bdptEyeMost(sphere: float4, eye: float4) -> float {
+    let most: float = (sphere.w + distance(eye.xyz, sphere.xyz)) / eye.w;
+    return most * most;
+}
+
+// Density over the plane across omega of a light subpath's start whose line passes p: half of them even over the disk of
+// the scene's bounding sphere, 1 / (PI R^2), half about the camera, at a distance d by 1 / (PI ln(1 + most) (d^2 + r^2))
+// as what a pixel sees there shrinks: from the even ones alone one in thousands met what a camera in a wide scene sees
+func bdptDisk<S: IScene>(scene: S, p: float3, omega: float3) -> float {
+    let sphere: float4 = scene.sceneSphere();
+    if (!(sphere.w > 0.0f)) {
+        return 0.0f;
+    }
+    let eye: float4 = bdptEye(scene, sphere);
+    let most: float = bdptEyeMost(sphere, eye);
+    let aside: float3 = cross(p - sphere.xyz, omega) / sphere.w;
+    let near: float3 = cross(p - eye.xyz, omega) / eye.w;
+    let d2: float = dot(near, near);
+    return 0.5f * INV_PI * (select(0.0f, 1.0f / (sphere.w * sphere.w), dot(aside, aside) <= 1.0f)
+        + select(0.0f, 1.0f / (log(1.0f + most) * (d2 + 1.0f) * eye.w * eye.w), d2 <= most));
+}
+
+// Density of a light subpath from the sky toward omega through p: P_sky * PDF_environment(omega) * PDF_disk
+func bdptSkyEmission<S: IScene>(scene: S, p: float3, omega: float3) -> float {
     let share: float = asfloat(scene.bdptLights().y);
     if (!(share > 0.0f)) {
         return 0.0f;
     }
-    let radius: float = scene.sceneSphere().w;
-    return share * environmentPdf(scene, omega) / (PI * radius * radius);
+    return share * environmentPdf(scene, omega) * bdptDisk(scene, p, omega);
 }
 
 // An emitter's shape: a lamp's (c, c + a, c + b), a triangle's corners
@@ -448,18 +475,19 @@ func bdptShape<S: IScene>(scene: S, leaf: uint4, lamp: bool) -> float3x3 {
     return scene.worldTriangle(leaf.y, scene.triangleOffset(leaf.y) + leaf.z);
 }
 
-// Density of a light subpath starting at the light point of the emitter hit leaving along out_dir: PDF_area *
+// Density of a light subpath starting at the light point of the emitter hit leaving along out_dir to p: PDF_area *
 // PDF_direction, cosine-distributed about the emitting side's normal, either side of a two-sided triangle by half, a
 // soft lamp's its beam's through the light point; cos_light out, the emitting normal's, 1 at infinity and for a soft
 // lamp's beam; 0 for the emitters starting none
-func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, out_dir: float3, out cos_light: float) -> float {
+func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, p: float3, out_dir: float3, out cos_light: float)
+    -> float {
     cos_light = 0.0f;
     let sun: uint = scene.bdptLights().x;
     if (scene.lampsUsed() && hit.is_point_light == 1u && hit.instance_index == sun) {
-        // The sun at infinity: P_sun * PDF_cone(omega) / (PI R^2), the disk across omega
-        let radius: float = scene.sceneSphere().w;
+        // The sun at infinity: P_sun * PDF_cone(omega) * PDF_disk
         cos_light = 1.0f;
-        return asfloat(scene.bdptLights().z) * bdptSunDensity(scene, sun, - out_dir) / (PI * radius * radius);
+        return asfloat(scene.bdptLights().z) * bdptSunDensity(scene, sun, - out_dir)
+            * bdptDisk(scene, p, - out_dir);
     }
     var leaf: uint4;
     let probability: float = bdptTreeShare(scene, scene.lightSlot(hit), leaf);
@@ -758,12 +786,18 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
             at = light.position - start.omega * light.variance;
             span = distance(at, sphere.xyz);
         }
-        // Uniform on the disk across omega outside the sphere: r = R sqrt(u), PDF_area = 1 / (PI R^2)
-        let r: float = sphere.w * sqrt(random_uv.x);
-        start.p = sphere.xyz + sphere.w * start.omega + tangentToWorld(float3(r * cos(2.0f * PI * random_uv.y), 0.0f,
-            r * sin(2.0f * PI * random_uv.y)), start.omega);
+        // By bdptDisk on the plane across omega outside the sphere: evenly about its centre, r = R sqrt(u), or about
+        // the camera, r^2 = r_eye^2 ((1 + most)^u - 1)
+        let eye: float4 = bdptEye(scene, sphere);
+        let even: bool = random_uv.x < 0.5f;
+        let u: float = 2.0f * random_uv.x - select(1.0f, 0.0f, even);
+        let grown: float = exp(u * log(1.0f + bdptEyeMost(sphere, eye)));
+        let r: float = select(eye.w * sqrt(max(grown - 1.0f, 0.0f)), sphere.w * sqrt(u), even);
+        let about: float3 = select(eye.xyz, sphere.xyz, even);
+        start.p = about + (dot(sphere.xyz - about, start.omega) + sphere.w) * start.omega + tangentToWorld(float3(
+            r * cos(2.0f * PI * random_uv.y), 0.0f, r * sin(2.0f * PI * random_uv.y)), start.omega);
         start.cos = 1.0f;
-        pdf_area = 1.0f / (PI * sphere.w * sphere.w);
+        pdf_area = bdptDisk(scene, start.p, start.omega);
         dir = - start.omega;
         return pdf_area > 0.0f && pdf_dir > 0.0f;
     }
@@ -1228,7 +1262,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
 func bdptEmitted<S: IScene>(scene: S, hit: Hit, light_point: float3, in_dir: float3, dvcm: float, dvc: float,
     prev: BdptNee, prev_delta: bool, share: float) -> float {
     var cos_light: float;
-    let emission: float = bdptEmission(scene, hit, light_point, - in_dir, cos_light);
+    let emission: float = bdptEmission(scene, hit, light_point, prev.p, - in_dir, cos_light);
     var w_camera: float = 0.0f;
     if (!prev_delta) w_camera = bdptMis(bdptNeePdf(scene, prev, scene.lightSlot(hit), light_point) * dvcm);
     if (emission > 0.0f) w_camera += bdptMis(emission * share * dvc / cos_light);
@@ -1347,7 +1381,7 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
             let direct: float = bdptNeePdf(scene, nee, scene.lightSlot(light.emitter), light.emitter_point);
             if (direct > 0.0f) {
                 var cos_light: float;
-                let emission: float = bdptEmission(scene, light.emitter, light.emitter_point, - l, cos_light);
+                let emission: float = bdptEmission(scene, light.emitter, light.emitter_point, p, - l, cos_light);
                 let cos_z: float = select(abs(dot(nee.geometry_n, l)), 1.0f, medium);
                 var reverse: float3 = float3(0.0f);
                 if (!hair) {
@@ -1429,7 +1463,7 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
                 forward = bdptVertexDensity(surface, medium, g, in_dir, dir, hero);
                 reverse = bdptVertexDensity(surface, medium, g, - dir, - in_dir, hero);
             }
-            let emission: float = bdptSkyEmission(scene, dir);
+            let emission: float = bdptSkyEmission(scene, p, dir);
             for (var k: uint = 0u; k < kinds; k++) {
                 if (all(f[k] == float3(0.0f))) {
                     continue;
@@ -1668,7 +1702,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             // A camera ray's, on a transparent film: its share told once a sample, by its part of three colours (hero 0)
             if (t <= last && lit && !(prev_lobe == LOBE_NONE && scene.clears(select(0.0f,
                 clearShare(beta) / float(scene.samples()), hero == 0.0f)))) {
-                var w_camera: float = bdptMis(bdptSkyEmission(scene, in_dir) * share * dvc);
+                var w_camera: float = bdptMis(bdptSkyEmission(scene, prev.p, in_dir) * share * dvc);
                 if (!prev_delta && environmentMapped(scene)) {
                     w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
                 }
