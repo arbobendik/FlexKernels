@@ -2972,6 +2972,12 @@ int main(int argc, char** argv) {
         furnace("skin the sky's depth is read past", camera, center, 0.3f, NAN, failed);
         failed += sky_deepest != 1;
         printf("  the sky at depth %u at most, of 1%s\n", sky_deepest, sky_deepest != 1 ? "  FAILED" : "");
+        // and from within it, before any vertex but its own, of none
+        camera_fog = scene[0].volume, sky_deepest = 0;
+        furnace("skin the sky's depth is read in", center, camera, 0.3f, NAN, failed);
+        failed += sky_deepest != 0;
+        printf("  the sky at depth %u at most, of 0%s\n", sky_deepest, sky_deepest != 0 ? "  FAILED" : "");
+        camera_fog = {ZERO, ZERO};
         // and one 333 mean free paths wide, whose steps double past 4096: 0.99453 with their albedo kept as it is
         const float dense = 0.99997f / 0.003f;
         scene[0] = {center, 1, false, dielectric(1), 1, true, {scaled(ONE, dense), scaled(ONE, 1 / 0.003f), 0x1p-11f}};
