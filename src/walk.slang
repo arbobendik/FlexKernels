@@ -4303,8 +4303,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (manifold_state == 2u && !replay) {
                     let sky: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, counts, spared);
                     trail.kind = (trail.kind & 3u) | 4u; trail.wavelength = wavelength;
-                    dark = all(sky == float3(0.0f)) || scene.manifoldRefound(trail, ray.unit_direction, noHit(),
-                        hash(stream(r.seed, b + STREAM_MANIFOLD)));
+                    // A direction the sky's distribution holds no density of SMS never draws: a world by kinds of rays
+                    // may light one for these alone
+                    dark = all(sky == float3(0.0f)) || (environmentPdf(scene, ray.unit_direction) > 0.0f
+                        && scene.manifoldRefound(trail, ray.unit_direction, noHit(),
+                            hash(stream(r.seed, b + STREAM_MANIFOLD))));
                     nee_vertex.flags &= ~VERTEX_SKY;
                     if (RESAMPLE && !sel.sums && !dark) {
                         sel.glow += finite(pathColor(sky, spectral_weight, wavelength) / density);
