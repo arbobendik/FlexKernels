@@ -3181,6 +3181,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var front_n: float3 = float3(0.0f);
         var scatter: bool = false;
         var straight: bool = false;
+        var unsampled: bool = false;  // Its ray one that no light sample stands for
         var geometry_density: float = 0.0f;
         let seen_b: uint = seenDepth(scene, b, spared, counts);
         let seen_length: float = select(hit.distance, distance(nee_vertex.origin, ray.origin), scene.passesSeen());
@@ -3538,6 +3539,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let delta: bool = !hair && !spread_out && (roughness == 0.0f
                 || (lobe_index == LOBE_REFRACT && eta.x == eta.y));
             straight = !hair && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
+            unsampled = delta || wrong_side;
             let unbent: bool = !hair && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             if (!live && !straight) {
                 END_PATH(fail);
@@ -3697,9 +3699,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             counts = counted(counts, BOUNCE_TRANSPARENT);
             last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared;
         }
-        // A last vertex sampling light ends the walk, one without traces its BSDF ray for what it meets alone, past which
-        // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
-        var last: bool = (live && b >= last_b && (nee || !scatter)) || (!live && !passing);
+        // A last vertex sampling light ends the walk, one without, or whose ray no light sample stands for (unsampled),
+        // traces it for what it meets alone, past which a vertex or medium collision ends it; one whose light sample takes
+        // no sky traces it where the sky is lit
+        var last: bool = (live && b >= last_b && ((nee && !unsampled) || !scatter)) || (!live && !passing);
         if (live && last && scatter && (hair || !environmentMapped(scene))) {
             last = !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), lobeRead(prev.lobe));
         }
