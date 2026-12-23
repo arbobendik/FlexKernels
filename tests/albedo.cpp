@@ -624,45 +624,59 @@ int main() {
         printf("coat of IOR %g over white, %g of it translucent: sampled off 1 by %.4f, BSDF() by %.1f errors%s\n", ior,
             share, worst, off, ok ? "" : "  FAILED");
     }
-    // Coats over translucent bases with a gloss: what the base returns in front and behind without the coat, bounced
-    // between it and the coat one crossing after the other, against the sampler in front and behind and BSDF() behind
+    // Coats over translucent bases with a gloss, a share of them metal: what each part returns in front and behind without
+    // the coat, bounced between it and the coat one crossing after the other, against the sampler in front and behind and
+    // BSDF() behind. A gloss's mirrored light meets the smooth coat from inside at the angle it would have outside, so it
+    // loses Fresnel's share there; a diffuse's or a metal's meets it from all sides, R_i of it returned
     struct Glossy { float albedo, translucent, roughness, metallic, coat, ior, tint; };
     for (const Glossy g : {Glossy{0, 1, 0, 0, 1, 1.5f, 1}, {0, 1, 0.5f, 0, 1, 1.5f, 1},
              {0.6f, 0.4f, 0.5f, 0, 0.5f, 2, 1}, {0.6f, 0.4f, 0, 0.5f, 1, 1.5f, 1},
-             {0.2f, 0.7f, 0, 0.4f, 0.7f, 1.5f, 0.6f}}) {
+             {0.2f, 0.7f, 0, 0.4f, 0.7f, 1.5f, 0.6f}, {1, 0, 0.5f, 0, 1, 1.5f, 0.5f}, {0, 0, 0, 0, 1, 1.5f, 1}}) {
         Material m = coated(Vector<float, 3>(g.albedo, g.albedo, g.albedo), 0);
         m.translucent = Vector<float, 3>(g.translucent, g.translucent, g.translucent), m.specular_level = 1;
         m.roughness = g.roughness, m.metallic = g.metallic, m.coat = g.coat, m.coat_ior = g.ior;
         m.coat_tint = Vector<float, 3>(g.tint, g.tint, g.tint);
-        Material bare = m;
-        bare.coat = 0;
+        Material bare[2] = {m, m};
+        bare[0].coat = bare[1].coat = 0, bare[0].metallic = 0, bare[1].metallic = 1;
         double r_i = 0, worst = 0, dark = 1;
         for (int i = 0; i < 4096; i++) r_i += fresnel((i + 0.5f) / 4096, 1, g.ior) * (2 * i + 1) / 4096 / 4096;
         r_i = 1 - (1 - r_i) / g.ior / g.ior;
-        const double behind = (1 - g.metallic) * g.translucent;
-        const double front = (1 - g.metallic) * g.albedo + g.metallic * (g.albedo + (1 - g.albedo) / 21);
+        const double tint2 = g.tint * g.tint, metal = g.albedo + (1 - g.albedo) / 21;
         for (int k = 0; k < 3; k++) {
             const Vector<float, 3> in_dir(-sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
-            double sum[2][2] = {}, e = 0;
+            double sum[2] = {}, parts[2][2] = {}, mirrored[2] = {}, e = 0;  // mirrored: a gloss's past the coat, and returned
             for (unsigned i = 0; i < 1u << 17; i++) {
+                const SampleBSDF s = sampleBSDF(in_dir, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
+                sum[s.unit_direction.z < 0] += s.throughput.x / (1 << 17);
                 for (int c = 0; c < 2; c++) {
-                    const SampleBSDF s = sampleBSDF(in_dir, n, c ? m : bare, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
-                    sum[c][s.unit_direction.z < 0] += s.throughput.x / (1 << 17);
+                    const SampleBSDF b = sampleBSDF(in_dir, n, bare[c], 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
+                    const double back = fresnel(fabsf(b.unit_direction.z), 1, g.ior), x = b.throughput.x / (1 << 17);
+                    if (c == 0 && b.lobe == 2u) mirrored[0] += x * (1 - back), mirrored[1] += x * back;
+                    else parts[c][b.unit_direction.z < 0] += x;
                 }
                 const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
-                const float s = sqrtf(fmaxf(0, 1 - u.value * u.value));
-                const Vector<float, 3> l(s * cosf(6.2831853f * v.value), s * sinf(6.2831853f * v.value), -u.value);
+                const float r = sqrtf(fmaxf(0, 1 - u.value * u.value));
+                const Vector<float, 3> l(r * cosf(6.2831853f * v.value), r * sinf(6.2831853f * v.value), -u.value);
                 e += faceBSDF(in_dir, l, n, n, m, 1, 1.5f, hash(i)).x * 6.2831853 / (1 << 17);
             }
             const double f_c = fresnel(COSINES[k], 1, g.ior);
-            double out[2] = {f_c, 0}, up = (1 - f_c) * g.tint * sum[0][0], down = (1 - f_c) * g.tint * sum[0][1];
-            for (int bounce = 0; bounce < 200; bounce++) {
-                out[0] += up * (1 - r_i) * g.tint, out[1] += down;
-                down = up * r_i * behind, up *= r_i * front;
+            double out[2] = {f_c, 0};
+            for (int c = 0; c < 2; c++) {
+                const double share = c ? g.metallic : 1 - g.metallic, in = share * (1 - f_c) * g.tint;
+                double up = in * parts[c][0], down = in * parts[c][1];
+                if (c == 0) {
+                    const double again = 1 / (1 - mirrored[1] * tint2);
+                    out[0] += in * mirrored[0] * again * g.tint, up *= again, down *= again;
+                }
+                for (int bounce = 0; bounce < 200; bounce++) {
+                    out[0] += up * (1 - r_i) * g.tint, out[1] += down;
+                    down = c ? 0 : up * r_i * tint2 * g.translucent, up *= r_i * tint2 * (c ? metal : g.albedo);
+                }
             }
-            for (int c = 0; c < 2; c++) out[c] = g.coat * out[c] + (1 - g.coat) * sum[0][c];
-            worst = fmax(worst, fmax(fmax(fabs(sum[1][0] - out[0]), fabs(sum[1][1] - out[1])), fabs(e - out[1])));
-            dark = fmin(dark, sum[1][0] + sum[1][1]);
+            for (int c = 0; c < 2; c++) out[c] = g.coat * out[c] + (1 - g.coat)
+                * ((1 - g.metallic) * (parts[0][c] + (c ? 0 : mirrored[0] + mirrored[1])) + g.metallic * parts[1][c]);
+            worst = fmax(worst, fmax(fmax(fabs(sum[0] - out[0]), fabs(sum[1] - out[1])), fabs(e - out[1])));
+            dark = fmin(dark, sum[0] + sum[1]);
         }
         const bool ok = worst < 0.01;
         failed |= !ok;
