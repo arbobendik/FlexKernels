@@ -1844,8 +1844,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (bdptRelief() && reliefStops(faced, sampled.unit_direction)) {
             sampled.throughput *= total;
             total = 1.0f;
-            var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
-            sampled = reliefOn(faced, sampled, hero, none);
+            sampled = reliefBounced(in_dir, faced, hero, eta, facets, sampled);
             bounced = - sampled.pdf;
             sampled.pdf = 0.0f;
             dvc = 0.0f;
