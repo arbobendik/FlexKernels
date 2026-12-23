@@ -875,7 +875,7 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
     let slot: uint = sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
         - select(0u, 2u, sampled.lobe == LOBE_TOON) - select(0u, 7u, sampled.lobe == LOBE_METAL);
     if (bdptRelief()) reweigh *= bdptGrooved(surface, camera, y.l, o, side_n, wavelength, !(sampled.pdf > 0.0f),
-        bdptSlotKind(slot, refracted));
+        bdptSlotKind(select(slot, 2u, sampled.lobe == LOBE_METAL), refracted));
     if (!(sampled.pdf > 0.0f)) {
         return sampled.throughput * total * reweigh * cos_out / cos_l * abs(dot(camera.smooth_n, y.l))
             / abs(dot(camera.smooth_n, o)) * (delta_eta.x * delta_eta.x) / (delta_eta.y * delta_eta.y);
