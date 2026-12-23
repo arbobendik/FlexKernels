@@ -883,9 +883,15 @@ int main() {
             {center, 2, false, dielectric(1), 1, false, none},
             {center, 4, true, lambert(0, 1), 1, false, none}};
         furnace("diffuse limit 0, past a clear shell", camera, center, 0.3f, 1, failed);
+        // A metal has no diffuse lobe: what met several of its facets is glossy too, and white returns the 1 it receives
+        scene = {{center, 1, false, {ONE, ZERO, 1, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO}, 1, false, none},
+            {center, 4, true, lambert(0, 1), 1, false, none}};
+        const double metal = furnace("diffuse limit 0, rough metal", camera, center, 0.3f, NAN, failed);
+        const bool whole = fabs(metal - 1) <= 0.007 + 4 * furnace_se;  // tests/albedo.cpp's METAL_REST
+        failed += !whole;
+        printf("  of 1%s\n", whole ? "" : "  FAILED");
         // Translucency is transmission: a translucent sphere's two passes light it under transmission limit 1 alone
         scene[0].material = Material{ZERO, ZERO, 1, 0, 0, 1, ONE, ONE, 1, ONE, ZERO, 0.5f, 0, 0, ZERO};
-        scene.erase(scene.begin() + 1);
         fkBounceLimits = 0x1F7C17C0u;
         furnace("translucent, transmission limit 1", camera, center, 0.3f, 1, failed);
         fkBounceLimits = 0x1F7C07DFu;
