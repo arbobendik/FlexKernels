@@ -1081,6 +1081,12 @@ int main() {
     furnace("white sphere covered at 0.3", camera, center, 0.3f, 1, failed);
     scene[0].material = lambert(0, 0);
     furnace("black sphere covered at 0.3", camera, center, 0.3f, 0.49, failed);
+    // Its closures mixed, or hair, as black: what is uncovered passes them too
+    fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
+    closure_mats[0] = closure_mats[1] = lambert(0, 0), closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+    furnace("black mix covered at 0.3", camera, center, 0.3f, 0.49, failed);
+    closure_count = 0, scene[0].hair = true;
+    furnace("black hair covered at 0.3", camera, center, 0.3f, 0.49, failed);
     {
         // A rough 2.0 coat over 1.5 glass returns all it receives once the light it traps inside has the bounces to
         // leave
@@ -2070,7 +2076,6 @@ int main() {
         // A mixed x: closures, a 0.05 rough (then a smooth) glossy, a metal of albedo 0.9, and a diffuse 0.8, half each,
         // the surface's material their average; SMS takes every closure's lobes but delta ones and the path tracer arms
         // on any non-delta lobe
-        fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
         closure_mats[1] = lambert(0.8f, 0), closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
         for (const float rough : {0.05f, 0.0f}) {
             closure_mats[0] = Material{scaled(ONE, 0.9f), ZERO, rough, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
