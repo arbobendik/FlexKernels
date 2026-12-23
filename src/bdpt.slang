@@ -643,7 +643,7 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
             * bdptSky(scene, start, vertex, k, vertex.index - 1u), vertex, f[k], hero, spectral_weight)
             * bdptStrategy(1.0f / (1.0f + w_light), 3u);
     }
-    scene.splat(seen.raster, color * scale);
+    scene.splat(seen.raster, finite(color * scale));
 }
 
 // A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares. An emitter's uniform
@@ -1505,6 +1505,12 @@ struct BdptJoining {
     uint t;
 };
 
+// Hands a renderer's pass the emission seen directly: once a sample, by its part of three colours (hero 0), its others
+// seeing the same
+[ForceInline] func bdptView<S: IScene>(scene: S, light: float3, hero: float) {
+    if (hero == 0.0f) scene.viewedLight(UINT_MAX, finite(light) / float(scene.samples()));
+}
+
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media, RGB up to its first dispersive vertex and at the sample's wavelength hero past it as
 // the path tracer's, every strategy's contribution and the emission seen directly to color, splats to the
@@ -1649,6 +1655,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             if (!left && any(emission > float3(0.0f))) {
                 if (t == 1u) {
                     color += bdptColor(beta * emission, wavelength, spectral_weight);
+                    if (scene.passUsed()) bdptView(scene, bdptColor(beta * emission, wavelength, spectral_weight), hero);
                 } else if (t <= last && lit) {
                     color += bdptColor(beta * emission, wavelength, spectral_weight)
                         * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share);
@@ -1691,6 +1698,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (any(emission > float3(0.0f))) {
             if (t == 1u) {
                 color += bdptColor(beta * emission, wavelength, spectral_weight);
+                if (scene.passUsed()) bdptView(scene, bdptColor(beta * emission, wavelength, spectral_weight), hero);
             } else if (t <= last && lit) {
                 color += bdptColor(beta * emission, wavelength, spectral_weight)
                     * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share);
@@ -1958,7 +1966,7 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
                 var met: float3 = float3(0.0f);
                 bdptSample(scene, path, seed, last, share, count, lights, start, hero, spectral_weight,
                     parts, met);
-                color += by * met;
+                color += by * finite(met);
             }
         }
     }
