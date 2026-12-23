@@ -1,5 +1,5 @@
 // The constant hooks, called by name from the generated CPU code
 bool fcptVaryingUsed(), fcptHairUsed(), fcptDispersionUsed(), fcptFogSkyUsed(), fcptLampsUsed(), fcptShadowFirst(), fcptWorldReadsPath(),
-    fcptFlagsEscapes(), fcptSceneUnchanged(), fcptPreviousScenes(), fcptTemporalQueued(), fcptRegenerates(),
+    fcptShadowsApart(), fcptFlagsEscapes(), fcptSceneUnchanged(), fcptPreviousScenes(), fcptTemporalQueued(), fcptRegenerates(),
     fcptCameraMediaUsed(), fcptMediaUsed(), fcptManifoldUsed(), fcptReservoirsKept(),
     fcptRoughGlassUsed(), fcptPassesSeen(), fcptSubsurfaceUsed();
