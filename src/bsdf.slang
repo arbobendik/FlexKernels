@@ -1294,6 +1294,10 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     if (layeredBy(material, coat_frame) && glossR(material, 1.0f, material.ior) > 0.0f) over = layersOver(reflect(in_dir, h), n_i, sheenRow(material), material, coat_frame);
     return Facets(h, coat_h, over, float3(0.0f));
 }
+// Whether a diffuse lies under its gloss: a metal and clear glass have none
+[ForceInline] func diffuses(material: Material) -> bool {
+    return (1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f;
+}
 [ForceInline] func layeredBy(material: Material, coat_frame: CoatFrame) -> bool {
     return coat_frame.ior > 0.0f || (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f);
 }
@@ -1366,6 +1370,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let layered: bool = coat_frame.ior > 0.0f || sheen_profile.on;
     let behind: bool = eta_i > eta_o;
+    let gloss: float = select(0.0f, select(r, -1.0f, behind), diffuses(material));
     let drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level,
         select(facets.over, float3(1.0f), behind), layered);
     let drawn_layer: CoatLayer = coatLayer(in_dir, v, n_i, coat_h, coat_frame, sheen_profile.row, material, eta_i, eta_o);
@@ -1387,7 +1392,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
         sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, round,
-        drawn.translucent_weight, leaving.onward, leaving.brushed, select(r, -1.0f, behind), over, facets.mean);
+        drawn.translucent_weight, leaving.onward, leaving.brushed, gloss, over, facets.mean);
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
@@ -2218,7 +2223,7 @@ struct Toward {
     var facets: Facets = facetsAt(in_dir, n_i, sampleHalfVector(v, n_i, material.roughness * material.roughness,
         anisotropicFrame(material, n_i), state, NOISE_HALF_1), coatHalf(v, coat_frame, random_state), material, coat_frame);
     // The gloss between material.ior and 1, as vertexEta's
-    if (layeredBy(material, coat_frame) && (1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f)
+    if (layeredBy(material, coat_frame) && diffuses(material))
         facets.mean = layersMean(glossR(material, 1.0f, material.ior), n_i, material, coat_frame);
     return facets;
 }
