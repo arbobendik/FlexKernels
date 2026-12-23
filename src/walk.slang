@@ -1566,10 +1566,12 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
 // 2 h before p, h = dot(p - center, dir), nearer than the vertex; a flat or soft lamp is met once
 func lampLeft<S: IScene>(scene: S, HELD hit: Hit, p: float3, dir: float3, from: float3) -> bool {
     let h: float = dot(p - scene.light(hit.instance_index).position, dir);
-    let j: uint = scene.lightSlot(hit);
+    var j: uint = 0u;
+    if (flatLampsFeature()) j = scene.lightSlot(hit);
     if (!(h > 0.0f && 2.0f * h < distance(p, from)) || j == UINT_MAX) {
         return false;
     }
+    if (!flatLampsFeature()) return true;
     var trail: uint2 = scene.lightTrail(j).xy;
     var n: uint = 0u;
     var leaf: uint4 = scene.lightNode(0u);
