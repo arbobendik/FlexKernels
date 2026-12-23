@@ -1252,13 +1252,13 @@ int main(int argc, char** argv) {
         scene = kept_scene, sky = kept_sky, bounces = kept_bounces;
     }
     {
-        // White and coloured metal by their rebounces, limited per view: never above what they receive (1 and 4 standard
-        // errors) and not below the values measured with the limit, less 0.002 and 4 standard errors
+        // White metal absorbs nothing: 1. Coloured by a walk from facet to facet of GGX's Smith surface, Schlick's Fresnel
+        // at each meeting (Heitz et al. 2016), over the camera's cone, apart from this code, to 0.0002
         const float ROUGHNESS[3] = {0.25f, 0.5f, 1};
         const float COLOR[3] = {0.9f, 0.5f, 0.2f};
-        const double LOWER[3][4] = {{0.9941, 0.8953, 0.4973, 0.1989}, {0.9936, 0.8903, 0.4738, 0.1825},
-            {0.9160, 0.7175, 0.2543, 0.0800}};
+        const double REST = 0.0172;  // Of the fit of a round metal's loss, tests/albedo.cpp's METAL_REST, white's from below
         int off = 0;
+        const double DUE[3][4] = {{1, 0.9002, 0.5021, 0.2044}, {1, 0.8918, 0.4796, 0.1903}, {1, 0.8146, 0.3083, 0.0945}};
         for (int k = 0; k < 3; k++) for (int c = 0; c < 4; c++) {
             const V albedo = c == 0 ? ONE : V(COLOR[0], COLOR[1], COLOR[2]);
             scene[0].material = Material{albedo, ZERO, ROUGHNESS[k], 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0,
@@ -1268,11 +1268,11 @@ int main(int argc, char** argv) {
             snprintf(name, sizeof name, "  metal %s r%g channel %d", c == 0 ? "white" : "coloured", ROUGHNESS[k],
                 furnace_channel);
             const double mean = furnace(name, camera, center, 0.3f, NAN, failed);
-            off += mean > 1 + 4 * furnace_se || mean < LOWER[k][c] - 0.002 - 4 * furnace_se;
+            off += !(fabs(mean - DUE[k][c]) <= REST + 4 * furnace_se && (c > 0 || mean <= 1 + 4 * furnace_se));
         }
         furnace_channel = 0, scene[0].material = lambert(1, 0);
         failed += off > 0;
-        printf("metal rebounces: %d of 12 rows above 1 or below their measured value%s\n", off, off > 0 ? "  FAILED" : "");
+        printf("metal rebounces: %d of 12 rows off what is due%s\n", off, off > 0 ? "  FAILED" : "");
     }
     // A white sheen over it drawn as its own lobe, reconnected and replayed by ReSTIR
     scene[0].material.sheen = ONE, scene[0].material.sheen_roughness = 0.5f;
