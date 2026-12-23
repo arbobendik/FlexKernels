@@ -971,13 +971,16 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     // A dielectric's under what lies above it: out and below of layerAgain, r = F_dielectric * G1_l, times coat_tint^2 of
     // a coat, which what comes back crosses twice
+    // Glass's own r is F_dielectric, as what its facets stop bounces on (bounceOn)
     var again: float3 = float3(1.0f);
+    var clear: float3 = float3(1.0f);
     if (layered) {
         let crossed: float3 = select(float3(1.0f), material.coat_tint * material.coat_tint, coatUsed() && material.coat > 0.0f);
         again = layerAgain(half.F_dielectric * half.G1_l * crossed, half.over);
+        if (material.transmission > 0.0f) clear = layerAgain(half.F_dielectric * crossed, half.over);
     }
-    let F_gloss: float3 = half.F_dielectric * half.over * again * layer.gloss;
-    var F: float3 = mix(F_gloss, F_metal * layer.metal, material.metallic) * scale;
+    let F_gloss: float3 = half.F_dielectric * half.over * layer.gloss;
+    var F: float3 = mix(F_gloss * mix(again, clear, material.transmission), F_metal * layer.metal, material.metallic) * scale;
     let brushed: float3 = select(0.0f, material.metallic, brushedMetal(material)) * F_metal * layer.metal * scale;
     let F_greyscale: float = rgb_to_greyscale(F);
     // BSDF weights (these are artistic choices to balance the lobes)
@@ -987,7 +990,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         * (1.0f - half.F_dielectric * half.G1_l) * again * scale;
     let diffuse_weight: float3 = received * layer.diffuse;
     let translucent_weight: float3 = received * layer.down;
-    let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * again
+    let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * clear
         * scale * layer.through;
     let rebound_weight: float3 = rebound * scale * layer.metal;
     // Add fresnel term for improved sampling performance
@@ -1019,7 +1022,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
         coat_component * base_component_inv, share, rebound_weight, float2(0.0f), translucent_weight,
-        F_gloss * (material.transmission * (1.0f - material.metallic)) * scale + brushed, brushed, 0.0f, half.over, float3(0.0f));
+        F_gloss * clear * (material.transmission * (1.0f - material.metallic)) * scale + brushed, brushed, 0.0f, half.over, float3(0.0f));
 }
 
 // The lobes' weights seen from in_dir with every half vector and coat microfacet the normal's: each lobe's albedo, as
@@ -2014,7 +2017,7 @@ struct Toward {
             / -max(facetArea(v, n, alpha, frame), LEAST_NORMAL)), 1.0f);
         if (toward.density > 0.0f) {
             let beyond: bool = dot(n, toward.l) < 0.0f;
-            var h: float3 = select(normalize(v + toward.l), refractedHalf(v, toward.l, n, eta_a, eta_b), beyond);
+            var h: float3 = select(reflectedHalf(ray.unit_direction, toward.l), refractedHalf(v, toward.l, n, eta_a, eta_b), beyond);
             h *= sign(dot(h, n));
             let half: HalfTerms = halfTerms(ray.unit_direction, v, n, h, frame, material, eta_a, eta_b, r * r, eta_level, float3(1.0f), false);
             if (half.v_dot_h > 0.0f && beyond == (dot(toward.l, h) < 0.0f) && !(METAL && beyond)) {
