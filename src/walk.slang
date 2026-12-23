@@ -4054,7 +4054,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                         hash(stream(r.seed, b + STREAM_MANIFOLD)));
                     nee_vertex.flags &= ~VERTEX_SKY;
                     if (RESAMPLE && !sel.sums && !dark) {
-                        sel.glow += finite(sky / density);
+                        sel.glow += finite(pathColor(sky, spectral_weight, wavelength) / density);
                         dark = true;
                     }
                 }
