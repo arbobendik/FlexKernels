@@ -3393,7 +3393,7 @@ int main(int argc, char** argv) {
             for (const Cut& c : {Cut{"pane under a sphere lamp", -0.75f, -0.45f}, Cut{"pane cut a little by a sphere lamp", -0.7f, -0.35f},
                 Cut{"pane cut by a sphere lamp", -0.6f, -0.2f}, Cut{"pane cut deep by a sphere lamp", -0.6f, 0.1f}, Cut{"pane within a sphere lamp", -0.2f, 0.2f}}) {
                 buildBox(V(1.7f, -1.3f, c.low), V(4.2f, 1.2f, c.high));
-                check(c.name, V(3, 0, -0.9f), V(0, 0, -1), 1, 1 << 18);
+                check(c.name, V(3, 0, -0.9f), V(0, 0, -1), 1, 1 << 21);
             }
             lamp_radius = lamp_glow = 0, lamp_sampled = false;
             refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
