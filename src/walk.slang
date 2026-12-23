@@ -41,6 +41,8 @@ public static const uint PATH_INSIDE = 22u;
 public static const uint PATH_SPECTRAL = 23u;
 // Of a sample's part of one wavelength (DISPERSION_EVERY), which no reservoir holds: its n 1, else DISPERSION_EVERY
 public static const uint PATH_PARTED = 22u;
+// And of one of n 1 which of its three it is (nextThird), 2 bits
+public static const uint PATH_THIRD = 20u;
 public static const uint PATH_STRATIFIED = 24u;
 public static const uint PATH_STRATUM = 25u;
 // Last vertex transparent passes push the bounces to: K = b + 1 within PATH_K's 5 bits
@@ -111,7 +113,8 @@ public static const uint KIND_PASSING = 36u;
 // both gather before the glass is the same. E_l[w / p F(P_d)(l)] = F(P_d): unbiased for any n(s) not of l. The difference
 // is small where the colors leave the glass side by side, as through a wall; where they part by more than
 // DISPERSION_APART, the angle between the d and the F line, P_d ends there and n = 1, so that nothing but P_l lights what
-// lies past.
+// lies past: the mean of three P_l on the same random numbers, their l a third of the draw apart, so that light most of
+// them find is hardly colored, where one alone would leave a speck of red, green or blue.
 // A host may keep a second sum (partsApart): the parting, P_l less P_d, of n = 1 at turns of its own choosing goes there and
 // the sample's three colours, F(P_d), whole to the first, the picture being sum / N + parting / K for K turns in N samples.
 // Its mean is E[F(P_d)] + E[P_l - P_d] for every N and K >= 1, as the turns hang on no light, where n = 4 at every fourth
@@ -3539,6 +3542,13 @@ func pathWavelength(r: Reservoir) -> float2 {
         + pcg(stream(r.seed, STREAM_WAVELENGTH)).value) / 128.0f);
 }
 
+// The next of the three λ whose paths light a sample past glass that parts its light widely: a third of the strata on,
+// within rounding, uniform as the first one's is
+func nextThird(r: Reservoir) -> uint {
+    let path: uint = insertBits(r.path, (extractBits(r.path, PATH_STRATUM, 7u) + 43u) & 127u, PATH_STRATUM, 7u);
+    return insertBits(path, extractBits(r.path, PATH_THIRD, 2u) + 1u, PATH_THIRD, 2u);
+}
+
 // A sample's part of one wavelength takes it from the camera on
 [ForceInline] func partStart<S: IScene>(scene: S, r: Reservoir, replay: bool, inout wavelength: float,
     inout spectral_weight: float3) {
@@ -4846,12 +4856,20 @@ func nextPart<S: IScene>(scene: S, inout sel: Selection, inout r: Reservoir, end
         r.path = insertBits(insertBits(r.path, 1u, PATH_STRATIFIED, 1u), select(0u, 1u, wide), PATH_PARTED, 1u);
         // Every fourth sample's strata would leave gaps: a turn's by its number
         if (apart) r.path = insertBits(r.path, wavelengthStratum(pixel, turn), PATH_STRATUM, 7u);
-        let drawn: float2 = pathWavelength(r);
-        let weight: float3 = wavelengthWeights(drawn.x) / drawn.y;
-        let share: float = select(select(1.0f / float(DISPERSION_EVERY), 1.0f, wide), 0.0f, apart);
+        let share: float = select(select(1.0f / float(DISPERSION_EVERY), 3.0f, wide), 0.0f, apart);
         if (apart) told = select(sel.color * samples, float3(0.0f), resampled) + sel.glow;
-        sel.color = sel.color * select(share, 0.0f, resampled) - pathColor(sel.color, weight, drawn.x);
-        sel.glow = sel.glow * share - pathColor(sel.glow, weight, drawn.x);
+        let color: float3 = sel.color;
+        let glow: float3 = sel.glow;
+        sel.color = color * select(share, 0.0f, resampled);
+        sel.glow = glow * share;
+        var part: Reservoir = r;
+        for (var third: uint = 0u; third < select(1u, 3u, wide); third++) {
+            let drawn: float2 = pathWavelength(part);
+            let weight: float3 = wavelengthWeights(drawn.x) / drawn.y;
+            sel.color -= pathColor(color, weight, drawn.x);
+            sel.glow -= pathColor(glow, weight, drawn.x);
+            part.path = nextThird(part);
+        }
         if (resampled) sel.sums = true;
         return select(PART_NEXT, PART_NEXT | PART_TOLD, apart);
     }
@@ -4863,7 +4881,11 @@ func nextPart<S: IScene>(scene: S, inout sel: Selection, inout r: Reservoir, end
         if (resampled) sel.sums = false;
         return PART_TOLD;
     }
-    let n: float = select(float(DISPERSION_EVERY), 1.0f, wide);
+    if (wide && extractBits(r.path, PATH_THIRD, 2u) < 2u) {
+        r.path = nextThird(r);
+        return PART_NEXT;
+    }
+    let n: float = select(float(DISPERSION_EVERY), 1.0f / 3.0f, wide);
     sel.color *= n;
     sel.glow *= n;
     if (resampled) {
