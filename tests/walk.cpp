@@ -597,8 +597,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
     const double mean = furnace_rgb[furnace_channel], se = furnace_se = furnace_rgb_se[furnace_channel];
     truth *= through / N;
     const bool ok = truth != truth || (fabs(mean - truth) < fmax(4 * se, 1e-4) && se <= fmax(error * truth, 1e-4));
-    failed += !ok;
-    printf("%-28s %.5f +- %.5f of %.5f%s\n", name, mean, se, truth, ok ? "" : "  FAILED");
+    failed += failedIf(!ok, "%-28s %.5f +- %.5f of %.5f", name, mean, se, truth);
     return mean;
 }
 
@@ -613,9 +612,8 @@ static void escapesReplayed(const char* name, const std::vector<std::pair<Domain
         if (!(shift.f[0] > 0)) unshifted++;
         else replayed++, bad += !(fabsf(shift.f[0] - r.f[0]) <= 1e-4f * r.f[0]);
     }
-    failed += replayed == 0 || bad > 0;
-    printf("%s, replayed: %d, %d differ, %d not shifted%s\n", name, replayed, bad, unshifted,
-        replayed == 0 || bad > 0 ? "  FAILED" : "");
+    failed += failedIf(replayed == 0 || bad > 0, "%s, replayed: %d, %d differ, %d not shifted", name, replayed, bad,
+        unshifted);
 }
 
 // The kept paths of a furnace, each replayed onto its own domain: those of another f; and those reconnected at a surface
@@ -725,9 +723,9 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0
             || (regen_restir && memcmp(&own_r[i], &item_reservoirs[i], sizeof own_r[i]) != 0), stores += item_stores[i] > 1;
     const bool ok = unequal == 0 && stores == 0 && suspended > 0;  // Paths resumed, else nothing was tested
-    printf("wavefront%s: %d of %u pixels' colours unequal to restir_initial's, %d stored twice, %d resumptions%s\n", what,
-        unequal, RP * RS, stores, suspended, ok ? "" : "  FAILED");
-    return !ok;
+    return failedIf(!ok,
+        "wavefront%s: %d of %u pixels' colours unequal to restir_initial's, %d stored twice, %d resumptions", what,
+        unequal, RP * RS, stores, suspended);
 }
 
 // Each item's colour by its own frame's launch, then by one launch's regeneration, compared bit for bit
@@ -753,9 +751,9 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     for (unsigned i = 0; i < RP * RS; i++)
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
     const bool ok = unequal == 0 && stores == 0 && next_item == RP * RS && walk_calls < walked && walked > int(RP);
-    printf("regenerated paths%s: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by"
-        " %d walks%s\n", what, unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
-    return !ok;
+    return failedIf(!ok,
+        "regenerated paths%s: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by %d "
+        "walks", what, unequal, RP * RS, stores, walked, walk_calls);
 }
 
 // What a ball of radius 1 returns of an even sky to furnace's rays from 3 away within 0.3 of its center, by a walk apart
@@ -887,8 +885,8 @@ static void hiddenKinds(int& failed) {
                     ZERO, 0.3f, NAN, failed);
             }
             const bool ok = seen_by[0] > 1e-3 && fabs(seen_by[1] - seen_by[0]) < 2e-3 * seen_by[0];
-            printf("  an object elsewhere hidden from glossy rays: %.5f, not hidden %.5f%s\n", seen_by[1], seen_by[0], ok ? "" : "  FAILED");
-            failed += !ok;
+            failed += failedIf(!ok, "  an object elsewhere hidden from glossy rays: %.5f, not hidden %.5f", seen_by[1],
+                seen_by[0]);
         }
         // A grey room about a lamp within a black globe: by the shadow rays' switch however small the lamp
         sky = 0, lamp_sampled = true;
@@ -968,8 +966,7 @@ static void sameMixed(int& failed) {
         const double mixed = furnace("  mixed with itself", V(1, 0, 3), ZERO, 0.3f, NAN, failed);
         closure_count = 0;
         const bool ok = whole > 0 && fabs(mixed - whole) < 4 * hypot(se, furnace_se) && furnace_se < 1.5 * se;
-        failed += !ok;
-        printf("  the mix's error %.2f times its own%s\n", furnace_se / se, ok ? "" : "  FAILED");
+        failed += failedIf(!ok, "  the mix's error %.2f times its own", furnace_se / se);
     }
     lamp_radius = lamp_glow = 0, lamp_sampled = false, cdf = true, sky = 1;
 }
@@ -1001,9 +998,8 @@ static void behindParting(int& failed) {
             if (body == 0) { more[k] = got - plain[k], more_se[k] = error; continue; }
             const double due = plain[k] + more[k];
             const bool same = fabs(got - due) < 0.015 * due + 3 * hypot(error, more_se[k]);
-            failed += !same;
-            printf("%s behind it, %c: %.4f +- %.4f of %.4f%s\n", names[body], "rgb"[k], got, furnace_rgb_se[k], due,
-                same ? "" : "  FAILED");
+            failed += failedIf(!same, "%s behind it, %c: %.4f +- %.4f of %.4f", names[body], "rgb"[k], got,
+                furnace_rgb_se[k], due);
         }
     }
     fkBounceLimits = limits, cdf = subsurface = seen = summing = false;
@@ -1038,9 +1034,8 @@ static void bumped(int& failed) {
         }
         const double error = sqrt(fmax(squares - sum * sum, 0) / N);
         const bool ok = fabs(sum - 1) < 4 * error + 0.002;
-        failed += !ok;
-        printf("white bumps of slope %.2f under a sun %g degrees high send out %.4f +- %.4f of 1%s\n", slope, degrees, sum, error,
-            ok ? "" : "  FAILED");
+        failed += failedIf(!ok, "white bumps of slope %.2f under a sun %g degrees high send out %.4f +- %.4f of 1",
+            slope, degrees, sum, error);
     }
     sky = 1, sun = false, bounces = 64;
     fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
@@ -1104,8 +1099,7 @@ int main(int argc, char** argv) {
     // Sky without a luminance distribution: escapes alone bring it all
     cdf = false, cdf_reads = 0;
     furnace("white sphere, sky unsampled", camera, center, 0.3f, 1, failed);
-    failed += cdf_reads > 0;
-    printf("sky unsampled: %d reads of its distribution%s\n", cdf_reads, cdf_reads > 0 ? "  FAILED" : "");
+    failed += failedIf(cdf_reads > 0, "sky unsampled: %d reads of its distribution", cdf_reads);
     cdf = true;
     // The sampled sky past a lamp, which its light samples pass as its escapes do: none of it twice, by a black one 1, by
     // a bright one the sum of each alone
@@ -1121,9 +1115,8 @@ int main(int argc, char** argv) {
     bounces = 0, sky = 0, cdf_reads = light_reads = 0;
     scene = {{center, 1, false, mirror, 1, false, none}, {center, 4, true, lambert(0, 1), 1, false, none}};
     furnace("mirror at the last bounce", camera, center, 0.3f, 1, failed);
-    failed += cdf_reads + light_reads > 0;
-    printf("mirror at the last bounce: %d sky, %d light samples%s\n", cdf_reads, light_reads,
-        cdf_reads + light_reads > 0 ? "  FAILED" : "");
+    failed += failedIf(cdf_reads + light_reads > 0, "mirror at the last bounce: %d sky, %d light samples", cdf_reads,
+        light_reads);
     {
         // Emission met past the last vertex, replayed onto its own domain by its reconnection: the same f, behind a
         // mirror at the last bounce, and reconnected at a rough bounce's next vertex (RC_SURFACE): a pane nearly all
@@ -1148,9 +1141,9 @@ int main(int argc, char** argv) {
                 past[r.path >> 10 & 3]++, bad += !(fabsf(shift.f[0] - r.f[0]) <= 1e-4f * r.f[0]);
             }
         }
-        failed += past[0] == 0 || past[1] == 0 || bad > 0;
-        printf("emission past the last bounce, replayed: %d unreconnected, %d at a surface, %d differ%s\n", past[0],
-            past[1], bad, past[0] == 0 || past[1] == 0 || bad > 0 ? "  FAILED" : "");
+        failed += failedIf(past[0] == 0 || past[1] == 0 || bad > 0,
+            "emission past the last bounce, replayed: %d unreconnected, %d at a surface, %d differ", past[0], past[1],
+            bad);
     }
     // The sky lights the last vertex as emission does, sampled at it and met past it where it samples no light, as
     // Cycles' direct light at its Max Bounces
@@ -1169,9 +1162,7 @@ int main(int argc, char** argv) {
             const Shift shift = walk_hook(dom, r, true, 1, &sel);
             replayed++, bad += !(fabsf(shift.f[0] - r.f[0]) <= 1e-4f * r.f[0]);
         }
-        failed += replayed == 0 || bad > 0;
-        printf("sky at the last bounce, replayed: %d, %d differ%s\n", replayed, bad,
-            replayed == 0 || bad > 0 ? "  FAILED" : "");
+        failed += failedIf(replayed == 0 || bad > 0, "sky at the last bounce, replayed: %d, %d differ", replayed, bad);
     }
     scene[0].material = mirror;
     furnace("mirror at the last bounce, sky", camera, center, 0.3f, 1, failed);
@@ -1189,8 +1180,7 @@ int main(int argc, char** argv) {
         keeping = nullptr;
         escapesReplayed(NAMES[part], parted, failed);
         const int bad = misreplayed(parted);
-        failed += bad > 0;
-        printf("%s, all replayed: %d of %zu differ%s\n", NAMES[part], bad, parted.size(), bad > 0 ? "  FAILED" : "");
+        failed += failedIf(bad > 0, "%s, all replayed: %d of %zu differ", NAMES[part], bad, parted.size());
     }
     scene[0].tilt = 0;
     // A last vertex sampling no sky, under an unmapped sky or of hair, takes it by its BSDF ray: hair's isotropic
@@ -1214,8 +1204,7 @@ int main(int argc, char** argv) {
         furnace("white sphere behind a clear shell", camera, center, 0.3f, 1, failed);
         keeping = nullptr;
         int bad = misreplayed(paths);
-        failed += bad > 0;
-        printf("clear shell, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
+        failed += failedIf(bad > 0, "clear shell, replayed: %d of %zu differ", bad, paths.size());
         // A hole in a covering shell passes alike
         scene.back() = {center, 2, false, lambert(1, 0), 0, false, none};
         furnace("white sphere behind a hole", camera, center, 0.3f, 1, failed);
@@ -1247,9 +1236,8 @@ int main(int argc, char** argv) {
         keeping = nullptr;
         const int surfaces = reconnected(paths);
         bad = misreplayed(paths);
-        failed += surfaces == 0 || bad > 0;
-        printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ%s\n", surfaces, bad,
-            surfaces == 0 || bad > 0 ? "  FAILED" : "");
+        failed += failedIf(surfaces == 0 || bad > 0,
+            "emitting shell past a clear one: %d reconnections at a surface, %d replays differ", surfaces, bad);
         scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
         bounces = 64;
     }
@@ -1264,9 +1252,8 @@ int main(int argc, char** argv) {
         keeping = nullptr;
         const int bad = misreplayed(paths);
         const int surfaces = reconnected(paths);
-        failed += bad > 0 || surfaces == 0;
-        printf("diffuse limit 1, replayed: %d of %zu differ, %d reconnected at a surface%s\n", bad, paths.size(),
-            surfaces, bad > 0 || surfaces == 0 ? "  FAILED" : "");
+        failed += failedIf(bad > 0 || surfaces == 0,
+            "diffuse limit 1, replayed: %d of %zu differ, %d reconnected at a surface", bad, paths.size(), surfaces);
         // A stored suffix past a prefix of other bounces: paths through a clear sphere around the camera in a bowl
         // open to the sky, replayed with the sphere glass, refract where they passed and lose the bounce the pass
         // left: under 3 bounces none meeting the sky from vertex 3 is in the image of the shift
@@ -1290,9 +1277,8 @@ int main(int argc, char** argv) {
             past++;
             shifted += walk_hook(dom, r, true, 1, &sel).f[0] > 0;
         }
-        failed += past == 0 || shifted > 0;
-        printf("  replayed through glass: %d of %d ending past the bounces shifted%s\n", shifted, past,
-            past == 0 || shifted > 0 ? "  FAILED" : "");
+        failed += failedIf(past == 0 || shifted > 0,
+            "  replayed through glass: %d of %d ending past the bounces shifted", shifted, past);
         // A stored suffix a diffuse bounces longer, a = 0, 1, 2: its shift onto its own domain, past k diffuse
         // bounces in the bowl, reconnects exactly while k + its diffuse bounces + a are within diffuse limit 2
         paths.clear();
@@ -1314,9 +1300,8 @@ int main(int argc, char** argv) {
                 misshifted += (walk_hook(dom, suffix, true, 1, &sel).f[0] > 0) != (k + (r.bounces & 31) + a <= 2);
             }
         }
-        failed += longer == 0 || misshifted > 0;
-        printf("  suffixes longer: %d of %d shifted otherwise%s\n", misshifted, longer,
-            longer == 0 || misshifted > 0 ? "  FAILED" : "");
+        failed += failedIf(longer == 0 || misshifted > 0, "  suffixes longer: %d of %d shifted otherwise", misshifted,
+            longer);
         bounces = 64;
         scene = {{center, 4, true, lambert(0.5f, 1), 1, false, none}};
         fkBounceLimits = 0x1F7DF01Fu;
@@ -1386,8 +1371,7 @@ int main(int argc, char** argv) {
             Selection sel = {};
             again++, off += !(fabsf(walk_hook(dom, r, true, 1, &sel).f[0] - r.f[0]) <= 1e-4f * r.f[0]);
         }
-        failed += again == 0 || off > 0;
-        printf("sky sampled in fog, replayed: %d, %d differ%s\n", again, off, again == 0 || off > 0 ? "  FAILED" : "");
+        failed += failedIf(again == 0 || off > 0, "sky sampled in fog, replayed: %d, %d differ", again, off);
         // Kinds as Cycles counts them, by lobe and passing through: diffuse, glossy, transmission
         const uint32_t table[][3] = {{0, 0, 0}, {0, 1, 12}, {1, 0, 12}, {2, 0, 6}, {4, 0, 0}, {5, 0, 6}, {6, 0, 0}};
         int wrong = 0;
@@ -1414,8 +1398,7 @@ int main(int argc, char** argv) {
         wrong += suffixBounces(marked, prefix, false) != (2 | 1u << 6 | 2u << 24);
         wrong += !suffixWithin(prefix, 1 | 2u << 24, 0x1F7DF7C2u) || suffixWithin(prefix, 2 | 2u << 24, 0x1F7DF7C2u);
         wrong += suffixWithin(prefix, 1 | 1u << 24, 0x1F7DF7C2u);
-        failed += wrong > 0;
-        printf("bounce kinds and limits: %d wrong%s\n", wrong, wrong > 0 ? "  FAILED" : "");
+        failed += failedIf(wrong > 0, "bounce kinds and limits: %d wrong", wrong);
         sun = false;
         camera_fog = none;
         sky = 1;
@@ -1432,8 +1415,7 @@ int main(int argc, char** argv) {
         const double escaped = furnace("  sky unsampled", camera, center, 0.3f, NAN, failed);
         const bool alike = fabs(sampled - escaped) < 4 * hypot(sampled_se, furnace_se)
             && fmax(sampled_se, furnace_se) <= ROW_ERROR * escaped;
-        failed += !alike;
-        printf("world by ray kind: sampled and escaped %s%s\n", alike ? "agree" : "differ", alike ? "" : "  FAILED");
+        failed += failedIf(!alike, "world by ray kind: sampled and escaped %s", alike ? "agree" : "differ");
         // A world reading no Light Path keeps main's walk bit for bit, its stored sky radiance the world times the
         // transmittance: two diffuse spheres side by side under a sky of 0.7, sampled
         cdf = true, lobe_world = false, sky = 0.7f, digest = 1469598103934665603ull, unit_normals = false;
@@ -1442,9 +1424,8 @@ int main(int argc, char** argv) {
         furnace("two diffuse spheres, sky 0.7", camera, center, 0.3f, NAN, failed);
         scene.pop_back();
         const bool kept_main = digest == UNMARKED_DIGEST;
-        failed += !kept_main;
-        printf("world reading no Light Path: walk %s main's (digest %016llx)%s\n", kept_main ? "equals" : "differs from",
-            (unsigned long long)digest, kept_main ? "" : "  FAILED");
+        failed += failedIf(!kept_main, "world reading no Light Path: walk %s main's (digest %016llx)",
+            kept_main ? "equals" : "differs from", (unsigned long long)digest);
         sky = 1, scene[0].material = lambert(1, 0);
     }
     {
@@ -1469,9 +1450,8 @@ int main(int argc, char** argv) {
         }
         scene.pop_back(), lobe_world = false, light_connects = 0;
         const bool kept_main = replayed > 0 && digest == HAIR_SKY_DIGEST;
-        failed += !kept_main;
-        printf("hair at the sky, replayed: %d paths %s main's (digest %016llx)%s\n", replayed,
-            kept_main ? "equal" : "differ from", (unsigned long long)digest, kept_main ? "" : "  FAILED");
+        failed += failedIf(!kept_main, "hair at the sky, replayed: %d paths %s main's (digest %016llx)", replayed,
+            kept_main ? "equal" : "differ from", (unsigned long long)digest);
         unit_normals = true;
     }
     summing = true;
@@ -1486,8 +1466,7 @@ int main(int argc, char** argv) {
         const double truth = 9 * (1 - pow(0.9, 30)), closed = furnace("closed furnace, 30 bounces", center,
             V(center.x + 1, center.y, center.z), 0.3f, NAN, failed);
         const bool sums = fabs(closed - truth) < 4 * furnace_se;
-        failed += !sums;
-        printf("  of %.5f%s\n", truth, sums ? "" : "  FAILED");
+        failed += failedIf(!sums, "  of %.5f", truth);
         scene = kept_scene, sky = kept_sky, bounces = kept_bounces;
     }
     {
@@ -1510,8 +1489,7 @@ int main(int argc, char** argv) {
             off += !(fabs(mean - DUE[k][c]) <= REST + 4 * furnace_se && (c > 0 || mean <= 1 + 4 * furnace_se));
         }
         furnace_channel = 0, scene[0].material = lambert(1, 0);
-        failed += off > 0;
-        printf("metal rebounces: %d of 12 rows off what is due%s\n", off, off > 0 ? "  FAILED" : "");
+        failed += failedIf(off > 0, "metal rebounces: %d of 12 rows off what is due", off);
     }
     // A white sheen over it drawn as its own lobe, reconnected and replayed by ReSTIR
     scene[0].material.sheen = ONE, scene[0].material.sheen_roughness = 0.5f;
@@ -1585,9 +1563,9 @@ int main(int argc, char** argv) {
                 both = once(1, 1, rough, 0.5f), half = once(0.5f, 1, rough, 0.5f) - (metal + glass) / 2,
                 third = once(0.5f, 0.5f, rough, 0.5f) - (metal / 2 + (glass + plastic) / 4);
             const bool ok = both < 1.015 && both == metal && fabs(glass - 1) < 0.01 && fabs(half) < 0.01 && fabs(third) < 0.01;
-            failed += !ok;
-            printf("rough %.2f met once: white glass %.4f of 1, metal that transmits %.4f, opaque %.4f; half metal, half glass off"
-                " their blend by %+.4f, with plastic %+.4f%s\n", rough, glass, both, metal, half, third, ok ? "" : "  FAILED");
+            failed += failedIf(!ok,
+                "rough %.2f met once: white glass %.4f of 1, metal that transmits %.4f, opaque %.4f; half metal, half "
+                "glass off their blend by %+.4f, with plastic %+.4f", rough, glass, both, metal, half, third);
         }
         // A little metal in glass, whose light meets the facets again most often: by random numbers of its own
         const double little = once(0.2f, 1, 1, 0.95f) - (0.2 * once(1, 0, 1, 0.95f) + 0.8 * once(0, 1, 1, 0.95f));
@@ -1632,8 +1610,7 @@ int main(int argc, char** argv) {
     resampled = false;
     const bool agree = fabs(chosen - summed) < 4 * sqrt(summed_se * summed_se + furnace_se * furnace_se)
         && fmax(summed_se, furnace_se) <= ROW_ERROR * summed;
-    failed += !agree;
-    printf("dispersive glass on red: resampled %.5f, summed %.5f%s\n", chosen, summed, agree ? "" : "  FAILED");
+    failed += failedIf(!agree, "dispersive glass on red: resampled %.5f, summed %.5f", chosen, summed);
     {
         // A ball that returns no blue before a white wall, turned white before its paths replay: their light then white
         scene = {{center, 1, false, lambert(1, 0), 1, false, none}, {V(0, 0, 1008), 1000, false, lambert(1, 0), 1, false,
@@ -1652,9 +1629,8 @@ int main(int argc, char** argv) {
             if (shift.f[0] == 0) continue;
             replayed++, tinted += !(fabsf(shift.f[2] - shift.f[0]) < 1e-3f * shift.f[0]);
         }
-        failed += replayed < 100 || tinted > 0;
-        printf("no blue replayed on white: %d replayed, %d tinted%s\n", replayed, tinted,
-            replayed < 100 || tinted > 0 ? "  FAILED" : "");
+        failed += failedIf(replayed < 100 || tinted > 0, "no blue replayed on white: %d replayed, %d tinted", replayed,
+            tinted);
     }
     scene = {{center, 1, false, dielectric(1), 1, true, fog}};
     scatters_checked = true;
@@ -1682,9 +1658,8 @@ int main(int argc, char** argv) {
         {center, 1, false, dielectric(1), 1, true, none}};
     furnace("walls past a shell, outside absorbing", center, V(0, 0, 1), 3.14159265f, exp(-0.9), failed);
     world = none, sky = 1;
-    failed += outside_asked == 0 || outside_misfits > 0;
-    printf("outside medium: %d asked, %d off the face left%s\n", outside_asked, outside_misfits,
-        outside_asked == 0 || outside_misfits > 0 ? "  FAILED" : "");
+    failed += failedIf(outside_asked == 0 || outside_misfits > 0, "outside medium: %d asked, %d off the face left",
+        outside_asked, outside_misfits);
     scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
     camera_fog = {ZERO, scaled(ONE, 0.5f)};
     furnace("white sphere in an absorber", camera, center, 0.3f, 1, failed, 0.5f);
@@ -1738,9 +1713,7 @@ int main(int argc, char** argv) {
     furnace("emitter through a cutout, no bounce", V(0, 0, 5), center, 0.1f, 0.5, failed);
     bounces = 1, skips = 0;
     furnace("emitter through a cutout", V(0, 0, 5), center, 0.1f, 0.5, failed);
-    failed += skips == 0 || skip_misfits > 0;
-    printf("straight passes: %d skipped, %d misfits%s\n", skips, skip_misfits,
-        skips == 0 || skip_misfits > 0 ? "  FAILED" : "");
+    failed += failedIf(skips == 0 || skip_misfits > 0, "straight passes: %d skipped, %d misfits", skips, skip_misfits);
     bounces = 64, sky = 1;
     // 0.25 E[0.5^(2 sqrt(1 - (5 sin t)^2))] over the camera's cone, by scipy's quad
     bounces = 64, sky = 1, sun = false, camera_fog = none;
@@ -1811,8 +1784,7 @@ int main(int argc, char** argv) {
         const double seen = furnace("  seen", camera, aim, angle, NAN, failed);
         scene[emitter].hidden = true;
         const double hidden = furnace("  hidden", camera, aim, angle, NAN, failed);
-        failed += hidden != seen || !(seen > 0);
-        printf("%s: hidden %.5f, seen %.5f%s\n", name, hidden, seen, hidden != seen || !(seen > 0) ? "  FAILED" : "");
+        failed += failedIf(hidden != seen || !(seen > 0), "%s: hidden %.5f, seen %.5f", name, hidden, seen);
     };
     scene = {{center, 1, false, lambert(1, 0), 1, false, none}, {V(0, 2.2f, 0), 1, false, lambert(0, 1), 1,
         false, none}};
@@ -1846,8 +1818,7 @@ int main(int argc, char** argv) {
             furnace(name, from, aim, 0, picture, failed);
             const double share = light_seen[0] / (1 << 17);
             const bool ok = fabs(share - due) < 1e-4 * due;
-            failed += !ok;
-            printf("  handed to the pass          %.5f of %.5f%s\n", share, due, ok ? "" : "  FAILED");
+            failed += failedIf(!ok, "  handed to the pass          %.5f of %.5f", share, due);
         };
         scene = {{center, 2, false, glow, 1, false, none}, {center, 1.5f, false, glow, 1, false, none},
             {center, 1, false, lambert(0, 3), 1, false, none}};
@@ -1889,9 +1860,8 @@ int main(int argc, char** argv) {
     scene[0].tilt = 0.5235988f;
     furnace("rough glass, smooth normals tilted 30 deg", camera, center, 0.3f, NAN, failed);
     sides_checked = false;
-    failed += sides == 0 || side_misfits > 0;
-    printf("rays leaving a face: %d, %d from its other side%s\n", sides, side_misfits,
-        sides == 0 || side_misfits > 0 ? "  FAILED" : "");
+    failed += failedIf(sides == 0 || side_misfits > 0, "rays leaving a face: %d, %d from its other side", sides,
+        side_misfits);
     {
         // Sheen over clear IOR 1 under smooth normals tilted 30, 57 and 72 deg, its shadows passing what its refraction
         // carries straight: a sheen sample to the wrong side of the face samples again about it, and a refraction there
@@ -1918,8 +1888,7 @@ int main(int argc, char** argv) {
         d /= n;
         const double se = sqrt(fmax(d2 / n - d * d, 0) / n);
         const bool alike = fabs(d) < 4 * se;
-        failed += !alike;
-        printf("sheen over clear IOR 1, tilted: sampled - unsampled %.5f +- %.5f%s\n", d, se, alike ? "" : "  FAILED");
+        failed += failedIf(!alike, "sheen over clear IOR 1, tilted: sampled - unsampled %.5f +- %.5f", d, se);
     }
     bounces = 64, sky = 1, sun = false, camera_fog = none, seen = false, own_skips = 0, hair_connects = 0, cdf = false;
     scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
@@ -1928,15 +1897,12 @@ int main(int argc, char** argv) {
     summing = true;
     furnace("white hair, ReSTIR off", camera, center, 0.3f, 1, failed);
     summing = false;
-    failed += light_connects != 0;
-    printf("hair under no light: %d light samples connected%s\n", light_connects,
-        light_connects != 0 ? "  FAILED" : "");
+    failed += failedIf(light_connects != 0, "hair under no light: %d light samples connected", light_connects);
     cdf = true;
     furnace("white hair, sky sampled", camera, center, 0.3f, 1, failed);
     cdf = false;
-    failed += own_skips == 0 || hair_connects == 0;
-    printf("hair: %d rays past their own segment, %d connections%s\n", own_skips, hair_connects,
-        own_skips == 0 || hair_connects == 0 ? "  FAILED" : "");
+    failed += failedIf(own_skips == 0 || hair_connects == 0, "hair: %d rays past their own segment, %d connections",
+        own_skips, hair_connects);
     // Hair lit by the sun all around: f E = 1 / (4 * PI)
     bounces = 0, sky = 0, sun = true;
     for (const float tilt : {0.0f, -2.0f}) {
@@ -1971,9 +1937,8 @@ int main(int argc, char** argv) {
     sun = slot_leaf = true;
     const float unslotted = lightPdf_0(ZERO, ZERO, ZERO, 0xFFFFFFFFu, SUN), slotted = lightPdf_0(ZERO, ZERO, ZERO, 0, SUN);
     sun = slot_leaf = false;
-    failed += unslotted != 0 || !(slotted > 0);
-    printf("light of no slot: density %g, the sun's %g%s\n", unslotted, slotted,
-        unslotted != 0 || !(slotted > 0) ? "  FAILED" : "");
+    failed += failedIf(unslotted != 0 || !(slotted > 0), "light of no slot: density %g, the sun's %g", unslotted,
+        slotted);
     // Sky sampled = sky unsampled, in fog filling a clear shell and in the absorber behind a translucent face
     bounces = 64, sky = 1, sun = false, seen = false, summing = false, cdf = true;
     const auto sky_twins = [&](const char* name, V camera, V aim) {
@@ -1983,8 +1948,7 @@ int main(int argc, char** argv) {
         cdf = true;
         const bool off = !(fabs(sampled - escaped) < 4 * sqrt(sampled_se * sampled_se + furnace_se * furnace_se)
             && fmax(sampled_se, furnace_se) <= ROW_ERROR * escaped);
-        failed += off;
-        printf("%s: sampled %.5f, unsampled %.5f%s\n", name, sampled, escaped, off ? "  FAILED" : "");
+        failed += failedIf(off, "%s: sampled %.5f, unsampled %.5f", name, sampled, escaped);
     };
     for (const float sigma : {0.0f, 0.5f}) {
         const Medium absorber = {ZERO, scaled(ONE, sigma)};
@@ -2006,25 +1970,18 @@ int main(int argc, char** argv) {
     one_cell = true;
     furnace("white sphere, sky of one cell", camera, center, 0.3f, 1, failed);
     one_cell = false;
-    failed += cell_draws == 0 || cell_misses > 0;
-    printf("sky of one cell: %d of %d draws off it%s\n", cell_misses, cell_draws,
-        cell_draws == 0 || cell_misses > 0 ? "  FAILED" : "");
-    failed += scatters == 0 || scatter_misfits > 0;
-    printf("scattering media: %d misfits of %d%s\n", scatter_misfits, scatters,
-        scatters == 0 || scatter_misfits > 0 ? "  FAILED" : "");
-    failed += tracked_misfits > 0 || tracked == 0;
-    printf("camera segments: %d misfits of %d tracked%s\n", tracked_misfits, tracked,
-        tracked_misfits > 0 || tracked == 0 ? "  FAILED" : "");
-    failed += shaded_misfits > 0;
-    printf("shaded directions: %d misfits%s\n", shaded_misfits, shaded_misfits > 0 ? "  FAILED" : "");
-    failed += escapes != 1 << 17 || escape_misfits > 0;
-    printf("escape context: %d of %d escapes off the sphere's vertex, %d misfits%s\n", escapes, 1 << 17, escape_misfits,
-        escapes != 1 << 17 || escape_misfits > 0 ? "  FAILED" : "");
-    failed += misfits > 0 || segments == 0;
-    printf("handed segments: %d misfits, %d medium vertices checked%s\n", misfits, segments,
-        misfits > 0 || segments == 0 ? "  FAILED" : "");
-    failed += majorants_of_none != 0;
-    printf("majorants asked of no medium: %d%s\n", majorants_of_none, majorants_of_none != 0 ? "  FAILED" : "");
+    failed += failedIf(cell_draws == 0 || cell_misses > 0, "sky of one cell: %d of %d draws off it", cell_misses,
+        cell_draws);
+    failed += failedIf(scatters == 0 || scatter_misfits > 0, "scattering media: %d misfits of %d", scatter_misfits,
+        scatters);
+    failed += failedIf(tracked_misfits > 0 || tracked == 0, "camera segments: %d misfits of %d tracked",
+        tracked_misfits, tracked);
+    failed += failedIf(shaded_misfits > 0, "shaded directions: %d misfits", shaded_misfits);
+    failed += failedIf(escapes != 1 << 17 || escape_misfits > 0,
+        "escape context: %d of %d escapes off the sphere's vertex, %d misfits", escapes, 1 << 17, escape_misfits);
+    failed += failedIf(misfits > 0 || segments == 0, "handed segments: %d misfits, %d medium vertices checked", misfits,
+        segments);
+    failed += failedIf(majorants_of_none != 0, "majorants asked of no medium: %d", majorants_of_none);
     failed += regenerated(center, none);
     // and with the camera in fog, homogeneous and tracked: every regenerated path starts in it, as its own launch does
     camera_fog = {scaled(ONE, 0.1f), scaled(ONE, 0.1f)};
