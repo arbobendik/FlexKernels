@@ -350,13 +350,13 @@ bool fcptFlagsEscapes() { return true; }
 static double light_seen[3] = {};  // In doubles: a float's sum of so many rounds them off
 bool fcptPassUsed() { return true; }
 void HookScene_viewedLight_0(uint32_t, V light) { for (int c = 0; c < 3; c++) light_seen[c] += light[c]; }
-static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
+static V sun_tint = ONE; static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 static uint32_t sky_deepest = 0;  // The most bounces the sky was told of
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (sun_rad > 0) {
         const float s = atan2f(-dir.y, dir.x) / 6.283185307f + 0.5f, t = acosf(fmaxf(-1.0f, fminf(1.0f, dir.z))) / 3.141592654f;
         const uint32_t c = uint32_t(fminf(fmaxf(s * sun_w, 0.0f), float(sun_w - 1u))), r = uint32_t(fminf(fmaxf(t * sun_h, 0.0f), float(sun_h - 1u)));
-        return scaled(ONE, c == sun_col && r == sun_row ? sun_rad : 0.0f);
+        return scaled(sun_tint, c == sun_col && r == sun_row ? sun_rad : 0.0f);
     }
     lobe &= ~8u;  // An escape's flag, bsdf.slang's LOBE_ESCAPE
     sky_deepest = std::max(sky_deepest, depth & 65535);
@@ -2851,6 +2851,24 @@ int main(int argc, char** argv) {
         sun_row = 0, sun_col = 4, mesh_mat = dielectric(1.5f);
         contact("contact 1e-3 below a sheet at the origin", ZERO, 1e-3f);
         contact("contact 1e-2 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-2f);
+        // A tinted sheet that hardly parts light, under a tinted clear one and a coloured sun: its three colours are those
+        // of the same sheet of one index
+        mesh_mat.albedo = V(0.9f, 0.6f, 0.3f), sun_tint = V(0.4f, 1, 2), occluder_rule = manifold_on = true;
+        buildSheet(4, 4, -4, 4, -4, 4, [](float, float) { return 0.5f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}, {ZERO, 3, false, dielectric(1), 1, false, none}};
+        scene[1].material.albedo = V(0.9f, 0.5f, 0.2f);
+        {
+            double one[3], one_se[3], many[3], many_se[3], sd[3];
+            runRay3(V(0, 0, 0.3f), V(0, 0, -1), 1 << 18, one, one_se, sd, 1u << 20);
+            mesh_mat.dispersion = 1e-3f;
+            runRay3(V(0, 0, 0.3f), V(0, 0, -1), 1 << 20, many, many_se, sd, 1u << 21);
+            bool ok = true;
+            for (int c = 0; c < 3; c++) ok &= one[c] > 0 && fabs(many[c] - one[c]) <= 3 * hypot(one_se[c], many_se[c]);
+            failed += !ok;
+            printf("manifold tinted sheet parting light: %.5f %.5f %.5f +- %.5f %.5f %.5f of %.5f %.5f %.5f%s\n", many[0], many[1],
+                many[2], many_se[0], many_se[1], many_se[2], one[0], one[1], one[2], ok ? "" : "  FAILED");
+        }
+        mesh_mat = dielectric(1.5f), sun_tint = ONE, occluder_rule = false;
         contact("0.5 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 0.5f);
         // The float32 geometry limit: 1e-3 below it there, 8-16 ulps, measured alone
         contact("float32 geometry limit, contact 1e-3 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-3f, true);
