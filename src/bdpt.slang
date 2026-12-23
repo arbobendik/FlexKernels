@@ -143,8 +143,14 @@ func bdptShade<S: IScene>(scene: S, vertex: BdptVertex, origin: float3, in_dir: 
 }
 
 // Whether any surface has a bump, as the scene's reliefUsed
+#ifdef FK_NOISE_LINKED
+extern public bool fkReliefUsed();
+#endif
 [ForceInline] func bdptRelief() -> bool {
     __target_switch {
+#ifdef FK_NOISE_LINKED
+    case spirv: return fkReliefUsed();
+#endif
     case cuda: __intrinsic_asm "fcptReliefUsed()";
     case cpp: __intrinsic_asm "fcptReliefUsed()";
     default: return true;
