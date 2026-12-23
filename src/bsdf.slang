@@ -773,8 +773,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         if (refracted) {
             // Refraction
             pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o);
-            if (isThin(material)) pdfs[1] = thinPDF(v, out_dir, n_i, alpha, frame, w);
             throughputs[1] = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), material, w);
+            if (isThin(material)) {
+                pdfs[1] = thinPDF(v, out_dir, n_i, alpha, frame, material, w);
+                if (thinRound(material)) throughputs[1] = thinThroughput(v, out_dir, n_i, alpha, frame, material, w, pdfs[1]);
+            }
         } else {
             // Reflection at out_dir's reflective half vector
             pdfs[2] = reflectPDF(pdf_h, w);
@@ -782,8 +785,14 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         }
         if (bouncesOn(material, eta_i, eta_o)) {
             // The chance to leave from the facet's height is in the density, as sampleBSDF draws it
-            var carried: float3;
-            let leaves: float = glassLeaving(w, random_state, v, out_dir, n_i, alpha, frame, refracted, carried);
+            var carried: float3 = float3(1.0f);
+            var leaves: float;
+            if (refracted && thinBrushed(material)) {
+                leaves = leavingChance(facetHeight(random_state, maskingG1(v, n_i, 1.0f, alpha, frame), false),
+                    out_dir - 2.0f * dot(out_dir, n_i) * n_i, n_i, alpha, frame);
+            } else {
+                leaves = glassLeaving(w, random_state, v, out_dir, n_i, alpha, frame, refracted, carried);
+            }
             pdfs[1] *= leaves;
             pdfs[2] *= leaves;
             throughputs[1] = refractBSDF(1.0f, material, w);
@@ -2004,10 +2013,18 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     return w.refract_weight * masking * sqrt(material.albedo) / w.p_refract;
 }
 
-// A sheet of no thickness (thin): its refraction is the GGX reflection mirrored through it, what the reflection sends
-// into the sheet left there, so that all of it leaves behind
+// A sheet of no thickness (thin): isotropic rough sheets mirror the reciprocal round-metal multiscatter lobe across the
+// plane; anisotropic rough sheets mirror a lossless Smith microsurface walk (bounceOn)
 [ForceInline] public func isThin(material: Material) -> bool {
     return thinUsed() && material.dispersion < 0.0f;
+}
+[ForceInline] func thinRound(material: Material) -> bool {
+    return isThin(material) && material.transmission > 0.0f && material.roughness > 0.0f
+        && !(anisotropyUsed() && material.anisotropy != 0.0f);
+}
+[ForceInline] func thinBrushed(material: Material) -> bool {
+    return isThin(material) && material.transmission > 0.0f && material.roughness > 0.0f
+        && anisotropyUsed() && material.anisotropy != 0.0f;
 }
 // The refraction's half vector of out_dir, a thin sheet's the reflection's toward out_dir mirrored
 [ForceInline] public func crossedHalf(v: float3, out_dir: float3, n_i: float3, eta_i: float, eta_o: float,
@@ -2021,14 +2038,35 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 [ForceInline] func thinned(l: float3, n_i: float3) -> float3 {
     return l - (dot(l, n_i) + abs(dot(l, n_i))) * n_i;
 }
-// PDF = p_refract * (PDF_REFLECT(l mirrored) + PDF_REFLECT(l)), the reflection's densities of both that leave as l
+// Sampling PDF of a thin sheet behind n_i: defensive mixture of folded GGX + view-only cosine for round, mirrored GGX for brushed
 [CudaDeviceExport] public func thinPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
-    w: Weights) -> float {
-    if (!(dot(l, n_i) < 0.0f)) {
-        return 0.0f;
+    material: Material, w: Weights) -> float {
+    if (!(dot(l, n_i) < 0.0f)) return 0.0f;
+    let l_m: float3 = l - 2.0f * dot(l, n_i) * n_i;
+    if (thinRound(material)) {
+        let r: float = material.roughness;
+        let q_cos: float = clamp(metalShare(r, dot(n_i, v)) * METAL_SCALE.y * r, 0.0f, 0.99f);
+        let p_ggx: float = reflectedPDF(v, l_m, n_i, alpha, frame) + reflectedPDF(v, l, n_i, alpha, frame);
+        return w.p_refract * ((1.0f - q_cos) * p_ggx + q_cos * (-dot(l, n_i)) * INV_PI);
     }
-    return w.p_refract * (reflectedPDF(v, l - 2.0f * dot(l, n_i) * n_i, n_i, alpha, frame)
-        + reflectedPDF(v, l, n_i, alpha, frame));
+    if (thinBrushed(material)) return w.p_refract * reflectedPDF(v, l_m, n_i, alpha, frame);
+    return 0.0f;
+}
+// Reciprocal throughput f_thin(v, l) * |n_i.l| / pdf for isotropic rough thin glass, mirroring white round-metal GGX + rebound
+[ForceInline] func thinThroughput(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
+    material: Material, w: Weights, pdf: float) -> float3 {
+    if (!(pdf > 0.0f) || !(dot(l, n_i) < 0.0f)) return float3(0.0f);
+    let vn: float = dot(n_i, v);
+    let ln: float = -dot(n_i, l);
+    let l_m: float3 = l + 2.0f * ln * n_i;
+    let h: float3 = normalize(v + l_m);
+    let r: float = material.roughness;
+    let s_v: float = metalShare(r, vn);
+    let s_l: float = metalShare(r, ln);
+    let G1_l: float = smithG1(alpha, ln);
+    let k: float = metalReflected(vn, n_i, h, dot(v, h), G1_l, float3(1.0f), float3(1.0f), float2(r, s_v)).x;
+    let f_nl: float = k * G1_l * reflectedPDF(v, l_m, n_i, alpha, frame) + s_v * s_l * METAL_SCALE.y * r * ln * INV_PI;
+    return w.refract_weight * sqrt(material.albedo) * (f_nl / pdf);
 }
 // PDF_VNDF(h) / (4 * v_dot_h), h the half vector of v and l, 0 where it lies below n_i's plane
 [ForceInline] func reflectedPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame) -> float {
@@ -2156,6 +2194,30 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     // Rough glass and stretched metals, whose light another facet may stop
     if (bouncesOn(material, eta_i, eta_o)) {
         let refracts: bool = u - toon_share < w.p_diffuse + w.p_refract;
+        if (refracts && thinBrushed(material)) {
+            let r_dir: float3 = normalize(reflect(in_dir, ggx_n));
+            let height: float = facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), false);
+            let leaves: float = leavingChance(height, r_dir, n_i, alpha, frame);
+            let random_g: Random = pcg(stream(random_state, STREAM_FACETS));
+            let base_pdf: float = w.p_refract * reflectedPDF(v, r_dir, n_i, alpha, frame);
+            let base_w: float3 = refractBSDF(1.0f, material, w);
+            if (random_g.value < leaves) {
+                return SampleBSDF(r_dir - 2.0f * dot(r_dir, n_i) * n_i, base_w, random_state, true, LOBE_REFRACT,
+                    base_pdf * leaves);
+            }
+            var white: Material = material;
+            white.albedo = float3(1.0f);
+            white.specular_tint = float3(1.0f);
+            var up_to: Toward = toward;
+            if (up_to.density > 0.0f) up_to.l = up_to.l - 2.0f * dot(up_to.l, n_i) * n_i;
+            var first_up: SampleBSDF = SampleBSDF(r_dir, base_w, random_state, false, LOBE_REFLECT, -base_pdf);
+            var out_s: SampleBSDF = bounceOn<true>(first_up, height, random_g, n_i, alpha, frame, white, eta_i, eta_o, up_to);
+            out_s.unit_direction -= 2.0f * dot(out_s.unit_direction, n_i) * n_i;
+            out_s.refracted = true;
+            out_s.lobe = LOBE_REFRACT;
+            toward.lit = up_to.lit;
+            return out_s;
+        }
         var sampled: SampleBSDF;
         if (refracts) sampled = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
         else sampled = reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
@@ -2191,8 +2253,23 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     }
     // Refractive case
     if (u - toon_share < w.p_diffuse + w.p_refract) {
+        if (thinRound(material)) {
+            let r: float = material.roughness;
+            let q_cos: float = clamp(metalShare(r, n_i_dot_v) * METAL_SCALE.y * r, 0.0f, 0.99f);
+            let pick_t: Random = pcg(stream(random_state, STREAM_FACETS + 4u));
+            var dir: float3 = w.refracted;
+            if (pick_t.value < q_cos) {
+                let r1: Random = pcg(pick_t.state);
+                let r2: Random = pcg(r1.state);
+                let c: float3 = sampleCosWeightedHemisphere(r1.value, r2.value);
+                dir = tangentToWorld(float3(c.x, -c.y, c.z), n_i);
+            }
+            let pdf: float = thinPDF(v, dir, n_i, alpha, frame, material, w);
+            return SampleBSDF(dir, thinThroughput(v, dir, n_i, alpha, frame, material, w, pdf),
+                random_state, true, LOBE_REFRACT, pdf);
+        }
         var sampled: SampleBSDF = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
-        if (isThin(material)) sampled.pdf = thinPDF(v, sampled.unit_direction, n_i, alpha, frame, w);
+        if (isThin(material)) sampled.pdf = thinPDF(v, sampled.unit_direction, n_i, alpha, frame, material, w);
         return sampled;
     }
     // Otherwise assume reflective case.
@@ -2203,7 +2280,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 static const uint STREAM_FACETS = 640u;
 [CudaDeviceExport] public func bouncesOn(material: Material, eta_i: float, eta_o: float) -> bool {
     return roughGlassUsed() && ((material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f
-        && eta_i != eta_o && !isThin(material)) || brushedMetal(material));
+        && ((eta_i != eta_o && !isThin(material)) || thinBrushed(material))) || brushedMetal(material));
 }
 // Whether anisotropicFrame stretches a metal's facets
 [ForceInline] func brushedMetal(material: Material) -> bool {
