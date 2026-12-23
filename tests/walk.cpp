@@ -3059,7 +3059,10 @@ int main(int argc, char** argv) {
                     waves(0.5f, 40), capped(rough > 0 ? "lifted ball under a rough wave" : "lifted ball under a fine wave", 0, 1 << 17,
                         from, normv(V(0.1f, 0, 0) - from), thinning > 1 ? 1 : 0.01);
                 }
-                mesh_mat.roughness = 0, shape_lift = 1e-4f;
+                // Solved from the ball itself, not from where its rays set out, a tenth nearer the wave, it is dark
+                mesh_mat.roughness = 0, shape_lift = 0.1f;
+                waves(0.25f, 8), capped("ball its rays leave by a tenth", 0, 1 << 17, normv(V(0.3f, 0.1f, 0.6f)), normv(V(0.1f, 0, 0) - normv(V(0.3f, 0.1f, 0.6f))));
+                shape_lift = 1e-4f;
                 // A soft lamp, small and near, by its rim
                 scene = {{V(3, 0, -101), 100, false, lambert(0.8f, 0), 1, false, none}};
                 const float rad = sun_rad;
