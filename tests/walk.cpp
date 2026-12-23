@@ -198,7 +198,8 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     Surface surface = {smooth, n, shape_lift, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
     if (bumps) {
         const float to = pcg(hash(state ^ 0x5bd1e995u)).value < 0.5f ? bumps : -bumps;
-        surface.smooth_n = scaled(n, cosf(to)) + scaled(x, sinf(to) / sqrtf(dotv(x, x))), surface.relief_n = n;
+        const V aside = V(1, 0, 0) - scaled(smooth, smooth.x);
+        surface.smooth_n = scaled(smooth, cosf(to)) + scaled(aside, sinf(to) / sqrtf(dotv(aside, aside))), surface.relief_n = smooth;
     }
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     if (int(hit.instance_index) == kind_glowing)
@@ -1399,7 +1400,8 @@ static double sendsOut(const Material& material, float degrees, double& error, i
         Selection sel = {};
         sel.sums = true;
         walk_hook(dom, r, false, 1, &sel);
-        const double y = sel.color[0] * 3.14159265 / sin(up) * (clear ? side < 0 ? 2 * 1.5 * 1.5 : 2 : 1);  // Radiance within glass is n^2 of what the walk tells
+        const double y = sel.color[0] * 3.14159265 / sin(up) * (clear ? side < 0 && material.dispersion >= 0 ? 2 * 1.5 * 1.5 : 2 : 1);  // Within glass, no
+            // thin sheet, radiance is n^2 of what the walk tells
         sum += y / N, squares += y * y / N;
     }
     error = sqrt(fmax(squares - sum * sum, 0) / N);
@@ -1458,6 +1460,53 @@ static void bumped(int& failed) {
         failed += !(fabs(left - 1) < 4 * furnace_se + 0.002);
         if (!(fabs(left - 1) < 4 * furnace_se + 0.002)) printf("  not all of it  FAILED\n");
     }
+    // So do a smooth metal mixed with a rough one, a mix of two glasses, a thin sheet of rough glass and a brushed metal
+    struct Mixed { const char* name; Material first, second; bool mix; };
+    Material mirror = lambert(1, 0), gloss_metal = mirror, thin = dielectric(1.5f), brushed = mirror, fine = dielectric(1.5f), coarse = fine;
+    mirror.metallic = gloss_metal.metallic = brushed.metallic = 1, mirror.roughness = 0, gloss_metal.roughness = 0.5f;
+    thin.roughness = brushed.roughness = 0.4f, thin.dispersion = -1, brushed.anisotropy = 0.8f, brushed.tangent = V(0, 0, 1);
+    fine.roughness = 0.3f, coarse.roughness = 0.6f;
+    const Mixed kinds[] = {{"smooth and rough metal mixed", mirror, gloss_metal, true}, {"two glasses mixed", fine, coarse, true},
+        {"thin rough glass", thin, thin, false}, {"brushed metal", brushed, brushed, false}};
+    for (const Mixed& kind : kinds) {
+        closure_mats[0] = kind.first, closure_mats[1] = kind.second, closure_weights[0] = closure_weights[1] = 0.5f;
+        closure_count = kind.mix ? 2 : 0, bumps = atanf(0.5f);
+        const auto holds = [&](double got, double error, const char* what) {
+            const bool ok = fabs(got - 1) < 4 * error + 0.01;
+            failed += !ok;
+            printf("bumped %s, %s: %.4f +- %.4f of 1%s\n", kind.name, what, got, error, ok ? "" : "  FAILED");
+        };
+        for (int way = 0; way < 4; way++) {
+            resampled = way % 2, summing = !resampled, cdf = way < 2;
+            scene = {{ZERO, 1, false, kind.first, 1, false, Medium{ZERO, ZERO}}};
+            const double mean = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+            holds(mean, furnace_se, way == 0 ? "an even sky sampled" : way == 1 ? "resampled" : way == 2 ? "unsampled" : "unsampled, resampled");
+        }
+        resampled = false, summing = cdf = true, sky = 0, sun = true, bounces = 1;
+        double error;
+        const double sent = sendsOut(kind.first, 10, error, 1 << 19);
+        if (kind.first.roughness > 0) holds(sent, error, "a sun 10 degrees high");  // A mirror meets no point sun
+        sky = 1, sun = false, bounces = 64;
+    }
+    closure_count = 0;
+    // A world by the ray's kind lights a bump alike through its sky samples and its escapes
+    lobe_world = true;
+    for (const Material& material : {gloss_metal, coarse, thin}) {
+        double by[2], error[2];
+        scene = {{ZERO, 1, false, material, 1, false, Medium{ZERO, ZERO}}};
+        for (const bool drawn : {false, true}) cdf = drawn, by[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed), error[drawn] = furnace_se;
+        const bool ok = fabs(by[0] - by[1]) < 4 * hypot(error[0], error[1]) + 0.001;
+        failed += !ok;
+        printf("bumped %s, a world by the ray's kind: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", material.metallic > 0 ? "metal"
+            : material.dispersion < 0 ? "thin glass" : "glass", by[1], error[1], by[0], error[0], ok ? "" : "  FAILED");
+    }
+    lobe_world = false, cdf = true;
+    // Bumps that lean behind the face, whose mesh's smooth normal leans from it already: rays leave by the face's own side
+    scene = {{ZERO, 1, false, gloss_metal, 1, false, Medium{ZERO, ZERO}}}, scene[0].tilt = bumps = 0.9f;
+    sides_checked = true, sides = side_misfits = 0;
+    furnace("bumps leaning behind the face", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    sides_checked = false, failed += sides == 0 || side_misfits > 0;
+    printf("bumps leaning behind the face: %d rays, %d from its other side%s\n", sides, side_misfits, sides == 0 || side_misfits > 0 ? "  FAILED" : "");
     // A flat face seen from 60 degrees off its normal alone, across the bumps, which lean along x, and along them
     closure_count = 0, resampled = false, summing = cdf = true;
     scene = {{V(0, 0, -1000), 1000, false, lambert(0.5f, 0), 1, false, Medium{ZERO, ZERO}}};
