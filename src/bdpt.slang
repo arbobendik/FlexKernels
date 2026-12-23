@@ -1003,6 +1003,14 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         let disperses: bool = hero > 0.0f && dispersive(surface.material);
         let wavelength: float = select(0.0f, hero, disperses);
         let is_inside: bool = surface.material.transmission > 0.0f && arrivesBehind(in_dir, surface.geometry_n);
+        if (is_inside) {
+            // The way through coloured glass, as the path tracer's
+            let absorbed: float3 = beerLambert(hit.distance, surface.material.absorption);
+            beta *= absorbed;
+            part *= absorbed;
+            if (hero > 0.0f) spectral *= beerLambert(hit.distance,
+                float3(upsample(surface.material.absorption, hero))).x;
+        }
         var eta: float2;
         let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
         var material: Material = pathMaterial(faced.material, wavelength);
@@ -1499,6 +1507,10 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             medium.scatter = float3(upsample(medium.scatter, wavelength));
             medium.extinction = float3(upsample(medium.extinction, wavelength));
         }
+        let is_inside: bool = surface.material.transmission > 0.0f && arrivesBehind(in_dir, surface.geometry_n);
+        // The way through coloured glass, as the path tracer's
+        if (is_inside) beta *= beerLambert(hit.distance, select(surface.material.absorption,
+            float3(upsample(surface.material.absorption, wavelength)), wavelength > 0.0f));
         // Emission met: s = 0
         let emission: float3 = emitted(scene, pathMaterial(surface.material, wavelength).emissive, in_dir,
             surface.smooth_n);
@@ -1515,7 +1527,6 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             continue;
         }
         let turned: bool = facingSign(surface.material.transmission, surface.geometry_n, in_dir) < 0.0f;
-        let is_inside: bool = surface.material.transmission > 0.0f && arrivesBehind(in_dir, surface.geometry_n);
         var eta: float2;
         let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
         var material: Material = pathMaterial(faced.material, wavelength);
