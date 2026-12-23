@@ -250,6 +250,9 @@ V HookScene_hitPosition_0(Hit hit) {
     const V on(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x));
     return s.center + scaled(on, s.radius);
 }
+// Deepening: a fog that absorbs alone, 0.05 (3 - z) up to z = 3, which a body's face is left into
+static bool deepening = false;
+static float deepened(float z) { return 0.05f * fmaxf(3 - z, 0); }
 // Shadows as flex-cuda-pt casts them where set: one layer's face passes occluderTransmittance at its smooth normal
 static bool occluder_rule = false;
 // Shadows pass index-matched clear surfaces and the uncovered share of others, media by exp(-extinction * d)
@@ -309,7 +312,7 @@ static bool lobe_world = false;
 // A sky drawn from cell (1, 0) of its 4 x 2 alone, its draws' directions held to that cell, z up
 static bool one_cell = false;
 static int cell_draws = 0, cell_misses = 0;
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2>, uint32_t, uint32_t depth, uint32_t,
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2> filling, uint32_t, uint32_t depth, uint32_t,
     bool surface, float length, float, Hit left, Hit) {
     const V from = ray.origin - segment_start;
     if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
@@ -323,6 +326,9 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint3
     const float inside = first.instance_index == 0xFFFFFFFFu && !(l < 4294967296.0f)
         ? (left.instance_index == MESH_INST ? 100.0f : 0.0f) : fminf(first.distance, l);
     const V through = scaled(shadowThrough(ray, l, surface, left), lobe_world && !(l < 4294967296.0f) ? 1 : halved(depth));
+    // Up through the deepening fog by its integral, or by the extinction handed where no key of a varying one is
+    if (deepening) return scaled(through, expf(-(filling.x == 0 ? 0.025f * (3 - ray.origin.z) * (3 - ray.origin.z)
+        / ray.unit_direction.z : extinction.x * l)));
     // Fog that casts no shadow passes them whole, those that start within it too
     for (const Shape& s : scene) {
         const V o = ray.origin - s.center;
@@ -344,13 +350,13 @@ bool fcptFlagsEscapes() { return true; }
 static double light_seen[3] = {};  // In doubles: a float's sum of so many rounds them off
 bool fcptPassUsed() { return true; }
 void HookScene_viewedLight_0(uint32_t, V light) { for (int c = 0; c < 3; c++) light_seen[c] += light[c]; }
-static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
+static V sun_tint = ONE; static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 static uint32_t sky_deepest = 0;  // The most bounces the sky was told of
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (sun_rad > 0) {
         const float s = atan2f(-dir.y, dir.x) / 6.283185307f + 0.5f, t = acosf(fmaxf(-1.0f, fminf(1.0f, dir.z))) / 3.141592654f;
         const uint32_t c = uint32_t(fminf(fmaxf(s * sun_w, 0.0f), float(sun_w - 1u))), r = uint32_t(fminf(fmaxf(t * sun_h, 0.0f), float(sun_h - 1u)));
-        return scaled(ONE, c == sun_col && r == sun_row ? sun_rad : 0.0f);
+        return scaled(sun_tint, c == sun_col && r == sun_row ? sun_rad : 0.0f);
     }
     lobe &= ~8u;  // An escape's flag, bsdf.slang's LOBE_ESCAPE
     sky_deepest = std::max(sky_deepest, depth & 65535);
@@ -399,9 +405,13 @@ bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instanc
 // 0.94, 0.57 or -1 (the sphere) for u.x < 0.5, < 0.85, else; the first caster along it, past up to 31 clear surfaces.
 // Seeds drawn, the reference and the trials one each, and the most of one path's; SMS paths lit
 static long caster_draws = 0, caster_draws_max = 0, sms_lit = 0;
+// Seeds thinned to one in so many, or all of a path's past its first lost
+static float seed_thinning = 1;
+static bool seeds_once = false;
+static int path_draws = 0;
 Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
-    caster_draws++;
-    if (mesh.empty()) return NO_HIT;
+    caster_draws++, path_draws++;
+    if (mesh.empty() || fmodf(4096 * u.z, 1) * seed_thinning >= 1 || (seeds_once && path_draws > 1)) return NO_HIT;
     const V up = fabsf(axis.z) < 0.999f ? V(0, 0, 1) : V(1, 0, 0);
     const V t1 = normv(crossv(up, axis)), t2 = crossv(axis, t1);
     const float cos_max = u.x < 0.5f ? 0.94f : u.x < 0.85f ? 0.57f : -1.0f;
@@ -466,7 +476,7 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
 static int outside_asked = 0, outside_misfits = 0;
 Medium HookScene_outsideMedium_0(Hit hit) {
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
-    return world;
+    return deepening ? Medium{ZERO, scaled(ONE, deepened(last_point.z))} : world;
 }
 static bool exact = false;  // The fog's extinction constant, as its majorant's sign tells
 float HookScene_majorant_0(uint32_t filling) {
@@ -478,7 +488,9 @@ static int tracked = 0, tracked_misfits = 0;
 // Stepped: a white fog whose extinction 0.3 (1 + floor(z) + 2 floor(x)) steps from cell to cell of 2^3 unit cells, each
 // bound 1.25 times its own extinction where celled
 static bool stepped = false, celled = false;
+uint32_t HookScene_outsideFills_0(Hit) { return deepening ? 0 : 0xFFFFFFFFu; }
 Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay ray, V* glow) {
+    if (deepening) return *glow = ZERO, Medium{ZERO, scaled(ONE, deepened(p.z))};
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
     const V step = scaled(ONE, 0.3f * (1 + floorf(p.z) + 2 * floorf(p.x)));
     return *glow = fog_glow, stepped ? Medium{step, step} : beside ? Medium{ONE, ONE, 0.9999f} : camera_fog;
@@ -733,7 +745,8 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     for (unsigned i = 0; i < RP * RS; i++) stores += item_stores[i] > 1;
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
     regen = true, regen_frame = RF, next_item = RP, walk_calls = 0;
-    for (unsigned i = 0; i < RP; i++) restir_initial_regen_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
+    // In whole groups of 8 x 8 threads, some past the image's edges
+    for (unsigned i = 0; i < 64; i++) restir_initial_regen_hook(Vector<uint32_t, 3>(i % 8, i / 8, 0));
     regen = false;
     for (unsigned i = 0; i < RP * RS; i++)
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
@@ -840,11 +853,12 @@ static void hiddenKinds(int& failed) {
             failed += !(glass[0] < 0.1 && glass[1] > 0.99);
             // Skin keeps its light whatever kinds it is hidden from but the camera's: within it the light meets its face
             subsurface = seen = true;
-            for (const float ior : {1.4f, 1.0f}) for (const uint32_t veiled : {0u, 2u, 4u, 8u}) {
+            for (const float ior : {1.4f, 1.0f}) for (const uint32_t veiled : {0u, 1u, 2u, 4u, 8u}) {
                 const double skin = simulated(0.1, 0.95, ior);
                 scene = {{ZERO, 1, false, dielectric(ior), 1, true, {scaled(ONE, 9.5f), scaled(ONE, 10), 0x1p-11f}}};
                 scene[0].veiled = veiled;
-                furnace(veiled == 0 ? "  skin" : veiled == 2 ? "  skin, hidden from glossy" : veiled == 4
+                furnace(veiled == 0 ? "  skin" : veiled == 1 ? "  skin, hidden from diffuse" : veiled == 2
+                    ? "  skin, hidden from glossy" : veiled == 4
                     ? "  skin, hidden from transmitted" : "  skin, hidden from scattered", camera, ZERO, 0.3f, skin, failed);
             }
             subsurface = seen = false;
@@ -885,24 +899,30 @@ static void hiddenKinds(int& failed) {
                 !unshadowed ? 0 : bounces ? 1.5 : 0.6, failed);
         }
         // The lamp hidden itself from kinds of rays lights by the others alone, by its samples as by the rays that meet it:
-        // a grey ball, a mirror and rough metal, and fog, whose light of a lamp hidden from glossy rays is the open lamp's
+        // a grey ball, a mirror and rough metal, fog, and skin, diffuse by its kind but for its face's reflection, left out
+        // where it has one. The light of a lamp hidden from glossy rays is the open lamp's
         for (const float radius : {2.0f, 0.2f, 0.0f}) {  // Of no size, no ray meets it, nor does a mirror
             lamp_radius = radius, lamp_glow = 25 / (radius * radius);
             printf("  radius %.2f\n", radius);
-            for (int body = 0; body < 3 + (bounces > 0); body++) {
-                const char* names[] = {"  matte", "  mirror", "  rough metal", "  fog"};
-                const uint32_t sees[] = {1, 2, 2, 8};
+            for (int body = 0; body < (bounces > 0 ? 7 : 3); body++) {
+                const char* names[] = {"  matte", "  mirror", "  rough metal", "  fog", "  skin", "  skin, smooth face",
+                    "  skin, rough face"};
+                const uint32_t sees[] = {1, 2, 2, 8, 1, 1, 1};
                 Shape shape = {LAMP - V(0, 0, 3), 0.5f, false, body == 3 ? dielectric(1) : lambert(0.6f, 0), 1, body == 3, body == 3 ? fog : none};
-                if (body == 1 && radius == 0) continue;
+                if (body == 1 && radius == 0 || body == 5 && radius < 2) continue;  // Few rays or none meet it
+                subsurface = seen = body > 3;
+                if (subsurface) shape.material = dielectric(body == 4 ? 1 : 1.4f), shape.encloses = true,
+                    shape.volume = {scaled(ONE, 9.5f), scaled(ONE, 10), 0x1p-11f};
+                if (body == 6) shape.material.roughness = 0.5f;
                 if (body == 1 || body == 2) shape.material.metallic = 1, shape.material.roughness = body == 1 ? 0 : 0.5f;
                 double open = NAN;
-                for (const uint32_t veiled : {0u, 15u - sees[body], 15u}) {
+                for (const uint32_t veiled : {body > 4 ? 2u : 0u, 15u - sees[body], 15u}) {
                     lamp_veiled = veiled, scene = {shape};
                     printf("  %s, the lamp hidden from kinds %u\n", names[body], veiled);
                     const double lit = furnace(names[body], LAMP + V(0, 2.5f, -3), shape.center + V(0, 0, 0.41f), 0.03f,
-                        !veiled ? NAN : veiled == 15 ? 0 : open, failed, 0, 0.1);
-                    if (!veiled && !(lit > 1e-3)) printf("  dark  FAILED\n"), failed++;
-                    if (!veiled) open = lit;
+                        veiled < 3 ? NAN : veiled == 15 ? 0 : open, failed, 0, 0.1);
+                    if (veiled < 3 && !(lit > 1e-3)) printf("  dark  FAILED\n"), failed++;
+                    if (veiled < 3) open = lit;
                 }
             }
         }
@@ -923,7 +943,7 @@ static void hiddenKinds(int& failed) {
                 if (!veiled) open = lit;
             }
         }
-        lamp_veiled = 0, sky = 1, lamp_sampled = false, lamp_radius = lamp_glow = 0;
+        subsurface = seen = false, lamp_veiled = 0, sky = 1, lamp_sampled = false, lamp_radius = lamp_glow = 0;
     }
     veils = resampled = summing = false, cdf = true, bounces = 64;
 }
@@ -952,10 +972,40 @@ static void sameMixed(int& failed) {
     lamp_radius = lamp_glow = 0, lamp_sampled = false, cdf = true, sky = 1;
 }
 
+// Skin, fog of it, a body that only absorbs and glass of two tints, a white sky about them, seen through a ball of glass that
+// parts light as through one that parts none: colours part by the indices alone, no tint and no medium is another past it
+static void behindParting(int& failed) {
+    const Medium none = {ZERO, ZERO}, within[4] = {{V(18, 9, 9), V(20, 20, 50), 0x1p-11f},
+        {V(3.6f, 1.8f, 1.8f), V(4, 4, 10)}, {ZERO, V(0.1f, 0.5f, 2)}, none};
+    const uint32_t limits = fkBounceLimits;
+    fkBounceLimits = 0x1F000000u | 12u << 12 | 4u << 6 | 4u, bounces = 12, sky = 1, cdf = subsurface = seen = summing = true;
+    resampled = false;
+    Material parting = dielectric(1.5f), tinted = dielectric(1.5f);
+    tinted.albedo = V(0.75f, 0.4f, 0.05f);
+    for (int body = 0; body < 4; body++) for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
+        const char* names[4] = {"skin", "fog", "absorbing", "tinted"};
+        double due = 0, due_se = 0;
+        for (const float spread : {0.0f, 0.1f}) {
+            parting.dispersion = spread;
+            scene = {{V(0, 0, 3), 0.8f, false, parting, 1, true, none},
+                {ZERO, 1, false, body == 3 ? tinted : dielectric(1.4f), 1, body < 3, within[body]}};
+            const double got = furnace(spread == 0 ? "through a ball of glass" : "  that parts light", V(0, 0, 6), V(0, 0, 3),
+                0.1f, NAN, failed);
+            if (spread == 0) { due = got, due_se = furnace_se; continue; }
+            const bool same = fabs(got - due) < 0.015 * due + 4 * hypot(due_se, furnace_se);
+            failed += !same;
+            printf("%s behind it, %c: %.4f +- %.4f of %.4f%s\n", names[body], "rgb"[furnace_channel], got, furnace_se, due,
+                same ? "" : "  FAILED");
+        }
+    }
+    furnace_channel = 0, fkBounceLimits = limits, cdf = subsurface = seen = summing = false;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
     scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
@@ -2066,7 +2116,7 @@ int main(int argc, char** argv) {
         uint32_t state = hash(N);
         MediumRay ray = {false, 0, 0, 1e6f};
         const float at = track_0(&met, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), ZERO, V(0, 0, 1), 1e6f, &state, &weight,
-            &glowing, &ray, false, false, 0);
+            &glowing, &ray, false, false);
         const bool apart = fabs(passed / N - T) > 0.005 || fabs(glowed / N - (1 - T) / sigma) > 0.01 || !(at < 1e6f)
             || fabs(met.extinction.x - sigma / 2) > 1e-6f || keyless;
         failed += apart;
@@ -2131,7 +2181,7 @@ int main(int argc, char** argv) {
                 V weight = ONE;
                 MediumRay ray = {false, 0, 0, 2.5f};
                 met[c] += (track_0(&at, fog, ZERO, V(0.48f, 0.36f, 0.8f), 2.5f, &state, &weight, &glowed, &ray, false,
-                    false, 0) < 2.5f) * weight.x / (1 << 18);
+                    false) < 2.5f) * weight.x / (1 << 18);
             }
         }
         const bool off = fabs(pass[1] - T) > 0.005 || fabs(pass[0] - T) > 0.005 || fabs(glow[1] - light) > 0.01
@@ -2175,7 +2225,7 @@ int main(int argc, char** argv) {
             const V through = passing_hook(Medium{s, e}, alone, ZERO, dir, 0, d, &state, ray, false, &glow);
             Medium at = {s, e};
             state = hash(i + N);
-            const float along = track_0(&at, alone, ZERO, dir, d, &state, &weight, &glowing, &ray, false, false, 0);
+            const float along = track_0(&at, alone, ZERO, dir, d, &state, &weight, &glowing, &ray, false, false);
             kept &= at.extinction.x == e.x && at.scatter.z == s.z;
             for (int c = 0; c < 3; c++) {
                 passed[c] += double(through[c]) / N, lit[c] += double(glow[c]) / N, met[c][1] += double(glowing[c]) / N;
@@ -2213,7 +2263,7 @@ int main(int argc, char** argv) {
             MediumRay ray = {false, 0, 0, 3};
             Medium at = camera_fog;
             const float along = track_0(&at, Vector<uint32_t, 2>(0, 0xFFFFFFFFu), V(0.5f, 0.5f, 3), V(0, 0, -1), 3, &state,
-                &weight, &glow, &ray, false, false, 0);
+                &weight, &glow, &ray, false, false);
             first += along < 1 ? double(weight.x) / N : 0;
         }
         const bool off = fabs(first - (1 - exp(-0.9))) > 0.002;
@@ -2387,6 +2437,7 @@ int main(int argc, char** argv) {
                 Reservoir path = {}; path.seed = hash(3 * k + 101);
                 Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = mode == 0;
                 const long drawn = caster_draws;
+                path_draws = 0;
                 const float end = walk_hook(dom, path, false, 1, &sel).jac;
                 caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
                 sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
@@ -2438,6 +2489,9 @@ int main(int argc, char** argv) {
         };
         // 5a. The prism channel by channel, the wavelength drawn at its caster; and undispersed
         check("dispersive prism by channel", prism_cam, prism_dir, 3, 1 << 16);
+        mesh_mat.albedo = V(0.8f, 0.4f, 0.1f);
+        check("tinted dispersive prism by channel", prism_cam, prism_dir, 3, 1 << 16);
+        mesh_mat.albedo = ONE;
         mesh_mat.dispersion = 0;
         check("prism, dispersion off", prism_cam, prism_dir, 3);
         // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period
@@ -2774,7 +2828,45 @@ int main(int argc, char** argv) {
         sun_row = 0, sun_col = 4, mesh_mat = dielectric(1.5f);
         contact("contact 1e-3 below a sheet at the origin", ZERO, 1e-3f);
         contact("contact 1e-2 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-2f);
+        // A tinted sheet that hardly parts light, under a tinted clear one and a coloured sun: its three colours are those
+        // of the same sheet of one index
+        mesh_mat.albedo = V(0.9f, 0.6f, 0.3f), sun_tint = V(0.4f, 1, 2), occluder_rule = manifold_on = true;
+        buildSheet(4, 4, -4, 4, -4, 4, [](float, float) { return 0.5f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}, {ZERO, 3, false, dielectric(1), 1, false, none}};
+        scene[1].material.albedo = V(0.9f, 0.5f, 0.2f);
+        {
+            double one[3], one_se[3], many[3], many_se[3], sd[3];
+            runRay3(V(0, 0, 0.3f), V(0, 0, -1), 1 << 18, one, one_se, sd, 1u << 20);
+            mesh_mat.dispersion = 1e-3f;
+            runRay3(V(0, 0, 0.3f), V(0, 0, -1), 1 << 20, many, many_se, sd, 1u << 21);
+            bool ok = true;
+            for (int c = 0; c < 3; c++) ok &= one[c] > 0 && fabs(many[c] - one[c]) <= 3 * hypot(one_se[c], many_se[c]);
+            failed += !ok;
+            printf("manifold tinted sheet parting light: %.5f %.5f %.5f +- %.5f %.5f %.5f of %.5f %.5f %.5f%s\n", many[0], many[1],
+                many[2], many_se[0], many_se[1], many_se[2], one[0], one[1], one[2], ok ? "" : "  FAILED");
+        }
+        mesh_mat = dielectric(1.5f), sun_tint = ONE, occluder_rule = false;
         contact("0.5 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 0.5f);
+        // One in 128 of its seeds left, the sheet passes the light it did: each solution found so much rarer counts so
+        // much more. Its trials end where no seed finds the first one's solution again
+        {
+            double am[3], ase[3], asd[3], bm[3], bse[3], bsd[3];
+            runRay3(V(1000, 1000, 5e-4f), V(0, 0, -1), 1 << 14, am, ase, asd, 1u << 20);
+            seed_thinning = 128;
+            runRay3(V(1000, 1000, 5e-4f), V(0, 0, -1), 1 << 20, bm, bse, bsd, 1u << 21);
+            seed_thinning = 1, seeds_once = true, caster_draws = caster_draws_max = sms_lit = 0;
+            const double z = zOf(am[0], ase[0], bm[0], bse[0]);
+            double lost[3], lse[3], lsd[3];
+            runRay3(V(1000, 1000, 5e-4f), V(0, 0, -1), 1 << 14, lost, lse, lsd, 1u << 20);
+            seeds_once = false;
+            const bool ok = am[0] > 0 && z <= 3 && bse[0] < 0.15 * am[0] && sms_lit > 1000, ends = caster_draws_max < 1 << 20;
+            failed += !ok + !ends;
+            printf("manifold seeds thinned to 1 / 128: %.5f +- %.5f of %.5f (z=%.2f)%s\n", bm[0], bse[0], am[0], z,
+                ok ? "" : "  FAILED");
+            printf("manifold solutions never found again: most trials of a path %ld%s\n", caster_draws_max,
+                ends ? "" : "  FAILED");
+            seeds();
+        }
         // The float32 geometry limit: 1e-3 below it there, 8-16 ulps, measured alone
         contact("float32 geometry limit, contact 1e-3 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-3f, true);
         // 5j. A chain of 2 with d2 >> d1: x 1e-3 below a glass slab 1 thick (its faces' diagonals clear of x's
@@ -2973,6 +3065,19 @@ int main(int argc, char** argv) {
         const bool ended = sel.glow.x >= 0 && sel.glow.x < INFINITY;
         failed += !ended;
         printf("black ball in glowing fog, roulette at 0: glow %.4f%s\n", sel.glow.x, ended ? "" : "  FAILED");
+        // Light without bound, the fog's or the ball's own seen directly, is left out as offer leaves it out
+        for (const bool ball : {false, true}) for (const bool sums : {false, true}) {
+            int endless = 0;
+            fog_glow = ball ? ZERO : scaled(ONE, INFINITY), scene[0].material = lambert(0, ball ? INFINITY : 0);
+            for (int i = 0; i < 2000; i++) {
+                path.seed = hash(i), sel = {}, sel.sums = sums;
+                walk_hook(Domain{camera, camera + scaled(down, hit.distance), hit}, path, false, 1, &sel);
+                endless += !(sel.glow.x + sel.color.x < INFINITY);
+            }
+            failed += endless > 0;
+            printf("%s glowing without bound%s: %d of 2000 paths endless%s\n", ball ? "ball" : "fog", sums ? ", ReSTIR off" : "",
+                endless, endless ? "  FAILED" : "");
+        }
         varying = false, camera_fog = none, fog_glow = ZERO;
     }
     {
@@ -3064,6 +3169,23 @@ int main(int argc, char** argv) {
         checking = sun = passes_seen = false, sky = 1, camera_fog = none;
     }
     {
+        // A target behind a clear body of its own medium, none, in fog that deepens toward it, from z = 3 to -3 but for the
+        // body's 1 => T = exp(-0.025 (6^2 - (3.5^2 - 2.5^2))) = exp(-0.75), with the fog taken constant past the body
+        // exp(-0.594). What it glows, and what a sun of irradiance 1 at a cosine of 0.6 lights, 1.5 of the fog's depth up
+        varying = deepening = summing = seen = true, resampled = cdf = false, bounces = 1, sky = 0;
+        camera_fog = {ZERO, scaled(ONE, 0.31f)}, lamp_radius = lamp_glow = 0;
+        for (const bool body : {false, true}) {
+            const double passed = exp(body ? -0.75 : -0.9);
+            scene = {{V(0, 0, -4), 1, false, lambert(0, 1), 1, false, none}};
+            if (body) scene.push_back({ZERO, 0.5f, false, dielectric(1), 1, true, none});
+            furnace(body ? "deepening fog past a body" : "deepening fog", camera, center, 0, passed, failed);
+            scene[0].material = lambert(0.5f, 0), sun = true, sun_pos = V(8000, 0, 6000);
+            furnace("  lit by a sun", camera, center, 0, 0.5 / M_PI * 0.6 * exp(-1.5) * passed, failed);
+            sun = false;
+        }
+        varying = deepening = summing = seen = false, sky = 1, camera_fog = none, sun_pos = SUN, bounces = 64;
+    }
+    {
         // Subsurface scattering at Blender's limits, 12 bounces, 4 diffuse, 4 glossy, none in a volume: white returns all
         // the sky's light, its samples summed or resampled, dense too, and skin what the walk apart returns by channel
         const uint32_t limits = fkBounceLimits;
@@ -3125,6 +3247,7 @@ int main(int argc, char** argv) {
         sky = 1, subsurface = seen = resampled = summing = false;
     }
     sameMixed(failed);
+    behindParting(failed);
     hiddenKinds(failed);
     return failed;
 }

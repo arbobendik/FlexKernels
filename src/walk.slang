@@ -62,8 +62,8 @@ static const uint SUBSURFACE_MOST = 1u << 20u;
 // => at 2 l it is there after k / 4 steps, and a^k = (a^4)^(k / 4): the albedo becomes a^4
 static const uint SUBSURFACE_DOUBLING = 4096u;
 static const uint MANIFOLD_MAX_ITER = 20u;
-// Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M / t, w_t = t / M
-static const uint MANIFOLD_SURE_TRIALS = 64u;
+// Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M (M - 1) / (t (t - 1)), at most 2 M trials expected
+static const uint MANIFOLD_SURE_TRIALS = 1024u;
 // Same solution: |p_i - p_i*| < max(MANIFOLD_SAME d_i, MANIFOLD_ULPS r_i), d_i = |p_i - p_i-1|,
 // r_i = |p_i| + |dp/du| + |dp/dv| >= |corners|; converged: sum |C_i|^2 < sum (MANIFOLD_EPS + MANIFOLD_ULPS r_i / d_i)^2
 static const float MANIFOLD_SAME = 1e-4f;
@@ -87,10 +87,11 @@ public static const uint LOBE_NONE = 3u;
 // The kind of a ray no bounce sent off, the camera's, beside bounceKind's
 public static const uint KIND_CAMERA = 30u;
 
-// Dispersion apart: a path keeps its three colors, F_rgb, through glass of its d line's index, and the light's parting is
-// added on the same random numbers s, P_l the path at wavelength l's indices and P_d the one at the d line's:
-// F(s) = F_rgb(P_d) + n (w(l) / p(l)) (F(P_l, l) - F(P_d, l)), n = DISPERSION_EVERY at every nth sample of a pixel, else 0.
-// E_l[w / p F(P_d, l)] = F_rgb(P_d): unbiased for any n(s) not of l. The difference is small where the colors leave the
+// Dispersion apart: a path keeps its three colors, F, through glass of its d line's index, and the light's parting is
+// added on the same random numbers s, P_l the path at wavelength l's indices and P_d the one at the d line's, F(l) the
+// light at l of three colors (upsample). Tints and media are the scene's colors on every path, l chooses indices alone:
+// F(s) = F(P_d) + n (w(l) / p(l)) (F(P_l)(l) - F(P_d)(l)), n = DISPERSION_EVERY at every nth sample of a pixel, else 0.
+// E_l[w / p F(P_d)(l)] = F(P_d): unbiased for any n(s) not of l. The difference is small where the colors leave the
 // glass side by side, as through a wall; where they part by more than DISPERSION_APART, the angle between the d and the F
 // line, P_d ends there and n = 1, so that nothing but P_l lights what lies past.
 // Every 4th: from 1 to 8 at walls of 3.5 mm each less noise by the rays traced, but 8 leaves five times 4's colored specks
@@ -401,6 +402,7 @@ func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Mediu
         if (dot(dir, n) > 0.0f) {
             sides.front = scene.outsideMedium(hit);
             sides.fillings.z = UINT_MAX;
+            if (scene.varyingUsed()) sides.fillings.z = scene.outsideFills(hit);
         }
     }
     return sides;
@@ -499,6 +501,8 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
 }
 
 [CudaDeviceExport] public func resamplingTarget(f: float3) -> float { return rgb_to_greyscale(abs(f)); }
+// Light added unresampled, none where it is no finite number, as offer turns it away
+func finite(f: float3) -> float3 { return select(float3(0.0f), f, resamplingTarget(f) < 3.0e38f); }
 
 // Weighted reservoir sampling (Sec. 6.3): w_sum += w, candidate kept with probability w / w_sum
 [CudaDeviceExport] public func offer(inout sel: Selection, candidate: Reservoir, weight: float3) {
@@ -780,7 +784,13 @@ SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
 SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
 #define SCENE_DECL_CUDA(T, N, P, C) public T N P;
+#ifdef FK_BDPT
+#define WGSL_SPHERE "uniforms_float.scene_sphere"
+#else
+#define WGSL_SPHERE "vec4<f32>(0.0)"
+#endif
 #define SCENE_LIST_1(X, XB) \
+    /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
     X(Hit, traverseInstanceBVH, \
         (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed, uint kind), \
         "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5, $6)") \
@@ -817,7 +827,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, subsurfaceUsed, (), false, "fcptSubsurfaceUsed()") \
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     XB(bool, dispersionUsed, (), dispersiveUsed(), "fcptDispersionUsed()") \
-    XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
+    XB(bool, lampsUsed, (), lampsFeature(), "fcptLampsUsed()") \
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     XB(bool, mediaUsed, (), false, "fcptMediaUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
@@ -851,7 +861,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* SMS at a vertex (manifoldSample), its one compiled copy: on CUDA a direct callable of the host's */ \
     X(float3, manifoldCallable, (ManifoldVertex v, uint seed, float3 throughput, float3 spectral_weight), \
         "vec3<f32>(0.0)", "fcptManifoldCallable($0, $1, $2, $3)") \
+    /* The medium a ray leaving a volume through the face of hit enters, and its key where it varies, else UINT_MAX */ \
     X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
+    X(uint, outsideFills, (Hit hit), "0xFFFFFFFFu", "fcptOutsideFills($0)") \
     /* Of a volume alone's face, the volume alone a ray leaving it enters, else UINT_MAX */ \
     X(uint, outsideAlone, (Hit hit), "0xFFFFFFFFu", "fcptOutsideAlone($0)") \
     /* Medium the camera is in, its varying material key and its volume alone's, each else UINT_MAX */ \
@@ -874,6 +886,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(uint4, lightTrail, (uint j), "access_light_tree(access_light_tree(0u).y + $0)", "fcptLightTrail($0)") \
     X(bool, slotLeaf, (uint n, uint j, uint4 trail_texel), "($2.z == $0)", "fcptSlotLeaf($0, $1)") \
     X(Light, light, (uint index), "lights[$0]", "fcptLight($0)") \
+    /* The sphere bounding the scene's surfaces, radius 0 where the host tells none */ \
+    X(float4, sceneSphere, (), WGSL_SPHERE, "fcptSceneSphere()") \
     X(uint, triangleOffset, (uint instance_index), "(instance_uint[$0 * INSTANCE_UINT_SIZE] / TRIANGLE_SIZE)", \
         "fcptTriangleOffset($0)") \
     X(float3, calculatePointLightContrib, (uint index, float3 dir, uint depth, uint lobe, float length), \
@@ -961,18 +975,18 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptReservoirTemporal($0, $1)")
 #ifdef FK_BDPT
 // The bidirectional walk's camera and film: light tracing's splat, the camera seen from a point, its ray densities,
-// the sphere bounding the scene a light subpath from the sky or the sun starts on, and the starts' lights: the sun lamp
-// (UINT_MAX none), the shares of light subpaths starting from the sky and from the sun (asuint), whether the scene has
-// volumes (bit 0) and, past it, the light subpaths per sample asked (0: one per pixel); the light slot the rest
-// start from by u, by power past the sun and soft lamps, and its share of them
+// and the starts' lights: the sun lamp (UINT_MAX none), the shares of light subpaths starting from the sky, past the
+// scene's sphere, and from the sun (asuint), whether the scene has volumes (bit 0) and, past it, the light subpaths per
+// sample asked (0: one per pixel); the light slot the rest start from by u, by power past the sun and soft lamps, and
+// its share of them; the bounces a lamp's light takes at most, straight passes uncounted, UINT_MAX without a limit
 #define SCENE_BDPT(X) \
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
     X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
-    X(float4, sceneSphere, (), "uniforms_float.scene_sphere", "fcptSceneSphere()") \
     X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
     X(uint, bdptPick, (float u), "bdptPick($0)", "fcptBdptPick($0)") \
-    X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)")
+    X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)") \
+    X(uint, lampLimit, (uint index), "lampLimit($0)", "fcptLampLimit($0)")
 #endif
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
@@ -1087,10 +1101,9 @@ float2 cellsSpan(float4 c, float3 d) {
 //   the volume alone's at t: it passed t, as passing d
 // flightWeight's terms, each at most 3 as e >= s; shadow rays draw none, exp(-e d). The draws depend on the uniforms
 // alone, not on the throughput, so a replay of the same uniforms meets the same collisions under the same PDF
-// wavelength > 0: a spectral path's, whose media have their coefficients there, as a constant one's do, in all channels
 float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 origin, float3 direction, float distance,
     inout uint state, inout float3 weight, inout float3 glowed, MediumRay ray, bool passing = false,
-    bool absorbing = false, float wavelength = 0) {
+    bool absorbing = false) {
     const uint material = materials.x;
     const bool alone = materials.y != UINT_MAX;
     const bool apart = material == UINT_MAX;  // The medium around constant
@@ -1185,11 +1198,6 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         Medium at = {}, part = {};
         if (material != UINT_MAX) at = scene.mediumAt(material, origin + direction * along, direction, ray, glow);
         if (alone && adds) part = scene.mediumAt(materials.y, origin + direction * along, direction, ray, lone);
-        if (scene.dispersionUsed() && wavelength > 0) {
-            at.scatter = float3(upsample(at.scatter, wavelength)), at.extinction = float3(upsample(at.extinction, wavelength));
-            part.scatter = float3(upsample(part.scatter, wavelength));
-            part.extinction = float3(upsample(part.extinction, wavelength));
-        }
         const float own = (at.scatter.x + at.scatter.y + at.scatter.z) / 3, theirs = (part.scatter.x + part.scatter.y
             + part.scatter.z) / 3;
         at.scatter = at.scatter + part.scatter;
@@ -1245,6 +1253,11 @@ func largest(corners: float3x3) -> float {
 // float's rounding u = 2^-24, doesn't meet it nor one it lies in, and meets every other one between
 [ForceInline] func offFace(p: float3, n: float3, size: float) -> float3 {
     return p + FACE_ROUNDING * size * n;
+}
+// The largest coordinate a surface of the scene can have, 0 where the host doesn't tell
+func sceneSize<S: IScene>(scene: S) -> float {
+    let sphere: float4 = scene.sceneSphere();
+    return select(0.0f, largest(sphere.xyz) + sphere.w, sphere.w > 0.0f);
 }
 
 // Shadow test from origin lifted along lift_n over light_dir to its end, off any face there (light, the hit it ends on,
@@ -1379,10 +1392,12 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         emitter_point = point;
         sample.dir = normalize(point - start);
         sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
-        // A flat lamp may lie on a wall, whose hits err by its size, not known here: short of it by a margin
-        if (lamp) shadow = sample.dir * shadowLength(point - start);
-        else shadow = offFace(point, normalize(normal) * sign(dot(normal, start - point)),
-            largest(t) + length(point - start)) - start;
+        // A flat lamp may lie on a wall, whose hits err by its size, at most the scene's; where that isn't told, short of
+        // it by a margin
+        let size: float = select(largest(t), sceneSize(scene), lamp);
+        if (size > 0.0f) shadow = offFace(point, normalize(normal) * sign(dot(normal, start - point)),
+            size + length(point - start)) - start;
+        else shadow = sample.dir * shadowLength(point - start);
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
         init_random_state, emitter);
@@ -1511,7 +1526,7 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
         for (var i: uint = 0u; i < 6u; i++) mis[i] = density;
         return;
     }
-    BSDF(in_dir, dir, surface.smooth_n, pathMaterial(surface.material, wavelength), eta.x, eta.y, refracted, facets,
+    BSDF(in_dir, dir, surface.smooth_n, surface.material, eta.x, eta.y, refracted, facets,
         surface.random_state, terms, pdfs);
     if (skip_slot < 6u) pdfs[skip_slot] = 0.0f;
     mis = pdfs;
@@ -1525,7 +1540,7 @@ func facetsToward(in_dir: float3, dir: float3, surface: Surface, wavelength: flo
         return closuresToward(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
             wavelength, refracted, surface.random_state, density, competing, sky);
     }
-    let material: Material = pathMaterial(surface.material, wavelength);
+    let material: Material = surface.material;
     if (!bouncesOn(material, eta.x, eta.y)) return float3(0.0f);
     return glassToward(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets, surface.random_state,
         density, competing, sky);
@@ -1616,6 +1631,8 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != far),
         dir);
     let front: bool = dot(context.side, dir) > 0.0f;
+    // Out of subsurface scattering, by the switch of diffuse light (crossMedium)
+    let skin: bool = is_inside && surfaceEncloses(surface) && withinSubsurface(scene, surfaceVolume(surface).g);
     var passed: float3[3];
     var asked: uint = 0u;
     for (var i: uint = 0u; i < 6u; i++) {
@@ -1623,7 +1640,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
             // A metal's slot 0 is glossy
             let lobe: uint = select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !far);
             // A diffuse lobe reaches past the face by its translucent share alone
-            let kind: uint = bounceKind(lobe, i == 0u && far);
+            let kind: uint = select(bounceKind(lobe, i == 0u && far), BOUNCE_DIFFUSE, skin);
             if (((asked >> (kind / 6u)) & 1u) == 0u) {
                 // A diffuse lobe's by the shadow rays' switch, what the vertex lies in too
                 let outside: bool = kind != BOUNCE_DIFFUSE && scene.insideVeiled(ray, kind);
@@ -2031,8 +2048,7 @@ func m2Apply(a: float4, u: float2) -> float2 { return float2(a.x * u.x + a.y * u
 func m2Det(a: float4) -> float { return a.x * a.w - a.y * a.z; }
 func m2Inverse(a: float4) -> float4 { return float4(a.w, -a.y, -a.z, a.x) / m2Det(a); }
 
-// x -> hits[0..k-1] -> L; m_i, ior_i(λ), alpha_i, lobe_i fixed by the seed; drawn: vertex of the λ draw (0: the
-// path's λ, MANIFOLD_CHAIN: none)
+// x -> hits[0..k-1] -> L; m_i, ior_i(λ), alpha_i, lobe_i fixed by the seed, λ the path's or the seed's draw
 struct ManifoldChain {
     Hit hits[MANIFOLD_CHAIN];
     float3 m[MANIFOLD_CHAIN]; float ior[MANIFOLD_CHAIN]; float alpha[MANIFOLD_CHAIN]; bool refracting[MANIFOLD_CHAIN];
@@ -2040,7 +2056,7 @@ struct ManifoldChain {
     // 1 where the host's face normal is its corners' cross product, -1 where mirrored: one for all of an instance's
     // triangles, from a geometry_n the host doesn't turn to the ray
     float outward[MANIFOLD_CHAIN];
-    uint k, drawn; float wavelength; float3 spectral_weight;
+    uint k; float wavelength; float3 spectral_weight;
 }
 
 // The kind of the ray that leaves caster i - 1, or x, whose lobes the solver sums and takes for diffuse ones
@@ -2265,7 +2281,7 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
                 normalize(manifoldPoint(scene, hit) - prev), 0.0f);
             if (c.wavelength == 0.0f && scene.dispersionUsed() && dispersive(surf.material)) {
                 let drawn: float2 = sampleWavelength(random(rng));
-                c.wavelength = drawn.x; c.spectral_weight = wavelengthWeights(drawn.x) / drawn.y; c.drawn = i;
+                c.wavelength = drawn.x; c.spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
             }
             c.refracting[i] = surf.material.transmission > 0.0f && surf.material.ior != 1.0f;
             c.ior[i] = select(surf.material.ior, dispersedIor(surf.material.ior, surf.material.dispersion,
@@ -2320,9 +2336,10 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
 
 // Unbiased SMS solver connecting vertex v through a refractive/reflective caster, or a chain of them, to light L
 // p(p*) = p D(m) |det dC/dA|, p the share of seeds whose walk reaches p*; K the first fresh trial that re-finds it,
-// M = MANIFOLD_SURE_TRIALS, n_t = min(t, 2^32 - 1), R_t = R_t-1 [u_t mod n_t != 0] past M, u_t uniform in
-// 0..floor(2^32 / n_t) n_t - 1: E[R_t] = prod_{s=M+1..t} (n_s - 1) / n_s, w_t = 1 / E[R_t] = max(t / M, 1) till 2^32 - 1
+// M = MANIFOLD_SURE_TRIALS, R_t = R_t-1 [u_t mod t >= 2] past M, u_t uniform in 0..floor(2^32 / t) t - 1:
+// E[R_t] = prod_{s=M+1..t} (s - 2) / s = M (M - 1) / (t (t - 1)), w_t = 1 / E[R_t], 1 up to M
 // E[N] = 1 + sum_{t>=1} P(K > t) E[R_t] w_t = sum_{t>=0} (1 - p)^t = 1 / p
+// E[trials] <= 1 + M + sum_{t>M} E[R_t-1] = 2 M + 1 whatever p, by R_t of 1 / t^2, not 1 / t; t meets 2^32 at P < 6e-14
 // => contrib N
 // A one-sided light shines from its back -L_n; a sphere of radius L_r from within as well, as the path tracer sees it:
 // p = L - d wo inside it iff |p - c|^2 = L_r^2 + 2 L_r d L_n.wo + d^2 < L_r^2 <=> d < -2 L_r L_n.wo
@@ -2345,9 +2362,9 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
     var slots: uint = 0u;
     var c: ManifoldChain = {};
     // A flat path's chains part their light, as its three-coloured one's do
-    c.wavelength = frac(v.wavelength); c.spectral_weight = spectral_weight; c.drawn = select(MANIFOLD_CHAIN, 0u, v.wavelength > 0.0f);
-    var counted: uint = 0u; var weight: float = 0.0f; var tail: float = 0.0f;
-    for (var t: uint = 0u; ; t = select(t + 1u, t, t == 0xFFFFFFFFu)) {
+    c.wavelength = frac(v.wavelength); c.spectral_weight = spectral_weight;
+    var counted: uint = 0u;
+    for (var t: uint = 0u; ; t++) {
         let x_seed: float3 = select(x_proj, x_back, sided && random(rng) < 0.5f);
         let seed_hit: Hit = scene.sampleManifoldCaster(x_seed, axis, float3(random(rng), random(rng), random(rng)));
         if (t == 0u && seed_hit.instance_index == UINT_MAX) return float3(0.0f);
@@ -2383,12 +2400,9 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             if (t > MANIFOLD_SURE_TRIALS) {
                 rng = hash(rng);
                 while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
-                if (rng % t == 0u) break;
+                if (rng % t < 2u) break;
             }
-            if (t == 0xFFFFFFFFu) {
-                weight = select(float(t) / float(MANIFOLD_SURE_TRIALS), weight * float(t) / float(t - 1u), tail > 0.0f);
-                tail += weight;
-            } else counted = t;
+            counted = t;
             continue;
         }
         if (!walked || !(det_area > 0.0f)) return float3(0.0f);
@@ -2417,9 +2431,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             }
             if (all(L_term == float3(0.0f))) return float3(0.0f);
         }
-        // contrib = pre post, pre: x .. segment into p_split, post: p_split's BSDF .. L
-        let split: uint = select(0u, c.drawn, c.drawn < MANIFOLD_CHAIN && v.wavelength == 0.0f);
-        var pre: float3 = throughput * f_x; var post: float3 = float3(1.0f);
+        var f: float3 = throughput * f_x;
         var p_start: float3 = x_start; var left: Hit = noHit(); var lobe_p: uint = v.context.lobe;
         var surface: bool = v.is_surface; var seg1_len: float = v.context.length;
         for (var i: uint = 0u; i < c.k; i++) {
@@ -2429,8 +2441,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             let seg1: float3 = st.p - p_start;
             let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, st.p, shading, wi_x, length(seg1));
             if (surf_p.skip || !manifoldSameCaster(surf_p.material, c, i)) return float3(0.0f);
-            let wavelength: float = select(0.0f, c.wavelength, i >= c.drawn);
-            let mat_p: Material = pathMaterial(surf_p.material, wavelength);
+            let mat_p: Material = surf_p.material;
             let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i], shading) * surfaceCoverage(surf_p);
             if (all(w_p == float3(0.0f))) return float3(0.0f);
             let t1: float3 = scene.manifoldSegment(Ray(p_start, seg1 / max(length(seg1), LEAST_NORMAL)), shadowLength(seg1),
@@ -2438,20 +2449,14 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
                 v.context.width, left, noHit());
             if (all(t1 == float3(0.0f))) return float3(0.0f);
             seg1_len = length(seg1);
-            var beer: float3 = float3(1.0f);
-            if (mat_p.transmission > 0.0f && arrivesBehind(wi_x, st.n_g)) {
-                beer = beerLambert(seg1_len, pathMaterial(surf_p.material, select(0.0f, c.wavelength,
-                    v.wavelength > 0.0f || i > c.drawn)).absorption);
-            }
+            if (mat_p.transmission > 0.0f && arrivesBehind(wi_x, st.n_g)) f *= beerLambert(seg1_len, mat_p.absorption);
             let g_gen: float = abs(dot(st.n_g, st.v_p)) / (st.d1 * st.d1 * select(1.0f, det_area, i == 0u));
-            if (i <= split) pre = pre * t1 * beer; else post = post * t1 * beer;
-            if (i < split) pre = pre * (w_p * g_gen); else post = post * (w_p * g_gen);
+            f *= t1 * w_p * g_gen;
             let faced_n: float3 = select(st.n_g, -st.n_g, facingSign(mat_p.transmission, st.n_g, wi_x) < 0.0f);
             let sides: MediumSides = mediumSides(scene, surf_p, faced_n, Medium(float3(0.0f), ext_1, 0.0f), fill_1, wi_x,
                 hit_star);
             let front_p: bool = (dot(st.wo_p, st.n_g) > 0.0f) == (dot(st.n_g, faced_n) > 0.0f);
             ext_1 = select(sides.behind.extinction, sides.front.extinction, front_p);
-            ext_1 = select(ext_1, float3(upsample(ext_1, wavelength)), wavelength > 0.0f);
             fill_1 = select(front_p, sides.fillings.zw, sides.fillings.xy);
             // On the side of the face that wo_p leaves by, also where the shaded normal points through it
             let along: bool = (dot(st.n_g, st.wo_p) > 0.0f) == (dot(st.n_g, st.n_s) > 0.0f);
@@ -2470,11 +2475,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             L_soft), ext_1, fill_1, hash(shading ^ 0x27d4eb2fu),
             seen_b + c.k, lobe_p, true, seg1_len, v.context.width, left, L_hit);
         if (all(t2 == float3(0.0f))) return float3(0.0f);
-        post = post * t2 * L_term;
-        // λ drawn at p_split: w(λ) / p(λ) upsample(pre) upsample(post)
-        contrib = select(pathColor(pre * post, spectral_weight, v.wavelength),
-            c.spectral_weight * upsample(pre, c.wavelength) * upsample(post, c.wavelength),
-            c.drawn < MANIFOLD_CHAIN && v.wavelength == 0.0f);
+        contrib = pathColor(f * t2 * L_term, c.spectral_weight, c.wavelength);
         let mag: float = resamplingTarget(contrib);
         if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
         for (var i: uint = 0u; i < c.k; i++) {
@@ -2483,9 +2484,10 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             dup_tol2[i] = dup_tol * dup_tol;
         }
     }
-    // sum_{s=1..counted} max(s / M, 1) = min(counted, M) + max(counted (counted + 1) - M (M + 1), 0) / 2M
+    // sum_{s=1..n} w_s = min(n, M) + max(n (n^2 - 1) - M (M^2 - 1), 0) / (3 M (M - 1)), as sum_{s=1..n} s (s - 1) =
+    // n (n^2 - 1) / 3
     let m: float = float(MANIFOLD_SURE_TRIALS); let n: float = float(counted);
-    return contrib * (1.0f + min(n, m) + max(n * (n + 1.0f) - m * (m + 1.0f), 0.0f) / (2.0f * m) + tail);
+    return contrib * (1.0f + min(n, m) + max(n * (n * n - 1.0f) - m * (m * m - 1.0f), 0.0f) / (3.0f * m * (m - 1.0f)));
 }
 
 // cos_theta_o = -1: no cone culling, casters bend light from any side
@@ -2595,6 +2597,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     ended = Shift(float3(0.0f), 0.0f);
     let varying: bool = scene.varyingUsed() && any(filling != UINT_MAX);
     let subsurface: bool = withinSubsurface(scene, g_in);
+    // What subsurface scattering sends out is diffuse light by its kind, as the diffuse surface it stands for
+    let kind: uint = select(BOUNCE_VOLUME, BOUNCE_DIFFUSE, subsurface);
     var collides: bool = any(scatter_in > 0.0f) && filling.x == UINT_MAX;
     if (filling.x != UINT_MAX) collides = abs(scene.majorant(filling.x)) > 0.0f;
     if (varying && filling.y != UINT_MAX) collides = collides || abs(scene.majorant(filling.y)) > 0.0f;
@@ -2616,7 +2620,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                 glowed, MediumRay(prev.lobe == LOBE_NONE, lobeRead(prev.lobe),
                 select(select(b, 0u, b == UINT_MAX), seenDepth(scene, b + 1u, spared, counts), scene.passesSeen()),
                 select(hit.distance, hit.distance + distance(nee_vertex.origin, ray.origin), scene.passesSeen()),
-                0.0f), false, false, wavelength);
+                0.0f));
             scatter_in = medium.scatter, extinction_in = medium.extinction, g_in = medium.g;
         } else if (collides) {
             // c = floor(3 u), PDF_c(t) = scatter_c * exp(-scatter_c * t)
@@ -2636,7 +2640,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         }
         scene.scattered(scatter_in, extinction_in);
         if (varying && !replay && b + 1u <= last_b) {
-            sel.glow += pathColor(throughput * glowed, spectral_weight, wavelength) / density;
+            sel.glow += finite(pathColor(throughput * glowed, spectral_weight, wavelength) / density);
         }
         glowed = float3(0.0f);
         b++;
@@ -2670,7 +2674,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width,
                 noHit(), false)
                 );
-            if (scene.veiledUsed() && (lightVeils(light) & 8u) != 0u) light.radiance = float3(0.0f);
+            if (scene.veiledUsed() && ((lightVeils(light) >> (kind / 6u)) & 1u) != 0u) light.radiance = float3(0.0f);
             // radiance = L * T / PDF_light
             // f = throughput * p(mu) * radiance * w_light, w_light = powerHeuristic(PDF_light, p(mu))
             // Delta lights and the last bounce: no competing phase sample, w_light = 1
@@ -2720,7 +2724,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
                         spectral_weight);
                     if (any(mf != float3(0.0f))) {
-                        if (RESAMPLE && !sel.sums) sel.glow += mf / density;
+                        if (RESAMPLE && !sel.sums) sel.glow += finite(mf / density);
                         else offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain,
                             false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale,
                             density);
@@ -2745,7 +2749,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | VERTEX_SKY | select(0u, VERTEX_LAST, b >= last_b),
             phase_pdf, ray.origin, float3(0.0f), 0.0f);
         if (scene.veiledUsed()) {
-            nee_vertex.flags |= vertexTold(BOUNCE_VOLUME, arrivalLobe(b, prev.lobe), seenDepth(scene, b, spared, counts));
+            nee_vertex.flags |= vertexTold(kind, arrivalLobe(b, prev.lobe), seenDepth(scene, b, spared, counts));
             if (!subsurface && scene.insideVeiled(ray, BOUNCE_VOLUME)) {
                 scatter_in = float3(0.0f);
                 extinction_in = float3(0.0f);
@@ -2810,7 +2814,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         // Medium transmittance to the hit, and a varying medium's emission
         if (scene.varyingUsed() && any(filling != UINT_MAX)) {
             if (!replay) {
-                sel.glow += pathColor(throughput * glowed, spectral_weight, wavelength) / density;
+                sel.glow += finite(pathColor(throughput * glowed, spectral_weight, wavelength) / density);
             }
             throughput *= weight;
         } else if (any(extinction_in > float3(0.0f))) {
@@ -3201,8 +3205,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             facingRay(surface, ray.unit_direction);
             // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
             if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(extinction_in == float3(0.0f)))) {
-                throughput *= beerLambert(hit.distance, select(surface.material.absorption,
-                    float3(upsample(surface.material.absorption, wavelength)), wavelength > 0.0f));
+                throughput *= beerLambert(hit.distance, surface.material.absorption);
             }
             scatter = !surface.skip;
             // PDF_area = PDF_solid_angle * |cos_theta| / distance^2
@@ -3218,7 +3221,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let footprint: bool = scatter && prev.pdf > 0.0f && prev.pdf * geometry_density * threshold <= 1.0f
             && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
-        // First dispersive hit: P_d keeps its colours; its parts draw λ from the seed and the sample's stratum
+        // First dispersive hit: P_d keeps the d line's indices; its parts draw λ from the seed and the sample's stratum
         // f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ)
         // u = (stratum + jitter) / 128, jitter uniform: u is uniform, its strata spread over the pixel's samples
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && dispersive(surface.material)) {
@@ -3227,15 +3230,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (extractBits(r.path, PATH_STRATIFIED, 1u) == 1u) {
                 let drawn: float2 = sampleWavelength((float(extractBits(r.path, PATH_STRATUM, 7u))
                     + pcg(stream(r.seed, STREAM_WAVELENGTH)).value) / 128.0f);
-                wavelength = drawn.x;
+                wavelength = drawn.x + float(extractBits(r.path, PATH_FLAT, 1u));
                 spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
-                throughput = float3(upsample(throughput, wavelength));
-                scatter_in = float3(upsample(scatter_in, wavelength));
-                extinction_in = float3(upsample(extinction_in, wavelength));
-                wavelength += float(extractBits(r.path, PATH_FLAT, 1u));
             }
         }
-        var material: Material = pathMaterial(surface.material, wavelength);
+        var material: Material = surface.material;
         let hair: bool = scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces
         let sided: bool = hair || isTranslucent(material) || material.transmission > 0.0f;
@@ -3326,6 +3325,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 );
             var hidden: uint = 0u;
             if (scene.veiledUsed()) hidden = lightVeils(light);
+            if (inner) hidden = select(0u, 15u, (hidden & 1u) != 0u);
             if (any(light.radiance != float3(0.0f))) {
                 let competing: bool = b < last_b;
                 if (hair) {
@@ -3409,7 +3409,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 offerEnd<S, RESAMPLE>(scene, sel, here, END_EMIT, b, f, scale, density);
             }
             else if (b == 0u) {
-                sel.glow += pathColor(throughput * emission, spectral_weight, wavelength);
+                sel.glow += finite(pathColor(throughput * emission, spectral_weight, wavelength));
             }
             if (nee && any(lit != float3(0.0f))) {
                 offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput, light.dir,
@@ -3432,7 +3432,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
                     spectral_weight);
                 if (any(mf != float3(0.0f))) {
-                    if (RESAMPLE && !sel.sums) sel.glow += mf / density;
+                    if (RESAMPLE && !sel.sums) sel.glow += finite(mf / density);
                     else offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts,
                         chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale, density);
                 }
@@ -3572,7 +3572,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, behind));
             } else if (wrong_side || !unbent) {
                 nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent) | select(0u, ~((1u << VERTEX_KIND) - 1u), scene.veiledUsed());
-                if (!straight) nee_vertex.origin = ray.origin;
+                if (!straight && (scene.passesSeen() || scene.lampsUsed() || scene.veiledUsed())) {
+                    nee_vertex.origin = ray.origin;
+                }
             }
             if (arrived) {
                 if (!inverse_footprint) {
@@ -3653,9 +3655,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     filling, ray.unit_direction, hit);
                 let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced_n) > 0.0f);
                 scatter_in = select(sides.behind.scatter, sides.front.scatter, front);
-                scatter_in = select(scatter_in, float3(upsample(scatter_in, wavelength)), wavelength > 0.0f);
                 extinction_in = select(sides.behind.extinction, sides.front.extinction, front);
-                extinction_in = select(extinction_in, float3(upsample(extinction_in, wavelength)), wavelength > 0.0f);
                 g_in = select(sides.behind.g, sides.front.g, front);
                 filling = select(sides.fillings.xy, sides.fillings.zw, front);
                 if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
@@ -3668,7 +3668,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     nee_vertex.offset = select(surface.geometry_offset, - surface.geometry_offset, is_inside != through);
                 }
                 nee_vertex.flags = (nee_vertex.flags & ((1u << VERTEX_KIND) - 1u) & ~VERTEX_VIEWED)
-                    | vertexTold(bounceKind(lobe_index, through), told, seen_b);
+                    | vertexTold(select(bounceKind(lobe_index, through), BOUNCE_DIFFUSE, inner), told, seen_b);
                 // A body it lies in or just entered isn't there for a ray it is hidden from
                 if ((is_inside || any(extinction_in > float3(0.0f)) || any(filling != UINT_MAX))
                     && !withinSubsurface(scene, g_in) && scene.insideVeiled(ray, nee_vertex.kind())) {
@@ -4186,8 +4186,13 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
     if (STORE) scene.storeReservoirInitial(p, finalize(initial, 1.0f), hit);
 }
 
+// Its walks take on further items where the consumer regenerates, at one path per pixel alone; launched only then
 public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
+    // A group's threads past the image's edge, whose pixel would be the next row's
+    if (any(global_invocation_id.xy >= scene.renderSize())) {
+        return;
+    }
     var dom: Domain = {};
     let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     if (!scene.currentDomain(p, dom)) {
@@ -4360,7 +4365,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     var w_n: float[3];
     var c_n: float[3];
     var domains: uint = 0u;
-    for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
+    for (var t: uint = 0u; t < min(scene.restirNeighbours(), 3u); t++) {
         let q: int2 = partner(scene, p, t);
         partners[t] = q;
         var neighbor: Domain = {};
@@ -4378,7 +4383,7 @@ public func restir_spatial<S: IScene>(scene: S, global_invocation_id: uint3) {
     var canonical_mis: float = select(0.0f, 1.0f, count == 0.0f);
     var sel: Selection = emptySelection();
     sel.random_state = stream(stream(hash(scene.frame()), global_invocation_id.x + scene.renderSize().x * global_invocation_id.y), STREAM_SELECT + 2u);
-    for (var t: uint = 0u; t < scene.restirNeighbours(); t++) {
+    for (var t: uint = 0u; t < min(scene.restirNeighbours(), 3u); t++) {
         let q: int2 = partners[t];
         if ((domains >> t & 1u) != 0u) {
             let share: float = (c_n[t] + c_pair) / c_sum;

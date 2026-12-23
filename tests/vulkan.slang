@@ -4,6 +4,8 @@ import pathtracer;
 export public uint fkBlueNoise(uint x, uint y, uint t) { return NOISE_UNBOUND; }
 export public uint fkBlueNoiseSize() { return 512u; }
 export public bool fkRoughGlassUsed() { return true; }
+export public bool fkRoughDiffuseUsed() { return true; }
+export public bool fkThinUsed() { return true; }
 // Nor any closures: no surface of the test's has two or more
 export public Material fkClosureMaterial(uint offset, uint k) { Material material = {}; return material; }
 export public float fkClosureWeight(uint offset, uint k) { return 0.0f; }
@@ -48,6 +50,7 @@ struct TestScene : IScene {
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
     bool passesSeen() { return false; }
+    float4 sceneSphere() { return float4(0.0f, 0.0f, 0.0f, 10.0f); }
     bool veiledUsed() { return true; }
     uint lightHidden(Hit light) { return light.instance_index & 7u; }
     float3 veilTransmittance(Ray ray, float l, uint kind, uint lobe, uint depth, Hit light, uint random_state) {
@@ -83,6 +86,7 @@ struct TestScene : IScene {
             left, light);
     }
     Medium outsideMedium(Hit hit) { return Medium(float3(0.125f), float3(0.25f), 0.0f); }
+    uint outsideFills(Hit hit) { return 0xFFFFFFFFu; }
     uint outsideAlone(Hit hit) { return 0xFFFFFFFFu; }
     Medium cameraMedium(float3 direction, float distance, out uint2 filling) {
         filling = uint2(7u, 0xFFFFFFFFu);
