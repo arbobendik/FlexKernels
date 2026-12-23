@@ -1752,6 +1752,37 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
     return f;
 }
 
+// The ray off the side of a groove the view meets
+[ForceInline] func reliefFirst(in_dir: float3, surface: Surface, wavelength: float, eta: float2, facets: Facets) -> SampleBSDF {
+    if (!(fullTarget() && surfaceClosureCount(surface) >= 2u)) return sampleBSDF(in_dir, surface.smooth_n,
+        surface.material, eta.x, eta.y, facets, surface.random_state, float2(0.0f));
+    let picked: ClosurePick = closuresPick(in_dir, surface.smooth_n, surfaceClosureOffset(surface),
+        surfaceClosureCount(surface), wavelength, surface.random_state);
+    var first: SampleBSDF = sampleBSDF(in_dir, surface.smooth_n, picked.material, picked.eta.x, picked.eta.y, picked.facets,
+        surface.random_state, float2(0.0f));
+    first.throughput *= picked.total;
+    return first;
+}
+// Whether the groove may stop it, before the light samples, which its further bounces concern only then: the vertex's own
+// numbers give each lobe one direction, a cosine's, a sheen's, a gloss's and a coat's, and none stopped, neither is the
+// ray, whichever it draws; a toon's is left open, a mix's drawn. The ray itself is drawn once, past the lights
+[noinline] func reliefMay(in_dir: float3, HELD surface: Surface, wavelength: float, eta: float2, HELD facets: Facets) -> bool {
+    if (fullTarget() && surfaceClosureCount(surface) >= 2u)
+        return reliefStops(surface, reliefFirst(in_dir, surface, wavelength, eta, facets).unit_direction);
+    if (surface.material.transmission > 0.0f || bouncesOn(surface.material, eta.x, eta.y)) return true;
+    let n: float3 = surface.smooth_n;
+    let u: float2 = drawPair(surface.random_state, NOISE_DIR_1);
+    if (reliefStops(surface, tangentToWorld(sampleCosWeightedHemisphere(u.x, u.y), n))
+        || reliefStops(surface, normalize(reflect(in_dir, facets.h)))) return true;
+    if (sheenUsed() && rgb_to_greyscale(surface.material.sheen) > 0.0f && reliefStops(surface, sheenDirection(u, n))) return true;
+    if (coatUsed() && surface.material.coat > 0.0f
+        && reliefStops(surface, normalize(reflect(in_dir, facets.coat_h)))) return true;
+#ifdef FK_TOON
+    if (isToon(surface.material)) return true;
+#endif
+    return false;
+}
+
 // A light sample by the surface's lobes, those that don't reach it left out, each weighed against its density where
 // competing, not for a delta light's
 // radiance = L / PDF_light
