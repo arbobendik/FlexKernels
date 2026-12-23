@@ -1837,10 +1837,10 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
     return true;
 }
 
-// A ray off a groove that its other side stops, bounced on until it leaves; its pdf as bounceOn's, 0 of a last lobe
-// without spread
+// A ray off a groove that its other side stops, bounced on until it leaves, and what each bounce sends toward two samples of
+// lights by the way; its pdf as bounceOn's, 0 of a last lobe without spread
 [noinline] func reliefOn(surface: Surface, first: SampleBSDF, wavelength: float, inout toward: Toward,
-    hidden: uint = 0u) -> SampleBSDF {
+    hidden: uint, inout second: Toward, second_hidden: uint) -> SampleBSDF {
     var G: float3 = surfaceRelief(surface);
     let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
     let glass: bool = surface.material.transmission > 0.0f;
@@ -1889,26 +1889,33 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
             eta = wavelengthEta(material, - out_side * dot(m, ray.unit_direction), wavelength);
             throughput *= picked.total;
         } else facets = drawFacets(ray.unit_direction, m, material, state);
-        let beyond: bool = glass && dot(m, toward.l) < 0.0f;
-        let side: float = select(1.0f, -1.0f, beyond);
-        if (toward.density > 0.0f && !(reliefAhead(side * m, side * G, select(height, 1.0f - height, beyond), toward.l) > 0.0f)) {
-            var terms: float3[6];
-            var pdfs: float[6];
-            BSDF(ray.unit_direction, toward.l, m, material, eta.x, eta.y, beyond, facets, state, terms, pdfs);
-            // By the kind it leaves by: through glass where it ends past the face, else glossy, a metal's wide lobe too, or
-            // diffuse
-            let past: bool = crossed != beyond;
-            let metal: bool = diffuseLobe(material) == LOBE_METAL;
-            let bent: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
-            if (bouncesOn(material, eta.x, eta.y) && ((hidden >> (bent / 6u)) & 1u) == 0u) toward.lit += throughput
-                * glassToward(ray.unit_direction, toward.l, m, material, eta.x, eta.y, beyond, facets, state, toward.density,
-                    toward.competing && metAlso(hidden >> 4u, bent), toward.sky);
-            for (var k: uint = 0u; k < 6u; k++) {
-                let kind: uint = select(bent, BOUNCE_DIFFUSE, !past && (k == 3u || k == 4u || (k == 0u && !metal)));
-                if (!(pdfs[k] > 0.0f) || ((hidden >> (kind / 6u)) & 1u) != 0u) continue;
-                let ratio: float = select(0.0f, pdfs[k] / toward.density, toward.competing && metAlso(hidden >> 4u, kind));
-                toward.lit += throughput * terms[k] * (pdfs[k] / select(1.0f + ratio * ratio, toward.density * (1.0f + ratio),
-                    toward.sky));
+        for (var place: uint = 0u; place < 2u; place++) {  // One place for both, as towardLobes
+            var aim: Toward = toward;
+            if (place == 1u) aim = second;
+            if (!(aim.density > 0.0f)) continue;
+            let masked: uint = select(second_hidden, hidden, place == 0u);
+            var sent: float3 = float3(0.0f);
+            let beyond: bool = glass && dot(m, aim.l) < 0.0f;
+            let side: float = select(1.0f, -1.0f, beyond);
+            if (!(reliefAhead(side * m, side * G, select(height, 1.0f - height, beyond), aim.l) > 0.0f)) {
+                var terms: float3[6];
+                var pdfs: float[6];
+                BSDF(ray.unit_direction, aim.l, m, material, eta.x, eta.y, beyond, facets, state, terms, pdfs);
+                // By the kind it leaves by: through glass where it ends past the face, else glossy, a metal's wide lobe too, or
+                // diffuse
+                let past: bool = crossed != beyond;
+                let metal: bool = diffuseLobe(material) == LOBE_METAL;
+                let bent: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
+                if (bouncesOn(material, eta.x, eta.y) && ((masked >> (bent / 6u)) & 1u) == 0u) sent += throughput
+                    * glassToward(ray.unit_direction, aim.l, m, material, eta.x, eta.y, beyond, facets, state, aim.density,
+                        aim.competing && metAlso(masked >> 4u, bent), aim.sky);
+                for (var k: uint = 0u; k < 6u; k++) {
+                    let kind: uint = select(bent, BOUNCE_DIFFUSE, !past && (k == 3u || k == 4u || (k == 0u && !metal)));
+                    if (!(pdfs[k] > 0.0f) || ((masked >> (kind / 6u)) & 1u) != 0u) continue;
+                    let ratio: float = select(0.0f, pdfs[k] / aim.density, aim.competing && metAlso(masked >> 4u, kind));
+                    sent += throughput * terms[k] * (pdfs[k] / select(1.0f + ratio * ratio, aim.density * (1.0f + ratio),
+                        aim.sky));
+                }
             }
         }
         ray = sampleBSDF(ray.unit_direction, m, material, eta.x, eta.y, facets, state, float2(0.0f));
@@ -1925,9 +1932,10 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
     if (!(surfaceGroove(surface) > 0.0f) || !(surface.material.transmission > 0.0f || dot(surfaceRelief(surface), l) > 0.0f))
         return float3(0.0f);
     var toward: Toward = Toward(l, density, competing, sky, float3(0.0f));
+    var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
     var first: SampleBSDF = reliefFirst(in_dir, surface, wavelength, eta, facets);
     if (any(first.throughput != float3(0.0f)) && reliefStops(surface, first.unit_direction))
-        reliefOn(surface, first, wavelength, toward, hidden);
+        reliefOn(surface, first, wavelength, toward, hidden, none, 0u);
     return toward.lit;
 }
 
@@ -4145,7 +4153,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     bsdf_sampled.throughput *= closure_total;
                     closure_total = float(closure_total > 0.0f);  // Within its throughput already
                     var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
-                    bsdf_sampled = reliefOn(surface, bsdf_sampled, wavelength, none);
+                    var other: Toward = none;
+                    bsdf_sampled = reliefOn(surface, bsdf_sampled, wavelength, none, 0u, other, 0u);
                     grooved = true;
                 }
                 // No closure of any weight, or a hair sample of no density: the path ends
