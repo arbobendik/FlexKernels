@@ -330,24 +330,24 @@ func bdptAdd(a: uint, b: uint) -> uint {
 // The surfaces a connection edge crosses short of its end, each a transparent pass of the path tracer's sampled edges:
 // lamps and straight passes; own, the surface the edge leaves (none from the camera), never met again, as its shadow
 // query has it
-func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3, own: Hit) -> uint {
+func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3, own: Hit, limits: uint, inout counts: uint) {
+    if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) >= 30u) return;
     let toward: float3 = target - origin;
     let reach: float = length(toward);
     var ray: Ray = Ray(origin, normalize(toward));
     var along: float = 0.0f;
     var left: Hit = own;
-    var passes: uint = 0u;
-    for (; passes < 32u; passes++) {
+    for (var passes: uint = 0u; passes < 32u; passes++) {
         let hit: Hit = scene.traverseInstanceBVH(ray, true, reach - along, left.is_point_light == 0u, left, false, KIND_CAMERA,
             along);
         if (hit.instance_index == UINT_MAX || !(hit.distance < reach - along)) {
             break;
         }
+        counts = counted(counts, BOUNCE_TRANSPARENT);
         along += hit.distance;
         ray.origin += hit.distance * ray.unit_direction;
         left = hit;
     }
-    return passes;
 }
 
 // The light tree's solid-angle density at the light point of slot j as sampled from the surface at p, its smooth
@@ -657,10 +657,7 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
         return;
     }
     var counts: uint = vertex.counts;
-    for (var passes: uint = select(0u, bdptPasses(scene, seen.start, lifted, noHit()),
-        extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u); passes > 0u; passes--) {
-        counts = counted(counts, BOUNCE_TRANSPARENT);
-    }
+    bdptPasses(scene, seen.start, lifted, noHit(), limits, counts);
     let camera_area: float = scene.cameraPdf(seen.start, - e).pdf_dir * cos_y / d2;
     let first: float = bdptFirst(scene, vertex, nee, start);
     var color: float3 = float3(0.0f);
@@ -832,8 +829,7 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
     eta = wavelengthEta(material, dot(camera.smooth_n, o), wavelength);  // The picked closure's own IOR's
     var reweigh: float = select(0.0f, bdptWeight(camera, picked) / picked_weight, picked_weight > 0.0f);
     let refracted: bool = dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l) <= 0.0f;
-    let slot: uint = sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
-        - select(0u, 2u, sampled.lobe == LOBE_TOON) - select(0u, 7u, sampled.lobe == LOBE_METAL);
+    let slot: uint = lobeSlot(sampled.lobe);
     if (bdptRelief()) reweigh *= bdptGrooved(surface, camera, y.l, o, side_n, wavelength, !(sampled.pdf > 0.0f),
         bdptSlotKind(slot, refracted));
     if (!(sampled.pdf > 0.0f)) {
@@ -976,10 +972,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
                 let cos_out: float = abs(dot(surface.geometry_n, o));
                 // y's label: the kind of bounce of the lobe sampled, across the face or not between its camera's side
                 // and its light's
-                let kind: uint = bdptSlotKind(sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
-                    - select(0u, 2u, sampled.lobe == LOBE_TOON) - select(0u, 5u, sampled.lobe == LOBE_METAL),
-                    dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l)
-                    <= 0.0f);
+                let kind: uint = bounceKind(sampled.lobe, sampled.lobe == LOBE_DIFFUSE
+                    && dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l) <= 0.0f) / 6u;
                 if (y.index >= 2u) counts = counted(counts, 6u * kind);
                 else start.first = lobeRead(sampled.lobe);
                 if (sampled.pdf > 0.0f) {
@@ -1411,10 +1405,7 @@ func bdptJoin<S: IScene>(scene: S, surface: Surface, medium: bool, g: float, nee
         return float3(0.0f);
     }
     var joined: uint = bdptAdd(counts, y.counts);
-    for (var passes: uint = select(0u, bdptPasses(scene, p + nee.offset * lift_z, lift_y, context.own),
-        extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u); passes > 0u; passes--) {
-        joined = counted(joined, BOUNCE_TRANSPARENT);
-    }
+    bdptPasses(scene, p + nee.offset * lift_z, lift_y, context.own, limits, joined);
     let camera_forward: float3 = bdptVertexDensity(surface, medium, g, in_dir, e, hero);
     let camera_reverse: float3 = bdptVertexDensity(surface, medium, g, - e, - in_dir, hero);
     let first: float = bdptFirst(scene, y, light_nee, start);

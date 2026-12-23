@@ -1955,6 +1955,11 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
 [ForceInline] func slotLobe(i: uint) -> uint {
     return select(select(select(i, LOBE_COAT, i == 5u), LOBE_TOON, i == 4u), LOBE_SHEEN_VELVET, i == 3u);
 }
+// and the slot of a lobe, a metal's the diffuse one's
+[ForceInline] func lobeSlot(lobe: uint) -> uint {
+    return lobe - select(0u, 1u, lobe == LOBE_SHEEN_VELVET) - select(0u, 2u, lobe == LOBE_TOON)
+        - select(0u, 7u, lobe == LOBE_METAL);
+}
 
 // skySeen's sum with the world toward dir as the ray leaving by each lobe at depth sees it; a call of its own on every
 // target, so the sky sample's own code stays main's
@@ -3688,8 +3693,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                         && isTranslucent(material) && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
                     BSDF(ray.unit_direction, dir, surface.smooth_n, material, eta.x, eta.y, crossing, facets,
                         surface.random_state, throughputs, pdfs);
-                    let slot: uint = lobe_index - select(0u, 1u, lobe_index == LOBE_SHEEN_VELVET)
-                        - select(0u, 2u, lobe_index == LOBE_TOON) - select(0u, 7u, lobe_index == LOBE_METAL);
+                    let slot: uint = lobeSlot(lobe_index);
                     // Directions the lobe can't sample carry no throughput
                     if (pdfs[slot] > 0.0f && !(scene.reliefUsed() && reliefStops(surface, dir))) {
                         lobe = SampleBSDF(dir, throughputs[slot] * closure_total, surface.random_state,
