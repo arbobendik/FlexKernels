@@ -1325,8 +1325,9 @@ static const float3 METAL_TURNS = float3(0.599f, 0.620f, 0.368f);  // e of each
     return select(float3(1.0f), pass, passed)
         / sqrt(max(pass + (mean - pass) * pow(a2 * b / max(mu * mu + a2 * (fit.z + b), LEAST_NORMAL), turn), float3(LEAST_NORMAL)));
 }
-// p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
-[noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
+// p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal; the
+// material HELD, as a copy for each call would stand in the memory of every thread of a scene without layers too
+[noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, HELD material: Material) -> float3 {
     let coat_frame: CoatFrame = coatFace(material, n_i);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     var mean: float3 = known;
