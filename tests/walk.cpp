@@ -47,7 +47,7 @@ static float halved(uint32_t depth) { return passes_halve && depth >> 16 ? 0.5f 
 V HookScene_hitPosition_0(Hit hit);
 static int segments = 0, misfits = 0;
 // The mesh's geometry offset, and SMS's shadow rays that leave it, those not ending at the lamp's point apart
-static float mesh_lift = 0;
+static float mesh_lift = 0, shape_lift = 1e-4f;
 static int aimed = 0, strayed = 0;
 // Within SMS, its rays off a surface that met the mesh's face they start on again, past any start at 0
 static bool chained = false;
@@ -185,7 +185,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
-    Surface surface = {smooth, n, 1e-4f, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
+    Surface surface = {smooth, n, shape_lift, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
     if (bumps) {
         const float to = pcg(hash(state ^ 0x5bd1e995u)).value < 0.5f ? bumps : -bumps;
         surface.smooth_n = scaled(n, cosf(to)) + scaled(x, sinf(to) / sqrtf(dotv(x, x))), surface.relief_n = n;
@@ -2954,6 +2954,16 @@ int main(int argc, char** argv) {
                 "SMS 2^15 %.5f +- %.5f (sd %.3f, z=%.2f), SD ratio %.3f [%.1f s]%s\n", pm[0], pse[0], psd[0], am[0],
                 ase[0], asd[0], za, bm[0], bse[0], bsd[0], zb, ratio, double(clock() - t0) / CLOCKS_PER_SEC,
                 ok ? "" : "  FAILED");
+        }
+        // 5b0. A curved receiver whose rays set out a fifth off it, nearer the glass: solved from the ball itself it is dark
+        {
+            const std::vector<Shape> kept = scene;
+            scene = {{V(0, 0, -1), 1, false, lambert(0.8f, 0), 1, false, none}}, shape_lift = 0.2f, sun_w = sun_h = 4, sun_col = 1;
+            buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [](float x, float) { return 1.0f + 0.03125f * cosf(8 * x); },
+                [](float x, float) { return Vector<float, 2>(-0.25f * sinf(8 * x), 0.0f); });
+            const V from = normv(V(0.3f, 0.1f, 0.6f));
+            check("ball its rays leave by a fifth", from, normv(V(0.1f, 0, 0) - from), 1, 1 << 18);
+            scene = kept, shape_lift = 1e-4f, sun_w = 16, sun_h = 8, sun_col = 4;
         }
         // 5b1. A caster lifting the rays that leave it: SMS's shadow ray ends at the light's point all the same. Beside it
         // a glowing triangle blocked its own light, 2 % of it past a flat sheet lifting by 1e-4
