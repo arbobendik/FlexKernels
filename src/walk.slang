@@ -4046,6 +4046,11 @@ public func partner<S: IScene>(scene: S, p: int2, t: uint) -> int2 {
     return p + select(delta, delta.yx, transpose);
 }
 
+// On SPIR-V once in a program: its optimizer copied the walk into each of the temporal pass' five calls, nearly half of
+// all a renderer's program came to and of the memory that compiling it takes
+#ifdef FK_NOISE_LINKED
+[noinline]
+#endif
 func passWalk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Reservoir, replay: bool, scale: float,
     inout sel: Selection) -> Shift {
     __target_switch {
