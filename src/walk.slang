@@ -1740,18 +1740,20 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 
 // A mix's lobes toward dir, out of line
 [noinline] func mixLobes(in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float, refracted: bool,
-    out terms: float3[6], out pdfs: float[6], out density: float) {
+    out terms: float3[6], out pdfs: float[6], out density: float, out rough: bool) {
     closuresLobes(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
-        refracted, surface.random_state, terms, pdfs, density);
+        refracted, surface.random_state, terms, pdfs, density, rough);
 }
 // A surface's lobes toward dir by BSDF slot, those of PDF 0 not reaching it: terms BSDF * n_dot_l, and mis the density
 // MIS weighs each by, its own, of a mix's closures summed their one; past slot skip_slot of a caster's lobe SMS takes,
-// none (6)
+// none (6); rough: whether facetsToward may add to them
 [ForceInline] func surfaceLobes(in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
-    refracted: bool, facets: Facets, skip_slot: uint, out terms: float3[6], out pdfs: float[6], out mis: float[6]) {
+    refracted: bool, facets: Facets, skip_slot: uint, out terms: float3[6], out pdfs: float[6], out mis: float[6],
+    out rough: bool) {
+    rough = true;
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
         var density: float;
-        mixLobes(in_dir, dir, surface, wavelength, refracted, terms, pdfs, density);
+        mixLobes(in_dir, dir, surface, wavelength, refracted, terms, pdfs, density, rough);
         for (var i: uint = 0u; i < 6u; i++) mis[i] = density;
         return;
     }
@@ -1962,7 +1964,8 @@ func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface
     eta: float2, refracted: bool, facets: Facets, density: float, competing: bool, skip_slot: uint, hidden: uint,
     out terms: float3[6], out pdfs: float[6]) -> float3 {
     var mis: float[6];
-    surfaceLobes(in_dir, dir, surface, wavelength, eta, refracted, facets, skip_slot, terms, pdfs, mis);
+    var rough: bool;
+    surfaceLobes(in_dir, dir, surface, wavelength, eta, refracted, facets, skip_slot, terms, pdfs, mis, rough);
     let stops: bool = relief && reliefStops(surface, dir);
     if (stops) pdfs = {};
     var f: float3 = float3(0.0f);
@@ -1978,7 +1981,7 @@ func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface
     }
     // As leaving by the glossy or the transmitted lobe
     let side: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, refracted);
-    if (roughGlassUsed() && ((hidden >> (side / 6u)) & 1u) == 0u && !stops) {
+    if (roughGlassUsed() && rough && ((hidden >> (side / 6u)) & 1u) == 0u && !stops) {
         let more: float3 = facetsToward(in_dir, dir, surface, wavelength, eta, refracted, facets,
             select(1.0f, density, sky || density > 0.0f), competing && (sky || density != 0.0f) && metAlso(hidden >> 4u, side), sky);
         addLobe(more, select(2u, 1u, refracted), f, terms, pdfs);
@@ -2648,9 +2651,9 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out passes: bool, out
     fill_1 = select(front, v.context.fillings.zw, v.context.fillings.xy);
     passes = wrongSide(v.is_inside, false, wi_x, v.surface.geometry_n);
     if (fullTarget() && v.mixed) {
-        var density_x: float; var terms: float3[6]; var lobes: float[6];
+        var density_x: float; var terms: float3[6]; var lobes: float[6]; var rough: bool;
         closuresLobes(v.in_dir, wi_x, v.surface.smooth_n, surfaceClosureOffset(v.surface), surfaceClosureCount(v.surface),
-            v.wavelength, passes, v.surface.random_state, terms, lobes, density_x);
+            v.wavelength, passes, v.surface.random_state, terms, lobes, density_x, rough);
         var f_mixed: float3 = float3(0.0f);
         for (var i: uint = 0u; i < 6u; i++) { if ((slots >> i & 1u) != 0u) f_mixed += terms[i]; }
         return f_mixed;
