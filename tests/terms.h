@@ -34,7 +34,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     const Facets facets = drawFacets(in_dir, n, m, random_init);
     // The coat's own microfacet out_dir's reflective one, over the vertex's half vector
     const TermsV coat_n = dot_0(facets.coat_h, facets.coat_h) > 0 ? reflectedHalf(in_dir, out_dir) : TermsV{};
-    const Weights w = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, h, coat_n, frame, sheen_profile, coat_frame,
+    const Weights w = lobeWeights(in_dir, v, n_i, facets, h, coat_n, frame, sheen_profile, coat_frame,
         m, eta_i, eta_o);
     float pdf;
     TermsV throughput;
