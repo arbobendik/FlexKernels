@@ -818,7 +818,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, subsurfaceUsed, (), false, "fcptSubsurfaceUsed()") \
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     XB(bool, dispersionUsed, (), dispersiveUsed(), "fcptDispersionUsed()") \
-    XB(bool, lampsUsed, (), true, "fcptLampsUsed()") \
+    XB(bool, lampsUsed, (), lampsFeature(), "fcptLampsUsed()") \
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     XB(bool, mediaUsed, (), false, "fcptMediaUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
@@ -3582,7 +3582,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, behind));
             } else if (wrong_side || !unbent) {
                 nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent) | select(0u, ~((1u << VERTEX_KIND) - 1u), scene.veiledUsed());
-                if (!straight) nee_vertex.origin = ray.origin;
+                if (!straight && (scene.passesSeen() || scene.lampsUsed() || scene.veiledUsed())) {
+                    nee_vertex.origin = ray.origin;
+                }
             }
             if (arrived) {
                 if (!inverse_footprint) {
