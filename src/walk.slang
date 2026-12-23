@@ -1992,18 +1992,21 @@ func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface
     competing: bool, facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
-    return towardLobes(false, false, false, in_dir, light.dir, surface, wavelength, eta, lightBehind(in_dir, light.dir, surface), facets,
-        light.density, competing, skip_slot, hidden, terms, pdfs) * light.radiance;
+    return towardLobes(false, false, false, false, in_dir, light.dir, surface, wavelength, eta,
+        lightBehind(in_dir, light.dir, surface), facets, light.density, competing, skip_slot, hidden, terms, pdfs)
+        * light.radiance;
 }
 [ForceInline] func lightBehind(in_dir: float3, dir: float3, surface: Surface) -> bool {
     return dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, dir) <= 0.0f;
 }
 // The surface's lobes toward dir, a light sample's of PDF density as lightSeen weighs them or, sky, the sky's as skySeen does;
-// one place for both, as OptiX keeps the memory of the lobes for each. relief: with a bump's further bounces, the sky's by the
-// kind of the lobe each leaves by where something asks for it, apart. hidden as lightVeils tells it; terms and pdfs for skyShared
-[ForceInline] func towardLobes(sky: bool, relief: bool, apart: bool, in_dir: float3, dir: float3, surface: Surface, wavelength: float,
-    eta: float2, refracted: bool, facets: Facets, density: float, competing: bool, skip_slot: uint, hidden: uint,
-    out terms: float3[6], out pdfs: float[6]) -> float3 {
+// one place for both, as OptiX keeps the memory of the lobes for each. relief: a bump's groove may stop it; bounces: with its
+// further ones, by the kind of the lobe each leaves by where something asks for it, apart. hidden as lightVeils tells it;
+// terms and pdfs for skyShared
+[ForceInline] func towardLobes(sky: bool, relief: bool, bounces: bool, apart: bool, in_dir: float3, dir: float3,
+    surface: Surface, wavelength: float, eta: float2, refracted: bool, facets: Facets, density: float, competing: bool,
+    skip_slot: uint, hidden: uint, out terms: float3[6], out pdfs: float[6], further: bool = false, past: bool = false)
+    -> float3 {
     var mis: float[6];
     var rough: bool;
     surfaceLobes(in_dir, dir, surface, wavelength, eta, refracted, facets, skip_slot, terms, pdfs, mis, rough);
@@ -2012,7 +2015,10 @@ func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
-            let kind: uint = slotKind(i, surface.material, refracted);
+            // A groove's further bounce by the kind it leaves by: through glass where it ends past the face, glossy where glass
+            // lets it back out
+            var kind: uint = slotKind(i, surface.material, refracted);
+            if (further && (past || i == 1u)) kind = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
             let rival: bool = competing && metAlso(hidden >> 4u, kind);
             let ratio: float = select(0.0f, mis[i] / density, rival && density != 0.0f);
             if (((hidden >> (kind / 6u)) & 1u) != 0u) terms[i] = float3(0.0f);
@@ -2021,13 +2027,13 @@ func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface
         }
     }
     // As leaving by the glossy or the transmitted lobe
-    let side: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, refracted);
+    let side: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, select(refracted, past, further));
     if (roughGlassUsed() && rough && ((hidden >> (side / 6u)) & 1u) == 0u && !stops) {
         let more: float3 = facetsToward(in_dir, dir, surface, wavelength, eta, refracted, facets,
             select(1.0f, density, sky || density > 0.0f), competing && (sky || density != 0.0f) && metAlso(hidden >> 4u, side), sky);
         addLobe(more, select(2u, 1u, refracted), f, terms, pdfs);
     }
-    if (relief && surfaceGroove(surface) > 0.0f) {
+    if (relief && bounces && surfaceGroove(surface) > 0.0f) {
         for (var kind: uint = 0u; kind < select(1u, select(2u, 3u, surface.material.transmission > 0.0f), apart); kind++) {
             let more: float3 = reliefToward(in_dir, dir, surface, wavelength, eta, facets, select(1.0f, density, sky || density > 0.0f),
                 competing && (sky || density > 0.0f), sky, select(0u, 7u & ~(1u << kind), apart) | hidden);
@@ -2162,8 +2168,9 @@ func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float
     skip_slot: uint, met: uint, context: ShadowContext, random_state: uint) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
-    let f: float3 = towardLobes(true, scene.reliefUsed(), past || scene.worldReadsPath(), in_dir, dir, surface, wavelength, eta,
-        wrongSide(is_inside, false, dir, surface.geometry_n), facets, pdf, competing, skip_slot, met << 4u, terms, pdfs);
+    let f: float3 = towardLobes(true, scene.reliefUsed(), scene.reliefUsed(), past || scene.worldReadsPath(), in_dir, dir,
+        surface, wavelength, eta, wrongSide(is_inside, false, dir, surface.geometry_n), facets, pdf, competing, skip_slot,
+        met << 4u, terms, pdfs);
     return skyShared(scene, past, origin, f, dir, surface, is_inside, depth, context, random_state, terms, pdfs);
 }
 // What of them reaches the sky, f their sum
@@ -3983,7 +3990,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             var terms: float3[6];
             var pdfs: float[6];
-            let seen: float3 = towardLobes(upward, scene.reliefUsed(), upward && (scene.veiledUsed() || scene.worldReadsPath()),
+            let seen: float3 = towardLobes(upward, scene.reliefUsed(), scene.reliefUsed(),
+                upward && (scene.veiledUsed() || scene.worldReadsPath()),
                 ray.unit_direction, dir, surface, wavelength, eta, select(lightBehind(ray.unit_direction, dir, surface),
                     wrongSide(is_inside, false, dir, surface.geometry_n), upward), facets, pdf, b < last_b,
                 select(skip_slot, sky_skip, upward), hidden, terms, pdfs);
