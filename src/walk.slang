@@ -2303,7 +2303,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
     let x_back: float3 = 2.0f * v.x - x_proj;
     let sided: bool = v.is_surface && (v.material.transmission > 0.0f || isTranslucent(v.material));
     let ref: float3 = manifoldRef(axis);
-    let seen_b: uint = select(v.b, v.context.depth, scene.passesSeen());
+    let seen_b: uint = v.context.depth;
     let most: uint = select(MANIFOLD_CHAIN, 1u, is_distant); // Sky past two or more casters: the path tracer's
     var sky_rad: float3 = L_rad; var contrib: float3 = float3(0.0f);
     var dup_tol2: float[MANIFOLD_CHAIN] = {}; var star: float3[MANIFOLD_CHAIN] = {};
@@ -2568,7 +2568,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             var medium: Medium = Medium(scatter_in, extinction_in, g_around);
             along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
                 glowed, MediumRay(prev.lobe == LOBE_NONE, lobeRead(prev.lobe),
-                select(select(b, 0u, b == UINT_MAX), seenDepth(scene, b + 1u, counts), scene.passesSeen()),
+                select(select(b, 0u, b == UINT_MAX), seenDepth(scene, b + 1u - spared, counts), scene.passesSeen()),
                 select(hit.distance, hit.distance + distance(nee_vertex.origin, ray.origin), scene.passesSeen()),
                 0.0f), false, false, wavelength);
             scatter_in = medium.scatter, extinction_in = medium.extinction, g_in = medium.g;
@@ -2621,7 +2621,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         if (sampled) {
             light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b)
                 , ShadowContext(extinction_in, extinction_in, uint4(filling, filling), ray.unit_direction,
-                    seenDepth(scene, b, counts), arrivalLobe(b, prev.lobe), false, seen_length, width,
+                    seenDepth(scene, b - spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width,
                 noHit(), false)
                 );
             // radiance = L * T / PDF_light
@@ -2641,10 +2641,10 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b);
             if (scattered > 0.0f) {
                 sky_f = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
-                    seenDepth(scene, b, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(),
+                    seenDepth(scene, b - spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(),
                     noHit());
                 if (any(sky_f != float3(0.0f))) sky_f = pathColor(throughput * (scattered * sky_f
-                    * scene.env_map_sample(dir, seenDepth(scene, b, counts), LOBE_DIFFUSE)), spectral_weight,
+                    * scene.env_map_sample(dir, seenDepth(scene, b - spared, counts), LOBE_DIFFUSE)), spectral_weight,
                     wavelength);
             }
             if (replay) f = sky_f;
@@ -2668,7 +2668,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     mv.g_in = g_in; mv.wavelength = wavelength; mv.b = b; mv.last_b = last_b; mv.counts = counts;
                     mv.limits = limits;
                     mv.context = ShadowContext(extinction_in, extinction_in, uint4(filling, filling),
-                        ray.unit_direction, seenDepth(scene, b, counts), arrivalLobe(b, prev.lobe), false,
+                        ray.unit_direction, seenDepth(scene, b - spared, counts), arrivalLobe(b, prev.lobe), false,
                         seen_length, width, noHit(), false);
                     let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
                         spectral_weight);
@@ -2698,7 +2698,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | VERTEX_SKY | select(0u, VERTEX_LAST, b >= last_b),
             phase_pdf, ray.origin, float3(0.0f), 0.0f);
         if (scene.veiledUsed()) {
-            nee_vertex.flags |= vertexTold(BOUNCE_VOLUME, arrivalLobe(b, prev.lobe), seenDepth(scene, b, counts));
+            nee_vertex.flags |= vertexTold(BOUNCE_VOLUME, arrivalLobe(b, prev.lobe), seenDepth(scene, b - spared, counts));
             if (scene.insideVeiled(ray, BOUNCE_VOLUME)) {
                 scatter_in = float3(0.0f);
                 extinction_in = float3(0.0f);
@@ -2708,7 +2708,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         // Scattering vertex: never reconnected, its sky weighed by nee_vertex alone
         prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         if (b >= last_b && (environmentMapped(scene)
-            || !skyLit(scene, ray.unit_direction, seenDepth(scene, b, counts), prev.lobe))) {
+            || !skyLit(scene, ray.unit_direction, seenDepth(scene, b - spared, counts), prev.lobe))) {
             return true;
         }
         hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false, BOUNCE_VOLUME);
@@ -2782,12 +2782,12 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
     scale: float, chain: Reservoir, chain_throughput: float3, b: uint, ray: Ray, throughput: float3,
     density: float, prev: Vertex, nee_vertex: NEEVertex, spectral_weight: float3, wavelength: float,
-    counts: uint, inout sel: Selection) -> Shift {
+    counts: uint, spared: uint, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
     var f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
-        , seenDepth(scene, b, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
+        , seenDepth(scene, b - spared, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
         ), spectral_weight, wavelength);
     if (scene.veiledUsed() && any(f != float3(0.0f)))
         f *= veiled(scene, nee_vertex, ray.unit_direction, POW32, noHit(), true, noiseAddress(r.seed, b));
@@ -3076,7 +3076,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
                 let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale,
                     chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, spectral_weight,
-                    wavelength, counts, sel);
+                    wavelength, counts, spared, sel);
                 if (scene.dispersionUsed() && !replay) END_PATH(fail);
                 END_PATH(escaped);
             }
@@ -3122,7 +3122,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var scatter: bool = false;
         var straight: bool = false;
         var geometry_density: float = 0.0f;
-        let seen_b: uint = seenDepth(scene, b, counts);
+        let seen_b: uint = seenDepth(scene, b - spared, counts);
         let seen_length: float = select(hit.distance, distance(nee_vertex.origin, ray.origin), scene.passesSeen());
         var inner: bool = false;  // The face of subsurface scattering, met from within
         if (!point_light_lighting) {
@@ -3632,7 +3632,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
         var last: bool = (live && b >= last_b && (nee || !scatter)) || (!live && !passing);
         if (live && last && scatter && (hair || !environmentMapped(scene))) {
-            last = !skyLit(scene, ray.unit_direction, seenDepth(scene, b, counts), lobeRead(prev.lobe));
+            last = !skyLit(scene, ray.unit_direction, seenDepth(scene, b - spared, counts), lobeRead(prev.lobe));
         }
         if (replay && last) {
             return fail;
@@ -3685,7 +3685,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if ((b <= last_b || straight) && !(scene.manifoldUsed() && manifold_state == 2u
                 && environmentMapped(scene))) {
                 escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain, chain_throughput, b,
-                    ray, throughput, density, prev, nee_vertex, spectral_weight, wavelength, counts, sel);
+                    ray, throughput, density, prev, nee_vertex, spectral_weight, wavelength, counts, spared, sel);
             }
             if (scene.dispersionUsed() && !replay) END_PATH(fail);
             END_PATH(escaped);
