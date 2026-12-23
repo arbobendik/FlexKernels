@@ -16,6 +16,8 @@ public static const uint LOBE_COAT = 5u;  // The coat's, a glossy reflection
 public static const uint LOBE_TOON = 6u;  // The toon lobe, which Light Path reads as a diffuse reflection
 // Flagging the lobe an escape leaves by where the scene asks, for a renderer's denoising guides, which take its sky
 public static const uint LOBE_ESCAPE = 8u;
+// Flagging the lobe shadowTransmittanceIn is asked with for light passing surfaces as a path's ray, not as a shadow ray
+public static const uint LOBE_PASSING = 32u;
 
 // On CUDA the consumer's BSDFMaterial, whose fields a native build folds to constants where its scene lacks their
 // features
