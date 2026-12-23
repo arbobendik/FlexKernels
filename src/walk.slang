@@ -784,17 +784,17 @@ static const uint RELIEF_BOUNCES = 32u;
 
 // Whether a surface faced is a groove to a ray along dir: what isn't opaque and other than metal keeps its bump's normal
 // as it is, and a strand of hair has none; shown x_n
-func reliefShown(surface: Surface, dir: float3, out G: float3, out shown: float) -> bool {
+[ForceInline] func reliefShown(surface: Surface, dir: float3, out G: float3, out shown: float) -> bool {
     let g: float3 = surfaceRelief(surface);
     G = 2.0f * dot(surface.smooth_n, g) * g;
     let up: float = - dot(G, dir);
     shown = - 2.0f * dot(surface.smooth_n, dir) / up;
     return up > 0.0f && !(surface.material.metallic > 0.0f || surface.material.transmission > 0.0f
-        || isTranslucent(surface.material) || any(surface.material.coat_normal != float3(0.0f))
-        || any(surfaceHair(surface) != float3(0.0f)));
+        || isTranslucent(surface.material) || dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f
+        || dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f);
 }
 // The side and the height the view meets, by a number of the vertex's own; relief_n is G from here on
-func reliefMet(inout surface: Surface, dir: float3) {
+[ForceInline] func reliefMet(inout surface: Surface, dir: float3) {
     __target_switch {
     case wgsl: break;
     default:
@@ -1672,7 +1672,7 @@ func facetsToward(in_dir: float3, dir: float3, surface: Surface, wavelength: flo
 }
 
 // The ray off the side of a groove the view meets
-[noinline] func reliefFirst(in_dir: float3, surface: Surface, wavelength: float, eta: float2, facets: Facets) -> SampleBSDF {
+[ForceInline] func reliefFirst(in_dir: float3, surface: Surface, wavelength: float, eta: float2, facets: Facets) -> SampleBSDF {
     if (!(fullTarget() && surfaceClosureCount(surface) >= 2u)) return sampleBSDF(in_dir, surface.smooth_n,
         surface.material, eta.x, eta.y, facets, surface.random_state, float2(0.0f));
     let picked: ClosurePick = closuresPick(in_dir, surface.smooth_n, surfaceClosureOffset(surface),
@@ -1683,7 +1683,7 @@ func facetsToward(in_dir: float3, dir: float3, surface: Surface, wavelength: flo
     return first;
 }
 // It first, before the light samples, which its further bounces concern only where it doesn't leave at once
-func reliefLeave(in_dir: float3, inout surface: Surface, wavelength: float, eta: float2, facets: Facets) -> SampleBSDF {
+[ForceInline] func reliefLeave(in_dir: float3, inout surface: Surface, wavelength: float, eta: float2, facets: Facets) -> SampleBSDF {
     let first: SampleBSDF = reliefFirst(in_dir, surface, wavelength, eta, facets);
     __target_switch {
     case wgsl: break;
@@ -1863,7 +1863,7 @@ func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float
         pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
         f += more;
     }
-    if (scene.reliefUsed()) {
+    if (scene.reliefUsed() && surfaceGroove(surface) > 0.0f) {
         // By the kind of the lobe it leaves by, as its ray: apart, glossy and diffuse, only where something asks for it
         let apart: bool = past || scene.worldReadsPath();
         for (var kind: uint = 0u; kind < select(1u, 2u, apart); kind++) {
@@ -3371,7 +3371,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             inner = withinSubsurface(scene, g_in) && is_inside && surfaceEncloses(surface);
             if (inner) spared++;
             facingRay(surface, ray.unit_direction);
-            if (scene.reliefUsed() && any(surfaceRelief(surface) != float3(0.0f))) reliefMet(surface, ray.unit_direction);
+            if (scene.reliefUsed()) reliefMet(surface, ray.unit_direction);
             // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
             if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(extinction_in == float3(0.0f)))) {
                 throughput *= beerLambert(hit.distance, surface.material.absorption);
@@ -3510,8 +3510,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 } else if (scene.veiledUsed()) lit = lightSeenPast(ray.unit_direction, light, surface, wavelength, eta,
                     competing, facets, skip_slot, hidden);
                 else lit = lightSeen(ray.unit_direction, light, surface, wavelength, eta, competing, facets, skip_slot);
-                if (scene.reliefUsed() && surfaceGroove(surface) != 0.0f) {
-                    lit = select(lit, float3(0.0f), reliefStops(surface, light.dir)) + light.radiance * reliefToward(
+                if (scene.reliefUsed() && reliefStops(surface, light.dir)) lit = float3(0.0f);
+                if (scene.reliefUsed() && surfaceGroove(surface) > 0.0f) {
+                    lit += light.radiance * reliefToward(
                         ray.unit_direction, light.dir, surface, wavelength, eta, facets,
                         select(1.0f, light.density, light.density > 0.0f), competing && light.density > 0.0f, false, hidden);
                 }
