@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <time.h>
 #include <algorithm>
+#include <random>
 #include "pathtracer.cpp"
 #include "terms.h"
 
@@ -340,6 +341,7 @@ bool fcptWorldReadsPath() { return lobe_world; }
 bool fcptPassesSeen() { return passes_seen; }
 bool fcptFlagsEscapes() { return true; }
 static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
+static uint32_t sky_deepest = 0;  // The most bounces the sky was told of
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (sun_rad > 0) {
         const float s = atan2f(-dir.y, dir.x) / 6.283185307f + 0.5f, t = acosf(fmaxf(-1.0f, fminf(1.0f, dir.z))) / 3.141592654f;
@@ -347,6 +349,7 @@ V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
         return scaled(ONE, c == sun_col && r == sun_row ? sun_rad : 0.0f);
     }
     lobe &= ~8u;  // An escape's flag, bsdf.slang's LOBE_ESCAPE
+    sky_deepest = std::max(sky_deepest, depth & 65535);
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
     return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 && !lobes_alike ? 0.5f : 1)
         * halved(depth + 2));
@@ -566,8 +569,8 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
-        const double y = apart + (resampled ? kept.f[furnace_channel] * kept.w
-            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0));
+        const double y = apart + (resampled ? kept.f[furnace_channel] * kept.w : sel.color[furnace_channel])
+            + (seen ? sel.glow[furnace_channel] : 0);
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
         if (furnace_ys) furnace_ys->push_back(y);
@@ -736,6 +739,46 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     return !ok;
 }
 
+// What a ball of radius 1 returns of an even sky to furnace's rays from 3 away within 0.3 of its center, by a walk apart
+// from FlexKernels: isotropic steps of mean length path, each keeping albedo, behind a smooth face of an IOR
+static double simulated(double path, double albedo, double ior) {
+    std::mt19937_64 generator(1);
+    std::uniform_real_distribution<double> uniform(0, 1);
+    const auto reflects = [&](double c, double n) {  // n = n_i / n_t
+        const double t2 = 1 - n * n * (1 - c * c), t = sqrt(fmax(t2, 0));
+        const double s = (n * c - t) / (n * c + t), p = (c - n * t) / (c + n * t);
+        return t2 <= 0 || uniform(generator) < (s * s + p * p) / 2;
+    };
+    const int N = 1 << 18;
+    double sum = 0;
+    for (int i = 0; i < N; i++) {
+        const double z = 1 - uniform(generator) * (1 - cos(0.3)), r = sqrt(1 - z * z), l = 3 * z - sqrt(1 - 9 * r * r);
+        // In the plane of the ray and the center: the point met, the ray's cosine there, refracted about the normal
+        double at[3] = {l * r, 0, 3 - l * z}, d[3] = {r, 0, -z}, kept = 1;
+        const double c = -(at[0] * d[0] + at[2] * d[2]);
+        bool within = !reflects(c, 1 / ior);
+        const double bend = c / ior - sqrt(1 - (1 - c * c) / (ior * ior));
+        for (int k = 0; k < 3; k++) d[k] = d[k] / ior + bend * at[k];
+        while (within) {
+            const double b = at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+            const double out = -b + sqrt(fmax(b * b + 1 - at[0] * at[0] - at[1] * at[1] - at[2] * at[2], 0));
+            const double step = fmin(out, -path * log(1 - uniform(generator)));
+            for (int k = 0; k < 3; k++) at[k] += step * d[k];
+            if (step < out) {
+                const double up = 1 - 2 * uniform(generator), turn = 2 * M_PI * uniform(generator);
+                d[0] = sqrt(1 - up * up) * cos(turn), d[1] = sqrt(1 - up * up) * sin(turn), d[2] = up, kept *= albedo;
+                within = kept > 1e-5;
+                if (!within) kept = 0;
+            } else {
+                const double facing = at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+                within = reflects(facing, ior);
+                for (int k = 0; within && k < 3; k++) d[k] -= 2 * facing * at[k];
+            }
+        }
+        sum += kept;
+    }
+    return sum / N;
+}
 // Objects hidden from kinds of rays, met by the others alone: a lamp's light behind them by the shadow rays' switch, the
 // sky's by it for diffuse rays and a medium's, else by their own, whichever samples bring it
 static void hiddenKinds(int& failed) {
@@ -791,6 +834,16 @@ static void hiddenKinds(int& failed) {
                 glass[hidden] = furnace(hidden ? "  dark glass, never inside" : "  dark glass", camera, ZERO, 0.3f, NAN, failed);
             }
             failed += !(glass[0] < 0.1 && glass[1] > 0.99);
+            // Skin keeps its light whatever kinds it is hidden from but the camera's: within it the light meets its face
+            subsurface = seen = true;
+            const double skin = simulated(0.1, 0.95, 1.4);
+            for (const uint32_t veiled : {0u, 2u, 4u, 8u}) {
+                scene = {{ZERO, 1, false, dielectric(1.4f), 1, true, {scaled(ONE, 9.5f), scaled(ONE, 10), 0x1p-11f}}};
+                scene[0].veiled = veiled;
+                furnace(veiled == 0 ? "  skin" : veiled == 2 ? "  skin, hidden from glossy" : veiled == 4
+                    ? "  skin, hidden from transmitted" : "  skin, hidden from scattered", camera, ZERO, 0.3f, skin, failed);
+            }
+            subsurface = seen = false;
             // A glowing shell is met by the kinds it isn't hidden from alone
             sky = 0;
             for (const uint32_t veiled : {1u, 2u}) {
@@ -1784,6 +1837,15 @@ int main(int argc, char** argv) {
         {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f, 0), 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
     failed += waved(center, none, " of a fog ball", &fog_ball);
+    // and the same ball of white wax, within which a path crosses any number of loop heads, regenerated too
+    std::vector<Shape> waxed = fog_ball;
+    waxed[0].material = dielectric(1.4f), waxed[0].volume = {scaled(ONE, 10), scaled(ONE, 10), 0x1p-11f};
+    fkBounceLimits = 0x1F000000u | 12u << 12 | 4u << 6 | 4u, subsurface = true;
+    failed += regenerated(center, none, " of a wax ball", &waxed);
+    failed += waved(center, none, " of a wax ball", &waxed);
+    regen_restir = true;
+    failed += waved(center, none, " with ReSTIR on of a wax ball", &waxed);
+    regen_restir = false, subsurface = false, fkBounceLimits = 0x1F7DF7DFu;
     // Regenerated paths under Cycles' light paths: a rough metal sphere of partial coverage, its transparent passes
     // pushing the bounces back, inside a clear shell, before a white wall, under bounce limits by kind,
     // each item bit for bit its own launch's, each path's state begun anew where it regenerates
@@ -2947,6 +3009,54 @@ int main(int argc, char** argv) {
         failed += segments == 0 || misfits > 0;
         printf("  %d fog shadow rays, %d of another length%s\n", segments, misfits, segments == 0 || misfits > 0 ? "  FAILED" : "");
         checking = sun = passes_seen = false, sky = 1, camera_fog = none;
+    }
+    {
+        // Subsurface scattering at Blender's limits, 12 bounces, 4 diffuse, 4 glossy, none in a volume: white returns all
+        // the sky's light, its samples summed or resampled, dense too, and skin what the walk apart returns by channel
+        const uint32_t limits = fkBounceLimits;
+        fkBounceLimits = 0x1F000000u | 12u << 12 | 4u << 6 | 4u, bounces = 12, sky = 1, cdf = subsurface = seen = true;
+        const V path(0.2f, 0.05f, 0.02f), albedo(0.99f, 0.95f, 0.9f);
+        for (const float ior : {1.0f, 1.4f}) for (const bool kept : {false, true}) {
+            resampled = kept, summing = !kept;
+            for (const float size : {0.1f, 0.01f}) {
+                scene = {{center, 1, false, dielectric(ior), 1, true, {scaled(ONE, 1 / size), scaled(ONE, 1 / size), 0x1p-11f}}};
+                char name[64];
+                snprintf(name, sizeof name, "white wax %g, IOR %g%s", size, ior, kept ? ", kept" : "");
+                furnace(name, camera, center, 0.3f, 1, failed);
+            }
+            scene[0].volume = {V(albedo.x / path.x, albedo.y / path.y, albedo.z / path.z),
+                V(1 / path.x, 1 / path.y, 1 / path.z), 0x1p-11f};
+            for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
+                const double due = simulated(path[furnace_channel], albedo[furnace_channel], ior);
+                furnace(kept ? "skin, kept" : "skin", camera, center, 0.3f, due, failed);
+            }
+            furnace_channel = 0;
+        }
+        // However many steps the light took, the sky past the wax is told of 1 vertex before it, the face it came in by
+        scene[0].material = dielectric(1), resampled = false, summing = true, sky_deepest = 0;
+        furnace("skin the sky's depth is read past", camera, center, 0.3f, NAN, failed);
+        failed += sky_deepest != 1;
+        printf("  the sky at depth %u at most, of 1%s\n", sky_deepest, sky_deepest != 1 ? "  FAILED" : "");
+        // and from within it, before any vertex but its own, of none
+        camera_fog = scene[0].volume, sky_deepest = 0;
+        furnace("skin the sky's depth is read in", center, camera, 0.3f, NAN, failed);
+        failed += sky_deepest != 0;
+        printf("  the sky at depth %u at most, of 0%s\n", sky_deepest, sky_deepest != 0 ? "  FAILED" : "");
+        camera_fog = {ZERO, ZERO};
+        // and one 333 mean free paths wide, whose steps double past 4096: 0.99453 with their albedo kept as it is
+        const float dense = 0.99997f / 0.003f;
+        scene[0] = {center, 1, false, dielectric(1), 1, true, {scaled(ONE, dense), scaled(ONE, 1 / 0.003f), 0x1p-11f}};
+        resampled = false, summing = true;
+        furnace("dense, albedo 0.99997", camera, center, 0.3f, simulated(0.003f, double(dense) * 0.003f, 1), failed);
+        // Wax of IOR 1 costs a path the pass into it alone and grants it none: in a shell of albedo 0.5 glowing by 1, at 2
+        // bounces, a path adds sum_{k=0..2} 0.5^k = 1.75, past the ball as without it. The last vertex samples light in
+        // place of k = 3, and no light tree holds the shell
+        fkBounceLimits = limits, bounces = 2, sky = 0, cdf = false;
+        scene = {{center, 4, true, lambert(0.5f, 1), 1, false, none}};
+        furnace("glowing shell, 2 bounces", camera, center, 0.3f, 1.75, failed);
+        scene.push_back({center, 1, false, dielectric(1), 1, true, {scaled(ONE, 2), scaled(ONE, 2), 0x1p-11f}});
+        furnace("  past a ball of white wax", camera, center, 0.3f, 1.75, failed);
+        sky = 1, subsurface = seen = resampled = summing = false;
     }
     sameMixed(failed);
     hiddenKinds(failed);
