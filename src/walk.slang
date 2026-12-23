@@ -864,6 +864,11 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
     /* constant where it compiles */ \
     XB(bool, flagsEscapes, (), false, "fcptFlagsEscapes()") \
+    /* Whether a renderer sums apart the emission its camera sees, as Blender's Emission pass: viewedLight is handed that */ \
+    /* of a surface or lamp a ray still the camera's (VERTEX_VIEWED) meets, in its share of the pixel's sum, by no replay; */ \
+    /* item is a regenerating launch's (takeItem), else UINT_MAX, the launch's own pixel, a wave's its path */ \
+    XB(bool, passUsed, (), false, "fcptPassUsed()") \
+    X(void, viewedLight, (uint item, float3 light), "", "fcptViewedLight($0, $1)") \
     XB(bool, manifoldUsed, (), false, "fcptManifoldUsed()") \
     /* A surface as SMS's walks read it: without a path's side effects (denoising guides, closure slots) */ \
     /* as a ray arriving along dir over length sees it, 0 where its constants alone are read */ \
@@ -2918,6 +2923,18 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     }
 }
 
+// Hands a renderer's pass the emission met by a ray still the camera's: once a sample, by its first part alone, as past
+// dispersive glass, where its next parts differ, no ray is (nextPart). Called where passUsed says so, its light made
+// there alone, so that programs without a pass are what they were
+[ForceInline] func view<S: IScene, let REGEN: bool>(scene: S, r: Reservoir, nee_vertex: NEEVertex, sel: Selection,
+    light: float3) {
+    let w: float = rgb_to_greyscale(light);
+    if (nee_vertex.has(VERTEX_VIEWED) && w > 0.0f && w < 3.0e38f
+        && !(scene.dispersionUsed() && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u)) {
+        scene.viewedLight(select(UINT_MAX, sel.random_state, REGEN), light);
+    }
+}
+
 // An escape along ray, which ends the walk: its environment weighed against the sky's light sampling, returned
 // replaying, else offered into sel
 func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
@@ -3531,6 +3548,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             return fail;
         } else if (!replay && scatter) {
+            if (scene.passUsed()) view<S, REGEN>(scene, r, nee_vertex, sel, pathColor(throughput * emission,
+                spectral_weight, wavelength) * scale / density);
             // Emission seen directly carries no randomness to resample, shading adds it
             if (b > 0u && any(emission != float3(0.0f))) {
                 // here is the chain but where it reconnects here, which no found chain does; its suffix is replayed, no
@@ -3850,6 +3869,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (point_light_lighting && any(emission != float3(0.0f))) {
                 let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
                 offerEnd<S, RESAMPLE>(scene, sel, chain, END_POINT, b, f, scale, density);
+                if (scene.passUsed()) view<S, REGEN>(scene, r, nee_vertex, sel, pathColor(throughput * emission,
+                    spectral_weight, wavelength) * scale / density);
             }
             var survival_probability: float = 1.0f;
             if (point_light_lighting || scatter) {
