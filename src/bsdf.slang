@@ -885,12 +885,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
     var share: float = translucentShare(material);
     if (share > 0.0f) {
-        // Its two sides' weights, a stretched metal's rebounces in both, by translucentShare, the share of the one behind
-        // weighted alike
-        let front: float = diffuse_component;
-        let back: float = max(rgb_to_greyscale(translucent_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
-        diffuse_component += (back - front) * share;
-        share *= select(1.0f, back / diffuse_component, diffuse_component > 0.0f);
+        // Its two sides' weights by translucentShare, a stretched metal's rebounces in front alone
+        let back: float = max(rgb_to_greyscale(translucent_weight), 0.0f) * share;
+        diffuse_component = max(rgb_to_greyscale(diffuse_weight), 0.0f) * (1.0f - share) + rgb_to_greyscale(rebound_weight)
+            + back;
+        share = select(1.0f, back / diffuse_component, diffuse_component > 0.0f);
     }
     let refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
     // p_sheen_velvet = min(sheen_component, 1), 1 without base lobes
