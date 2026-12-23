@@ -47,7 +47,7 @@ static float halved(uint32_t depth) { return passes_halve && depth >> 16 ? 0.5f 
 V HookScene_hitPosition_0(Hit hit);
 static int segments = 0, misfits = 0;
 // The mesh's geometry offset, and SMS's shadow rays that leave it, those not ending at the lamp's point apart
-static float mesh_lift = 0;
+static float mesh_lift = 0, shape_lift = 1e-4f;
 static int aimed = 0, strayed = 0;
 // Within SMS, its rays off a surface that met the mesh's face they start on again, past any start at 0
 static bool chained = false;
@@ -206,7 +206,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
-    Surface surface = {smooth, n, 1e-4f, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
+    Surface surface = {smooth, n, shape_lift, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
     if (bumps) {
         const float to = pcg(hash(state ^ 0x5bd1e995u)).value < 0.5f ? bumps : -bumps;
         surface.smooth_n = scaled(n, cosf(to)) + scaled(x, sinf(to) / sqrtf(dotv(x, x))), surface.relief_n = n;
@@ -2776,11 +2776,11 @@ int main(int argc, char** argv) {
             solve_cap = 1L << 40, solve_draws_max = 0, seeds_once = true, manifold_on = true;
             runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 10, m, se, sd, 1u << 20);
             seeds_once = false, solve_cap = solve_draws_max;
-            const auto capped = [&](const char* name, double truth, int paths) {
+            const auto capped = [&](const char* name, double truth, int paths, V cam = V(0, 0, 0.5f), V dir = V(0, 0, -1)) {
                 const clock_t t0 = clock();
-                manifold_on = false, runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 19, pm, pse, psd);
+                manifold_on = false, runRay3(cam, dir, 1 << 20, pm, pse, psd);
                 solve_draws_max = check_draws_max = checks = solve_trials = solve_finds = 0, sms_sum = sms_sum2 = 0;
-                manifold_on = true, runRay3(V(0, 0, 0.5f), V(0, 0, -1), paths, m, se, sd, 1u << 20);
+                manifold_on = true, runRay3(cam, dir, paths, m, se, sd, 1u << 21);
                 const double z = zOf(m[0], se[0], pm[0], pse[0]), p = double(solve_finds) / fmax(solve_trials, 1);
                 const bool ok = pm[0] > 0 && z <= 4 && (truth == 0 || fabs(m[0] - truth) <= 4 * se[0])
                     && solve_draws_max <= solve_cap && check_draws_max <= solve_cap;
@@ -2808,6 +2808,41 @@ int main(int argc, char** argv) {
             const bool ok = fabs(solved - due) <= 4 * solved_se + 0.01 && due > 0.1 && due < 0.9;
             failed += !ok;
             printf("manifold capped, the solver's share %.4f +- %.4f of %.4f%s\n", solved, solved_se, due, ok ? "" : "  FAILED");
+            // At a p where the solver and the paths both bring much: folds, where the wave focuses on the floor
+            const auto waves = [&](float slope, float turns, float z = 1, float x = 0) {
+                buildSheet(96, 1, x - 0.6f, x + 0.6f, -1.0f, 1.0f, [=](float a, float) { return z + slope / turns * cosf(turns * (a - x)); },
+                    [=](float a, float) { return Vector<float, 2>(-slope * sinf(turns * (a - x)), 0); });
+            };
+            seed_thinning = 24, bounces = kept_bounces;
+            waves(0.25f, 8), capped("sheet focused on the floor", 0, 1 << 17);
+            waves(0.6f, 8), capped("folded light of a steep sheet", 0, 1 << 17);
+            // The sheet beyond a thin receiver, translucent, then of rough glass, that the camera sees from below
+            const std::vector<Shape> floor = scene;
+            for (const bool glassy : {false, true}) {
+                Material thin = lambert(0, 0);
+                if (glassy) thin = dielectric(1.5f), thin.roughness = 0.6f; else thin.translucent = scaled(ONE, 0.8f);
+                scene = {{V(0, 0, -100), 100, false, thin, 1, false, none}};
+                scene[0].axis = V(0, 0, 1), scene[0].cap = 0.9998f;
+                waves(0.25f, 8), capped(glassy ? "through a rough glass receiver" : "through a translucent receiver", 0, 1 << 17,
+                    V(0, 0, -0.5f), V(0, 0, 1));
+            }
+            // A curved receiver whose rays start well off it, under a steep fine wave, smooth and rough
+            scene = {{V(0, 0, -1), 1, false, lambert(0.8f, 0), 1, false, none}};
+            shape_lift = 0.02f;
+            for (const float rough : {0.0f, 0.1f}) {
+                mesh_mat.roughness = rough;
+                waves(0.5f, 40), capped(rough > 0 ? "lifted ball under a rough wave" : "lifted ball under a fine wave", 0, 1 << 17,
+                    normv(V(0.3f, 0.1f, 0.6f)), normv(V(0, 0, 0) - normv(V(0.3f, 0.1f, 0.6f)) + V(0.1f, 0, 0)));
+            }
+            mesh_mat.roughness = 0, shape_lift = 1e-4f;
+            // A soft lamp, small and near, by its rim
+            scene = {{V(3, 0, -101), 100, false, lambert(0.8f, 0), 1, false, none}};
+            const float rad = sun_rad;
+            sun_rad = 0, cdf = false, lamp_radius = 0.15f, lamp_glow = 20, lamp_sampled = lamp_soft = true;
+            for (const float slope : {0.1f, 0.4f})
+                waves(slope, 12, -0.5f, 3), capped(slope < 0.2f ? "near soft lamp" : "near soft lamp past a steep wave", 0, 1 << 17,
+                    V(3, 0, -0.8f), V(0, 0, -1));
+            lamp_radius = lamp_glow = 0, lamp_sampled = lamp_soft = false, sun_rad = rad, cdf = true, scene = floor;
             seed_thinning = 1, bounces = kept_bounces;
         }
         // 5c. Delta arming: a floor of a smooth specular lobe (IOR 1.5, roughness 0), then of a smooth clear coat, over
