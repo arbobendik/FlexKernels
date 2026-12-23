@@ -2701,6 +2701,42 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
         && material.roughness * material.roughness == c.alpha[i];
 }
 
+// What the trials of one solve share, x where its rays set out
+struct ManifoldAim { float3 x; bool is_surface; float3 axis, ref; float3 L_vec; bool is_distant; Hit L_hit; uint most; }
+func manifoldAim(x: float3, is_surface: bool, L_vec: float3, is_distant: bool, L_hit: Hit) -> ManifoldAim {
+    let axis: float3 = select(normalize(L_vec - x), L_vec, is_distant);
+    // Sky past two or more casters: the path tracer's
+    return ManifoldAim(x, is_surface, axis, manifoldRef(axis), L_vec, is_distant, L_hit, select(MANIFOLD_CHAIN, 1u, is_distant));
+}
+func manifoldSeed<S: IScene>(scene: S, solve: ManifoldAim, inout rng: uint) -> Hit {
+    return scene.sampleManifoldCaster(solve.x, solve.axis, float3(random(rng), random(rng), random(rng)));
+}
+
+// Whether a fresh trial of c's casters and facets ends at the solution star again
+[noinline] func manifoldFinds<S: IScene>(scene: S, solve: ManifoldAim, c: ManifoldChain, star: float3[MANIFOLD_CHAIN],
+    dup_tol2: float[MANIFOLD_CHAIN], inout rng: uint) -> bool {
+    var trial: ManifoldChain = c; var det_area: float; var steps: ManifoldStep[MANIFOLD_CHAIN] = {};
+    trial.hits[0] = manifoldSeed(scene, solve, rng);
+    var found: bool = trial.hits[0].instance_index == c.hits[0].instance_index
+        && manifoldContinue(scene, solve.x, solve.ref, solve.L_hit, false, solve.most, trial, rng)
+        && manifoldWalk(scene, solve.x, solve.is_surface, solve.L_vec, solve.is_distant, solve.ref, trial, det_area, steps);
+    for (var i: uint = 0u; i < c.k && found; i++) {
+        let diff: float3 = steps[i].p - star[i];
+        found = dot(diff, diff) < dup_tol2[i];
+    }
+    return found;
+}
+
+func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHAIN], out star: float3[MANIFOLD_CHAIN],
+    out dup_tol2: float[MANIFOLD_CHAIN]) {
+    star = {}; dup_tol2 = {};
+    for (var i: uint = 0u; i < k; i++) {
+        let dup_tol: float = max(MANIFOLD_SAME * steps[i].d1, MANIFOLD_ULPS * manifoldRadius(steps[i]));
+        star[i] = steps[i].p;
+        dup_tol2[i] = dup_tol * dup_tol;
+    }
+}
+
 // Unbiased SMS solver connecting vertex v through a refractive/reflective caster, or a chain of them, to light L
 // p(p*) = p D(m) |det dC/dA|, p the share of seeds whose walk reaches p*; K the first fresh trial that re-finds it,
 // M = MANIFOLD_SURE_TRIALS, R_t = R_t-1 [u_t mod t >= 2] past M, u_t uniform in 0..floor(2^32 / t) t - 1:
