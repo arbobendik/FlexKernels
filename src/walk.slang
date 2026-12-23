@@ -825,6 +825,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* Whether an escape's lobe is flagged (LOBE_ESCAPE), for a renderer's denoising guides; */ \
     /* constant where it compiles */ \
     XB(bool, flagsEscapes, (), false, "fcptFlagsEscapes()") \
+    /* Whether the sky past what a camera's ray passed straight is clear, as on a transparent film, which counts the */ \
+    /* share of the path it is, 0 where the path is replayed */ \
+    XB(bool, clears, (float share), false, "fcptClears($0)") \
     XB(bool, manifoldUsed, (), false, "fcptManifoldUsed()") \
     /* A surface as SMS's walks read it: without a path's side effects (denoising guides, closure slots) */ \
     /* as a ray arriving along dir over length sees it, 0 where its constants alone are read */ \
@@ -1634,9 +1637,9 @@ func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
     return scene.ambient();
 }
 
-// Whether the sky an escape toward dir meets after vertex b is lit
+// Whether the sky an escape toward dir meets after vertex b is lit, or a camera ray's clear, whose share is still to tell
 [noinline] func skyLit<S: IScene>(scene: S, dir: float3, b: uint, lobe: uint) -> bool {
-    return any(environment(scene, dir
+    return (lobe == LOBE_NONE && scene.clears(0.0f)) || any(environment(scene, dir
         , b, lobe | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)
         ) != float3(0.0f));
 }
@@ -2545,6 +2548,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     }
 }
 
+// What a clear path lets through, the mean of its colors, as Cycles' film
+[ForceInline] public func clearShare(through: float3) -> float { return (through.x + through.y + through.z) / 3.0f; }
+
 // An escape along ray, which ends the walk: its environment weighed against the sky's light sampling, returned
 // replaying, else offered into sel
 func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
@@ -2552,6 +2558,10 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
     density: float, prev: Vertex, nee_vertex: NEEVertex, spectral_weight: float3, wavelength: float,
     counts: uint, inout sel: Selection) -> Shift {
     let fail: Shift = Shift(float3(0.0f), 0.0f);
+    if (prev.lobe == LOBE_NONE && scene.clears(select(clearShare(pathColor(throughput, spectral_weight, wavelength)) * scale / density,
+        0.0f, replay))) {
+        return fail;
+    }
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
     let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
