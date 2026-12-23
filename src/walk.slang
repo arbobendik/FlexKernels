@@ -1824,6 +1824,9 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
 // competing, not for a delta light's
 // radiance = L / PDF_light
 // Per lobe: w_power = PDF_light^2 / (PDF_light^2 + PDF_lobe^2) = 1 / (1 + (PDF_lobe / PDF_light)^2)
+#ifdef FK_CPU // Kept for the closures' test, as the walk asks towardLobes
+[CudaDeviceExport] public
+#endif
 func lightSeen(in_dir: float3, HELD light: TreeSample, HELD surface: Surface, wavelength: float, eta: float2, competing: bool,
     HELD facets: Facets, skip_slot: uint) -> float3 {
     return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, 0u);
@@ -1843,24 +1846,55 @@ func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface
 }
 [ForceInline] func lightLobes(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2,
     competing: bool, facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
-    let refracted: bool = dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, light.dir) <= 0.0f;
     var terms: float3[6];
     var pdfs: float[6];
+    return towardLobes(false, false, false, in_dir, light.dir, surface, wavelength, eta, lightBehind(in_dir, light.dir, surface), facets,
+        light.density, competing, skip_slot, hidden, terms, pdfs) * light.radiance;
+}
+[ForceInline] func lightBehind(in_dir: float3, dir: float3, surface: Surface) -> bool {
+    return dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, dir) <= 0.0f;
+}
+// The surface's lobes toward dir, a light sample's of PDF density as lightSeen weighs them or, sky, the sky's as skySeen does;
+// one place for both, as OptiX keeps the memory of the lobes for each. relief: with a bump's further bounces, the sky's by the
+// kind of the lobe each leaves by where something asks for it, apart. hidden as lightVeils tells it; terms and pdfs for skyShared
+[ForceInline] func towardLobes(sky: bool, relief: bool, apart: bool, in_dir: float3, dir: float3, surface: Surface, wavelength: float,
+    eta: float2, refracted: bool, facets: Facets, density: float, competing: bool, skip_slot: uint, hidden: uint,
+    out terms: float3[6], out pdfs: float[6]) -> float3 {
     var mis: float[6];
-    surfaceLobes(in_dir, light.dir, surface, wavelength, eta, refracted, facets, skip_slot, terms, pdfs, mis);
+    surfaceLobes(in_dir, dir, surface, wavelength, eta, refracted, facets, skip_slot, terms, pdfs, mis);
+    let stops: bool = relief && reliefStops(surface, dir);
+    if (stops) pdfs = {};
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
-        let kind: uint = slotKind(i, surface.material, refracted);
-        let ratio: float = select(0.0f, mis[i] / light.density, competing && light.density != 0.0f && metAlso(hidden >> 4u, kind));
-        if (pdfs[i] > 0.0f && ((hidden >> (kind / 6u)) & 1u) == 0u)
-            f += terms[i] / (1.0f + ratio * ratio);
+        if (pdfs[i] > 0.0f) {
+            let kind: uint = slotKind(i, surface.material, refracted);
+            let rival: bool = competing && metAlso(hidden >> 4u, kind);
+            let ratio: float = select(0.0f, mis[i] / density, rival && density != 0.0f);
+            if (((hidden >> (kind / 6u)) & 1u) != 0u) terms[i] = float3(0.0f);
+            terms[i] /= select(1.0f + ratio * ratio, select(0.0f, mis[i], rival) + density, sky);
+            f += terms[i];
+        }
     }
     // As leaving by the glossy or the transmitted lobe
     let side: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, refracted);
-    if (roughGlassUsed() && ((hidden >> (side / 6u)) & 1u) == 0u)
-        f += facetsToward(in_dir, light.dir, surface, wavelength, eta, refracted, facets,
-        select(1.0f, light.density, light.density > 0.0f), competing && light.density != 0.0f && metAlso(hidden >> 4u, side), false);
-    return f * light.radiance;
+    if (roughGlassUsed() && ((hidden >> (side / 6u)) & 1u) == 0u && (sky || !stops)) {
+        let more: float3 = facetsToward(in_dir, dir, surface, wavelength, eta, refracted, facets,
+            select(1.0f, density, sky || density > 0.0f), competing && (sky || density != 0.0f) && metAlso(hidden >> 4u, side), sky);
+        addLobe(more, select(2u, 1u, refracted), f, terms, pdfs);
+    }
+    if (relief && surfaceGroove(surface) > 0.0f) {
+        for (var kind: uint = 0u; kind < select(1u, 2u, apart); kind++) {
+            let more: float3 = reliefToward(in_dir, dir, surface, wavelength, eta, facets, select(1.0f, density, sky || density > 0.0f),
+                competing && (sky || density > 0.0f), sky, select(0u, 2u >> kind, apart) | hidden);
+            addLobe(more, 2u * kind, f, terms, pdfs);
+        }
+    }
+    return f;
+}
+[ForceInline] func addLobe(more: float3, slot: uint, inout f: float3, inout terms: float3[6], inout pdfs: float[6]) {
+    terms[slot] = select(float3(0.0f), terms[slot], pdfs[slot] > 0.0f) + more;
+    pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
+    f += more;
 }
 
 func environmentMapped<S: IScene>(scene: S) -> bool {
@@ -1983,38 +2017,14 @@ func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float
     skip_slot: uint, met: uint, context: ShadowContext, random_state: uint) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
-    var mis: float[6];
-    let far: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
-    surfaceLobes(in_dir, dir, surface, wavelength, eta, far, facets, skip_slot, terms, pdfs, mis);
-    if (scene.reliefUsed() && reliefStops(surface, dir)) pdfs = {};
-    var f: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) {
-            terms[i] /= select(0.0f, mis[i], competing && metAlso(met, slotKind(i, surface.material, far))) + pdf;
-            f += terms[i];
-        }
-    }
-    if (roughGlassUsed()) {
-        // As leaving by the lobe of that side
-        let more: float3 = facetsToward(in_dir, dir, surface, wavelength, eta, far, facets, pdf,
-            competing && metAlso(met, select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, far)), true);
-        let slot: uint = select(2u, 1u, far);
-        terms[slot] = select(float3(0.0f), terms[slot], pdfs[slot] > 0.0f) + more;
-        pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
-        f += more;
-    }
-    if (scene.reliefUsed() && surfaceGroove(surface) > 0.0f) {
-        // By the kind of the lobe it leaves by, as its ray: apart, glossy and diffuse, only where something asks for it
-        let apart: bool = past || scene.worldReadsPath();
-        for (var kind: uint = 0u; kind < select(1u, 2u, apart); kind++) {
-            let more: float3 = reliefToward(in_dir, dir, surface, wavelength, eta, facets, pdf, competing, true,
-                select(0u, 2u >> kind, apart) | (met << 4u));
-            let slot: uint = 2u * kind;
-            terms[slot] = select(float3(0.0f), terms[slot], pdfs[slot] > 0.0f) + more;
-            pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
-            f += more;
-        }
-    }
+    let f: float3 = towardLobes(true, scene.reliefUsed(), past || scene.worldReadsPath(), in_dir, dir, surface, wavelength, eta,
+        wrongSide(is_inside, false, dir, surface.geometry_n), facets, pdf, competing, skip_slot, met << 4u, terms, pdfs);
+    return skyShared(scene, past, origin, f, dir, surface, is_inside, depth, context, random_state, terms, pdfs);
+}
+// What of them reaches the sky, f their sum
+[ForceInline] func skyShared<S: IScene>(scene: S, past: bool, origin: float3, sum: float3, dir: float3, surface: Surface, is_inside: bool,
+    depth: uint, context: ShadowContext, random_state: uint, inout terms: float3[6], inout pdfs: float[6]) -> float3 {
+    var f: float3 = sum;
     if (past) { // Last, of all a lobe brings
         skyPassed(scene, origin, surface, is_inside, dir, context, random_state, terms, pdfs);
         f = float3(0.0f);
