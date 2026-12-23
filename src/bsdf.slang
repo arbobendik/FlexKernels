@@ -1239,6 +1239,36 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     }
     return max(mean, float3(BIAS));
 }
+// (1 - glossReturn) / (1 - glossMean) of a round gloss alone, in two divisions for their nine, by each quotient's own two terms:
+// c^2 = m^2 + bent / width
+// Fresnel's by cos_t = p / (1 + r), p^2 = 4 r + (1 - r)^2 c^2: F = (s.x^2 t.y^2 + t.x^2 s.y^2) / (2 s.y^2 t.y^2),
+//    s = (1 + r)^2 c -+ (1 - r) p, t = (1 - r) c -+ p
+// G = open / all, both times a^2; glossMean = kept / whole
+// => (1 - F G) / (1 - glossMean) = (lit - returned) * whole / (lit * (whole - kept))
+[ForceInline] func glossLight(r: float, alpha: float, mu: float) -> float {
+    let a: float = max(alpha, 1e-4f);
+    let m: float = min(mu, 1.0f);
+    let width: float = 0.18957f + a * (2.12650f + 1.52453f * a);
+    let steep: float = 1.0f - 0.54520f * a;
+    let bent: float = a * (a * (1.0f + (0.32970f + 3.79067f * a) * m) * steep - m * m * (1.66846f - 0.97955f * m) * width);
+    let c2: float = clamp(m * m + bent / (width * steep), 0.0f, 1.0f);
+    let c: float = sqrt(c2);
+    let p: float = sqrt(4.0f * r + (1.0f - r) * (1.0f - r) * c2);
+    let near: float2 = float2((1.0f + r) * (1.0f + r), 1.0f - r) * c;
+    let far: float2 = float2((1.0f - r) * p, p);
+    let less: float2 = (near - far) * (near - far);
+    let more: float2 = (near + far) * (near + far);
+    let all: float = a * a + (a * (0.19257f + 0.15214f * a) - 0.34041f) * a * m
+        + (0.59986f - 0.17709f * a) * (0.59986f - 0.17709f * a) * m * m;
+    let open: float = clamp(all - a * (a * (0.10527f + a * (0.23215f + 0.05449f * a))
+        + (0.02944f + a * (0.46638f * a - 0.05540f)) * m), 0.0f, all);
+    let q: float = min(r, 0.6f);  // glossMean's, whose fit goes on past 1 from 0.76
+    let kept: float = max(0.00839f + q * (0.38094f - 0.34247f * q) + alpha * (- 0.08315f + q * (0.00065f + 2.64851f * q)
+        + alpha * (0.08274f - q * (0.33346f + 0.58610f * q))), 0.0f);
+    let whole: float = 1.0f - 1.18564f * q + alpha * (1.18445f + 2.18221f * alpha + 1.83207f * q);
+    let lit: float = 2.0f * more.x * more.y * all;
+    return (lit - (less.x * more.y + less.y * more.x) * open) * whole / (lit * (whole - kept));
+}
 #ifdef FK_NOISE_LINKED
 [ForceInline] func layersLight(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
     lend(material);
@@ -1258,6 +1288,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     }
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let alpha: float = material.roughness * material.roughness;
+    if (!layered && !(frame.alphas.x > 0.0f)) return float3(glossLight(r, alpha, mu));
     var toward: float = alpha;
     if (frame.alphas.x > 0.0f) {
         // Stretched: its alpha toward l
