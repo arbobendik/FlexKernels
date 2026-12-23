@@ -4563,7 +4563,10 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     wave.resume = resume;
     for (;;) {
         var ended: Shift;
-        if (sel.sums) ended = walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave);
+        // The later parts of a resampled sample past dispersive glass sum too. By the hooks first, which a host may bind:
+        // through sel alone the compiler keeps both walks, a stack frame each, where only one can run
+        if (!scene.restirUsed() || (scene.dispersionUsed() && sel.sums))
+            ended = walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave);
         else ended = walkPaths<S, false, true, false>(scene, dom, r, false, scale, sel, wave);
         if (wave.suspended) {
             // Of resampled paths no one reads the sum
