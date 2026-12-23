@@ -2038,33 +2038,6 @@ func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float
     return f;
 }
 
-func sampleSky<S: IScene>(scene: S, HELD ray: Ray, HELD surface: Surface, wavelength: float, eta: float2, is_inside: bool,
-    init_random_state: uint, HELD facets: Facets, competing: bool
-    , HELD context: ShadowContext, skip_slot: uint = 6u
-    ) -> SkySample {
-    let dir: float3 = skyDirection(scene, init_random_state);
-    let pdf: float = environmentPdf(scene, dir);
-    var seen: float3 = float3(0.0f);
-    var met: uint = 0u;
-    if (scene.shadowlessUsed() && competing && pdf > 0.0f) met = skyPast(scene, ray.origin, surface, is_inside, dir);
-    if (pdf > 0.0f) {
-        if (scene.veiledUsed()) {
-            seen = skySeenPast(scene, ray.origin, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf,
-                competing, context.depth, skip_slot, context, init_random_state, met);
-        } else {
-            seen = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
-                context.depth, skip_slot, met);
-        }
-    }
-    if (all(seen == float3(0.0f))) {
-        return SkySample(dir, float3(0.0f), float3(0.0f));
-    }
-    let radiance: float3 = skyRadiance(scene, ray.origin, surface, is_inside, dir
-        , context, init_random_state
-        );
-    return SkySample(dir, radiance, seen * radiance);
-}
-
 // A direction by the environment's CDF: its row by the marginal, its column by the row's, uniform in the cell
 [ForceInline] func skyDirection<S: IScene>(scene: S, init_random_state: uint) -> float3 {
     let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
@@ -3707,29 +3680,53 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // A groove's two sides see what stands above the mesh
         var lit_n: float3 = surface.smooth_n;
         if (scene.reliefUsed() && surfaceGroove(surface) != 0.0f) lit_n = normalize(surfaceRelief(surface));
-        if (samples_light) {
-            let light_n: float3 = select(lit_n, float3(0.0f), hair);
-            light = sampleLightTree(scene, ray.origin, light_n, surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
-                , context
-                );
+        // Then the sky's, sampled by its CDF: a walk's own; replaying, the stored direction at x_k or a forced reconnection to the
+        // one drawn independently of the vertex (unit Jacobian). Both toward the lobes from one place (towardLobes)
+        let skies: bool = nee && select(scatter && !hair && environmentMapped(scene), end_type == END_SKY && select(b == stop && !hair
+            && rc == RC_LIGHT && !footprint, k == end && footprint, arrived), replay);
+        var sky: SkySample = SkySample(float3(0.0f), float3(0.0f), float3(0.0f));
+        for (var place: uint = 0u; place < 2u; place++) {
+            let upward: bool = place == 1u;
+            if (!select(samples_light, skies, upward)) continue;
+            var dir: float3;
+            var pdf: float;
             var hidden: uint = 0u;
-            if (scene.veiledUsed()) hidden = lightVeils(scene, light);
-            if (inner) hidden = (hidden & 17u) * 15u;
-            if (any(light.radiance != float3(0.0f))) {
-                let competing: bool = b < last_b;
+            if (upward) {
+                dir = r.dir;
+                if (!arrived) dir = skyDirection(scene, noiseAddress(r.seed, b));
+                pdf = environmentPdf(scene, dir);
+                if (!arrived && !(pdf > 0.0f)) continue;
+                if (replay && hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
+                if (scene.shadowlessUsed() && b < last_b) hidden = skyPast(scene, ray.origin, surface, is_inside, dir) << 4u;
+            } else {
+                light = sampleLightTree(scene, ray.origin, select(lit_n, float3(0.0f), hair), surface.geometry_n,
+                    surface.geometry_offset, sided, noiseAddress(r.seed, b), context);
+                if (scene.veiledUsed()) hidden = lightVeils(scene, light);
+                if (inner) hidden = (hidden & 17u) * 15u;
+                if (all(light.radiance == float3(0.0f))) continue;
                 if (hair) {
-                    lit = hairLight(scene, surface, ray.unit_direction, light, competing && metAlso(hidden >> 4u, BOUNCE_GLOSSY));
+                    lit = hairLight(scene, surface, ray.unit_direction, light, b < last_b && metAlso(hidden >> 4u, BOUNCE_GLOSSY));
                     if ((hidden & 2u) != 0u) lit = float3(0.0f);
-                } else if (scene.veiledUsed()) lit = lightSeenPast(ray.unit_direction, light, surface, wavelength, eta,
-                    competing, facets, skip_slot, hidden);
-                else lit = lightSeen(ray.unit_direction, light, surface, wavelength, eta, competing, facets, skip_slot);
-                if (scene.reliefUsed() && reliefStops(surface, light.dir)) lit = float3(0.0f);
-                if (scene.reliefUsed() && surfaceGroove(surface) > 0.0f) {
-                    lit += light.radiance * reliefToward(
-                        ray.unit_direction, light.dir, surface, wavelength, eta, facets,
-                        select(1.0f, light.density, light.density > 0.0f), competing && light.density > 0.0f, false, hidden);
+                    continue;
                 }
+                dir = light.dir;
+                pdf = light.density;
             }
+            var terms: float3[6];
+            var pdfs: float[6];
+            let seen: float3 = towardLobes(upward, scene.reliefUsed(), upward && (scene.veiledUsed() || scene.worldReadsPath()),
+                ray.unit_direction, dir, surface, wavelength, eta, select(lightBehind(ray.unit_direction, dir, surface),
+                    wrongSide(is_inside, false, dir, surface.geometry_n), upward), facets, pdf, b < last_b,
+                select(skip_slot, sky_skip, upward), hidden, terms, pdfs);
+            if (!upward) {
+                lit = seen * light.radiance;
+                continue;
+            }
+            sky = SkySample(dir, r.radiance, skyShared(scene, scene.veiledUsed(), ray.origin, seen, dir, surface, is_inside, seen_b,
+                context, noiseAddress(r.seed, b), terms, pdfs));
+            if (!arrived && any(sky.color != float3(0.0f)))
+                sky.radiance = skyRadiance(scene, ray.origin, surface, is_inside, dir, context, noiseAddress(r.seed, b));
+            sky.color *= sky.radiance;
         }
         // A replayed path that ends by the sky's sample
         var skyward: bool = false;
@@ -3800,12 +3797,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput, light.dir,
                     light.radiance, throughput * lit, END_NEE, scale, density, spectral_weight, wavelength);
             }
-            if (nee && !hair && environmentMapped(scene)) {
-                let sky: SkySample = sampleSky(scene, ray, surface, wavelength, eta, is_inside, noiseAddress(r.seed, b), facets,
-                    b < last_b, context, sky_skip);
-                if (any(sky.color != float3(0.0f))) offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint,
-                    b, counts, chain_throughput, sky.dir, sky.radiance, throughput * sky.color, END_SKY,
-                    scale, density, spectral_weight, wavelength);
+            if (skies && any(sky.color != float3(0.0f))) {
+                offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput, sky.dir,
+                    sky.radiance, throughput * sky.color, END_SKY, scale, density, spectral_weight, wavelength);
             }
             if (scene.manifoldUsed() && nee && !hair && !at_caster && b < last_b) {
                 var mv: ManifoldVertex = {};
@@ -3825,29 +3819,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
         }
         if (replay && skyward) {
-            // The lobes toward it from this one place for both, as OptiX keeps their locals for each: the stored direction
-            // at x_k, or a forced reconnection to the one drawn independently of the vertex (unit Jacobian)
-            var dir: float3 = r.dir;
-            if (!arrived) dir = skyDirection(scene, noiseAddress(r.seed, b));
-            let pdf: float = environmentPdf(scene, dir);
-            if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
-            var sky_f: float3 = float3(0.0f);
-            var met: uint = 0u;
-            if (scene.shadowlessUsed() && b < last_b) met = skyPast(scene, ray.origin, surface, is_inside, dir);
-            if (arrived || pdf > 0.0f) {
-                if (scene.veiledUsed()) {
-                    sky_f = skySeenPast(scene, ray.origin, ray.unit_direction, dir, surface, wavelength, eta, is_inside,
-                        facets, pdf, b < last_b, seen_b, sky_skip, context, noiseAddress(r.seed, b), met);
-                } else {
-                    sky_f = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf,
-                        b < last_b, seen_b, sky_skip, met);
-                }
-            }
-            if (arrived) return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
-                density / r.jac);
-            if (any(sky_f != float3(0.0f)))
-                sky_f *= skyRadiance(scene, ray.origin, surface, is_inside, dir, context, noiseAddress(r.seed, b));
-            return Shift(pathColor(throughput * sky_f, spectral_weight, wavelength), 1.0f);
+            let f: float3 = pathColor(throughput * sky.color, spectral_weight, wavelength);
+            if (arrived) return Shift(f / r.jac, density / r.jac);
+            return Shift(f, 1.0f);
         }
         if (scatter && (live || passing)) {
             // Replaying, x_k-1 connects to the reconnection vertex and x_k leaves along the stored direction with the stored lobes
