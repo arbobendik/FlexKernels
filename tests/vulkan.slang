@@ -79,6 +79,8 @@ struct TestScene : IScene {
     bool manifoldNormalUsed() { return false; }
     float4x4 manifoldNormal(Hit hit, float length) { return float4x4(0.0f); }
     bool isManifoldCaster(Hit hit) { return hit.instance_index == 0u; }
+    bool manifoldVeilsUsed() { return false; }
+    bool manifoldVeils(Hit hit) { return false; }
     uint manifoldMaterial(Hit hit) { return hit.triangle_index; }
     Hit sampleManifoldCaster(float3 origin, float3 axis, float3 u) { return Hit(u.yz, 0u, 0u, 0u, 0.0f); }
     float3 manifoldCallable(ManifoldVertex v, uint seed, float3 throughput, float3 spectral_weight) {

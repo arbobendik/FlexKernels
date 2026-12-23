@@ -922,6 +922,10 @@ SURFACE_FIELD(float, groove, surfaceGroove, 0.0f)
     XB(bool, manifoldNormalUsed, (), false, "fcptManifoldNormalUsed()") \
     X(float4x4, manifoldNormal, (Hit hit, float length), "mat4x4<f32>()", "fcptManifoldNormal($0, $1)") \
     X(bool, isManifoldCaster, (Hit hit), "false", "fcptIsManifoldCaster($0)") \
+    /* Whether a caster may cover less than whole, constant where it compiles; and whether this one may, unshaded: a ray */ \
+    /* then passes it by its coverage, drawn at each one met */ \
+    XB(bool, manifoldVeilsUsed, (), false, "fcptManifoldVeilsUsed()") \
+    X(bool, manifoldVeils, (Hit hit), "false", "fcptManifoldVeils($0)") \
     /* A caster's material: a solution is its first guess's alone, each on casters of the materials it met */ \
     X(uint, manifoldMaterial, (Hit hit), "0u", "fcptManifoldMaterial($0)") \
     X(Hit, sampleManifoldCaster, (float3 origin, float3 axis, float3 u), "Hit()", \
@@ -2206,13 +2210,16 @@ func manifoldTracePast<S: IScene>(scene: S, origin: float3, dir: float3, max_d: 
             && h.instance_index == light.instance_index)) return noHit();
         if (h.is_point_light == 0u && light.is_point_light == 0u && h.instance_index == light.instance_index
             && scene.lightSlot(h) != UINT_MAX && random(rng) < 0.5f) return noHit();
-        if (h.is_point_light == 0u && scene.isManifoldCaster(h)) return h;
+        let caster: bool = h.is_point_light == 0u && scene.isManifoldCaster(h);
+        if (caster && !(scene.manifoldVeilsUsed() && scene.manifoldVeils(h))) return h;
         let hp: float3 = pos + dir * h.distance;
         if (h.is_point_light == 0u) {
             // Its coverage may read the length
             let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u, dir,
                 select(h.distance, distance(origin, hp), scene.passesSeen()));
-            if (!(s.skip || s.alone || surfaceCoverage(s) < 1.0f || s.material.transmission > 0.0f)) return noHit();
+            if (scene.manifoldVeilsUsed() && caster) {
+                if (!s.skip && random(rng) < surfaceCoverage(s)) return h;
+            } else if (!(s.skip || s.alone || surfaceCoverage(s) < 1.0f || s.material.transmission > 0.0f)) return noHit();
         }
         rem -= h.distance; if (!(rem > 0.0f)) return noHit();
         pos = hp; surf = h.is_point_light == 0u; left = h;
@@ -2311,7 +2318,10 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
     det_area = 0.0f; steps = {};
     var err2: float; var facing: bool;
     if (!manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing)) return false;
-    var unused: uint = 0u; var beta: float = 1.0f; var moved: bool = true; var duv: float2[MANIFOLD_CHAIN] = {};
+    var unused: uint = 0u; var beta: float = 1.0f;
+    // What covers partly is passed by numbers of the seed's own, so that no solution is out of every walk's reach
+    if (scene.manifoldVeilsUsed()) unused = hash(asuint(c.hits[0].uv.x) ^ asuint(c.hits[0].uv.y));
+    var moved: bool = true; var duv: float2[MANIFOLD_CHAIN] = {};
     // Of c's step, kept while beta alone changes: p_i, its displacement and in w the scale capping |step_i| to d_i
     var from: float3[MANIFOLD_CHAIN] = {}; var step: float4[MANIFOLD_CHAIN] = {};
     for (var iter: uint = 0u; iter <= MANIFOLD_MAX_ITER; iter++) {
@@ -2558,7 +2568,14 @@ func manifoldRoughnessShare(alpha: float, seed: float, m: float3) -> float {
     var counted: uint = 0u;
     for (var t: uint = 0u; ; t++) {
         let x_seed: float3 = select(x_proj, x_back, sided && random(rng) < 0.5f);
-        let seed_hit: Hit = scene.sampleManifoldCaster(x_seed, axis, float3(random(rng), random(rng), random(rng)));
+        var seed_hit: Hit = scene.sampleManifoldCaster(x_seed, axis, float3(random(rng), random(rng), random(rng)));
+        if (scene.manifoldVeilsUsed() && seed_hit.instance_index != UINT_MAX && scene.manifoldVeils(seed_hit)) {
+            // Past the caster met first by its coverage, as further on
+            let first: float3 = manifoldPoint(scene, seed_hit); let dir: float3 = normalize(first - x_seed);
+            let s: Surface = scene.manifoldSurfaceAt(seed_hit, first, 0u, dir, distance(first, x_seed));
+            if (s.skip || !(random(rng) < surfaceCoverage(s))) seed_hit = manifoldTracePast(scene, first, dir, POW32,
+                true, seed_hit, noHit(), rng, manifoldKind(c, 0u, v.is_surface));
+        }
         if (t == 0u && seed_hit.instance_index == UINT_MAX) return float3(0.0f);
         var trial: ManifoldChain = c; trial.hits[0] = seed_hit;
         var walked: bool = (t == 0u || seed_hit.instance_index == c.hits[0].instance_index)

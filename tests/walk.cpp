@@ -21,6 +21,8 @@ static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_ma
 static bool mesh_encloses = false, manifold_on = false, subsurface = false;
 static bool mesh_mirrored = false;  // The mesh's faces against its corners' order, as an object's mirrored by its transform
 static bool mesh_halved = false;  // The mesh of IOR 1.2 where its first corner lies at x < 0, a material of its own
+static int mesh_half = 0;  // The mesh's faces covering half: those looking up, or all (2); its light whole
+static float meshCovers(uint32_t i);
 static bool mesh_painted = false;  // The mesh's roughness painted, 0.15 to 0.45
 static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
@@ -186,6 +188,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const V ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z) : normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
         Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
         if (mesh_halved && tr.p[0].x < 0) surface.material.ior = 1.2f;
+        surface.coverage = meshCovers(hit.triangle_index);
         if (mesh_painted) {
             const V on = tr.p[0] + scaled(tr.p[1] - tr.p[0], hit.uv.x) + scaled(tr.p[2] - tr.p[0], hit.uv.y);
             surface.material.roughness = 0.3f + 0.15f * sinf(3 * on.x) * sinf(3 * on.y);
@@ -297,7 +300,11 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
     for (float along = 0;; surface = true, left = NO_HIT) {
         const Hit hit = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false, shadow_kind);
         if (hit.instance_index == 0xFFFFFFFFu) return scaled(passed, share);
-        if (hit.instance_index == MESH_INST) return ZERO;
+        if (hit.instance_index == MESH_INST) {
+            if (!((share *= 1 - meshCovers(hit.triangle_index)) > 0)) return ZERO;
+            along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
+            continue;
+        }
         const Shape& s = scene[hit.instance_index];
         const Material& m = s.material;
         if (s.unshadowed && (shadow_kind == 30 || veils_alone)) { along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance); continue; }
@@ -432,6 +439,9 @@ bool fcptDispersionUsed() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
 bool fcptSubsurfaceUsed() { return subsurface; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
+static float meshCovers(uint32_t i) { return i != mesh_light && (mesh_half == 2 || (mesh_half == 1 && mesh[i].n[0].z > 0.5f)) ? 0.5f : 1; }
+bool fcptManifoldVeilsUsed() { return true; }
+bool HookScene_manifoldVeils_0(Hit hit) { return meshCovers(hit.triangle_index) < 1; }
 uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
 bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instance_index == MESH_INST; }
 // FCPT's seeding (adapter.cuh's fcptSampleManifoldCaster): a direction from origin in a cone about axis, of cosine
@@ -495,7 +505,12 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
         const float seg = hit.instance_index == 0xFFFFFFFFu ? l - along : hit.distance;
         tr = V(tr.x * expf(-ext->x * seg), tr.y * expf(-ext->y * seg), tr.z * expf(-ext->z * seg));
         if (hit.instance_index == 0xFFFFFFFFu) return tr;
-        if (hit.instance_index == MESH_INST) return ZERO;
+        if (hit.instance_index == MESH_INST) {
+            if (!(meshCovers(hit.triangle_index) < 1)) return ZERO;
+            tr = scaled(tr, 1 - meshCovers(hit.triangle_index));
+            along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
+            continue;
+        }
         const Shape& s = scene[hit.instance_index]; const Material& m = s.material;
         if (!(m.transmission == 1 && m.ior == 1)) { tr = scaled(tr, refracted_share && m.ior == 1 ? m.transmission : 1 - covers(s, hit.distance)); if (!(tr.x > 0 || tr.y > 0 || tr.z > 0)) return ZERO; }
         else if (s.encloses) {
@@ -2929,7 +2944,11 @@ int main(int argc, char** argv) {
                 check(clears ? "half clear veil in a pane" : "half covering veil in a pane", under, down, 1, 1 << 14, false, false,
                     0.5 * exact({1, 2}));
             }
+            // The pane's top, then both its faces, covering half: against the path tracer, whose rays pass the rest straight
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            for (mesh_half = 1; mesh_half < 3; mesh_half++)
+                check(mesh_half == 1 ? "pane whose top covers half" : "pane whose faces cover half", under, down, 1, 1 << 15);
+            mesh_half = 0;
             // Its roughness painted, another at every solution than where its seed fell
             mesh_painted = true;
             check("pane of painted roughness", under, down, 1, 1 << 16);
