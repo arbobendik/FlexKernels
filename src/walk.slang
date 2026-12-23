@@ -1619,6 +1619,8 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != far),
         dir);
     let front: bool = dot(context.side, dir) > 0.0f;
+    // Out of subsurface scattering, by the switch of diffuse light (crossMedium)
+    let skin: bool = is_inside && surfaceEncloses(surface) && withinSubsurface(scene, surfaceVolume(surface).g);
     var passed: float3[3];
     var asked: uint = 0u;
     for (var i: uint = 0u; i < 6u; i++) {
@@ -1626,7 +1628,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
             // A metal's slot 0 is glossy
             let lobe: uint = select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !far);
             // A diffuse lobe reaches past the face by its translucent share alone
-            let kind: uint = bounceKind(lobe, i == 0u && far);
+            let kind: uint = select(bounceKind(lobe, i == 0u && far), BOUNCE_DIFFUSE, skin);
             if (((asked >> (kind / 6u)) & 1u) == 0u) {
                 // A diffuse lobe's by the shadow rays' switch, what the vertex lies in too
                 let outside: bool = kind != BOUNCE_DIFFUSE && scene.insideVeiled(ray, kind);
@@ -2598,6 +2600,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     ended = Shift(float3(0.0f), 0.0f);
     let varying: bool = scene.varyingUsed() && any(filling != UINT_MAX);
     let subsurface: bool = withinSubsurface(scene, g_in);
+    // What subsurface scattering sends out is diffuse light by its kind, as the diffuse surface it stands for
+    let kind: uint = select(BOUNCE_VOLUME, BOUNCE_DIFFUSE, subsurface);
     var collides: bool = any(scatter_in > 0.0f) && filling.x == UINT_MAX;
     if (filling.x != UINT_MAX) collides = abs(scene.majorant(filling.x)) > 0.0f;
     if (varying && filling.y != UINT_MAX) collides = collides || abs(scene.majorant(filling.y)) > 0.0f;
@@ -2673,7 +2677,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width,
                 noHit(), false)
                 );
-            if (scene.veiledUsed() && (lightVeils(light) & 8u) != 0u) light.radiance = float3(0.0f);
+            if (scene.veiledUsed() && ((lightVeils(light) >> (kind / 6u)) & 1u) != 0u) light.radiance = float3(0.0f);
             // radiance = L * T / PDF_light
             // f = throughput * p(mu) * radiance * w_light, w_light = powerHeuristic(PDF_light, p(mu))
             // Delta lights and the last bounce: no competing phase sample, w_light = 1
@@ -2748,7 +2752,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | VERTEX_SKY | select(0u, VERTEX_LAST, b >= last_b),
             phase_pdf, ray.origin, float3(0.0f), 0.0f);
         if (scene.veiledUsed()) {
-            nee_vertex.flags |= vertexTold(BOUNCE_VOLUME, arrivalLobe(b, prev.lobe), seenDepth(scene, b, spared, counts));
+            nee_vertex.flags |= vertexTold(kind, arrivalLobe(b, prev.lobe), seenDepth(scene, b, spared, counts));
             if (!subsurface && scene.insideVeiled(ray, BOUNCE_VOLUME)) {
                 scatter_in = float3(0.0f);
                 extinction_in = float3(0.0f);
@@ -3329,6 +3333,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 );
             var hidden: uint = 0u;
             if (scene.veiledUsed()) hidden = lightVeils(light);
+            if (inner) hidden = select(0u, 15u, (hidden & 1u) != 0u);
             if (any(light.radiance != float3(0.0f))) {
                 let competing: bool = b < last_b;
                 if (hair) {
@@ -3671,7 +3676,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     nee_vertex.offset = select(surface.geometry_offset, - surface.geometry_offset, is_inside != through);
                 }
                 nee_vertex.flags = (nee_vertex.flags & ((1u << VERTEX_KIND) - 1u) & ~VERTEX_VIEWED)
-                    | vertexTold(bounceKind(lobe_index, through), told, seen_b);
+                    | vertexTold(select(bounceKind(lobe_index, through), BOUNCE_DIFFUSE, inner), told, seen_b);
                 // A body it lies in or just entered isn't there for a ray it is hidden from
                 if ((is_inside || any(extinction_in > float3(0.0f)) || any(filling != UINT_MAX))
                     && !withinSubsurface(scene, g_in) && scene.insideVeiled(ray, nee_vertex.kind())) {
