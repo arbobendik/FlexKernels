@@ -189,10 +189,11 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
         vec2<f32>(uv.x + 0.5, uv.y + 0.1 * albedo.z), vec2<f32>(uv.x + 0.2 * albedo.x, uv.y + 0.6), n)));
     let material = Material(albedo, vec3<f32>(0.0), v[16], v[15], v[17], max(v[18], v[19])${FLEXLIGHT ? "" : `, vec3<f32>(0.0), vec3<f32>(1.0), 1.0, vec3<f32>(0.0), vec3<f32>(0.0), 0.5, 0.0, 0.0, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.03, 1.5,
         vec3<f32>(1.0), vec3<f32>(0.0)`});
-    let ggx_n = normalize(- in_dir + out_dir);
+    let ggx_n = normalize(- in_dir + out_dir);${FLEXLIGHT ? "" : `
+    let held = glossHeld(abs(v[18] - v[19]) / (v[18] + v[19]), alpha);`}
     let lobes = ${FLEXLIGHT
         ? "bsdfLobes(in_dir, - in_dir, n_i, ggx_n, material, v[18], v[19], anisotropicFrame(material, n_i))"
-        : `lobeWeights(in_dir, - in_dir, n_i, Facets(ggx_n, vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(0.0)), ggx_n, vec3<f32>(0.0), anisotropicFrame(material, n_i),
+        : `lobeWeights(in_dir, - in_dir, n_i, Facets(ggx_n, vec3<f32>(0.0), held.over, held.mean), ggx_n, vec3<f32>(0.0), anisotropicFrame(material, n_i),
             sheenProfile(- in_dir, n_i, material), CoatFrame(vec3<f32>(0.0), 0.0, 0.0, 0.0),
             material, v[18], v[19])`};
     r[41] = bitcast<u32>(lobes.v_dot_h);
