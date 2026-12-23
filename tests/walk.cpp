@@ -1371,7 +1371,24 @@ static void bumped(int& failed) {
         furnace("  from 60 degrees across", V(2.598076f, 0, 1.5f), ZERO, 1e-3f, across, failed);
         furnace("  from 60 degrees along", V(0, 2.598076f, 1.5f), ZERO, 1e-3f, along, failed);
     }
-    bumps = 0, closure_count = 0, resampled = summing = false, cdf = true, seen = false;
+    // A gloss's bumps send light on as glossy rays: a black shell hidden from those takes none of it, one that they alone
+    // meet takes all
+    closure_count = 0, veils = true, bumps = atanf(1);
+    Material gloss = lambert(0, 0);
+    gloss.roughness = 0.3f, gloss.ior = 10;
+    for (int way = 0; way < 4; way++) {
+        resampled = way % 2, summing = !resampled, cdf = way < 2;
+        printf("bumps of a gloss, the sky %ssampled%s\n", cdf ? "" : "un", resampled ? ", resampled" : "");
+        double bare = NAN;
+        for (const uint32_t veiled : {15u, 2u, 1u}) {
+            scene = {{ZERO, 1, false, gloss, 1, false, Medium{ZERO, ZERO}}, {ZERO, 5, false, lambert(0, 0), 1, false, Medium{ZERO, ZERO}}};
+            scene[1].veiled = veiled, scene[1].unshadowed = true;
+            const double mean = furnace(veiled == 15 ? "  bare" : veiled == 2 ? "  a shell hidden from glossy" : "  a shell hidden from diffuse",
+                V(0, 0, 3), ZERO, 0.3f, veiled == 1 ? 0 : bare, failed);
+            if (veiled == 15) bare = mean, failed += !(bare > 0.3);
+        }
+    }
+    bumps = 0, veils = resampled = summing = false, cdf = true, seen = false;
 }
 
 int main(int argc, char** argv) {
