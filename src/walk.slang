@@ -5342,10 +5342,9 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     var told: float3 = float3(0.0f);
     for (;;) {
         var ended: Shift;
-        // The later parts of a resampled sample past dispersive glass sum too. By the hooks first, which a host may bind:
-        // through sel alone the compiler keeps both walks, a stack frame each, where only one can run
-        if (!scene.restirUsed() || (scene.dispersionUsed() && sel.sums))
-            ended = walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave, path);
+        // By the hook alone, which a host may bind: through sel the compiler keeps both walks, where only one can run. The
+        // later parts of a resampled sample past dispersive glass sum by the walk that resamples (sel.sums), as elsewhere
+        if (!scene.restirUsed()) ended = walkPaths<S, false, false, false>(scene, dom, r, false, scale, sel, wave, path);
         else ended = walkPaths<S, false, true, false>(scene, dom, r, false, scale, sel, wave, path);
         if (wave.suspended) {
             // Of resampled paths nextPart alone reads the sum
