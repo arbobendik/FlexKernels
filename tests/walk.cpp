@@ -661,6 +661,20 @@ bool HookScene_restirUsed_0() { return regen_restir; }
 bool fcptRegenerates() { return regen; }
 uint32_t HookScene_takeItem_0() { return next_item < RP * RS ? next_item++ : 0xFFFFFFFFu; }
 void HookScene_storePathColor_0(uint32_t item, Vector<float, 4> color) { item_colors[item] = color, item_stores[item]++; }
+// Light's parting in a sum of the host's own, every fourth sample of the view that began at sample turns_from a turn
+static bool parts_apart = false;
+static uint32_t turns_from = 0;
+static Vector<float, 4> item_partings[RP * RS];
+static V film_parting = ZERO;
+static float film_turns = 0;
+bool fcptPartsApart() { return parts_apart; }
+uint32_t HookScene_partingTurn_0(uint32_t k) { return (k - turns_from) % 4 ? 0xFFFFFFFFu : (k - turns_from) / 4; }
+void HookScene_addParting_0(Vector<int32_t, 2> p, Vector<float, 4> parting) {
+    if (filming) { film_parting = film_parting + V(parting.x, parting.y, parting.z), film_turns += parting.w; return; }
+    auto& sum = item_partings[(regen_frame - RF) * RP + p.y * RW + p.x];
+    sum = Vector<float, 4>(sum.x + parting.x, sum.y + parting.y, sum.z + parting.z, sum.w + parting.w);
+}
+void HookScene_storeParting_0(uint32_t item, Vector<float, 4> parting) { item_partings[item] = parting; }
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
     if (filming) { film_light = film_light + V(color.x, color.y, color.z); return; }
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
@@ -716,12 +730,13 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
     if (shapes) scene = *shapes;
     bounces = 6;
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
-    memset(item_reservoirs, 0, sizeof item_reservoirs);
+    memset(item_reservoirs, 0, sizeof item_reservoirs), memset(item_partings, 0, sizeof item_partings);
     for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
         for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
-    Vector<float, 4> own[RP * RS];
+    Vector<float, 4> own[RP * RS], own_partings[RP * RS];
     Reservoir own_r[RP * RS];
     memcpy(own, item_colors, sizeof own), memcpy(own_r, item_reservoirs, sizeof own_r);
+    memcpy(own_partings, item_partings, sizeof own_partings), memset(item_partings, 0, sizeof item_partings);
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
     memset(item_reservoirs, 0, sizeof item_reservoirs);
     int launches = 0, suspended = 0;
@@ -736,6 +751,7 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
     int unequal = 0, stores = 0;
     for (unsigned i = 0; i < RP * RS; i++)
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0
+            || memcmp(&own_partings[i], &item_partings[i], sizeof own_partings[i]) != 0
             || (regen_restir && memcmp(&own_r[i], &item_reservoirs[i], sizeof own_r[i]) != 0), stores += item_stores[i] > 1;
     const bool ok = unequal == 0 && stores == 0 && suspended > 0;  // Paths resumed, else nothing was tested
     printf("wavefront%s: %d of %u pixels' colours unequal to restir_initial's, %d stored twice, %d resumptions%s\n", what,
@@ -751,10 +767,15 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     if (shapes) scene = *shapes;
     bounces = most, walk_calls = 0;
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);  // Of a row before
+    memset(item_partings, 0, sizeof item_partings);
     for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
         for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
-    Vector<float, 4> own[RP * RS];
-    memcpy(own, item_colors, sizeof own);
+    Vector<float, 4> own[RP * RS], own_partings[RP * RS];
+    memcpy(own, item_colors, sizeof own), memcpy(own_partings, item_partings, sizeof own_partings);
+    // A turn weighs 1 in every pixel within the image, where nothing parts as well; all were parted where none is asked
+    float turns = 0;
+    int partings = 0;
+    for (const auto& parting : own_partings) turns += parting.w, partings += parting.x != 0;
     const int walked = walk_calls;
     int stores = 0, unequal = 0;
     for (unsigned i = 0; i < RP * RS; i++) stores += item_stores[i] > 1;
@@ -764,8 +785,9 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     for (unsigned i = 0; i < 64; i++) restir_initial_regen_hook(Vector<uint32_t, 3>(i % 8, i / 8, 0));
     regen = false;
     for (unsigned i = 0; i < RP * RS; i++)
-        unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
-    const bool ok = unequal == 0 && stores == 0 && next_item == RP * RS && walk_calls < walked && walked > int(RP);
+        unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0
+            || memcmp(&own_partings[i], &item_partings[i], sizeof own_partings[i]) != 0, stores += item_stores[i] != 1;
+    const bool ok = turns == (parts_apart ? RP - 1 : 0) && (partings > 0) == parts_apart && unequal == 0 && stores == 0 && next_item == RP * RS && walk_calls < walked && walked > int(RP);
     printf("regenerated paths%s: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by"
         " %d walks%s\n", what, unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
     return !ok;
@@ -1168,6 +1190,7 @@ static void anyCount(int& failed) {
     const Medium none = {ZERO, ZERO};
     bounces = 6, sky = 0.05f, sun = false, cdf = true, camera_fog = none, fkBounceLimits = 0x1F7DF7DFu, filming = true;
     film_ray = V(0, 0, -1);
+    int uncounted = 0;
     for (const float parting : {0.008f, 0.1f}) {
         Material glass = dielectric(1.5f);
         glass.dispersion = parting;
@@ -1185,20 +1208,31 @@ static void anyCount(int& failed) {
         const V blue = bent(0.45f, exit);
         scene = {{ball, 1, false, glass, 1, false, none}, {exit + scaled(blue, 50), 50 * 0.14f * parting, false, lambert(0, 20), 1,
             false, none}};
-        const auto render = [&](unsigned pixels, unsigned first, unsigned frames, unsigned each, double (&mean)[3], double (&se)[3]) {
+        // Launches of each samples from frame first on, those of a second view past the first, if any, by its own turns
+        struct View { unsigned first, frames; };
+        const auto render = [&](unsigned pixels, std::vector<View> views, unsigned each, double (&mean)[3], double (&se)[3]) {
             double sums[3] = {}, squares[3] = {};
             film_samples = each;
             for (unsigned i = 0; i < pixels; i++) {
-                film_light = ZERO;
-                for (regen_frame = first; regen_frame < first + frames; regen_frame++)
-                    restir_initial_hook(Vector<uint32_t, 3>(i % FILM, i / FILM, 0));
-                for (int c = 0; c < 3; c++) sums[c] += film_light[c] / frames, squares[c] += pow(film_light[c] / frames, 2);
+                film_light = film_parting = ZERO, film_turns = 0;
+                unsigned all = 0, turns = 0;
+                for (const View view : views) {
+                    for (regen_frame = view.first; regen_frame < view.first + view.frames; regen_frame++)
+                        restir_initial_hook(Vector<uint32_t, 3>(i % FILM, i / FILM, 0));
+                    all += view.frames, turns += (view.first + view.frames * each + 3) / 4 - (view.first + 3) / 4;
+                }
+                uncounted += film_turns != (parts_apart ? turns : 0);
+                for (int c = 0; c < 3; c++) {
+                    const double light = film_light[c] / all + (parts_apart ? film_parting[c] / film_turns : 0);
+                    sums[c] += light, squares[c] += light * light;
+                }
             }
             for (int c = 0; c < 3; c++) mean[c] = sums[c] / pixels, se[c] = sqrt((squares[c] / pixels - mean[c] * mean[c]) / pixels);
         };
         double due[3], due_se[3];
         regen_restir = false;
-        render(512, 0, 4096, 1, due, due_se);
+        parts_apart = false, turns_from = 0;
+        render(512, {{0, 4096}}, 1, due, due_se);
         printf("ball of dispersion %.4f before a lamp, N = 4096: %.5f +- %.5f, %.5f +- %.5f, %.5f +- %.5f\n", parting, due[0],
             due_se[0], due[1], due_se[1], due[2], due_se[2]);
         const auto held = [&](const char* what, const double (&mean)[3], const double (&se)[3]) {
@@ -1212,26 +1246,26 @@ static void anyCount(int& failed) {
             failed += wrong;
             printf("%s\n", wrong ? "  FAILED" : "");
         };
-        for (const bool restir : {false, true}) {
-            regen_restir = restir;
+        for (const bool apart : {false, true}) for (const bool restir : {false, true}) {
+            regen_restir = restir, parts_apart = apart;
+            const char* told = restir ? apart ? ", ReSTIR, apart" : ", ReSTIR" : apart ? ", apart" : "";
             double mean[3], se[3];
             char what[64];
             for (const unsigned n : {1u, 2u, 3u, 5u, 7u}) for (const bool together : {false, true}) {
                 if (n == 1 && together) continue;
-                render(FILM * FILM / 16, 0, together ? 1 : n, together ? n : 1, mean, se);
-                snprintf(what, sizeof what, "N = %u %s%s", n, together ? "in a launch" : "launches", restir ? ", ReSTIR on" : "");
+                render(FILM * FILM / 16, {{0, together ? 1 : n}}, together ? n : 1, mean, se);
+                snprintf(what, sizeof what, "N = %u %s%s", n, together ? "in a launch" : "launches", told);
                 held(what, mean, se);
             }
             for (const unsigned from : {3u, 0u}) {
-                double more[3], more_se[3];
-                render(FILM * FILM / 16, 0, 3, 1, mean, se), render(FILM * FILM, from, 5, 1, more, more_se);
-                // The same pixels' frames: errors that may go together, added up
-                for (int c = 0; c < 3; c++) mean[c] = (3 * mean[c] + 5 * more[c]) / 8, se[c] = (3 * se[c] + 5 * more_se[c]) / 8;
-                snprintf(what, sizeof what, "3 frames and 5 from %u%s", from, restir ? ", ReSTIR on" : "");
+                render(FILM * FILM / 16, {{0, 3}, {from, 5}}, 1, mean, se);
+                snprintf(what, sizeof what, "3 frames and 5 from %u%s", from, told);
                 held(what, mean, se);
             }
         }
     }
+    parts_apart = false, failed += uncounted > 0;
+    if (uncounted) printf("%d pixels' turns not all counted  FAILED\n", uncounted);
     filming = false, film_samples = 1, regen_restir = false, regen_frame = 0;
 }
 
@@ -2294,10 +2328,17 @@ int main(int argc, char** argv) {
         {V(0, -0.2f, -2.5f), 1.2f, false, prism, 1, false, none}, {V(0, 0, -6), 2.5f, false, lambert(0.7f, 0), 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
     failed += regenerated(center, none, " past dispersive glass", &parted);
+    parts_apart = true, turns_from = RF;
+    failed += regenerated(center, none, " past dispersive glass, its parting apart", &parted);
+    parts_apart = false;
     failed += waved(center, none, " past dispersive glass", &parted);
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on past dispersive glass", &parted);
+    parts_apart = true, turns_from = RF;
+    failed += waved(center, none, " with ReSTIR on past dispersive glass, its parting apart", &parted);
     regen_restir = false;
+    failed += waved(center, none, " past dispersive glass, its parting apart", &parted);
+    parts_apart = false, turns_from = 0;
     {
         // and in the mean what one path at each sample's wavelength brings, by channel, over grey surfaces
         double sums[2][3] = {}, squares[3] = {};
