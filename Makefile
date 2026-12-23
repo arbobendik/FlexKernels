@@ -62,9 +62,9 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (float3  (diffuse|refract|reflect|sheenVelvet|toon|coat)BSDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (SampleBSDF [a-zA-Z]+Sample|float [a-zA-Z]+PDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF)\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (float3  (sampleHalfVector|lobeSum))\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (float3  sampleHalfVector)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E '/ (skyColor|skyLit|closures[A-Za-z]+|manifold[A-Za-z]+)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@
-	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightBSDF_0|float3  skyLobes_0)\(/static __device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightSeen_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  manifold_hook)\(/static __device__ \1(/' $@
 	case $@ in *-restir/*) sed -i -E 's/^__device__ (float childShare|uint pickChild|float importance)\(/__device__ __forceinline__ \1(/' $@;; esac
@@ -127,6 +127,10 @@ build/cpp-untoon/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	$(SLANGC) $(SLANGFLAGS) -DFK_HAIR=1 $< -target cpp -o $@
 
 build/%-cpu: CXX += -include tests/hooks.h
+# The hooks' defaults, weak
+build/%/hooks.o: tests/defaults.mjs tests/hooks.h build/%/pathtracer.cpp
+	node $< $(@D)/pathtracer.cpp > $(@D)/hooks.cpp
+	$(CXX) -std=c++20 -include tests/hooks.h -ffunction-sections -I$(@D) -c $(@D)/hooks.cpp -o $@ && objcopy --weaken $@
 build/parity-untoon-cpu: tests/parity.cpp build/cpp-untoon/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -DFK_UNTOON=1 -Ibuild/cpp-untoon $< -o $@
 
@@ -135,9 +139,6 @@ build/parity-cpu: tests/parity.cpp build/cpp/pathtracer.cpp
 
 build/albedo-cpu: tests/albedo.cpp build/cpp/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -Ibuild/cpp $< -o $@
-
-build/dispersion-cpu: tests/dispersion.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
 
 build/cpp-restir/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-restir
@@ -151,50 +152,32 @@ build/cpp-bdpt/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p build/cpp-bdpt
 	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 $< -target cpp -o $@
 
-build/bdpt-cpu: tests/bdpt.cpp build/cpp-bdpt/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-bdpt $< -o $@
+# A test's program: its source, the kernels it includes and their hooks' defaults
+define PROGRAM
+$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections $(1) -I$(dir $(filter %.o,$^)) $^ -o $@
+@echo "$@ leaves to tests/defaults.mjs:" $$(nm -C $@ | sed -nE 's/^\S+ [WV] (HookScene_(\w+)_0|(fcpt\w+))\(.*/\2\3/p' | sort -u)
+endef
+build/dispersion-cpu build/summing-cpu build/scatternee-cpu build/flight-cpu \
+		build/shadowmedia-cpu build/media-cpu build/pathray-cpu build/closures-cpu: build/%-cpu: tests/%.cpp build/cpp-restir/hooks.o
+	$(PROGRAM)
+build/bdpt-cpu: build/%-cpu: tests/%.cpp build/cpp-bdpt/hooks.o
+	$(PROGRAM)
+build/passes-cpu build/walk-cpu: build/%-cpu: tests/%.cpp build/cpp-passes/hooks.o
+	$(PROGRAM)
 
-# BDPT's single strategies, unweighted (FK_BDPT_STRATEGY 1 s = 0 alone, 2 s = 1 alone, 3 t = 1 alone), each complete
+# BDPT's single strategies, unweighted (FK_BDPT_STRATEGY 1 s = 0 alone, 3 t = 1 alone), each complete
 # for a scene of no delta lobes and so against the path tracer
-build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s2/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: \
+build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: \
 		build/cpp-bdpt-s%/pathtracer.cpp: $(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
 	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 \
 		-DFK_BDPT_STRATEGY=$* $< -target cpp -o $@
 
-build/bdpt-s1-cpu build/bdpt-s2-cpu build/bdpt-s3-cpu: build/bdpt-s%-cpu: tests/bdpt.cpp build/cpp-bdpt-s%/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -DBDPT_STRATEGY=$* \
-		-Ibuild/cpp-bdpt-s$* $< -o $@
-
-build/passes-cpu: tests/passes.cpp build/cpp-passes/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@
-
-build/summing-cpu: tests/summing.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
+build/bdpt-s1-cpu build/bdpt-s3-cpu: build/bdpt-s%-cpu: tests/bdpt.cpp build/cpp-bdpt-s%/hooks.o
+	$(call PROGRAM,-DBDPT_STRATEGY=$*)
 
 build/noise-cpu: tests/noise.cpp build/cuda-restir/noise.cpp
 	$(CXX) -std=c++20 -O2 -Ibuild/cuda-restir -I$(SLANG_PATH)/include $< -o $@
-
-build/walk-cpu: tests/walk.cpp build/cpp-passes/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-passes $< -o $@
-
-build/scatternee-cpu: tests/scatternee.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/flight-cpu: tests/flight.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/shadowmedia-cpu: tests/shadowmedia.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/media-cpu: tests/media.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/pathray-cpu: tests/pathray.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
-
-build/closures-cpu: tests/closures.cpp build/cpp-restir/pathtracer.cpp
-	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir $< -o $@
 
 build/coverage-cpu: tests/coverage.cpp build/cpp-restir/pathtracer.cpp
 	$(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections -Ibuild/cpp-restir \
@@ -238,7 +221,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
 	# surfaces scattering and passing rays straight on
-	build/bdpt-cpu scene=lnopqrstuvwxyz12389ACK spp=128 out=
+	build/bdpt-cpu scene=lnopqrstuvwxyz12389ABCDEGHIKNT spp=128 out=
 	# Media 4000 off the origin, where light scatters within a rounding of its start: every pixel finite
 	build/bdpt-cpu scene=pq mode=bdpt rows=default at=4000 spp=256 out=
 	build/bdpt-s1-cpu scene=a spp=256 out=
