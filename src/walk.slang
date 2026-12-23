@@ -1564,9 +1564,11 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
-// The shape of the light in a slot of the tree, a lamp's: 0 ball, 1 rectangle, 2 ellipse, 3 soft
-func lampShape<S: IScene>(scene: S, slot: uint) -> uint {
-    var trail: uint2 = scene.lightTrail(slot).xy;
+// The leaf where the trail of a light's slot ends, w a lamp's shape: 0 ball, 1 rectangle, 2 ellipse, 3 soft; held where it is
+// the light's, as light sampling draws it
+func lightLeaf<S: IScene>(scene: S, slot: uint, out held: bool) -> uint4 {
+    let trail_texel: uint4 = scene.lightTrail(slot);
+    var trail: uint2 = trail_texel.xy;
     var n: uint = 0u;
     var leaf: uint4 = scene.lightNode(0u);
     while (leaf.x == 0u) {
@@ -1574,7 +1576,15 @@ func lampShape<S: IScene>(scene: S, slot: uint) -> uint {
         trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
         leaf = scene.lightNode(n);
     }
-    return leaf.w;
+    held = scene.slotLeaf(n, slot, trail_texel);
+    return leaf;
+}
+
+// Whether SMS draws the light met: one the tree doesn't hold is the path tracer's
+func manifoldDraws<S: IScene>(scene: S, hit: Hit) -> bool {
+    let slot: uint = scene.lightSlot(hit); var held: bool = false;
+    if (slot != UINT_MAX && scene.lightBounds(0u).phi > 0.0f) lightLeaf(scene, slot, held);
+    return held;
 }
 
 // Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
@@ -1585,7 +1595,8 @@ func lampLeft<S: IScene>(scene: S, hit: Hit, p: float3, dir: float3, from: float
     if (!(h > 0.0f && 2.0f * h < distance(p, from)) || j == UINT_MAX) {
         return false;
     }
-    return lampShape(scene, j) == 0u;
+    var held: bool;
+    return lightLeaf(scene, j, held).w == 0u;
 }
 
 // throughput * PDF_hair = f * cos, radiance = L / PDF_light
@@ -2755,7 +2766,8 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
     }
     // A soft lamp's disk is met, its sphere sampled: where the ray enters it, or from within
     // leaves it; at the rim, missed by rounding, its nearest point
-    if (scene.lampsUsed() && lit.is_point_light == 1u && !is_distant && lampShape(scene, scene.lightSlot(lit)) == 3u) {
+    var held: bool;
+    if (scene.lampsUsed() && lit.is_point_light == 1u && !is_distant && lightLeaf(scene, scene.lightSlot(lit), held).w == 3u) {
         let lamp: Light = scene.light(lit.instance_index); let way: float3 = normalize(light - from);
         let near: float3 = from + dot(lamp.position - from, way) * way - lamp.position; let d2: float = dot(near, near);
         let r2: float = lamp.variance * lamp.variance; let within: bool = dot(from - lamp.position, from - lamp.position) < r2;
@@ -3587,7 +3599,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         // Its light past casters: SMS's where a trial finds it again, else this path's at full weight, unresampled
         var unfound: bool = false;
-        if (scene.manifoldUsed() && manifold_state >= 2u && (point_light_lighting || scene.lightSlot(hit) != UINT_MAX)) {
+        if (scene.manifoldUsed() && manifold_state >= 2u && manifoldDraws(scene, hit)) {
             if (!replay && rgb_to_greyscale(emission) > 0.0f) {
                 trail.kind = (trail.kind & 3u) | ((manifold_state - 1u) << 2u); trail.wavelength = wavelength;
                 unfound = !scene.manifoldRefound(trail, ray.origin, hit, hash(stream(r.seed, b + STREAM_MANIFOLD)));
