@@ -417,6 +417,18 @@ FEATURE(coatUsed, ON_GLSL("(COAT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 // Whether any surface is both rough and clear
 FEATURE(roughClearUsed, , ON_WGSL("(ROUGH_GLASS)"))
+#ifdef FK_TOON
+// Whether any surface's diffuse is rough; on CUDA the consumer's FK_ROUGH_DIFFUSE, true where it defines none, before the
+// PTX, in which a roughness that is 0 everywhere still leaves the term
+[ForceInline] func roughDiffuseUsed() -> bool {
+    __target_switch {
+    case cuda:
+        __requirePrelude("#ifndef FK_ROUGH_DIFFUSE\n#define FK_ROUGH_DIFFUSE true\n#endif\n");
+        __intrinsic_asm "(FK_ROUGH_DIFFUSE)";
+    default: return true;
+    }
+}
+#endif
 // Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
 [ForceInline] public bool absorptiveUsed() {
     __target_switch {
@@ -1204,7 +1216,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         * (select(material.albedo, material.translucent, behind) / side);
 #ifdef FK_TOON
     // Rough: * its BSDF over Lambert's, in front
-    if (!through && material.diffuse_roughness > 0.0f) {
+    if (!through && roughDiffuseUsed() && material.diffuse_roughness > 0.0f) {
         f *= roughDiffuse(l, v, n_i, material.albedo, material.diffuse_roughness);
     }
 #endif
@@ -1429,7 +1441,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var diffuse: float3 = material.albedo;
 #ifdef FK_TOON
     // Rough: of even light albedo * (1 - lost) / (1 - albedo * lost), roughDiffuse's cosine mean
-    if (material.diffuse_roughness > 0.0f) {
+    if (roughDiffuseUsed() && material.diffuse_roughness > 0.0f) {
         let lost: float = roughLost(material.diffuse_roughness);
         diffuse *= (1.0f - lost) / (1.0f - diffuse * lost);
     }
