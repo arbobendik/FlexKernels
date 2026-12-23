@@ -1741,7 +1741,7 @@ int main(int argc, char** argv) {
             if (scene == 'S' || scene == 'R') {
                 // Parting leaves each colour that of the same glass parting none: S's panes by so little; R's ball but for
                 // what it reflects itself by its index at each wavelength, as a black ball behind it tells; all by the same
-                // random numbers
+                // random numbers, but for the path tracer's past a diffuse bounce, which draw a wavelength more
                 const auto again = [&](int kernel, bool parts, bool black) {
                     dispersion_on = parts;
                     for (Tri& t : tris) {
@@ -1760,7 +1760,7 @@ int main(int argc, char** argv) {
                         const double mean = image.whole[c].mean(), error = image.whole[c].se(),
                             due = whole.whole[c].mean() + more.whole[c].mean() - less.whole[c].mean();
                         failed += line(kernel ? "bdpt as glass parting none" : "pt as glass parting none", mean, error, due,
-                            fabs(mean - due) < (scene == 'R' ? 0.015 * due + 3 * error : 0.05 * due));
+                            fabs(mean - due) < 0.015 * due + 3 * error);
                     }
                 }
             }
