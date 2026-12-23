@@ -104,6 +104,10 @@ public static const uint KIND_CAMERA = 30u;
 // is small where the colors leave the glass side by side, as through a wall; where they part by more than
 // DISPERSION_APART, the angle between the d and the F line, P_d ends there and n = 1, so that nothing but P_l lights what
 // lies past.
+// A host may keep a second sum (partsApart): the parting, P_l less P_d, of n = 1 at turns of its own choosing goes there and
+// the sample's three colours, F(P_d), whole to the first, the picture being sum / N + parting / K for K turns in N samples.
+// Its mean is E[F(P_d)] + E[P_l - P_d] for every N and K >= 1, as the turns hang on no light, where n = 4 at every fourth
+// sample of a pixel is right over four samples alone. Light whose path ends at n = 1 anyway stays in the first.
 // A path that meets the glass after a scattering in a volume, a diffuse bounce or x_k takes w(l) / p(l) F(P_l)(l) there for
 // all its light, without parts: as unbiased, for which way it goes hangs on what they share, and one path, not up to three.
 // Every 4th: from 1 to 8 at walls of 3.5 mm each less noise by the rays traced, but 8 leaves five times 4's colored specks
@@ -1001,6 +1005,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 // its share of them; the bounces a lamp's light takes at most, straight passes uncounted, UINT_MAX without a limit
 #define SCENE_BDPT(X) \
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
+    /* Into the host's second sum, light's parting (partsApart) */ \
+    X(void, splatParting, (float2 raster, float3 value), "_ = $1", "fcptSplatParting($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
     X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
     X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
@@ -1031,6 +1037,13 @@ public interface IScene {
     public bool regenerates() { return false; }
     public uint takeItem() { return UINT_MAX; }
     public void storePathColor(uint item, float4 color) {}
+    // The sum of light's parting past dispersive glass (DISPERSION_EVERY), a host's own beside its picture's: whether it keeps
+    // one; sample k's number among a pixel's turns, the same in every pixel, UINT_MAX where k is none; what a turn adds,
+    // its weight in w, and a regenerating launch's by its item, 0 where that is none
+    public bool partsApart() { return false; }
+    public uint partingTurn(uint k) { return UINT_MAX; }
+    public void addParting(int2 p, float4 parting) {}
+    public void storeParting(uint item, float4 parting) {}
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel) {
         return Shift(float3(0.0f), 0.0f);
     }
@@ -1076,6 +1089,16 @@ public struct HookScene : IScene {
     __target_intrinsic(wgsl, "_ = $1")
     __target_intrinsic(cuda, "fcptStorePathColor($0, $1)")
     override public void storePathColor(uint item, float4 color);
+    SCENE_BOOL(bool, partsApart, (), false, "fcptPartsApart()", override)
+    __target_intrinsic(wgsl, "0xFFFFFFFFu")
+    __target_intrinsic(cuda, "fcptPartingTurn($0)")
+    override public uint partingTurn(uint k);
+    __target_intrinsic(wgsl, "_ = $1")
+    __target_intrinsic(cuda, "fcptAddParting($0, $1)")
+    override public void addParting(int2 p, float4 parting);
+    __target_intrinsic(wgsl, "_ = $1")
+    __target_intrinsic(cuda, "fcptStoreParting($0, $1)")
+    override public void storeParting(uint item, float4 parting);
     __target_intrinsic(cuda, "fcptWalkRegen($0, $1, $2, $3)")
     override public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
 #ifdef FK_WAVE
@@ -4209,35 +4232,60 @@ func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, 
     return false;
 }
 
+// Whether sample k is a turn of the host's second sum, whose weight it adds there, met glass or not
+[ForceInline] func partingDue<S: IScene>(scene: S, k: uint) -> bool {
+    return scene.dispersionUsed() && scene.partsApart() && scene.partingTurn(k) != UINT_MAX;
+}
+
+// What follows a sample's part: another, or none; with PART_TOLD light told apart, the whole of its three colours as the
+// parting begins, for the picture's sum, and the parting once it ended, for the host's second one
+static const uint PART_NEXT = 1u;
+static const uint PART_TOLD = 2u;
 // Sample k's part of one wavelength (DISPERSION_EVERY) once its path of three colours, P_d, ended as end tells: sel then
 // holds F / n - w / p F(l) of that path's sum F, all that sel held, to which P_l adds its light, and n times it is the
-// sample's; false once it is whole. Of a resampled P_d the parting, no candidate as it may be negative, goes into its glow,
-// its reservoir untouched
-func nextPart(inout sel: Selection, inout r: Reservoir, end: float, pixel: uint, k: uint, resampled: bool,
-    samples: uint) -> bool {
+// sample's; no PART_NEXT once it is whole. Of a resampled P_d the parting, no candidate as it may be negative, goes into its
+// glow, its reservoir untouched. Told light is of one sample, unscaled
+func nextPart<S: IScene>(scene: S, inout sel: Selection, inout r: Reservoir, end: float, pixel: uint, k: uint,
+    resampled: bool, inout told: float3) -> uint {
+    let samples: float = float(scene.samples());
     if (extractBits(r.path, PATH_STRATIFIED, 1u) == 0u) {
-        if (!(end > 0.0f) || (end < 2.0f && (hash(pixel) + k) % DISPERSION_EVERY != 0u)) {
+        let turn: uint = scene.partingTurn(k);
+        let due: bool = select((hash(pixel) + k) % DISPERSION_EVERY == 0u, turn != UINT_MAX, scene.partsApart());
+        if (!(end > 0.0f) || (end < 2.0f && !due)) {
             if (resampled) sel.color = float3(0.0f);
-            return false;
+            return 0u;
         }
-        r.path = insertBits(insertBits(r.path, 1u, PATH_STRATIFIED, 1u), select(0u, 1u, end == 2.0f), PATH_PARTED, 1u);
+        let wide: bool = end == 2.0f;
+        let apart: bool = scene.partsApart() && !wide;
+        r.path = insertBits(insertBits(r.path, 1u, PATH_STRATIFIED, 1u), select(0u, 1u, wide), PATH_PARTED, 1u);
+        // Every fourth sample's strata would leave gaps: a turn's by its number
+        if (apart) r.path = insertBits(r.path, wavelengthStratum(pixel, turn), PATH_STRATUM, 7u);
         let drawn: float2 = pathWavelength(r);
         let weight: float3 = wavelengthWeights(drawn.x) / drawn.y;
-        let share: float = 1.0f / select(float(DISPERSION_EVERY), 1.0f, end == 2.0f);
+        let share: float = select(select(1.0f / float(DISPERSION_EVERY), 1.0f, wide), 0.0f, apart);
+        if (apart) told = select(sel.color * samples, float3(0.0f), resampled) + sel.glow;
         sel.color = sel.color * select(share, 0.0f, resampled) - pathColor(sel.color, weight, drawn.x);
         sel.glow = sel.glow * share - pathColor(sel.glow, weight, drawn.x);
         if (resampled) sel.sums = true;
-        return true;
+        return select(PART_NEXT, PART_NEXT | PART_TOLD, apart);
     }
-    let n: float = select(float(DISPERSION_EVERY), 1.0f, extractBits(r.path, PATH_PARTED, 1u) == 1u);
+    let wide: bool = extractBits(r.path, PATH_PARTED, 1u) == 1u;
+    if (scene.partsApart() && !wide) {
+        told = sel.color * samples + sel.glow;
+        sel.color = float3(0.0f);
+        sel.glow = float3(0.0f);
+        if (resampled) sel.sums = false;
+        return PART_TOLD;
+    }
+    let n: float = select(float(DISPERSION_EVERY), 1.0f, wide);
     sel.color *= n;
     sel.glow *= n;
     if (resampled) {
-        sel.glow += sel.color * float(samples);
+        sel.glow += sel.color * samples;
         sel.color = float3(0.0f);
         sel.sums = false;
     }
-    return false;
+    return 0u;
 }
 
 func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: float3, end: float, inout r: Reservoir,
@@ -4247,11 +4295,21 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
     var color: float3 = seen;
     var w: float = 1.0f;
     // The same item again for the ended path's next part
-    var again: bool = scene.dispersionUsed() && nextPart(sel, r, end, sel.random_state % (size.x * size.y),
-        scene.frame() + sel.random_state / (size.x * size.y), false, 1u);
+    var told: float3 = float3(0.0f);
+    var next: uint = 0u;
+    if (scene.dispersionUsed()) next = nextPart(scene, sel, r, end, sel.random_state % (size.x * size.y),
+        scene.frame() + sel.random_state / (size.x * size.y), false, told);
+    if (next == (PART_NEXT | PART_TOLD)) {
+        scene.storePathColor(sel.random_state, float4(color + told, w));
+        color = float3(0.0f);
+    } else if (next == PART_TOLD) {
+        scene.storeParting(sel.random_state, float4(told, w));
+        sel.random_state = scene.takeItem();
+    }
+    var again: bool = (next & PART_NEXT) != 0u;
     let part: uint = r.path;
-    for (;;) {
-        if (!again) {
+    for (var first: bool = true;; first = false) {
+        if (!again && !(first && next == PART_TOLD)) {
             color += sel.glow / float(scene.samples());
             scene.storePathColor(sel.random_state, float4(color + sel.color, w));
             sel.color = float3(0.0f);
@@ -4268,6 +4326,9 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
         w = select(0.0f, 1.0f, scene.currentDomain(p, dom));
         // The item's sample k of the pixel, as restir_initial's of frame + sample at one path per pixel
         let k: uint = scene.frame() + sel.random_state / (size.x * size.y);
+        if (scene.dispersionUsed() && scene.partsApart() && !again) {
+            scene.storeParting(sel.random_state, float4(float3(0.0f), select(0.0f, w, partingDue(scene, k))));
+        }
         if (w > 0.0f && beginPath(scene, p, pixel, k, dom, scale, r, path, color)) {
             if (again) r.path = part;
             return true;
@@ -4301,11 +4362,18 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
     var again: bool = false;
     for (var i: uint = 0u; i < scene.samples(); i += select(1u, 0u, again)) {
         let k: uint = scene.frame() * scene.samples() + i;
+        if (!again && partingDue(scene, k)) scene.addParting(p, float4(0.0f, 0.0f, 0.0f, 1.0f));
         if (!again && !beginPath(scene, p, pixel, k, dom, scale, r, path, seen)) {
             continue;
         }
         let end: float = passWalk<S, STORE>(scene, path, r, false, scale, initial).jac;
-        again = scene.dispersionUsed() && nextPart(initial, r, end, pixel, k, scene.restirUsed(), scene.samples());
+        if (scene.dispersionUsed()) {
+            var told: float3 = float3(0.0f);
+            let next: uint = nextPart(scene, initial, r, end, pixel, k, scene.restirUsed(), told);
+            again = (next & PART_NEXT) != 0u;
+            if (next == PART_TOLD) scene.addParting(p, float4(told, 0.0f));
+            else if (next != 0u && next != PART_NEXT) seen += told * scale;
+        }
         if (scene.dispersionUsed() && !again) {
             before += initial.color;
             glow += initial.glow;
@@ -4335,7 +4403,11 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
     }
     var dom: Domain = {};
     let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
-    if (!scene.currentDomain(p, dom)) {
+    let current: bool = scene.currentDomain(p, dom);
+    if (scene.dispersionUsed() && scene.partsApart()) {
+        scene.storeParting(pixel, float4(0.0f, 0.0f, 0.0f, select(0.0f, 1.0f, current && partingDue(scene, scene.frame()))));
+    }
+    if (!current) {
         scene.storePathColor(pixel, float4(0.0f));
         return;
     }
@@ -4659,6 +4731,7 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
         }
         sel.random_state = stream(pixel_seed, STREAM_SELECT);
         sel.r.seed = stream(pixel_seed, 0u);
+        if (partingDue(scene, scene.frame() * scene.samples())) scene.addParting(p, float4(0.0f, 0.0f, 0.0f, 1.0f));
         var seen: float3 = float3(0.0f);
         if (!beginPath(scene, p, path, scene.frame() * scene.samples(), dom, scale, r, dom, seen)) {
             scene.addColor(p, float4(seen, 1.0f));
@@ -4669,6 +4742,8 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     }
     wave.stop = select(stop, max(stop, wave.s.b + 1u), resume);
     wave.resume = resume;
+    var next: uint = 0u;
+    var told: float3 = float3(0.0f);
     for (;;) {
         var ended: Shift;
         // The later parts of a resampled sample past dispersive glass sum too. By the hooks first, which a host may bind:
@@ -4688,17 +4763,23 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
             scene.waveSave(path, wave.s, scene.waveKey(wave.s.hit));
             return;
         }
-        if (!scene.dispersionUsed() || !nextPart(sel, r, ended.jac, path, scene.frame() * scene.samples(),
-            scene.restirUsed(), scene.samples())) {
+        if (!scene.dispersionUsed()) {
             break;
         }
+        next = nextPart(scene, sel, r, ended.jac, path, scene.frame() * scene.samples(), scene.restirUsed(), told);
+        if ((next & PART_NEXT) == 0u) {
+            break;
+        }
+        // Its three colours are the pixel's by now, not kept over the part's traces
+        if (next != PART_NEXT) scene.addColor(p, float4(told * scale, 1.0f));
         // The next part of a sample past dispersive glass, to its end in this launch, by the walks above
         wave = noWave();
         scene.currentDomain(p, dom);
         seedDomain(scene, p, r.seed, dom);
     }
     let seen: float3 = sel.glow / float(scene.samples());
-    scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
+    if (next == PART_TOLD) scene.addParting(p, float4(told, 0.0f));
+    else scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
     // Its hit the path's own, none once resumed: CUDA, which alone has waves, stores none
     if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), dom.hit);
     scene.waveSave(path, wave.s, UINT_MAX);
