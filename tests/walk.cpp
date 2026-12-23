@@ -2089,14 +2089,11 @@ int main(int argc, char** argv) {
             for (int c = 0; c < 3; c++) {
                 const double off = (sums[0][c] - sums[1][c]) / N, se = sqrt(squares[c] / N - off * off) / sqrt(N);
                 const bool ok = fabs(off) < 4 * se && se < 0.01 * sums[1][c] / N;
-                bad += !ok;
-                printf("dispersion apart%s, channel %d: %.5f, at each wavelength %.5f, off %.5f +- %.5f%s\n",
-                    along ? " along a wall's normal" : "", c, sums[0][c] / N,
-                    sums[1][c] / N, off, se, ok ? "" : "  FAILED");
+                bad += failedIf(!ok, "dispersion apart%s, channel %d: %.5f, at each wavelength %.5f, off %.5f +- %.5f",
+                    along ? " along a wall's normal" : "", c, sums[0][c] / N, sums[1][c] / N, off, se);
             }
-            bad += kinds[1] == 0 || kinds[2] == 0;
-            printf("paths by no dispersive glass %d, side by side %d, parted %d%s\n", kinds[0], kinds[1], kinds[2],
-                kinds[1] == 0 || kinds[2] == 0 ? "  FAILED" : "");
+            bad += failedIf(kinds[1] == 0 || kinds[2] == 0,
+                "paths by no dispersive glass %d, side by side %d, parted %d", kinds[0], kinds[1], kinds[2]);
         }
         // Paths kept in three colors replayed onto their own domains: the same f, reconnected or not
         scene = parted;
@@ -2115,9 +2112,9 @@ int main(int argc, char** argv) {
             for (int c = 0; c < 3; c++)
                 if (!(shift.jac > 0 && fabsf(shift.f[c] / shift.jac - kept.f[c]) <= 1e-3f * fmaxf(kept.f[0] + kept.f[1] + kept.f[2], 1e-6f))) { differ++; break; }
         }
-        bad += differ > 0 || replayed[0] == 0 || replayed[1] == 0 || replayed[3] == 0;
-        printf("paths past dispersive glass replayed: %d without a reconnection, %d at a surface, %d at a light,"
-            " %d at the sky, %d differ%s\n", replayed[0], replayed[1], replayed[2], replayed[3], differ, differ > 0 || replayed[0] == 0 || replayed[1] == 0 || replayed[3] == 0 ? "  FAILED" : "");
+        bad += failedIf(differ > 0 || replayed[0] == 0 || replayed[1] == 0 || replayed[3] == 0,
+            "paths past dispersive glass replayed: %d without a reconnection, %d at a surface, %d at a light, %d at "
+            "the sky, %d differ", replayed[0], replayed[1], replayed[2], replayed[3], differ);
         failed += bad;
     }
     {
@@ -2138,9 +2135,8 @@ int main(int argc, char** argv) {
         // and in fog, which every segment tells of its ray
         camera_fog = {scaled(ONE, 0.1f), scaled(ONE, 0.1f)}, varying = true, tracked = tracked_misfits = 0;
         failed += regenerated(center, none, " past a clear shell in tracked fog", &veiled);
-        failed += tracked_misfits > 0 || tracked == 0;
-        printf("camera segments past a clear shell: %d misfits of %d tracked%s\n", tracked_misfits, tracked,
-            tracked_misfits > 0 || tracked == 0 ? "  FAILED" : "");
+        failed += failedIf(tracked_misfits > 0 || tracked == 0,
+            "camera segments past a clear shell: %d misfits of %d tracked", tracked_misfits, tracked);
         varying = false, camera_fog = none;
         kind_glowing = -1;
     }
@@ -2161,9 +2157,7 @@ int main(int argc, char** argv) {
         }
         const double pass = passed / N, glow = glowed / N;
         const bool off = fabs(pass - T) > 0.005 || fabs(glow - (1 - T) / sigma) > 0.01;
-        failed += off;
-        printf("tracking: passed %.4f of %.4f, glow %.4f of %.4f%s\n", pass, T, glow, (1 - T) / sigma,
-            off ? "  FAILED" : "");
+        failed += failedIf(off, "tracking: passed %.4f of %.4f, glow %.4f of %.4f", pass, T, glow, (1 - T) / sigma);
         // Half of it a volume alone (the second slot), half the constant medium around it: the same passing and glow
         const Medium around = {scaled(ONE, sigma / 2), scaled(ONE, sigma / 2)};
         camera_fog = around, passed = glowed = 0;
@@ -2183,10 +2177,9 @@ int main(int argc, char** argv) {
             &glowing, &ray, false, false);
         const bool apart = fabs(passed / N - T) > 0.005 || fabs(glowed / N - (1 - T) / sigma) > 0.01 || !(at < 1e6f)
             || fabs(met.extinction.x - sigma / 2) > 1e-6f || keyless;
-        failed += apart;
-        printf("tracking two slots: passed %.4f of %.4f, glow %.4f of %.4f, handed on %.4f of %.4f, cells of no key %u"
-            "%s\n", passed / N, T, glowed / N, (1 - T) / sigma, met.extinction.x, sigma / 2, keyless,
-            apart ? "  FAILED" : "");
+        failed += failedIf(apart,
+            "tracking two slots: passed %.4f of %.4f, glow %.4f of %.4f, handed on %.4f of %.4f, cells of no key %u",
+            passed / N, T, glowed / N, (1 - T) / sigma, met.extinction.x, sigma / 2, keyless);
         // A volume alone of cells adds inside its box alone, [0, 2]^3: from its middle up through its top and 49 on,
         // its slot left set past the box (as a face missed leaves it), passing as through the 1 inside
         camera_fog = {ZERO, scaled(ONE, sigma)}, celled = true, passed = 0;
@@ -2250,10 +2243,9 @@ int main(int argc, char** argv) {
         }
         const bool off = fabs(pass[1] - T) > 0.005 || fabs(pass[0] - T) > 0.005 || fabs(glow[1] - light) > 0.01
             || fabs(glow[0] - light) > 0.01 || fabs(met[1] - (1 - T)) > 0.005 || fabs(met[0] - (1 - T)) > 0.005;
-        failed += off;
-        printf("majorant cells: passed %.4f, one majorant %.4f, of %.4f; glow %.4f, %.4f of %.4f; scattered %.4f, "
-            "%.4f of %.4f%s\n", pass[1], pass[0], T, glow[1], glow[0], light, met[1], met[0], 1 - T,
-            off ? "  FAILED" : "");
+        failed += failedIf(off,
+            "majorant cells: passed %.4f, one majorant %.4f, of %.4f; glow %.4f, %.4f of %.4f; scattered %.4f, %.4f of "
+            "%.4f", pass[1], pass[0], T, glow[1], glow[0], light, met[1], met[0], 1 - T);
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO, stepped = celled = false;
     }
     {
@@ -2374,7 +2366,8 @@ int main(int argc, char** argv) {
         Reservoir rp = {}; rp.seed = 77u; Selection rsel = {}; rsel.random_state = 99u; rsel.sums = false;
         walk_hook(Domain{V(0, 0, 0.5f), V(0, 0, 0.5f) + scaled(V(0, 0, -1), h1.distance), h1}, rp, false, 1, &rsel);
         const bool ok1a = fabs(f_sms - pt_truth) <= 2.0 * s_se && fabs(rsel.glow.x - pt_truth) < 0.001 && rsel.w_sum == 0.0f;
-        failed += !ok1a; printf("manifold flat point light: SMS %.5f +- %.5f, ReSTIR glow %.5f of %.5f%s\n", f_sms, s_se, rsel.glow.x, pt_truth, ok1a ? "" : "  FAILED");
+        failed += failedIf(!ok1a, "manifold flat point light: SMS %.5f +- %.5f, ReSTIR glow %.5f of %.5f", f_sms, s_se,
+            rsel.glow.x, pt_truth);
         // 1b. Smooth curved refractive lens + HDRI sun onto diffuse floor
         sun = false, cdf = true, sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 0, sun_rad = 50.0f;
         buildSheet(10, 10, -1.5f, 1.5f, -1.5f, 1.5f, [](float x, float y) { return 1.0f - 0.12f * (x * x + y * y); },
@@ -2383,9 +2376,8 @@ int main(int argc, char** argv) {
         manifold_on = true; const double l_sms = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, s_se, s_sd);
         const double l_z = fabs(l_sms - l_pt) / sqrt(s_se * s_se + p_se * p_se);
         const bool ok1b = l_z <= 2.0 && s_sd < 0.25 * p_sd;
-        failed += !ok1b;
-        printf("manifold smooth lens: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
-            l_pt, p_se, p_sd, l_sms, s_se, s_sd, l_z, ok1b ? "" : "  FAILED");
+        failed += failedIf(!ok1b, "manifold smooth lens: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)",
+            l_pt, p_se, p_sd, l_sms, s_se, s_sd, l_z);
         // 2 & 2b. Rough refractive water sheet (r=0.05, IOR=1.333) + HDRI sun + underwater volume (g=0.9):
         // (2) sheet encloses seawater; (2b) reef.blend layout: separate seawater boundary below non-volume sheet
         const Medium seawater = {scaled(ONE, 0.3f), scaled(ONE, 0.35f), 0.9f};
@@ -2400,8 +2392,9 @@ int main(int argc, char** argv) {
             manifold_on = true; const double v_sms = runRay(ZERO, V(0, 1, 0), 1 << 16, s_se, s_sd), v_sms_lo = runRay(ZERO, V(0, 1, 0), 64, ls_se, ls_sd);
             const double v_z = fabs(v_sms - v_pt) / sqrt(s_se * s_se + p_se * p_se);
             const bool ok = v_z <= 2.0 && s_sd < 0.5 * p_sd && v_sms_lo > 0.3 * v_pt;
-            failed += !ok; printf("manifold %s: PT %.5f +- %.5f (sd %.3f, 64spp %.4f), SMS %.5f +- %.5f (sd %.3f, z=%.2f, 64spp %.4f)%s\n",
-                tag, v_pt, p_se, p_sd, v_pt_lo, v_sms, s_se, s_sd, v_z, v_sms_lo, ok ? "" : "  FAILED");
+            failed += failedIf(!ok,
+                "manifold %s: PT %.5f +- %.5f (sd %.3f, 64spp %.4f), SMS %.5f +- %.5f (sd %.3f, z=%.2f, 64spp %.4f)",
+                tag, v_pt, p_se, p_sd, v_pt_lo, v_sms, s_se, s_sd, v_z, v_sms_lo);
             return v_sms;
         };
         mesh_encloses = true, mesh_vol = seawater; scene = {{V(0, 4, 0), 1, false, lambert(0, 0), 1, false, none}};
@@ -2410,7 +2403,7 @@ int main(int argc, char** argv) {
         mesh_mirrored = true;
         for (Tri& tr : mesh) std::swap(tr.p[1], tr.p[2]), std::swap(tr.n[1], tr.n[2]);
         const double apart = fabs(runVol("rough water vol, mirrored") / unmirrored - 1);
-        failed += !(apart < 0.01); printf("manifold rough water vol, mirrored: %.1e apart%s\n", apart, apart < 0.01 ? "" : "  FAILED");
+        failed += failedIf(!(apart < 0.01), "manifold rough water vol, mirrored: %.1e apart", apart);
         for (Tri& tr : mesh) std::swap(tr.p[1], tr.p[2]), std::swap(tr.n[1], tr.n[2]);
         mesh_mirrored = false;
         mesh_encloses = false, mesh_vol = none;
@@ -2425,9 +2418,8 @@ int main(int argc, char** argv) {
         manifold_on = true; const double w_sms = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 15, s_se, s_sd);
         const double w_z = fabs(w_sms - w_pt) / sqrt(s_se * s_se + p_se * p_se);
         const bool ok3 = w_z <= 2.0;
-        failed += !ok3;
-        printf("manifold wavy multi-sol: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f)%s\n",
-            w_pt, p_se, w_sms, s_se, w_z, ok3 ? "" : "  FAILED");
+        failed += failedIf(!ok3, "manifold wavy multi-sol: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f)", w_pt, p_se,
+            w_sms, s_se, w_z);
         // 4. Glass ball (a closed mesh: two refractions, a chain of 2) under the HDRI sun onto a diffuse floor
         auto buildBall = [](V c, float r, int nt, int np) {
             mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
@@ -2453,9 +2445,9 @@ int main(int argc, char** argv) {
         manifold_on = false; const double b_pt = runRay(ball_cam, ball_dir, 1 << 14, p_se, p_sd);
         manifold_on = true; const double b_sms = runRay(ball_cam, ball_dir, 1 << 14, s_se, s_sd);
         const bool ok4 = b_pt > 0 && b_sms == b_pt && s_sd == p_sd;
-        failed += !ok4;
-        printf("manifold glass ball under the sky, two casters: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)%s\n",
-            b_pt, p_sd, b_sms, s_sd, ok4 ? "" : "  FAILED");
+        failed += failedIf(!ok4,
+            "manifold glass ball under the sky, two casters: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)", b_pt, p_sd,
+            b_sms, s_sd);
         // 5. Dispersive glass prism (flat faces, Abbe 20) under the HDRI sun: the wavelength drawn at the chain's caster
         auto buildPrism = [](std::initializer_list<V> section, float y0, float y1) {
             mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
@@ -2484,9 +2476,9 @@ int main(int argc, char** argv) {
         manifold_on = true; const double d_sms = runRay(prism_cam, prism_dir, 1 << 16, s_se, s_sd);
         const double d_z = fabs(d_sms - d_pt) / sqrt(s_se * s_se + p_se * p_se);
         const bool ok5 = d_pt > 0 && d_z <= 2.0;
-        failed += !ok5;
-        printf("manifold dispersive prism: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
-            d_pt, p_se, p_sd, d_sms, s_se, s_sd, d_z, ok5 ? "" : "  FAILED");
+        failed += failedIf(!ok5,
+            "manifold dispersive prism: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)", d_pt, p_se,
+            p_sd, d_sms, s_se, s_sd, d_z);
         // Each channel's mean, standard error and SD over N paths from cam along dir, seeds offset by off: mode 0 the
         // summed colour; with sums off, 1 the resampled f * W and 2 the offered colour, each plus the glow SMS adds
         // unresampled. With replayed, mode 1's kept paths replayed onto their own domain: counted, and those of
@@ -2572,11 +2564,10 @@ int main(int argc, char** argv) {
             const double za = zOf(am[0], ase[0], pm[0], pse[0]), zb = zOf(bm[0], bse[0], pm[0], pse[0]),
                 ratio = fmax(asd[0], bsd[0]) / fmin(asd[0], bsd[0]);
             const bool ok = pm[0] > 0 && za <= 3 && zb <= 3 && ratio <= 1.5;
-            failed += !ok;
-            printf("manifold low-p wavy sheet: PT %.5f +- %.5f (sd %.3f), SMS 2^12 %.5f +- %.5f (sd %.3f, z=%.2f), "
-                "SMS 2^15 %.5f +- %.5f (sd %.3f, z=%.2f), SD ratio %.3f [%.1f s]%s\n", pm[0], pse[0], psd[0], am[0],
-                ase[0], asd[0], za, bm[0], bse[0], bsd[0], zb, ratio, double(clock() - t0) / CLOCKS_PER_SEC,
-                ok ? "" : "  FAILED");
+            failed += failedIf(!ok,
+                "manifold low-p wavy sheet: PT %.5f +- %.5f (sd %.3f), SMS 2^12 %.5f +- %.5f (sd %.3f, z=%.2f), SMS "
+                "2^15 %.5f +- %.5f (sd %.3f, z=%.2f), SD ratio %.3f [%.1f s]", pm[0], pse[0], psd[0], am[0], ase[0],
+                asd[0], za, bm[0], bse[0], bsd[0], zb, ratio, double(clock() - t0) / CLOCKS_PER_SEC);
         }
         // 5b1. A caster lifting the rays that leave it: SMS's shadow ray ends at the light's point all the same. Beside it
         // a glowing triangle blocked its own light, 2 % of it past a flat sheet lifting by 1e-4
@@ -2585,9 +2576,8 @@ int main(int argc, char** argv) {
             mesh_lift = 1e-2f, sun = slot_leaf = true, cdf = false, sun_rad = 0, sun_pos = V(0.1f, 0, 2.2f);
             runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 12, m, se, sd);
             mesh_lift = 0, sun = slot_leaf = false, cdf = true, sun_rad = 50, sun_pos = SUN;
-            failed += aimed == 0 || strayed > 0;
-            printf("shadow rays off a lifting caster: %d of %d past the light's point%s\n", strayed, aimed,
-                aimed == 0 || strayed > 0 ? "  FAILED" : "");
+            failed += failedIf(aimed == 0 || strayed > 0,
+                "shadow rays off a lifting caster: %d of %d past the light's point", strayed, aimed);
         }
         // And off a flat sheet whose smooth normal lies 10 degrees off its plane, in grazing light, on the face's side
         // it leaves by: its light that of no lift, also with the faces turned, which that normal then points through,
@@ -2606,9 +2596,8 @@ int main(int argc, char** argv) {
             mesh_lift = 0, sun = slot_leaf = false, cdf = true, sun_rad = 50, sun_pos = SUN;
             const bool ok = m[0][0] > 0 && fabs(m[1][0] - m[0][0]) <= 1e-3 * m[0][0]
                 && fabs(m[2][0] - m[0][0]) <= 1e-3 * m[0][0];
-            failed += !ok;
-            printf("smooth normal far off the caster's face: %.5f, lifted %.5f, turned %.5f%s\n", m[0][0], m[1][0],
-                m[2][0], ok ? "" : "  FAILED");
+            failed += failedIf(!ok, "smooth normal far off the caster's face: %.5f, lifted %.5f, turned %.5f", m[0][0],
+                m[1][0], m[2][0]);
         }
         // 5b'. A smooth normal tilted so far off a rough flat sheet's face that most rays go past the face and are drawn
         // again: the path tracer's, no SMS solution one of them. Taken from both, SMS read 0.07515 +- 0.00019 against the
@@ -2673,9 +2662,9 @@ int main(int argc, char** argv) {
             manifold_on = true; runRay3(glint_cam, glint_dir, 1 << 16, sm, sse, ssd, 3u << 23);
             const double z = zOf(sm[0], sse[0], pm[0], pse[0]);
             const bool ok = pm[0] > 0 && z <= 3;
-            failed += !ok;
-            printf("manifold mixed floor, glossy limit 0: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
-                pm[0], pse[0], psd[0], sm[0], sse[0], ssd[0], z, ok ? "" : "  FAILED");
+            failed += failedIf(!ok,
+                "manifold mixed floor, glossy limit 0: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)",
+                pm[0], pse[0], psd[0], sm[0], sse[0], ssd[0], z);
         }
         fkBounceLimits = 0x1F7DF7DFu;
         closure_count = 0;
@@ -2741,9 +2730,8 @@ int main(int argc, char** argv) {
             double m[3], se[3], sd[3];
             manifold_on = true; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 15, m, se, sd, 1u << 20);
             const bool ok = fabs(m[0] - truth) <= fmax(3 * se[0], 1e-3 * truth);
-            failed += !ok;
-            printf("manifold axis-aligned box, lamp overhead: analytic %.5f, SMS %.5f +- %.5f%s\n", truth, m[0], se[0],
-                ok ? "" : "  FAILED");
+            failed += failedIf(!ok, "manifold axis-aligned box, lamp overhead: analytic %.5f, SMS %.5f +- %.5f", truth,
+                m[0], se[0]);
             sun = false, sun_pos = SUN, sun_intensity = 1e8f, cdf = true, sun_rad = 50, bounces = 8;
         }
         // 5h. ReSTIR: SMS added unresampled as glow with sums off. The glass ball under the sun: the resampled f * W
@@ -2760,10 +2748,10 @@ int main(int argc, char** argv) {
             runRay3(ball_cam, ball_dir, 1 << 14, om, ose, osd, 1u << 20, 2);
             const double z = zOf(rm[0], rse[0], tm[0], tse[0]);
             const bool ok = tm[0] > 0 && z <= 3 && fabs(om[0] - tm[0]) <= 1e-3 * tm[0] && replayed > 0 && differ == 0;
-            failed += !ok;
-            printf("manifold ReSTIR glass ball: summed %.5f +- %.5f, resampled + glow %.5f +- %.5f (z=%.2f), offered + "
-                "glow %.5f, %d replayed, %d differ [%.1f s]%s\n", tm[0], tse[0], rm[0], rse[0], z, om[0], replayed, differ,
-                double(clock() - t0) / CLOCKS_PER_SEC, ok ? "" : "  FAILED");
+            failed += failedIf(!ok,
+                "manifold ReSTIR glass ball: summed %.5f +- %.5f, resampled + glow %.5f +- %.5f (z=%.2f), offered + "
+                "glow %.5f, %d replayed, %d differ [%.1f s]", tm[0], tse[0], rm[0], rse[0], z, om[0], replayed, differ,
+                double(clock() - t0) / CLOCKS_PER_SEC);
         }
         // 5h2. The glass ball in a homogeneous fog (scatter 0.08, extinction 0.1, the medium_caustic scene's) bounded by
         // a clear sphere of radius 4 about it, the camera and the ball's inside in it: every segment of the chain
@@ -2776,8 +2764,7 @@ int main(int argc, char** argv) {
             camera_fog = haze;
             own_faces = 0;
             check("glass ball in fog", ball_cam, ball_dir);
-            failed += own_faces > 0;
-            printf("  %ld of its chains' rays met the face they leave again%s\n", own_faces, own_faces > 0 ? "  FAILED" : "");
+            failed += failedIf(own_faces > 0, "  %ld of its chains' rays met the face they leave again", own_faces);
             camera_fog = none;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
@@ -2840,8 +2827,8 @@ int main(int argc, char** argv) {
                 manifold_on = true, runRay3(under, down, 1 << 14, m, se, sd, 1u << 20);
                 const double truth = exact({1, 2});
                 const bool ok = fabs(m[0] - truth) <= 3 * se[0];
-                failed += !ok;
-                printf("manifold 20 clear layers in a pane: SMS %.5f +- %.5f of %.5f%s\n", m[0], se[0], truth, ok ? "" : "  FAILED");
+                failed += failedIf(!ok, "manifold 20 clear layers in a pane: SMS %.5f +- %.5f of %.5f", m[0], se[0],
+                    truth);
             }
             scene.resize(1);
             // A black card shadow rays pass between the pane and the light, which a path's ray meets: no light
@@ -2905,9 +2892,9 @@ int main(int argc, char** argv) {
             runRay3(V(0, 0, 0.3f), V(0, 0, -1), 1 << 20, many, many_se, sd, 1u << 21);
             bool ok = true;
             for (int c = 0; c < 3; c++) ok &= one[c] > 0 && fabs(many[c] - one[c]) <= 3 * hypot(one_se[c], many_se[c]);
-            failed += !ok;
-            printf("manifold tinted sheet parting light: %.5f %.5f %.5f +- %.5f %.5f %.5f of %.5f %.5f %.5f%s\n", many[0], many[1],
-                many[2], many_se[0], many_se[1], many_se[2], one[0], one[1], one[2], ok ? "" : "  FAILED");
+            failed += failedIf(!ok,
+                "manifold tinted sheet parting light: %.5f %.5f %.5f +- %.5f %.5f %.5f of %.5f %.5f %.5f", many[0],
+                many[1], many[2], many_se[0], many_se[1], many_se[2], one[0], one[1], one[2]);
         }
         mesh_mat = dielectric(1.5f), sun_tint = ONE, occluder_rule = false;
         contact("0.5 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 0.5f);
@@ -2949,9 +2936,9 @@ int main(int argc, char** argv) {
             manifold_on = false; const double e_off = runRay(V(0, 0, 0.25f), V(0, 0, -1), 1 << 14, e_se, e_sd);
             manifold_on = true; const double e_on = runRay(V(0, 0, 0.25f), V(0, 0, -1), 1 << 14, o_se, o_sd);
             const bool ok = e_off > 0 && e_on == e_off && o_sd == e_sd;
-            failed += !ok;
-            printf("manifold sky past a clear slab onto a white floor: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)%s\n",
-                e_off, e_sd, e_on, o_sd, ok ? "" : "  FAILED");
+            failed += failedIf(!ok,
+                "manifold sky past a clear slab onto a white floor: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)", e_off,
+                e_sd, e_on, o_sd);
         }
         mesh_mat.dispersion = 0;
         bounces = 2;
@@ -2989,10 +2976,10 @@ int main(int argc, char** argv) {
                 }
                 const double se = sqrt((off2 - off * off) / n);
                 const bool wrong = bad > 0 || !(fabs(off) < 4 * se) || !ends[0] || !ends[1] || !ends[4];
-                failed += wrong;
-                printf("moved between pixels, %s fog: %d of %zu differ on their own, ends %d %d %d %d %d, mean off by %.5f "
-                    "+- %.5f%s\n", varies ? "varying" : "constant", bad, n, ends[0], ends[1], ends[2], ends[3], ends[4],
-                    off, se, wrong ? "  FAILED" : "");
+                failed += failedIf(wrong,
+                    "moved between pixels, %s fog: %d of %zu differ on their own, ends %d %d %d %d %d, mean off by "
+                    "%.5f +- %.5f", varies ? "varying" : "constant", bad, n, ends[0], ends[1], ends[2], ends[3],
+                    ends[4], off, se);
             }
         }
     }
@@ -3097,8 +3084,7 @@ int main(int argc, char** argv) {
         beside = true;
         const double got = furnace("  with a volume alone", center, V(0, 0, -1), 0, NAN, failed);
         const bool same = fabs(got - due) < 0.005 + 4 * hypot(due_se, furnace_se);
-        failed += !same;
-        printf("volume alone scattering straight on: %.4f of %.4f%s\n", got, due, same ? "" : "  FAILED");
+        failed += failedIf(!same, "volume alone scattering straight on: %.4f of %.4f", got, due);
         beside = summing = false, below = ZERO, camera_fog = none, bounces = 64;
     }
     {
@@ -3112,8 +3098,7 @@ int main(int argc, char** argv) {
             varying = true;
             const double got = furnace("  tracked", camera, center, 0.3f, NAN, failed);
             const bool same = fabs(got - due) < 4 * hypot(se, furnace_se);
-            failed += !same;
-            printf("tracked fog by wavelength, %c: %.4f of %.4f%s\n", "rgb"[furnace_channel], got, due, same ? "" : "  FAILED");
+            failed += failedIf(!same, "tracked fog by wavelength, %c: %.4f of %.4f", "rgb"[furnace_channel], got, due);
         }
         furnace_channel = 0, varying = summing = false, camera_fog = none;
     }
@@ -3131,8 +3116,7 @@ int main(int argc, char** argv) {
         Selection sel = {};
         walk_hook(Domain{camera, camera + scaled(down, hit.distance), hit}, path, false, 1, &sel);
         const bool ended = sel.glow.x >= 0 && sel.glow.x < INFINITY;
-        failed += !ended;
-        printf("black ball in glowing fog, roulette at 0: glow %.4f%s\n", sel.glow.x, ended ? "" : "  FAILED");
+        failed += failedIf(!ended, "black ball in glowing fog, roulette at 0: glow %.4f", sel.glow.x);
         // Light without bound, the fog's or the ball's own seen directly, is left out as offer leaves it out
         for (const bool ball : {false, true}) for (const bool sums : {false, true}) {
             int endless = 0;
@@ -3232,8 +3216,8 @@ int main(int argc, char** argv) {
         bounces = 0, camera_fog = {scaled(ONE, 10), scaled(ONE, 10)}, segments = misfits = 0;
         scene = {{ZERO, 1, false, dielectric(1), 1, true, camera_fog}, {ZERO, 0.05f, true, dielectric(1), 1, false, none}};
         furnace("sun in fog past a pane", ZERO, V(0, 0, -1), 0, NAN, failed);
-        failed += segments == 0 || misfits > 0;
-        printf("  %d fog shadow rays, %d of another length%s\n", segments, misfits, segments == 0 || misfits > 0 ? "  FAILED" : "");
+        failed += failedIf(segments == 0 || misfits > 0, "  %d fog shadow rays, %d of another length", segments,
+            misfits);
         checking = sun = passes_seen = false, sky = 1, camera_fog = none;
     }
     {
