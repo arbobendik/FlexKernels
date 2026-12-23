@@ -390,14 +390,8 @@ func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4) -> float {
         return 0.0f;
     }
     let trail_texel: uint4 = scene.lightTrail(j);
-    var trail: uint2 = trail_texel.xy;
-    var n: uint = 0u;
-    leaf = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
-        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
-        leaf = scene.lightNode(n);
-    }
+    var n: uint;
+    leaf = trailLeaf(scene, trail_texel.xy, n);
     if (!scene.slotLeaf(n, j, trail_texel)) {
         return 0.0f;
     }
@@ -1153,18 +1147,25 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
     return count;
 }
 
-// Emission met by the camera subpath, t >= 2, against the light tree's sample from the vertex left (none past a delta
-// lobe) and every light subpath start; dVCM and dVC those leaving the vertex left
+// Emission light met by the camera subpath. t = 1: seen directly, handed to a renderer's pass too, once a sample, by its
+// part of three colours (hero 0), its others seeing the same. t >= 2, where lit (else none): against the light tree's
+// sample from the vertex left (none past a delta lobe) and every light subpath start; dVCM and dVC those leaving the
+// vertex left
 // w = 1 / (1 + Mis(PDF_direct_area) * dVCM_z + Mis(PDF_emission) * dVC_z), dVCM_z and dVC_z arriving
 // = 1 / (1 + Mis(PDF_direct) * dVCM + Mis(PDF_emission) * dVC / Mis(cos_light)), the distance cancelling
-func bdptEmitted<S: IScene>(scene: S, hit: Hit, light_point: float3, in_dir: float3, dvcm: float, dvc: float,
-    prev: BdptNee, prev_delta: bool, share: float) -> float {
+func bdptEmitted<S: IScene>(scene: S, light: float3, hit: Hit, light_point: float3, in_dir: float3, dvcm: float,
+    dvc: float, prev: BdptNee, prev_delta: bool, share: float, t: uint, lit: bool, hero: float) -> float3 {
+    if (all(light <= float3(0.0f)) || (t > 1u && !lit)) return float3(0.0f);
+    if (t == 1u) {
+        if (scene.passUsed() && hero == 0.0f) scene.viewedLight(UINT_MAX, finite(light) / float(scene.samples()));
+        return light;
+    }
     var cos_light: float;
     let emission: float = bdptEmission(scene, hit, light_point, - in_dir, cos_light);
     var w_camera: float = 0.0f;
     if (!prev_delta) w_camera = bdptMis(bdptNeePdf(scene, prev, scene.lightSlot(hit), light_point) * dvcm);
     if (emission > 0.0f) w_camera += bdptMis(emission * share * dvc / cos_light);
-    return bdptStrategy(1.0f / (1.0f + w_camera), 1u);
+    return light * bdptStrategy(1.0f / (1.0f + w_camera), 1u);
 }
 
 // A camera vertex's BSDF or phase function toward out_dir by the kind of bounce: f(v, l) |ns.l|, the phase
@@ -1446,12 +1447,6 @@ struct BdptJoining {
     uint t;
 };
 
-// Hands a renderer's pass the emission seen directly: once a sample, by its part of three colours (hero 0), its others
-// seeing the same
-[ForceInline] func bdptView<S: IScene>(scene: S, light: float3, hero: float) {
-    if (hero == 0.0f) scene.viewedLight(UINT_MAX, finite(light) / float(scene.samples()));
-}
-
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media in three colours, its indices those of the wavelength hero, 0 the d line's; every
 // strategy's contribution and the emission seen directly to color, splats to the film
@@ -1592,15 +1587,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 hit.distance);
             let left: bool = lamps_t == t && lampLeft(scene, hit, ray.origin, in_dir, prev.p);
             lamps_t = t;
-            if (!left && any(emission > float3(0.0f))) {
-                if (t == 1u) {
-                    color += beta * emission;
-                    if (scene.passUsed()) bdptView(scene, beta * emission, hero);
-                } else if (t <= last && lit) {
-                    color += beta * emission
-                        * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share);
-                }
-            }
+            if (!left) color += bdptEmitted(scene, beta * emission, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta,
+                share, t, t <= last && lit, hero);
             if (bdptPassed(prev_delta, counts, limits)) {
                 finished = true;
                 continue;
@@ -1625,15 +1613,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (is_inside) beta *= beerLambert(hit.distance, surface.material.absorption);
         // Emission met: s = 0
         let emission: float3 = emitted(scene, surface.material.emissive, in_dir, surface.smooth_n);
-        if (any(emission > float3(0.0f))) {
-            if (t == 1u) {
-                color += beta * emission;
-                if (scene.passUsed()) bdptView(scene, beta * emission, hero);
-            } else if (t <= last && lit) {
-                color += beta * emission
-                    * bdptEmitted(scene, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share);
-            }
-        }
+        color += bdptEmitted(scene, beta * emission, hit, ray.origin, in_dir, dvcm, dvc, prev, prev_delta, share, t,
+            t <= last && lit, hero);
         if (surface.skip) {
             // No surface to its shader: a transparent pass, as the path tracer's
             if (bdptPassed(prev_delta, counts, limits)) {

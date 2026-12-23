@@ -1563,6 +1563,19 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(emitter.shape), light_point - start);
 }
 
+// The light tree's leaf at the end of a trail, its node n out
+func trailLeaf<S: IScene>(scene: S, trail_to: uint2, out n: uint) -> uint4 {
+    var trail: uint2 = trail_to;
+    n = 0u;
+    var leaf: uint4 = scene.lightNode(0u);
+    while (leaf.x == 0u) {
+        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
+        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
+        leaf = scene.lightNode(n);
+    }
+    return leaf;
+}
+
 // Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
 // 2 h before p, h = dot(p - center, dir), nearer than the vertex; a flat or soft lamp is met once
 func lampLeft<S: IScene>(scene: S, hit: Hit, p: float3, dir: float3, from: float3) -> bool {
@@ -1571,15 +1584,8 @@ func lampLeft<S: IScene>(scene: S, hit: Hit, p: float3, dir: float3, from: float
     if (!(h > 0.0f && 2.0f * h < distance(p, from)) || j == UINT_MAX) {
         return false;
     }
-    var trail: uint2 = scene.lightTrail(j).xy;
-    var n: uint = 0u;
-    var leaf: uint4 = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
-        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
-        leaf = scene.lightNode(n);
-    }
-    return leaf.w == 0u;
+    var n: uint;
+    return trailLeaf(scene, scene.lightTrail(j).xy, n).w == 0u;
 }
 
 // throughput * PDF_hair = f * cos, radiance = L / PDF_light
