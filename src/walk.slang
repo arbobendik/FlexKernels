@@ -1800,6 +1800,45 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
     return f;
 }
 
+// Takes a ray off the side at.smooth_n, met at the height at.groove, to the groove's other side, or false where it leaves,
+// glass' lobe then by the side it ends on; at its bounce turn roulette, or RELIEF_MOST, may end it
+[ForceInline] func reliefNext(inout at: Surface, inout ray: SampleBSDF, inout out_side: float, inout crossed: bool,
+    turn: uint) -> bool {
+    let glass: bool = at.material.transmission > 0.0f;
+    if (glass && ray.refracted) {
+        at.smooth_n = - at.smooth_n;
+        at.relief_n = negate(at.relief_n);  // A call, which a consumer whose scene has no relief gives its constant
+        at.groove = 1.0f - at.groove;
+        out_side = -out_side;
+        crossed = !crossed;
+    }
+    let ahead: float = reliefAhead(at.smooth_n, at.relief_n, at.groove, ray.unit_direction);
+    if (turn == RELIEF_MOST && ahead > 0.0f) {
+        ray.unit_direction = normalize(at.relief_n);
+        ray.pdf = 0.0f;  // No light sample competes with it
+    }
+    if (turn == RELIEF_MOST || !(ahead > 0.0f)) {
+        ray.pdf = - abs(ray.pdf);
+        if (glass) {
+            ray.refracted = crossed;
+            if (ray.lobe == LOBE_REFRACT || ray.lobe == LOBE_REFLECT) ray.lobe = select(LOBE_REFLECT, LOBE_REFRACT, crossed);
+        }
+        return false;
+    }
+    at.groove = ahead;
+    at.smooth_n = at.relief_n - at.smooth_n;
+    at.random_state = pcg(at.random_state).state;
+    if (turn >= RELIEF_BOUNCES) {
+        let stays: float = min(max(ray.throughput.x, max(ray.throughput.y, ray.throughput.z)), 1.0f);
+        if (!(pcg(stream(at.random_state, STREAM_RELIEF + 2u)).value < stays)) {
+            ray.throughput = float3(0.0f);
+            return false;
+        }
+        ray.throughput /= stays;
+    }
+    return true;
+}
+
 // A ray off a groove that its other side stops, bounced on until it leaves; its pdf as bounceOn's, 0 of a last lobe
 // without spread
 [noinline] func reliefOn(surface: Surface, first: SampleBSDF, wavelength: float, inout toward: Toward,
