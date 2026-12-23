@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <time.h>
 #include <algorithm>
+#include <random>
 #include "pathtracer.cpp"
 #include "terms.h"
 
@@ -516,8 +517,8 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
-        const double y = apart + (resampled ? kept.f[furnace_channel] * kept.w
-            : sel.color[furnace_channel] + (seen ? sel.glow[furnace_channel] : 0));
+        const double y = apart + (resampled ? kept.f[furnace_channel] * kept.w : sel.color[furnace_channel])
+            + (seen ? sel.glow[furnace_channel] : 0);
         through += exp(-absorbs * hit.distance);
         sum += y, sum2 += y * y;
         if (furnace_ys) furnace_ys->push_back(y);
@@ -686,6 +687,46 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     return !ok;
 }
 
+// What a ball of radius 1 returns of an even sky to furnace's rays from 3 away within 0.3 of its center, by a walk apart
+// from FlexKernels: isotropic steps of mean length path, each keeping albedo, behind a smooth face of an IOR
+static double simulated(double path, double albedo, double ior) {
+    std::mt19937_64 generator(1);
+    std::uniform_real_distribution<double> uniform(0, 1);
+    const auto reflects = [&](double c, double n) {  // n = n_i / n_t
+        const double t2 = 1 - n * n * (1 - c * c), t = sqrt(fmax(t2, 0));
+        const double s = (n * c - t) / (n * c + t), p = (c - n * t) / (c + n * t);
+        return t2 <= 0 || uniform(generator) < (s * s + p * p) / 2;
+    };
+    const int N = 1 << 18;
+    double sum = 0;
+    for (int i = 0; i < N; i++) {
+        const double z = 1 - uniform(generator) * (1 - cos(0.3)), r = sqrt(1 - z * z), l = 3 * z - sqrt(1 - 9 * r * r);
+        // In the plane of the ray and the center: the point met, the ray's cosine there, refracted about the normal
+        double at[3] = {l * r, 0, 3 - l * z}, d[3] = {r, 0, -z}, kept = 1;
+        const double c = -(at[0] * d[0] + at[2] * d[2]);
+        bool within = !reflects(c, 1 / ior);
+        const double bend = c / ior - sqrt(1 - (1 - c * c) / (ior * ior));
+        for (int k = 0; k < 3; k++) d[k] = d[k] / ior + bend * at[k];
+        while (within) {
+            const double b = at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+            const double out = -b + sqrt(fmax(b * b + 1 - at[0] * at[0] - at[1] * at[1] - at[2] * at[2], 0));
+            const double step = fmin(out, -path * log(1 - uniform(generator)));
+            for (int k = 0; k < 3; k++) at[k] += step * d[k];
+            if (step < out) {
+                const double up = 1 - 2 * uniform(generator), turn = 2 * M_PI * uniform(generator);
+                d[0] = sqrt(1 - up * up) * cos(turn), d[1] = sqrt(1 - up * up) * sin(turn), d[2] = up, kept *= albedo;
+                within = kept > 1e-5;
+                if (!within) kept = 0;
+            } else {
+                const double facing = at[0] * d[0] + at[1] * d[1] + at[2] * d[2];
+                within = reflects(facing, ior);
+                for (int k = 0; within && k < 3; k++) d[k] -= 2 * facing * at[k];
+            }
+        }
+        sum += kept;
+    }
+    return sum / N;
+}
 int main() {
     int failed = 0;
     const V camera(0, 0, 3), center(0, 0, 0);
@@ -1595,6 +1636,15 @@ int main() {
         {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f, 0), 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
     failed += waved(center, none, " of a fog ball", &fog_ball);
+    // and the same ball of white wax, within which a path crosses any number of loop heads, regenerated too
+    std::vector<Shape> waxed = fog_ball;
+    waxed[0].material = dielectric(1.4f), waxed[0].volume = {scaled(ONE, 10), scaled(ONE, 10), 0x1p-11f};
+    fkBounceLimits = 0x1F000000u | 12u << 12 | 4u << 6 | 4u, subsurface = true;
+    failed += regenerated(center, none, " of a wax ball", &waxed);
+    failed += waved(center, none, " of a wax ball", &waxed);
+    regen_restir = true;
+    failed += waved(center, none, " with ReSTIR on of a wax ball", &waxed);
+    regen_restir = false, subsurface = false, fkBounceLimits = 0x1F7DF7DFu;
     // Regenerated paths under Cycles' light paths: a rough metal sphere of partial coverage, its transparent passes
     // pushing the bounces back, inside a clear shell, before a white wall, under bounce limits by kind,
     // each item bit for bit its own launch's, each path's state begun anew where it regenerates
@@ -2666,6 +2716,43 @@ int main() {
         failed += !ended;
         printf("black ball in glowing fog, roulette at 0: glow %.4f%s\n", sel.glow.x, ended ? "" : "  FAILED");
         varying = false, camera_fog = none, fog_glow = ZERO;
+    }
+    {
+        // Subsurface scattering at Blender's limits, 12 bounces, 4 diffuse, 4 glossy, none in a volume: white returns all
+        // the sky's light, its samples summed or resampled, dense too, and skin what the walk apart returns by channel
+        const uint32_t limits = fkBounceLimits;
+        fkBounceLimits = 0x1F000000u | 12u << 12 | 4u << 6 | 4u, bounces = 12, sky = 1, cdf = subsurface = seen = true;
+        const V path(0.2f, 0.05f, 0.02f), albedo(0.99f, 0.95f, 0.9f);
+        for (const float ior : {1.0f, 1.4f}) for (const bool kept : {false, true}) {
+            resampled = kept, summing = !kept;
+            for (const float size : {0.1f, 0.01f}) {
+                scene = {{center, 1, false, dielectric(ior), 1, true, {scaled(ONE, 1 / size), scaled(ONE, 1 / size), 0x1p-11f}}};
+                char name[64];
+                snprintf(name, sizeof name, "white wax %g, IOR %g%s", size, ior, kept ? ", kept" : "");
+                furnace(name, camera, center, 0.3f, 1, failed);
+            }
+            scene[0].volume = {V(albedo.x / path.x, albedo.y / path.y, albedo.z / path.z),
+                V(1 / path.x, 1 / path.y, 1 / path.z), 0x1p-11f};
+            for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
+                const double due = simulated(path[furnace_channel], albedo[furnace_channel], ior);
+                furnace(kept ? "skin, kept" : "skin", camera, center, 0.3f, due, failed);
+            }
+            furnace_channel = 0;
+        }
+        // and one 333 mean free paths wide, whose steps double past 4096: 0.99453 with their albedo kept as it is
+        const float dense = 0.99997f / 0.003f;
+        scene[0] = {center, 1, false, dielectric(1), 1, true, {scaled(ONE, dense), scaled(ONE, 1 / 0.003f), 0x1p-11f}};
+        resampled = false, summing = true;
+        furnace("dense, albedo 0.99997", camera, center, 0.3f, simulated(0.003f, double(dense) * 0.003f, 1), failed);
+        // Wax of IOR 1 costs a path the pass into it alone and grants it none: in a shell of albedo 0.5 glowing by 1, at 2
+        // bounces, a path adds sum_{k=0..2} 0.5^k = 1.75, past the ball as without it. The last vertex samples light in
+        // place of k = 3, and no light tree holds the shell
+        fkBounceLimits = limits, bounces = 2, sky = 0, cdf = false;
+        scene = {{center, 4, true, lambert(0.5f, 1), 1, false, none}};
+        furnace("glowing shell, 2 bounces", camera, center, 0.3f, 1.75, failed);
+        scene.push_back({center, 1, false, dielectric(1), 1, true, {scaled(ONE, 2), scaled(ONE, 2), 0x1p-11f}});
+        furnace("  past a ball of white wax", camera, center, 0.3f, 1.75, failed);
+        sky = 1, subsurface = seen = resampled = summing = false;
     }
     return failed;
 }
