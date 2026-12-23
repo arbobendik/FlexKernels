@@ -48,6 +48,7 @@ struct TestScene : IScene {
     bool worldReadsPath() { return false; }
     bool passesSeen() { return false; }
     float4 sceneSphere() { return float4(0.0f, 0.0f, 0.0f, 10.0f); }
+    bool shadowsApart() { return false; }
     bool flagsEscapes() { return true; }
     bool reliefUsed() { return true; }
     bool manifoldUsed() { return false; }
