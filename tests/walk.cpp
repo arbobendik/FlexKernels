@@ -461,7 +461,7 @@ Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
         total += h.distance;
         if (h.instance_index == MESH_INST) return Hit{h.uv, MESH_INST, h.triangle_index, 0, total};
         const Shape& s = scene[h.instance_index];
-        if (!(s.material.transmission == 1 && s.material.ior == 1)) return NO_HIT;
+        if (!((refracted_share ? s.material.transmission > 0 : s.material.transmission == 1) && s.material.ior == 1)) return NO_HIT;
         pos = pos + scaled(dir, h.distance), left = h;
     }
     return NO_HIT;
@@ -3052,8 +3052,8 @@ int main(int argc, char** argv) {
             // then at one by which paths do, where one that finds too much would lose it
             sun_w = sun_h = 4, sun_col = 1;
             const std::vector<Shape> floor = scene;
-            const auto waves = [&](float slope, float turns, float z = 1, float x = 0) {
-                buildSheet(96, 1, x - 0.6f, x + 0.6f, -1.0f, 1.0f, [=](float a, float) { return z + slope / turns * cosf(turns * (a - x)); },
+            const auto waves = [&](float slope, float turns, float z = 1, float x = 0, int faces = 96) {
+                buildSheet(faces, 1, x - 0.6f, x + 0.6f, -1.0f, 1.0f, [=](float a, float) { return z + slope / turns * cosf(turns * (a - x)); },
                     [=](float a, float) { return Vector<float, 2>(-slope * sinf(turns * (a - x)), 0); });
             };
             for (const float thinning : {1.0f, 24.0f}) {
@@ -3069,6 +3069,9 @@ int main(int argc, char** argv) {
                     scene[0].axis = V(0, 0, 1), scene[0].cap = 0.9998f;
                     waves(0.25f, 8), capped(glassy ? "through a rough glass receiver" : "through a translucent receiver", 0, 1 << 17,
                         V(0, 0, -0.5f), V(0, 0, 1), thinning > 1 ? 1 : 0.001);  // Solves bring nearly all: checks miss none
+                    // Of faces so small that a step off a solution crosses their edges
+                    if (!glassy && thinning == 1) waves(0.25f, 8, 1, 0, 384), capped("through a translucent receiver, fine faces", 0, 1 << 16,
+                        V(0, 0, -0.5f), V(0, 0, 1), 0.001);
                 }
                 // A sheet half diffuse and half clear between the floor and the wave, passed straight on the way to it
                 {
@@ -3098,6 +3101,8 @@ int main(int argc, char** argv) {
                 for (const float slope : {0.1f, 0.4f})
                     waves(slope, 12, -0.5f, 3), capped(slope < 0.2f ? "near soft lamp" : "near soft lamp past a steep wave", 0, 1 << 17,
                         V(3, 0, -0.8f), V(0, 0, -1));
+                // The wave within the lamp's own sphere
+                waves(0.1f, 12, -0.2f, 3), capped("wave within a soft lamp", 0, 1 << 17, V(3, 0, -0.8f), V(0, 0, -1));
                 lamp_radius = lamp_glow = 0, lamp_sampled = lamp_soft = false, sun_rad = rad, cdf = true, scene = floor;
             }
             sun_w = 16, sun_h = 8, sun_col = 4;
