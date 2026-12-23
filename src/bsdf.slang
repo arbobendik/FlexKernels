@@ -531,22 +531,22 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return float3(x, y, z);
 }
 
-[CudaDeviceExport] public func tangentToWorld(v: float3, n: float3) -> float3 {
+// Some tangent of n
+[ForceInline] func tangentOf(n: float3) -> float3 {
     var a: float3 = float3(0.0, 1.0, 0.0);
     if (abs(dot(n, a)) > 1.0f - BIAS) {
         a = float3(1.0, 0.0, 0.0);
     }
-    let tangent: float3 = normalize(cross(n, a));
+    return normalize(cross(n, a));
+}
+[CudaDeviceExport] public func tangentToWorld(v: float3, n: float3) -> float3 {
+    let tangent: float3 = tangentOf(n);
     let bitangent: float3 = cross(n, tangent);
     return v.x * tangent + v.y * n + v.z * bitangent;
 }
 
 [CudaDeviceExport] public func worldToTangent(v: float3, n: float3) -> float3 {
-    var a: float3 = float3(0.0, 1.0, 0.0);
-    if (abs(dot(n, a)) > 1.0f - BIAS) {
-        a = float3(1.0, 0.0, 0.0);
-    }
-    let tangent: float3 = normalize(cross(n, a));
+    let tangent: float3 = tangentOf(n);
     let bitangent: float3 = cross(n, tangent);
     return float3(dot(v, tangent), dot(v, n), dot(v, bitangent));
 }
@@ -703,11 +703,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var tangent: float3 = frame.tangent;
     var alphas: float2 = frame.alphas;
     if (!(frame.alphas.x > 0.0f)) {
-        var a: float3 = float3(0.0, 1.0, 0.0);
-        if (abs(dot(n_i, a)) > 1.0f - BIAS) {
-            a = float3(1.0, 0.0, 0.0);
-        }
-        tangent = normalize(cross(n_i, a));
+        tangent = tangentOf(n_i);
         alphas = float2(alpha);
     }
     // Stretch Ve to alpha = 1, sample the isotropic VNDF, unstretch
