@@ -1258,6 +1258,21 @@ static int compareStored(char scene, const Image& pt, const Image& bd) {
     return failed + (blocks > 0);
 }
 
+// bdptRank, each place of n taken once, by seeds next to 2^32 too
+static int ranks() {
+    const uint32_t n = 921600;
+    int failed = 0;
+    for (const uint32_t seed : {1u, 0xFFFFFFF0u}) {
+        std::vector<bool> taken(n);
+        uint32_t left = n;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t rank = bdptRank_0(i, n, seed);
+            if (!taken[rank]) taken[rank] = true, left--;
+        }
+        failed += line("light paths' places left out", left, 0, 0, left == 0);
+    }
+    return failed;
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -1287,7 +1302,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = 0;
+    int failed = ranks();
     for (const char scene : scenes) {
         if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEK", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
