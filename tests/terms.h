@@ -61,6 +61,12 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
         pdf = reflectPDF(vndfPDF(v, h, n_i, n_i_dot_v, alpha, frame, w.v_dot_h), w);
         throughput = reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w);
     }
+    if ((lobe == 1 || lobe == 2) && roughGlass(m, eta_i, eta_o)) {
+        // The chance to leave, in the density
+        TermsV carried;
+        pdf *= glassLeaving(w, random_init, v, out_dir, n_i, alpha, frame, lobe == 1, &carried);
+        throughput = (lobe == 1 ? refractBSDF(1.0f, m, w) : reflectBSDF(1.0f, w)) * carried;
+    }
     if (!(pdf > 0)) return SampleBSDF{};
     return SampleBSDF{out_dir, throughput, random_init, lobe == 1, lobe, pdf};
 }
@@ -71,7 +77,7 @@ TERMS TermsV faceBSDF(TermsV in_dir, TermsV out_dir, TermsV n, TermsV g_n, Terms
     FixedArray<TermsV, 6> throughputs;
     FixedArray<float, 6> pdfs;
     BSDF(in_dir, out_dir, n, m, eta_i, eta_o, dot_0(g_n, negate_0(in_dir)) * dot_0(g_n, out_dir) <= 0,
-        drawFacets(in_dir, n, m, random_state), &throughputs, &pdfs);
+        drawFacets(in_dir, n, m, random_state), random_state, &throughputs, &pdfs);
     TermsV f = {};
     for (unsigned i = 0; i < 6; i++) {
         if (pdfs[i] > 0) f = f + throughputs[i] * splat(pdfs[i]);

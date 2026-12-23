@@ -447,11 +447,15 @@ int main() {
         const auto f = [&](Vector<float, 3> v, Vector<float, 3> l) { return faceBSDF(Vector<float, 3>(-v.x, -v.y, -v.z), l, n, n, M, 1, 1.5f, 0u).x / l.z; };
         const auto rebound = [&](Vector<float, 3> v, Vector<float, 3> l) { return f(v, l) - once(v, l); };
         const Vector<float, 3> in_dir(k % 2 ? 0 : sine, k % 2 ? sine : 0, -COSINES[k / 2]), v(-in_dir.x, -in_dir.y, -in_dir.z);
-        double albedo = 0, sum = 0, squares = 0, colored[2][3] = {}, worst = 0, integrated[2][3] = {};
+        double albedo = 0, seen_squares = 0, sum = 0, squares = 0, colored[2][3] = {}, worst = 0, integrated[2][3] = {};
         for (int i = 0; i < 1024; i++) for (int j = 0; j < 1024; j++) {
             const float t = (i + 0.5f) / 1024 * PI, phi = (j + 0.5f) / 1024 * 2 * PI;
             const Vector<float, 3> l(sinf(t) * cosf(phi), sinf(t) * sinf(phi), cosf(t));
-            albedo += faceBSDF(in_dir, l, n, n, M, 1, 1.5f, 0u).x * sinf(t) * (PI / 1024) * (2 * PI / 1024);
+            const unsigned seed = hash(i * 1024 + j);  // Glass bounces on what its facets mask, from a height of each seed
+            double seen = faceBSDF(in_dir, l, n, n, M, 1, 1.5f, m < 2 ? 0u : seed).x;
+            if (m >= 2) seen += glassToward(in_dir, l, n, M, 1, 1.5f, l.z < 0, drawFacets(in_dir, n, M, seed), seed, 1, false,
+                false).x;
+            seen *= sinf(t) * (PI / 1024) * (2 * PI / 1024), albedo += seen, seen_squares += seen * seen;
             for (int r = 0; m < 2 && r < 2; r++) {
                 const Vector<float, 3> f = faceBSDF(in_dir, l, n, n, stretched(m, COLORS[r]), 1, 1.5f, 0u);
                 const double w = sinf(t) * (PI / 1024) * (2 * PI / 1024);
@@ -474,7 +478,7 @@ int main() {
                 colored[r][0] += t.x / (1 << 18), colored[r][1] += t.y / (1 << 18), colored[r][2] += t.z / (1 << 18);
             }
         }
-        const double error = 3 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18));
+        const double error = m < 2 ? 3 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18)) : 4 * sqrt(seen_squares);
         // At most 1 at every view, metal's rebounces included
         bool bad = albedo > 1 + error || fabs(sum - albedo) > error || worst > 1e-4;
         for (int r = 0; m < 2 && r < 2; r++) for (int ch = 0; ch < 3; ch++)  // Each color's sampled, its integrated
@@ -538,8 +542,10 @@ int main() {
     for (int m = 1; m < 3; m++) {
         const Material M = stretched(m, ONE);
         double share[64] = {}, worst_bin = 0;
-        for (unsigned i = 0; i < 1u << 22; i++)
-            share[bin(sampleBSDF(oblique, n, M, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).unit_direction)] += 1.0 / (1 << 22);
+        for (unsigned i = 0; i < 1u << 22; i++) {
+            const SampleBSDF s = sampleBSDF(oblique, n, M, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
+            if (s.pdf > 0) share[bin(s.unit_direction)] += 1.0 / (1 << 22);  // Not glass's further bounces, of no density
+        }
         for (int b = 0; b < 64; b++) {
             double expect = 0;
             for (unsigned j = 0; j < 4096; j++) {
