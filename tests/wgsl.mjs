@@ -78,7 +78,7 @@ fn parity_toward(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, material: 
         ggx_n = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
         l_dot_h = dot(out_dir, ggx_n);
     }
-    let lobes = lobeWeights(in_dir, v, n_i, drawFacets(in_dir, n, material, random_state).h, vec3<f32>(0.0), ggx_n,
+    let lobes = lobeWeights(in_dir, v, n_i, drawFacets(in_dir, n, material, random_state), ggx_n,
         vec3<f32>(0.0), frame, sheenProfile(v, n_i, material), CoatFrame(vec3<f32>(0.0), 0.0, 0.0, 0.0),
         material, eta_i, eta_o);
     let pdf = parity_density(dot(n_i, out_dir), l_dot_h, abs(n_dot_v), alpha, lobes, eta_i, eta_o, lobe, v, ggx_n, n_i,
@@ -180,7 +180,7 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     let ggx_n = normalize(- in_dir + out_dir);
     let lobes = ${FLEXLIGHT
         ? "bsdfLobes(in_dir, - in_dir, n_i, ggx_n, material, v[18], v[19], anisotropicFrame(material, n_i))"
-        : `lobeWeights(in_dir, - in_dir, n_i, ggx_n, vec3<f32>(0.0), ggx_n, vec3<f32>(0.0), anisotropicFrame(material, n_i),
+        : `lobeWeights(in_dir, - in_dir, n_i, Facets(ggx_n, vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(0.0)), ggx_n, vec3<f32>(0.0), anisotropicFrame(material, n_i),
             sheenProfile(- in_dir, n_i, material), CoatFrame(vec3<f32>(0.0), 0.0, 0.0, 0.0),
             material, v[18], v[19])`};
     r[41] = bitcast<u32>(lobes.v_dot_h);
