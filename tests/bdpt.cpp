@@ -1783,7 +1783,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (scene == 'S' || scene == 'R') {
-                // Parting leaves each colour that of the same glass parting none: S's panes by so little; R's ball but for
+                // Parting leaves each colour that of the same glass parting none: S's pane but for its faces; R's ball but for
                 // what it reflects itself by its index at each wavelength, as a black ball behind it tells; all by the same
                 // random numbers, but for the path tracer's past a diffuse bounce, which draw a wavelength more
                 const auto again = [&](int kernel, bool parts, bool black) {
@@ -1800,9 +1800,22 @@ int main(int argc, char** argv) {
                     const Image whole = again(kernel, false, false);
                     const Image more = scene == 'R' ? again(kernel, true, true) : whole;
                     const Image less = scene == 'R' ? again(kernel, false, true) : whole;
+                    // S's pane passes (1 - R)^2 of each wavelength by its own index: at 0.45 um 1.4 % less than at the d line
+                    V passed = ONE;
+                    if (scene == 'S') {
+                        const V flat(whole.whole[1].mean(), whole.whole[2].mean(), whole.whole[3].mean());
+                        const auto passes = [](float n) { const float r = (n - 1) / (n + 1); return (1 - r * r) * (1 - r * r); };
+                        V sum = ZERO;
+                        for (int i = 0; i < 4096; i++) {
+                            const Vector<float, 2> drawn = sampleWavelength((i + 0.5f) / 4096);
+                            const V weight = scaled(wavelengthWeights(drawn.x), 1 / drawn.y);
+                            sum = sum + scaled(pathColor(flat, weight, drawn.x), passes(dispersedIor(1.5f, 0.1f, drawn.x)) / passes(1.5f) / 4096);
+                        }
+                        passed = V(sum.x / flat.x, sum.y / flat.y, sum.z / flat.z);
+                    }
                     for (int c = 1; c < 4; c++) {
                         const double mean = image.whole[c].mean(), error = image.whole[c].se(),
-                            due = whole.whole[c].mean() + more.whole[c].mean() - less.whole[c].mean();
+                            due = whole.whole[c].mean() * passed[c - 1] + more.whole[c].mean() - less.whole[c].mean();
                         failed += line(kernel ? "bdpt as glass parting none" : "pt as glass parting none", mean, error, due,
                             fabs(mean - due) < 0.015 * due + 3 * error);
                     }
