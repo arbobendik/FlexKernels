@@ -116,8 +116,10 @@ public static const uint KIND_PASSING = 36u;
 // the sample's three colours, F(P_d), whole to the first, the picture being sum / N + parting / K for K turns in N samples.
 // Its mean is E[F(P_d)] + E[P_l - P_d] for every N and K >= 1, as the turns hang on no light, where n = 4 at every fourth
 // sample of a pixel is right over four samples alone. Light whose path ends at n = 1 anyway stays in the first.
-// A path that meets the glass after a scattering in a volume, a diffuse bounce or x_k takes w(l) / p(l) F(P_l)(l) there for
-// all its light, without parts: as unbiased, for which way it goes hangs on what they share, and one path, not up to three.
+// A path that meets the glass after x_k takes w(l) / p(l) F(P_l)(l) there for all its light, without parts: as unbiased, for
+// which way it goes hangs on what they share, and one path, not up to three. Past a scattering in a volume or a diffuse
+// bounce P_d never ends for its colors' parting: what they light there is blurred, and P_l alone left red, green and blue
+// specks all over a dark sea floor lit through bottles.
 // Every 4th: from 1 to 8 at walls of 3.5 mm each less noise by the rays traced, but 8 leaves five times 4's colored specks
 public static const uint DISPERSION_EVERY = 4u;
 // The sun's diameter is 0.0093: past it P_d and P_l seldom meet one light, and their difference is noise
@@ -3813,8 +3815,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && dispersive(surface.material)) {
             let past_k: bool = select(RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
                 rc == RC_SURFACE && b > k, replay);
-            let alone: bool = !any(parting != float3(0.0f))
-                && (past_k || (counts & (31u << BOUNCE_VOLUME | 31u << BOUNCE_DIFFUSE)) != 0u);
+            let alone: bool = !any(parting != float3(0.0f)) && past_k;
             if (alone) {
                 let drawn: float2 = pathWavelength(r);
                 wavelength = drawn.x;
@@ -4332,7 +4333,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 else parting = partingPast(parting, ray.unit_direction, dir, refracted, eta, material);
                 // Along a facet's normal, or mirrored by it, exactly 0, which stands for no glass met
                 if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
-                if (refracted && is_inside && dot(parting, parting) > DISPERSION_APART * DISPERSION_APART) {
+                if (refracted && is_inside && dot(parting, parting) > DISPERSION_APART * DISPERSION_APART
+                    && (counts & (31u << BOUNCE_VOLUME | 31u << BOUNCE_DIFFUSE)) == 0u) {
                     if (!replay) fail.jac = 2.0f;
                     END_PATH(fail);
                 }
