@@ -1605,10 +1605,13 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
             weight = closureWeight(offset, k);
         }
         if (!(weight > 0.0f) || !bouncesOn(material, at.x, at.y)) continue;
+        // Few facets of a smooth face stop a ray: asked by their share, at its inverse weight, not at every light sample
+        let chance: float = bouncesAsked(material, at.x, at.y, dot(surface.smooth_n, in_dir));
+        if (chance < 1.0f && !(pcg(stream(surface.random_state, STREAM_ASKED + k)).value < chance)) continue;
         var drawn: Facets = facets;
         if (mixed) drawn = drawFacets(in_dir, surface.smooth_n, material, surface.random_state);
-        f += select(weight, total, sky) * glassToward(in_dir, dir, surface.smooth_n, material, at.x, at.y, refracted, drawn,
-            surface.random_state, density * total / weight, competing, sky);
+        f += select(weight, total, sky) / chance * glassToward(in_dir, dir, surface.smooth_n, material, at.x, at.y, refracted,
+            drawn, surface.random_state, density * total / weight, competing, sky);
     }
     return f;
 }
