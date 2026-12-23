@@ -314,6 +314,14 @@ public static const uint VERTEX_SKY = 8u;
 public static const uint VERTEX_VIEWED = 16u;
 // The ray went past a lamp since
 public static const uint VERTEX_LAMPS = 32u;
+// The ray passed a surface straight since, where shadow rays may pass one by (shadowlessUsed)
+static const uint VERTEX_PASSED = 64u;
+// What stands before a light that shadow rays pass by: a bit for each kind of rays, by bounce / 6, whose paths meet it, to
+// which the light sample then brings the light alone, or a glowing face of the light's own object, past which paths alone do
+static const uint MET_KINDS = 15u;
+static const uint MET_GLOW = 16u;
+// The kind of the ray that left the vertex, past this bit
+static const uint VERTEX_KIND = 8u;
 __extern_cpp public struct NEEVertex {
     __extern_cpp public uint flags;
     __extern_cpp public float pdf;
@@ -829,6 +837,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     XB(bool, cameraMediaUsed, (), true, "fcptCameraMediaUsed()") \
     XB(bool, mediaUsed, (), false, "fcptMediaUsed()") \
     XB(bool, shadowFirst, (), false, "fcptShadowFirst()") \
+    /* Whether shadow rays pass some object by that paths meet; and MET_* of the surface hit before a light, none the sky */ \
+    XB(bool, shadowlessUsed, (), false, "fcptShadowlessUsed()") \
+    X(uint, shadowless, (Hit hit, Hit light), "0u", "fcptShadowless($0, $1)") \
     XB(bool, worldReadsPath, (), false, "fcptWorldReadsPath()") \
     XB(bool, passesSeen, (), false, "fcptPassesSeen()") \
     /* Whether a surface may pass a shadow ray otherwise than a path's ray, as one reading Is Shadow Ray does */ \
@@ -1298,6 +1309,40 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         uv = side * float2(cos(2.0f * PI * random_uv.y), sin(2.0f * PI * random_uv.y));
     }
     return select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
+}
+
+// MET_* of a light, noHit() for the sky, along ray at a length past which it lies: of every surface between, met one by one
+// as a path passes them, but lamps; SMS's casters too, as it brings their bent light alone. A light sample's weight against a path that
+// can't bring its light would be light lost, the more the brighter other lights are, by which the tree picks it; and light
+// twice, were it whole where the path keeps its share: so both ask here
+[noinline] func metBy<S: IScene>(scene: S, ray: Ray, length: float, surface: bool, own: Hit, light: Hit) -> uint {
+    var met: uint = 0u;
+    var from: Ray = ray;
+    var rest: float = length;
+    var off: bool = surface;
+    var left: Hit = own;
+    while (met < MET_GLOW) {
+        let hit: Hit = scene.traverseInstanceBVH(from, false, rest, off, left, false, 0.0f);
+        if (hit.instance_index == UINT_MAX || !(hit.distance < rest)) {
+            break;
+        }
+        if (hit.is_point_light == 0u) met |= scene.shadowless(hit, light);
+        from.origin += hit.distance * from.unit_direction;
+        rest -= hit.distance;
+        off = true;
+        left = hit;
+    }
+    return met;
+}
+// metBy of the sky toward dir from a surface
+func skyPast<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3) -> uint {
+    let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
+    return metBy(scene, Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir),
+        POW32, true, noHit(), noHit());
+}
+// Whether paths of a kind of rays bring a light too, by metBy
+[ForceInline] func metAlso(met: uint, kind: uint) -> bool {
+    return met < MET_GLOW && ((met >> (kind / 6u)) & 1u) == 0u;
 }
 
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
