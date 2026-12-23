@@ -66,7 +66,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E '/ (skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightSeen_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (float3  manifold_hook)\(/static __device__ \1(/' $@
+	sed -i -E 's/^__device__ (float3  manifold_hook|bool manifold_refound_hook)\(/static __device__ \1(/' $@
 	sed -i -E 's/^__device__ (__noinline__ float3  glassToward)\(/static __device__ \1(/' $@
 	case $@ in *-restir/*) sed -i -E 's/^__device__ (float childShare|uint pickChild|float importance)\(/__device__ __forceinline__ \1(/' $@;; esac
 	echo '#undef Matrix' >> $@
