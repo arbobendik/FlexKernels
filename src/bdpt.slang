@@ -193,7 +193,7 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
 func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Material, eta: float2, refracted: bool)
     -> float3 {
     let n_i: float3 = select(n, - n, dot(n, in_dir) > 0.0f);
-    let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(- in_dir, out_dir, n_i, eta.x, eta.y),
+    let h: float3 = select(reflectedHalf(in_dir, out_dir), crossedHalf(- in_dir, out_dir, n_i, eta.x, eta.y, material),
         refracted);
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted),
         dot(coatFrame(material, n_i).normal, in_dir) < 0.0f);
