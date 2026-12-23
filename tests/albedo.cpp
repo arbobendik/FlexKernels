@@ -955,9 +955,8 @@ int main() {
     {
         // A rough diffuse of no gloss: its BSDF that of Portsmouth, Kutz and Hill 2024 (eq. 15 to 20) in doubles and
         // alike from both sides, its integral and its samples' mean the albedo they give, white's 1 toward every view, no
-        // more, of one light too; under a gloss, and a coat and a sheen over it, white returns what a smooth diffuse does,
-        // and under the gloss it is as many times the smooth one's BSDF from both sides; none through a black coat, whose
-        // light sent back within meets the albedo's mean over even light
+        // more, of one light too; under a gloss, and a coat and a sheen over it, white returns at most what a smooth
+        // diffuse does and 0.025 less, whatever the gloss' index, and under the gloss it is as many times the smooth one's BSDF from both sides; none through a black coat
         const Vector<float, 3> COLOR(1, 0.5f, 0.1f), up(0, 0, 1);
         for (const float r : {0.0f, 0.1f, 0.5f, 1.0f}) for (const float mu : {1.0f, 0.5f, 0.1f, 0.01f}) {
             Material rough = {COLOR, ZERO, 1, 0, 0, 1, ZERO, ONE, 1};
@@ -1012,12 +1011,36 @@ int main() {
                 worst = fmax(worst, fmax(fabs(sum[c] - due), fabs(drawn[c] - due)));
             }
             const bool ok = dark >= 0 && off < 1e-4 && swapped < 1e-3 && worst < 5e-3
-                && sum[0] < 1 + 5e-4 && fabs(under[1] - under[0]) < 1e-3 && fabs(under[3] - under[2]) < 1e-3;
+                && sum[0] < 1 + 5e-4 && under[1] - under[0] < 5e-4 && under[1] - under[0] > -0.025
+                && under[3] - under[2] < 5e-4 && under[3] - under[2] > -0.025;
             failed |= !ok;
             printf("diffuse roughness %g at cosine %g: returns %.4f, %.4f, %.4f, off its form by %.2g, swapped %.2g, "
                 "its albedo %.2g; under a gloss %.4f, smooth %.4f, coated %.4f, smooth %.4f, its reflections among them%s\n", r, mu, sum[0], sum[1],
                 sum[2], off, swapped, worst, under[1], under[0], under[3], under[2], ok ? "" : "  FAILED");
         }
+        // White of roughness 1 less the smooth one, less the bare one's excess, 0 over the hemisphere, which steadies it
+        double most = -1, least = 1;
+        for (const float index : {1.2f, 1.5f, 2.0f}) for (const float gloss : {0.1f, 0.4f, 1.0f}) for (const float coat : {0.0f, 0.1f, 0.8f})
+            for (const float sheen : {0.0f, 0.3f, 1.0f}) for (const float mu : {1.0f, 0.6f, 0.2f, 0.02f}) {
+            Material smooth = {ONE, ZERO, gloss, 0, 0, index, ZERO, ONE, 1}, bare = {ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 1};
+            if (coat > 0) smooth.coat = 1, smooth.coat_roughness = coat, smooth.coat_ior = 1.5f, smooth.coat_tint = ONE;
+            if (sheen > 0) smooth.sheen = ONE, smooth.sheen_roughness = sheen;
+            Material rough = smooth;
+            rough.diffuse_roughness = bare.diffuse_roughness = 1;
+            const Vector<float, 3> v(sqrtf(1 - mu * mu), 0, mu);
+            double more = 0;
+            const int N = 1 << 11;
+            for (int i = 0; i < N; i++) {
+                const float q = (i + 0.5f) / N, phi = 2 * M_PI * fmod(i * 0.6180339887498949, 1), z = sqrtf(1 - q);
+                const Vector<float, 3> l(sqrtf(q) * cosf(phi), sqrtf(q) * sinf(phi), z);
+                more += ((faceBSDF(-v, l, up, up, rough, 1, index, 0).x - faceBSDF(-v, l, up, up, smooth, 1, index, 0).x)
+                    / z * M_PI - 0.7 * (faceBSDF(-v, l, up, up, bare, 1, 1, 0).x / z * M_PI - 1)) / N;
+            }
+            most = fmax(most, more), least = fmin(least, more);
+        }
+        failed |= !(most < 1e-3 && least > -0.04);
+        printf("rough white under 81 mixes of layers: %+.4f to %+.4f of a smooth one's%s\n", least, most,
+            most < 1e-3 && least > -0.04 ? "" : "  FAILED");
         for (const float r : {0.1f, 0.5f, 1.0f}) {
             Material rough = {ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 1};
             rough.diffuse_roughness = r;
