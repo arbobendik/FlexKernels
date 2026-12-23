@@ -1800,7 +1800,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
     let glass: bool = at.material.transmission > 0.0f;
     if (glass && ray.refracted) {
         at.smooth_n = - at.smooth_n;
-        at.relief_n = - at.relief_n;
+        at.relief_n = negate(at.relief_n);  // A call, which a consumer whose scene has no relief gives its constant
         at.groove = 1.0f - at.groove;
         out_side = -out_side;
         crossed = !crossed;
