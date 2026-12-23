@@ -23,7 +23,7 @@ const double MEAN_REST = 0.0004;  // By which the four points' mean of what a sh
 const double STEEP = 3e-5;  // 2e-7 of a cosine between l and its half vector's reflection, by a velvet's slope of 109 a cosine
 const double SHARP_REST = 0.012;  // Two returns of roughness 0.1, each a spike along the face, fall on one light
 const double FAINT_REST = 0.036;  // An index of 1.05 returns 0.0006 head on and nearly all along the face
-const double ACROSS_REST = 0.019;  // Across a brushed gloss a round one's fit stands for the stretched
+const double ACROSS_REST = 0.008;  // Across a brushed gloss, 28-pt VNDF lattice for the stretched return
 
 static double along(V a, V b) { return double(a.x) * b.x + double(a.y) * b.y + double(a.z) * b.z; }
 static V unit(V a) { return a * V(float(1 / sqrt(along(a, a)))); }
@@ -1009,7 +1009,10 @@ int main() {
         {"plastic", 0.1f, 1.5f}, {"plastic", 0.3f, 1.5f}, {"plastic", 0.6f, 1.5f}, {"plastic", 1, 1.5f},
         {"plastic of index 1.05", 0.3f, 1.05f, 0, 0, 0, 0, 0, 0, FAINT_REST}, {"plastic of index 1.2", 0.3f, 1.2f},
         {"plastic of index 2", 0.3f, 2}, {"brushed plastic, along", 0.6f, 1.5f, 0, 0, 0, 0, 0, 1},
-        {"brushed plastic, across", 0.6f, 1.5f, 0, 0, 0, 0, 0, -1, ACROSS_REST}, {"coat", 1, 1, 1, 0.1f},
+        {"brushed plastic, across", 0.6f, 1.5f, 0, 0, 0, 0, 0, -1, ACROSS_REST},
+        {"brushed plastic, along", 1, 1.5f, 0, 0, 0, 0, 0, 0.8f}, {"brushed plastic, across", 1, 1.5f, 0, 0, 0, 0, 0, -0.8f},
+        {"brushed plastic, along", 0.8f, 1.5f, 0, 0, 0, 0, 0, 1}, {"brushed plastic, across", 0.8f, 1.5f, 0, 0, 0, 0, 0, -1},
+        {"coat", 1, 1, 1, 0.1f},
         {"coat", 1, 1, 1, 0.3f}, {"coat", 1, 1, 1, 1}, {"half coat", 1, 1, 0.5f, 0.3f},
         {"coat over plastic", 0.1f, 1.5f, 1, 0.1f, 0, 0, 0, 0, SHARP_REST}, {"coat over plastic", 0.3f, 1.5f, 1, 0.3f},
         {"coat over plastic", 0.6f, 1.5f, 1, 0.6f}, {"half coat over plastic", 0.6f, 1.5f, 0.5f, 0.1f},
