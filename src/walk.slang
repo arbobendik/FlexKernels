@@ -1961,9 +1961,18 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
 // glass or covers partly, pass it
 func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit, light: Hit,
     inout rng: uint) -> Hit {
+    return manifoldTrace(scene, origin, dir, max_d, surface, own, light, rng, KIND_CAMERA);
+}
+// And past what is hidden from the kind of ray it is
+func manifoldTracePast<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit, light: Hit,
+    inout rng: uint, kind: uint) -> Hit {
+    return manifoldTrace(scene, origin, dir, max_d, surface, own, light, rng, kind);
+}
+[ForceInline] func manifoldTrace<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit,
+    light: Hit, inout rng: uint, kind: uint) -> Hit {
     var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = own;
     for (var hop: uint = 0u; hop < 32u; hop++) { // Past all LAST_VERTEX lets a path cross
-        let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false, KIND_CAMERA);
+        let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false, kind);
         if (h.instance_index == UINT_MAX || (h.is_point_light != 0u && light.is_point_light != 0u
             && h.instance_index == light.instance_index)) return noHit();
         if (h.is_point_light == 0u && light.is_point_light == 0u && h.instance_index == light.instance_index
@@ -2000,6 +2009,12 @@ struct ManifoldChain {
     // triangles, from a geometry_n the host doesn't turn to the ray
     float outward[MANIFOLD_CHAIN];
     uint k, drawn; float wavelength; float3 spectral_weight;
+}
+
+// The kind of the ray that leaves caster i - 1, or x, whose lobes the solver sums and takes for diffuse ones
+func manifoldKind(c: ManifoldChain, i: uint, x_is_surface: bool) -> uint {
+    if (i == 0u) return select(BOUNCE_VOLUME, BOUNCE_DIFFUSE, x_is_surface);
+    return select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, c.refracting[i - 1u]);
 }
 
 func manifoldPoint<S: IScene>(scene: S, hit: Hit) -> float3 {
@@ -2109,7 +2124,10 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
                 let tl2: float = dot(to_t, to_t);
                 projected = tl2 > 1e-12f;
                 if (projected) {
-                    let proj: Hit = manifoldTraceCaster(scene, origin, to_t * rsqrt(tl2), POW32, surface, own, noHit(),
+                    var proj: Hit;
+                    if (scene.veiledUsed()) proj = manifoldTracePast(scene, origin, to_t * rsqrt(tl2), POW32, surface, own, noHit(),
+                        unused, manifoldKind(c, i, x_is_surface));
+                    else proj = manifoldTraceCaster(scene, origin, to_t * rsqrt(tl2), POW32, surface, own, noHit(),
                         unused);
                     projected = proj.instance_index == c.hits[i].instance_index;
                     if (projected) cand.hits[i] = proj;
@@ -2242,8 +2260,12 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, 
         let wo: float3 = select(2.0f * cos_i * m - v_p, (ratio * cos_i - sqrt(max(1.0f - sin2_t, 0.0f))) * m
             - ratio * v_p, c.refracting[i]);
         prev = p; hit = noHit();
-        if (!(c.refracting[i] && sin2_t >= 1.0f)) hit = manifoldTraceCaster(scene, p, normalize(wo), POW32, true, c.hits[i], light,
+        if (!(c.refracting[i] && sin2_t >= 1.0f)) {
+            if (scene.veiledUsed()) hit = manifoldTracePast(scene, p, normalize(wo), POW32, true, c.hits[i], light,
+            rng, manifoldKind(c, i + 1u, true));
+            else hit = manifoldTraceCaster(scene, p, normalize(wo), POW32, true, c.hits[i], light,
             rng);
+        }
     }
     if (first && hit.instance_index == UINT_MAX) c.k = most;
     return hit.instance_index == UINT_MAX && c.k == most;
