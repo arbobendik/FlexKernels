@@ -322,6 +322,8 @@ static const uint MET_KINDS = 15u;
 static const uint MET_GLOW = 16u;
 // The kind of the ray that left the vertex, past this bit
 static const uint VERTEX_KIND = 8u;
+static const uint VERTEX_LOBE = 13u;
+static const uint VERTEX_DEPTH = 17u;
 __extern_cpp public struct NEEVertex {
     __extern_cpp public uint flags;
     __extern_cpp public float pdf;
@@ -1799,6 +1801,12 @@ func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
         return 1.0f;
     }
     return pdf / (pdf + environmentPdf(scene, dir));
+}
+
+// A vertex's kind, lobe and depth as its flags hold them, of the depth its bounces and its passes (seenDepth) 5 bits each
+[ForceInline] func vertexTold(kind: uint, lobe: uint, depth: uint) -> uint {
+    return (kind << VERTEX_KIND) | (lobe << VERTEX_LOBE) | ((depth & 31u) << VERTEX_DEPTH)
+        | ((depth >> 16u) << (VERTEX_DEPTH + 5u));
 }
 
 [noinline] func environment<S: IScene>(scene: S, dir: float3
