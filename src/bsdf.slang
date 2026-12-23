@@ -189,6 +189,14 @@ __extern_cpp public struct ToonProfile {
 }
 #endif
 
+// What reads a table is one function in SPIR-V, where every read fills an array of its own with the whole of it: copied into
+// each call, tables came to half a million numbers in a program, and to most of the memory compiling it took
+#ifdef FK_NOISE_LINKED
+#define TABLED(ELSEWHERE) [noinline]
+#else
+#define TABLED(ELSEWHERE) ELSEWHERE
+#endif
+
 // SHEEN_ALBEDO nodes per side, least sheen_roughness
 public static const uint SHEEN_NODES = 24u;
 public static const float SHEEN_LEAST = 0.05f;
@@ -1513,7 +1521,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     return velvetUsed() && material.velvet > 0.0f;
 }
 
-[ForceInline] func sheenRow(material: Material) -> SheenRow {
+TABLED([ForceInline]) func sheenRow(material: Material) -> SheenRow {
     var row: SheenRow = SheenRow(false, false, 0u, 0.0f, 0.0f);
     if (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f) {
         let velvet: bool = isVelvet(material);
@@ -1531,7 +1539,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 }
 
 // The albedo at cosine mu of the row's sheen, 0 without
-[ForceInline] func sheenAlbedo(mu: float, row: SheenRow) -> float {
+TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     if (!row.on) return 0.0f;
     let x: float = clamp(sqrt(max(mu, 0.0f)), 0.0f, 1.0f) * float(SHEEN_NODES - 1u);
     let i: uint = min(uint(x), SHEEN_NODES - 2u);
@@ -2219,7 +2227,7 @@ public static const uint STREAM_WAVELENGTH = 512u;
 
 // integral w_c(λ) r(λ) dλ = rgb_c, 0 <= r(λ) <= max(rgb) for rgb >= 0
 // r(λ) = dot(rgb, S_i + (S_i+1 - S_i) * (x - i)), x = (λ - 0.38) / 0.005
-[CudaDeviceExport] public func upsample(rgb: float3, wavelength: float) -> float {
+TABLED() [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float) -> float {
     let x: float = clamp((frac(wavelength) - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f, 80.0f);
     let i: uint = min(uint(x), 79u);
     let k: uint = 3u * i;
