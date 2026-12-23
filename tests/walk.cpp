@@ -1311,41 +1311,51 @@ static void longPaths(int& failed) {
     filming = regen_restir = false, regen_frame = 0;
 }
 
+// What a face of the material sends into all directions of a sun's light degrees over it, the share of what it receives:
+// drawn by the cosine, glass from both sides
+static double sendsOut(const Material& material, float degrees, double& error, int N) {
+    const float up = degrees / 57.29578f;
+    const V g(sinf(up), 0, cosf(up)), across(0, 1, 0), along(cosf(up), 0, -sinf(up));
+    scene = {{scaled(g, -1000), 1000, false, material, 1, false, Medium{ZERO, ZERO}}};
+    scene[0].axis = g, scene[0].cap = 0.999f;
+    double sum = 0, squares = 0;
+    const bool clear = material.transmission > 0;
+    for (int i = 0; i < N; i++) {
+        Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
+        const float s = sqrtf(1 - u.value), phi = 6.2831853f * v.value, side = clear && i % 2 ? -1 : 1;
+        const V to = scaled(g, side * sqrtf(u.value)) + scaled(along, s * cosf(phi)) + scaled(across, s * sinf(phi));
+        const V from = scaled(to, 2), dir = scaled(to, -1);
+        const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
+        Domain dom = {from, from + scaled(dir, hit.distance), hit};
+        Reservoir r = {};
+        r.seed = hash(3 * i + 2);
+        Selection sel = {};
+        sel.sums = true;
+        walk_hook(dom, r, false, 1, &sel);
+        const double y = sel.color[0] * 3.14159265 / sin(up) * (clear ? side < 0 ? 2 * 1.5 * 1.5 : 2 : 1);  // Radiance within glass is n^2 of what the walk tells
+        sum += y / N, squares += y * y / N;
+    }
+    error = sqrt(fmax(squares - sum * sum, 0) / N);
+    return sum;
+}
+
 // White bumps absorb nothing: what they send into all directions of a sun's light is what the face receives of it, and
 // under an even sky they are as bright as it is, whichever samples bring the light. Grey ones pay their albedo again for
 // what meets the other side: due what real V grooves of matte walls return, traced wall to wall by furnace's own rays
 static void bumped(int& failed) {
     summing = true, seen = false, sky = 0, sun = true, bounces = 1;
-    for (const float slope : {0.14f, 0.3f, 1.0f}) for (const float degrees : {3.0f, 10.0f, 45.0f}) for (const float rough : {0.0f, 0.3f, 0.6f}) {
+    for (const float slope : {0.14f, 0.3f, 1.0f}) for (const float degrees : {3.0f, 10.0f, 45.0f}) for (const float rough : {0.0f, 0.3f, 0.6f, -0.6f}) {
         if (slope == 1 && rough == 0) continue;
+        const bool clear = rough < 0;
         Material white = lambert(1, 0);
         if (rough > 0) white.metallic = 1, white.roughness = rough;
-        const float up = degrees / 57.29578f;
-        const V g(sinf(up), 0, cosf(up)), across(0, 1, 0), along(cosf(up), 0, -sinf(up));
-        scene = {{scaled(g, -1000), 1000, false, white, 1, false, Medium{ZERO, ZERO}}};
-        scene[0].axis = g, scene[0].cap = 0.999f, bumps = atanf(slope);
-        const int N = rough > 0 ? 1 << 18 : 1 << 17;
-        double sum = 0, squares = 0;
-        for (int i = 0; i < N; i++) {
-            Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
-            const float s = sqrtf(1 - u.value), phi = 6.2831853f * v.value;
-            const V to = scaled(g, sqrtf(u.value)) + scaled(along, s * cosf(phi)) + scaled(across, s * sinf(phi));
-            const V from = scaled(to, 2), dir = scaled(to, -1);
-            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
-            Domain dom = {from, from + scaled(dir, hit.distance), hit};
-            Reservoir r = {};
-            r.seed = hash(3 * i + 2);
-            Selection sel = {};
-            sel.sums = true;
-            walk_hook(dom, r, false, 1, &sel);
-            const double y = sel.color[0] * 3.14159265 / sin(up);
-            sum += y / N, squares += y * y / N;
-        }
-        const double error = sqrt(fmax(squares - sum * sum, 0) / N);
-        const bool ok = fabs(sum - 1) < 4 * error + (rough > 0 ? 0.01 : 0.002);  // A flat metal's own share too
+        if (clear) white = dielectric(1.5f), white.roughness = -rough;
+        double error;
+        bumps = atanf(slope); const double sum = sendsOut(white, degrees, error, clear ? 1 << 19 : rough > 0 ? 1 << 18 : 1 << 17);
+        const bool ok = fabs(sum - 1) < 4 * error + (rough != 0 ? 0.01 : 0.002);  // A flat metal's or glass' own share too
         failed += !ok;
         printf("white bumps of slope %.2f, %s %.1f, under a sun %g degrees high send out %.4f +- %.4f of 1%s\n", slope,
-            rough > 0 ? "metal of roughness" : "matte", rough, degrees, sum, error,
+            clear ? "clear glass of roughness" : rough > 0 ? "metal of roughness" : "matte", fabsf(rough), degrees, sum, error,
             ok ? "" : "  FAILED");
     }
     sky = 1, sun = false, bounces = 64;
@@ -1365,6 +1375,21 @@ static void bumped(int& failed) {
                 resampled ? ", resampled" : "");
             furnace(name, V(0, 0, 3), ZERO, 0.3f, due, failed);
         }
+    }
+    // Clear glass, whose rays cross the groove from either side, takes nothing of an even sky, rough and smooth,
+    // but what circles within the ball past a path's last vertex
+    closure_count = 0;
+    for (const float slope : {0.3f, 1.0f}) for (const float rough : {0.0f, 0.3f, 0.6f}) for (int way = 0; way < 4; way++) {
+        resampled = way % 2, summing = !resampled, cdf = way < 2, bumps = atanf(slope);
+        Material glass = dielectric(1.5f);
+        glass.roughness = rough;
+        scene = {{ZERO, 1, false, glass, 1, false, Medium{ZERO, ZERO}}};
+        char name[96];
+        snprintf(name, sizeof name, "bumps of slope %.2f, clear glass of roughness %.1f, sky %ssampled%s", slope, rough, cdf ? "" : "un",
+            resampled ? ", resampled" : "");
+        const double left = furnace(name, V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+        failed += !(fabs(left - 1) < 4 * furnace_se + 0.002);
+        if (!(fabs(left - 1) < 4 * furnace_se + 0.002)) printf("  not all of it  FAILED\n");
     }
     // A flat face seen from 60 degrees off its normal alone, across the bumps, which lean along x, and along them
     closure_count = 0, resampled = false, summing = cdf = true;
