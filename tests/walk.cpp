@@ -3021,6 +3021,19 @@ int main(int argc, char** argv) {
         const bool ended = sel.glow.x >= 0 && sel.glow.x < INFINITY;
         failed += !ended;
         printf("black ball in glowing fog, roulette at 0: glow %.4f%s\n", sel.glow.x, ended ? "" : "  FAILED");
+        // Light without bound, the fog's or the ball's own seen directly, is left out as offer leaves it out
+        for (const bool ball : {false, true}) for (const bool sums : {false, true}) {
+            int endless = 0;
+            fog_glow = ball ? ZERO : scaled(ONE, INFINITY), scene[0].material = lambert(0, ball ? INFINITY : 0);
+            for (int i = 0; i < 2000; i++) {
+                path.seed = hash(i), sel = {}, sel.sums = sums;
+                walk_hook(Domain{camera, camera + scaled(down, hit.distance), hit}, path, false, 1, &sel);
+                endless += !(sel.glow.x + sel.color.x < INFINITY);
+            }
+            failed += endless > 0;
+            printf("%s glowing without bound%s: %d of 2000 paths endless%s\n", ball ? "ball" : "fog", sums ? ", ReSTIR off" : "",
+                endless, endless ? "  FAILED" : "");
+        }
         varying = false, camera_fog = none, fog_glow = ZERO;
     }
     {
