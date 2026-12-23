@@ -1063,10 +1063,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return 1.0f - material.sheen * sheenProfile(max(mu, 0.0f) * n_i, n_i, material).albedo;
 }
 
-// What a coat returns of the light from l: about its normal n_c, tilted from n_i, by the area it shows l over the
-// surface's, (n_c.l) / (n_i.l), at most all of it
-[ForceInline] func coatReturn(l: float3, mu: float, material: Material, coat_frame: CoatFrame) -> float2 {
-    let mu_c: float = max(dot(coat_frame.normal, l), 0.0f);
+// What a coat returns of the light at cosine mu, mu_l to its own normal n_c, tilted from n_i: by the area it shows the
+// light over the surface's, mu_l / mu, at most all of it
+[ForceInline] func coatReturn(mu_l: float, mu: float, material: Material, coat_frame: CoatFrame) -> float2 {
+    let mu_c: float = max(mu_l, 0.0f);
     let seen: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, mu_c);
     return float2(material.coat * min(seen.x * mu_c / max(mu, BIAS), 1.0f), seen.y);
 }
@@ -1076,7 +1076,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let mu: float = max(dot(n_i, l), 0.0f);
     var pass: float3 = float3(1.0f);
     if (sheenUsed()) pass = sheenPass(mu, n_i, material);
-    if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(l, mu, material, coat_frame).x;
+    if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame).x;
     return pass;
 }
 
@@ -1102,8 +1102,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // => toward v integral BSDF * n_dot_l dl = a(v), and of one light from l a(l) leaves: with what the gloss returns, 1 each
 // layersLight = a(l) / A, A the mean of the very a(l) above, not of what it fits
 // Under a coat or a sheen: Gauss' four points in t, mu = t^(3/2), for A: 2 mu dmu = 3 t^2 dt
+// Under a coat tilted by theta, n_c.n_i = cos(theta): what it returns at each, the mean of four azimuths about n_i,
+// mu_l = mu * cos(theta) + sqrt(1 - mu^2) * sin(theta) * cos(phi), phi = (j + 1/2) * PI / 4
 static const float LAYER_NODES[4] = {0.018295f, 0.189579f, 0.548407f, 0.897682f};
 static const float LAYER_WEIGHTS[4] = {0.002515f, 0.106534f, 0.439110f, 0.451841f};
+static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.9238795f};
+static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
 [noinline] func layersLight(r: float, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
     let gloss: float = max(r, 0.0f);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
@@ -1125,12 +1129,19 @@ static const float LAYER_WEIGHTS[4] = {0.002515f, 0.106534f, 0.439110f, 0.451841
         if (coated || rgb_to_greyscale(material.sheen) > 0.0f) {
             var mean: float3 = float3(0.0f);
             var coat: float2 = float2(0.0f);
+            let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
             for (var i: uint = 0u; i < 4u; i++) {
-                if (coated) coat = glossReturn(coatR(coat_frame), coat_frame.alpha, LAYER_NODES[i]) * float2(material.coat, 1.0f);
-                mean += LAYER_WEIGHTS[i] * layersLeave(LAYER_NODES[i], coat, gloss, select(even.x, even.y, (i & 1u) != 0u),
+                let node: float = LAYER_NODES[i];
+                if (coated && upright < UPRIGHT) {
+                    let lean: float = sqrt((1.0f - node * node) * (1.0f - upright * upright));
+                    coat = float2(0.0f);
+                    for (var j: uint = 0u; j < 4u; j++)
+                        coat += 0.25f * coatReturn(node * upright + lean * LEAN_COSINES[j], node, material, coat_frame);
+                } else if (coated) coat = coatReturn(node, node, material, coat_frame);
+                mean += LAYER_WEIGHTS[i] * layersLeave(node, coat, gloss, select(even.x, even.y, (i & 1u) != 0u),
                     n_i, material, coat_frame);
             }
-            if (coated) coat = coatReturn(l, mu, material, coat_frame);
+            if (coated) coat = coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame);
             return layersLeave(mu, coat, gloss, toward, n_i, material, coat_frame) / max(mean, float3(BIAS));
         }
     }
