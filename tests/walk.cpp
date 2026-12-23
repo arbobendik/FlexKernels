@@ -89,6 +89,7 @@ bool fcptReliefUsed() { return bumps != 0 && !flattened; }
 // own glow the paths'; and all to a lamp casting none
 static bool shadowless = false, lamp_unshadowed = false;
 bool fcptShadowlessUsed() { return shadowless; }
+uint32_t HookScene_passingKind_0(Hit) { return 30; }
 uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
     if (!shadowless || hit.instance_index == MESH_INST) return 0;
     const Shape& s = scene[hit.instance_index];

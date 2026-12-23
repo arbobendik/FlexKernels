@@ -94,6 +94,8 @@ static const uint MANIFOLD_CHAIN = 4u;
 public static const uint LOBE_NONE = 3u;
 // The kind of a ray no bounce sent off, the camera's, beside bounceKind's
 public static const uint KIND_CAMERA = 30u;
+// No path's ray, but one that needs meet what shadow rays pass otherwise than paths alone (shadowless)
+public static const uint KIND_PASSING = 36u;
 
 // Dispersion apart: a path keeps its three colors, F, through glass of its d line's index, and the light's parting is
 // added on the same random numbers s, P_l the path at wavelength l's indices and P_d the one at the d line's, F(l) the
@@ -921,6 +923,8 @@ SURFACE_FIELD(float, groove, surfaceGroove, 0.0f)
     /* Whether shadow rays pass some object by that paths meet; and MET_* of the surface hit before a light, none the sky */ \
     XB(bool, shadowlessUsed, (), false, "fcptShadowlessUsed()") \
     X(uint, shadowless, (Hit hit, Hit light), "0u", "fcptShadowless($0, $1)") \
+    /* KIND_PASSING, or KIND_CAMERA before a light that casts no shadow, whose rays pass everything */ \
+    X(uint, passingKind, (Hit light), "30u", "fcptPassingKind($0)") \
     XB(bool, worldReadsPath, (), false, "fcptWorldReadsPath()") \
     XB(bool, passesSeen, (), false, "fcptPassesSeen()") \
     /* Whether a surface may pass a shadow ray otherwise than a path's ray, as one reading Is Shadow Ray does */ \
@@ -1430,8 +1434,9 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     var rest: float = length;
     var off: bool = surface;
     var left: Hit = own;
+    let kind: uint = scene.passingKind(light);
     while (met < MET_GLOW) {
-        let hit: Hit = scene.traverseInstanceBVH(from, false, rest, off, left, false, KIND_CAMERA, 0.0f);
+        let hit: Hit = scene.traverseInstanceBVH(from, false, rest, off, left, false, kind, 0.0f);
         if (hit.instance_index == UINT_MAX || !(hit.distance < rest)) {
             break;
         }
