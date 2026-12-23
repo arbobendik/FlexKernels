@@ -16,6 +16,8 @@ const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
 // An open fault: a round metal's loss is a fit from below, which leaves white short of 1, most at roughness 0.27 at cosine
 // 0.06, and lets it over 1 by no more than METAL_OVER, at roughness 0.13 seen head on
 const double METAL_REST = 0.0172, METAL_OVER = 0.0002;
+// How far a white metal under a coat or a sheen, or under a velvet, may lie off 1 of one light, by metalUnder's fits
+const double UNDER_REST = 0.075, VELVET_REST = 0.12;
 // What the fits of a layer's return and of its mean leave: everywhere, and wider only at a light of cosine 0.05
 const double FIT_REST = 0.01;
 const double GLOSS_REST = 0.0012;  // A white plastic toward a view lies below 1 by the fit of its gloss's mean, most at roughness 0.2
@@ -1030,6 +1032,21 @@ int main() {
         // The lattice spreads its light by the sharper of gloss and coat
         const float r = a.coat > 0 && (a.ior == 1 || a.coat_roughness < a.roughness) ? a.coat_roughness : a.roughness;
         failed |= lightRow(a.name, m, r, c, 0, true, false, false, a.rest > 0 ? a.rest : FIT_REST);
+    }
+    // Over a white metal, even and stretched
+    const Layers METALS_UNDER[] = {{"coat over metal", 0.1f, 1.5f, 1, 0.1f}, {"coat over metal", 0.3f, 1.5f, 1, 0.1f},
+        {"coat over metal", 0.6f, 1.5f, 1, 0.3f}, {"coat over metal", 1, 1.5f, 1, 0.3f}, {"half coat over metal", 1, 1.5f, 0.5f, 0.3f},
+        {"sheen over metal", 0.3f, 1.5f, 0, 0, 1, 0.3f}, {"sheen over metal", 1, 1.5f, 0, 0, 1, 0.3f},
+        {"velvet over metal", 0.3f, 1.5f, 0, 0, 1, 0.3f, 1}, {"velvet over metal", 1, 1.5f, 0, 0, 1, 0.3f, 1},
+        {"sheen, coat and metal", 0.6f, 1.5f, 1, 0.3f, 1, 0.3f}, {"coat over brushed metal, along", 0.6f, 1.5f, 1, 0.3f, 0, 0, 0, 0.8f},
+        {"coat over brushed metal, across", 0.6f, 1.5f, 1, 0.3f, 0, 0, 0, -0.8f},
+        {"sheen over brushed metal, along", 0.6f, 1.5f, 0, 0, 1, 0.3f, 0, 0.8f}};
+    for (const float c : LIGHTS) for (const Layers& a : METALS_UNDER) {
+        Material m = {WHITE, BLACK, a.roughness, 1, 0, a.ior, BLACK, WHITE, 1, BLACK, a.sheen > 0 ? WHITE : BLACK, a.sheen_roughness,
+            fabsf(a.anisotropy), 0, a.anisotropy < 0 ? V(0, 1, 0) : V(1, 0, 0), a.velvet};
+        m.coat = a.coat, m.coat_roughness = a.coat_roughness, m.coat_ior = 1.5f, m.coat_tint = WHITE;
+        failed |= lightRow(a.name, m, a.coat > 0 ? fminf(a.coat_roughness, a.roughness) : a.roughness, c, 0, true, false, false,
+            a.velvet > 0 ? VELVET_REST : UNDER_REST);
     }
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
