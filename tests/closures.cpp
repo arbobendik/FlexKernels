@@ -176,9 +176,8 @@ static bool histogram(const char* name, unsigned count) {
         const double expected = N * mean * 4 * M_PI / (Z * P);
         if (expected > 400) worst = fmax(worst, fabs(seen[z * P + p] - expected) / sqrt(expected));
     }
-    printf("%s: sampled directions off closuresBSDF's density by at most %.1f standard deviations per bin%s\n", name,
-        worst, worst < 5 ? "" : "  FAILED");
-    return worst < 5;
+    return !failedIf(!(worst < 5),
+        "%s: sampled directions off closuresBSDF's density by at most %.1f standard deviations per bin", name, worst);
 }
 
 // One closure of weight 1: sampleBSDF's sample, every field bit for bit, over 4096 in-directions
@@ -226,8 +225,7 @@ static bool albedo(const char* name, unsigned count) {
         worst = fmax(worst, fabs(a - b) / e);
         ok = ok && fabs(a - b) < 3 * e;
     }
-    printf(" mix off the weighted closures by at most %.1f standard errors%s\n", worst, ok ? "" : "  FAILED");
-    return ok;
+    return !failedIf(!ok, " mix off the weighted closures by at most %.1f standard errors", worst);
 }
 
 static Domain cameraDomain(V cam, V aim, float angle, int i) {
@@ -281,10 +279,9 @@ static bool glassTransparent() {
     }
     bool ok = other == 0;
     for (int k = 0; k < 3; k++) ok = fabs(seen[k] / N - due[k]) < 3 * sqrt(due[k] * (1 - due[k]) / N) && ok;
-    printf("glass and transparent: reflected %.4f (due %.4f), bent %.4f (due %.4f), straight %.4f (due %.4f), "
-        "other %.4f%s\n", seen[0] / N, due[0], seen[1] / N, due[1], seen[2] / N, due[2], other / N,
-        ok ? "" : "  FAILED");
-    return ok;
+    return !failedIf(!ok,
+        "glass and transparent: reflected %.4f (due %.4f), bent %.4f (due %.4f), straight %.4f (due %.4f), other %.4f",
+        seen[0] / N, due[0], seen[1] / N, due[1], seen[2] / N, due[2], other / N);
 }
 
 static bool skyTests() {
@@ -377,8 +374,7 @@ static bool replayed(const char* name, V cam, float angle, uint32_t need) {
     bool ok = f_err < 1e-5 && jac_err < 5e-4;
     printf("%s (worldReadsPath=%d):", name, LOBE_WORLD);
     for (int b = 0; b < 5; b++) if (need >> b & 1) printf(" %s %d,", KINDS[b], count[b]), ok = ok && count[b] > 0;
-    printf(" f err %.1e, jac err %.1e%s\n", f_err, jac_err, ok ? "" : "  FAILED");
-    return ok;
+    return !failedIf(!ok, " f err %.1e, jac err %.1e", f_err, jac_err);
 }
 static bool restirTests() {
     bool ok = true;
@@ -432,9 +428,7 @@ static bool litBehind() {
     BEHIND = false;
     const double mean = sum / N, error = sqrt((square / N - mean * mean) / N);
     const bool ok = fabs(mean - exact) < 4 * error && error < 0.01 * exact;
-    printf("mix of an opaque average lit from behind: %.4f +- %.4f, exact %.4f%s\n", mean, error, exact,
-        ok ? "" : "  FAILED");
-    return ok;
+    return !failedIf(!ok, "mix of an opaque average lit from behind: %.4f +- %.4f, exact %.4f", mean, error, exact);
 }
 
 int main() {

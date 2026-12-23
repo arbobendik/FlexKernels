@@ -1342,8 +1342,7 @@ static void ascii(const Image& image) {
     }
 }
 static int line(const char* name, double mean, double se, double truth, bool ok) {
-    printf("%-28s %.5f +- %.5f of %.5f%s\n", name, mean, se, truth, ok ? "" : "  FAILED");
-    return !ok;
+    return failedIf(!ok, "%-28s %.5f +- %.5f of %.5f", name, mean, se, truth);
 }
 // One image alone: finite, lit
 // The row of a scene's runs, its bounce limits': "" for none
@@ -1367,9 +1366,8 @@ static int report(const char* what, char scene, const Image& image) {
         0, 0, crooked_surfaces == 0);
     if (scene == 'o' || scene == 'u') {
         // Their one glass a pane of IOR 1, passed straight: past it a ray stays of its kind, a camera's or a diffuse
-        failed += transmitted > 0 || met == 0;
-        printf("%s %c%s: %ld of %ld surfaces met by a transmitted ray%s\n", what, scene, row.c_str(), transmitted, met,
-            transmitted > 0 || met == 0 ? "  FAILED" : "");
+        failed += failedIf(transmitted > 0 || met == 0, "%s %c%s: %ld of %ld surfaces met by a transmitted ray", what,
+            scene, row.c_str(), transmitted, met);
     }
     lamp_surfaces = crooked_surfaces = transmitted = met = 0;
     return failed;
