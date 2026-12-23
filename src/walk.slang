@@ -3215,6 +3215,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 chain.path = insertBits(insertBits(chain.path, lobe_index, PATH_LOBE, 3u), select(0u, 1u, nee), PATH_NEE, 1u);
                 chain.jac *= lobe.pdf;
                 chain.dir = dir;
+                // A colour the way here takes whole goes on at 2^-64 of the most, lost in every sum, so that a pixel whose own
+                // way keeps it finds its radiance f / T past x_k
+                throughput = max(throughput, float3(0x1p-64f * max(throughput.x, max(throughput.y, throughput.z))));
                 chain_throughput = throughput;
                 chain.bounces = counts & ~BOUNCE_GUARDS;
             }
