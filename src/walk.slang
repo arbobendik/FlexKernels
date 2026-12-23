@@ -1557,16 +1557,37 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 }
 
 // What rough glass's facets bounce on toward a light sample of PDF density, over it, weighed as glassToward does
+// glassToward of a surface, or of a mix's rough glass closures by their weights. Of closure k, picked with the share s = w_k / W, a
+// sampled ray has the density s * p, so its light sample is weighed by density / s against p
+// => w_k * p / (1 + (s * p / density)^2) a lamp's, w_k * p / (density + s * p) = W * p / (density / s + p) a sky's
 func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float, eta: float2, refracted: bool,
     HELD facets: Facets, density: float, competing: bool, sky: bool) -> float3 {
-    if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
-        return closuresToward(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
-            wavelength, refracted, surface.random_state, density, competing, sky);
+    let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
+    let offset: uint = surfaceClosureOffset(surface);
+    let count: uint = select(1u, surfaceClosureCount(surface), mixed);
+    var total: float = 1.0f;
+    if (mixed) {
+        total = 0.0f;
+        for (var k: uint = 0u; k < count; k++) total += closureWeight(offset, k);
     }
-    let material: Material = surface.material;
-    if (!bouncesOn(material, eta.x, eta.y)) return float3(0.0f);
-    return glassToward(in_dir, dir, surface.smooth_n, material, eta.x, eta.y, refracted, facets, surface.random_state,
-        density, competing, sky);
+    // One glassToward for a surface of its own and the closures of a mix, whose locals OptiX would keep for each apart
+    var f: float3 = float3(0.0f);
+    for (var k: uint = 0u; k < count; k++) {
+        var material: Material = surface.material;
+        var at: float2 = eta;
+        var weight: float = 1.0f;
+        if (mixed) {
+            material = closureMaterial(offset, k);
+            at = wavelengthEta(material, dot(surface.smooth_n, negate(in_dir)), wavelength);
+            weight = closureWeight(offset, k);
+        }
+        if (!(weight > 0.0f) || !bouncesOn(material, at.x, at.y)) continue;
+        var drawn: Facets = facets;
+        if (mixed) drawn = drawFacets(in_dir, surface.smooth_n, material, surface.random_state);
+        f += select(weight, total, sky) * glassToward(in_dir, dir, surface.smooth_n, material, at.x, at.y, refracted, drawn,
+            surface.random_state, density * total / weight, competing, sky);
+    }
+    return f;
 }
 
 // A light sample by the surface's lobes, those that don't reach it left out, each weighed against its density where
@@ -3584,7 +3605,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 lobe = bsdf_sampled;
                 lobe.pdf = select(bsdf_sampled.pdf, 0.0f, wrong_side);
                 // Bounced on, a ray has no density for reuse, only its last bounce's against the light samples, in a mix
-                // times its closure's share, as closuresToward weighs them
+                // times its closure's share, as facetsToward weighs them
                 if (roughGlassUsed() && lobe.pdf < 0.0f) {
                     bounced = -lobe.pdf;
                     if (mixed) bounced *= closureShare(surfaceClosureOffset(surface), surfaceClosureCount(surface),
