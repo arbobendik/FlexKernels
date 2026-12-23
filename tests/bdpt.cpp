@@ -18,7 +18,7 @@
 // 0.003 and 0.01; B under j's sky, below a slab of glass that passes shadow rays straight, tinted; D thin fog and E a
 // matte floor under a small bright sky, below a pane black to all but shadow rays, their light known; G p's fog over a
 // plate with a clear volume under it; H j with a rough metal block, its sky by the ray's kind and depth; N D with that
-// sky; I j with a block of hair scattering alike all round.
+// sky; I j with a block of hair scattering alike all round; T C, its panes skipped by their shader.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -96,6 +96,7 @@ static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
 static bool apart = false;          // Whether a shadow ray passes what a path's ray doesn't (scenes B, D, E)
 static bool covered = true;         // Whether D and E have their pane
+static bool skipped = false;        // Whether instances 2 and 3 are no surface to their shader (T)
 static bool hairy = false;          // Whether instance 2 is hair scattering alike all round (I)
 static bool by_path = false;        // Whether the world reads Light Path (H)
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
@@ -233,7 +234,7 @@ static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q' || id == 'G', dispersion_on = id == 'r';
-    backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN", id), hairy = id == 'I';
+    backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN", id), hairy = id == 'I', skipped = id == 'T';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -477,7 +478,7 @@ static void buildScene(char id) {
             }
             if (covered) addBox(3, V(0, 1.5f, 0), V(4, 0.05f, 4), 0, lambert(ZERO));
         }
-        if (id == 'C') {
+        if (id == 'C' || id == 'T') {
             tris.clear(), offsets.clear();
             const auto level = [&](uint32_t instance, float x0, float x1, float z, const Material& m, float up) {
                 addQuad(instance, V(x0, -9, z), V(x1, -9, z), V(x1, 9, z), V(x0, 9, z), m, V(0, 0, up));
@@ -795,6 +796,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         if (fabsf(side) < 1e-5f) side = -dotv(last_dir, t.n);
         if (side < 0) s.material = lambert(ZERO);
     }
+    s.skip = skipped && (t.instance == 2 || t.instance == 3);
     if (hairy && t.instance == 2) s.hair = V(0, 1, 0), s.geometry_offset = 0;
     s.coverage = t.coverage;
     s.closure_offset = t.closure_offset, s.closure_count = t.closures;
@@ -1167,7 +1169,7 @@ static int report(const char* what, char scene, const Image& image) {
     char name[64];
     int failed = 0;
     const char* channel[4] = {"", " r", " g", " b"};
-    const bool dark = (scene == 'A' && strcmp(what, "pt") == 0) || (scene == 'C' && row == " t1");  // By the path tracer A, whose sun it never finds
+    const bool dark = (scene == 'A' && strcmp(what, "pt") == 0) || ((scene == 'C' || scene == 'T') && row == " t1");  // By the path tracer A, whose sun it never finds
     for (int c = 0; c < 4; c++) {
         snprintf(name, sizeof name, "%s %c%s mean%s", what, scene, row.c_str(), channel[c]);
         failed += line(name, image.whole[c].mean(), image.whole[c].se(), NAN,
@@ -1334,7 +1336,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGHIKN" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGHIKNT" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1358,7 +1360,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = ranks() + densities();
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGHIKN", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGHIKNT", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1373,7 +1375,7 @@ int main(int argc, char** argv) {
                 limits.push_back({" v1", (0x1F7DF7DFu & ~(0x1Fu << 18)) | 1u << 18}),
                 limits.push_back({" t3", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 3u << 24});
         // Scenes o's, u's and C's panes under 1 and 2 transparent passes
-        if ((scene == 'o' || scene == 'u' || scene == 'C') && rows == "all")
+        if ((scene == 'o' || scene == 'u' || scene == 'C' || scene == 'T') && rows == "all")
             limits.push_back({" t1", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 1u << 24}),
                 limits.push_back({" t2", (0x1F7DF7DFu & ~(0x1Fu << 24)) | 2u << 24});
         // Blender's default limits by kind: diffuse 4, glossy 4, transmission 12, volume 0, transparent 8
