@@ -441,9 +441,15 @@ func bdptEyeMost(sphere: float4, eye: float4) -> float {
     return most * most;
 }
 
-// Density over the plane across omega of a light subpath's start whose line passes p: half of them even over the disk of
-// the scene's bounding sphere, 1 / (PI R^2), half about the camera, at a distance d by 1 / (PI ln(1 + most) (d^2 + r^2))
-// as what a pixel sees there shrinks: from the even ones alone one in thousands met what a camera in a wide scene sees
+// The share of them about it: half from within the scene, less from outside, as the scene fills less of their disk
+func bdptEyeShare(sphere: float4, eye: float4) -> float {
+    return 0.5f * sphere.w * sphere.w / (eye.w * eye.w * bdptEyeMost(sphere, eye));
+}
+
+// Density over the plane across omega of a light subpath's start whose line passes p: bdptEyeShare of them about the
+// camera, at a distance d by 1 / (PI ln(1 + most) (d^2 + r^2)) as what a pixel sees there shrinks, the others even over
+// the disk of the scene's bounding sphere, 1 / (PI R^2): from those alone one in thousands met what a camera in a wide
+// scene sees
 func bdptDisk<S: IScene>(scene: S, p: float3, omega: float3) -> float {
     let sphere: float4 = scene.sceneSphere();
     if (!(sphere.w > 0.0f)) {
@@ -454,8 +460,9 @@ func bdptDisk<S: IScene>(scene: S, p: float3, omega: float3) -> float {
     let aside: float3 = cross(p - sphere.xyz, omega) / sphere.w;
     let near: float3 = cross(p - eye.xyz, omega) / eye.w;
     let d2: float = dot(near, near);
-    return 0.5f * INV_PI * (select(0.0f, 1.0f / (sphere.w * sphere.w), dot(aside, aside) <= 1.0f)
-        + select(0.0f, 1.0f / (log(1.0f + most) * (d2 + 1.0f) * eye.w * eye.w), d2 <= most));
+    let share: float = bdptEyeShare(sphere, eye);
+    return INV_PI * (select(0.0f, (1.0f - share) / (sphere.w * sphere.w), dot(aside, aside) <= 1.0f)
+        + select(0.0f, share / (log(1.0f + most) * (d2 + 1.0f) * eye.w * eye.w), d2 <= most));
 }
 
 // Density of a light subpath from the sky toward omega through p: P_sky * PDF_environment(omega) * PDF_disk
@@ -789,8 +796,9 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
         // By bdptDisk on the plane across omega outside the sphere: evenly about its centre, r = R sqrt(u), or about
         // the camera, r^2 = r_eye^2 ((1 + most)^u - 1)
         let eye: float4 = bdptEye(scene, sphere);
-        let even: bool = random_uv.x < 0.5f;
-        let u: float = 2.0f * random_uv.x - select(1.0f, 0.0f, even);
+        let share: float = bdptEyeShare(sphere, eye);
+        let even: bool = random_uv.x >= share;
+        let u: float = select(random_uv.x / share, (random_uv.x - share) / (1.0f - share), even);
         let grown: float = exp(u * log(1.0f + bdptEyeMost(sphere, eye)));
         let r: float = select(eye.w * sqrt(max(grown - 1.0f, 0.0f)), sphere.w * sqrt(u), even);
         let about: float3 = select(eye.xyz, sphere.xyz, even);
