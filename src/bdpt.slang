@@ -268,7 +268,8 @@ func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3, own: Hit) -
     var left: Hit = own;
     var passes: uint = 0u;
     for (; passes < 32u; passes++) {
-        let hit: Hit = scene.traverseInstanceBVH(ray, true, reach - along, left.is_point_light == 0u, left, false, KIND_CAMERA);
+        let hit: Hit = scene.traverseInstanceBVH(ray, true, reach - along, left.is_point_light == 0u, left, false, KIND_CAMERA,
+            along);
         if (hit.instance_index == UINT_MAX || !(hit.distance < reach - along)) {
             break;
         }
@@ -523,7 +524,7 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
     var entered: uint2 = uint2(0u);
     for (var i: uint = 0u; i < BDPT_SURFACES; i++) {
         let hit: Hit = scene.traverseInstanceBVH(probe, false, POW32, select(on_surface, skip.is_point_light == 0u, i > 0u),
-            skip, false, KIND_CAMERA);
+            skip, false, KIND_CAMERA, 0.0f);
         if (hit.instance_index == UINT_MAX) {
             break;
         }
@@ -891,7 +892,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
     var counts: uint = 0u;
     var count: uint = 0u;
     for (var step: uint = 0u; step < BDPT_SURFACES; step++) {
-        let hit: Hit = scene.traverseInstanceBVH(ray, true, POW32, on_surface, left, false, KIND_CAMERA);
+        let hit: Hit = scene.traverseInstanceBVH(ray, true, POW32, on_surface, left, false, KIND_CAMERA, 0.0f);
         let state: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 1u + 2u * step);
         // Free flight to the hit, media being closed by surfaces
         var weight: float3 = float3(1.0f);
@@ -1520,7 +1521,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             counts = counted(counts, BOUNCE_VOLUME);
             ray = Ray(p, out_dir);
             t++;
-            hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false, KIND_CAMERA);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false, KIND_CAMERA, 0.0f);
             continue;
         }
         if (hit.instance_index == UINT_MAX) {
@@ -1541,6 +1542,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         // direction (Backfacing, Fresnel) through it
         let from: float3 = ray.origin;
         ray.origin += hit.distance * in_dir;
+        let gone: float = select(0.0f, distance(prev.p, ray.origin), scene.lampsUsed());
         if (scene.lampsUsed() && hit.is_point_light == 1u) {
             // A lamp met, emitting and passed through as the path tracer's
             let emission: float3 = scene.calculatePointLightContrib(hit.instance_index, in_dir, t - 1u, lobe,
@@ -1560,7 +1562,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 continue;
             }
             counts = counted(counts, BOUNCE_TRANSPARENT);
-            hit = scene.traverseInstanceBVH(ray, true, POW32, false, hit, viewed, KIND_CAMERA);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, false, hit, viewed, KIND_CAMERA, gone);
             continue;
         }
         var surface: Surface = scene.surfaceAtPath(hit, from, address, 0.0f, b, lobe, in_dir,
@@ -1594,7 +1596,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 continue;
             }
             counts = counted(counts, BOUNCE_TRANSPARENT);
-            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, KIND_CAMERA);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, KIND_CAMERA, gone);
             continue;
         }
         if (bdptHairy(scene, surface)) {
@@ -1636,7 +1638,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             counts = counted(counts, bounceKind(sampled.lobe, false));
             ray = Ray(p, sampled.unit_direction);
             t++;
-            hit = scene.traverseInstanceBVH(ray, true, POW32, false, hit, false, KIND_CAMERA);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, false, hit, false, KIND_CAMERA, 0.0f);
             continue;
         }
         let turned: bool = facingSign(surface.material.transmission, surface.geometry_n, in_dir) < 0.0f;
@@ -1667,7 +1669,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             beta *= sampled.throughput * total;
             counts = counted(counts, BOUNCE_TRANSPARENT);
             bdptCross(scene, surface, hit, in_dir, in_dir, medium, filling);
-            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, KIND_CAMERA);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, KIND_CAMERA, gone);
             continue;
         }
         if (!withinLimits(counts, limits)) {
@@ -1754,7 +1756,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         ray = Ray(p + faced.geometry_offset * select(faced.smooth_n, - faced.smooth_n, inside_after != through),
             out_dir);
         t++;
-        hit = scene.traverseInstanceBVH(ray, true, POW32, true, noHit(), false, KIND_CAMERA);
+        hit = scene.traverseInstanceBVH(ray, true, POW32, true, noHit(), false, KIND_CAMERA, 0.0f);
     }
 }
 
