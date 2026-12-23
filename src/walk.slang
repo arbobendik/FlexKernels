@@ -4022,6 +4022,15 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (!arrived) sky.dir = skyDirection(scene, noiseAddress(r.seed, b));
             sky_pdf = environmentPdf(scene, sky.dir);
             sky_on = arrived || sky_pdf > 0.0f;
+            // Whether it is seen before what shadow rays pass on the way, which most rays of a room never get to; of an opaque
+            // side only above it, but for a coat's own normal; of a groove what lies over the mesh alone, as all else a side stops
+            if (!arrived && sky_on) {
+                sky_on = sided || mixed || material.coat > 0.0f
+                    || dot(facing(lit_n, negate(ray.unit_direction)), sky.dir) > 0.0f;
+                if (sky_on) sky.radiance = skyRadiance(scene, ray.origin, surface, is_inside, sky.dir, context,
+                    noiseAddress(r.seed, b));
+                sky_on = sky_on && any(sky.radiance != float3(0.0f));
+            }
             if (sky_on && scene.shadowlessUsed() && b < last_b) sky_hidden = skyPast(scene, ray.origin, surface, is_inside, sky.dir) << 4u;
         }
         if (scene.reliefUsed() && surfaceGroove(surface) != 0.0f) reliefMet(surface, ray.unit_direction,
@@ -4111,8 +4120,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
         }
         if (!hair) lit *= light.radiance;
-        if (skies && !arrived && any(sky.color != float3(0.0f)))
-            sky.radiance = skyRadiance(scene, ray.origin, surface, is_inside, sky.dir, context, noiseAddress(r.seed, b));
         sky.color *= sky.radiance;
         // A replayed path that ends by the sky's sample
         var skyward: bool = false;
