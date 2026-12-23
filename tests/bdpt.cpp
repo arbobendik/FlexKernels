@@ -1096,6 +1096,9 @@ void HookScene_viewedLight_0(uint32_t, V light) { for (int c = 0; c < 3; c++) li
 bool fcptDispersionUsed() { return dispersion_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
 bool fcptShadowsApart() { return apart; }
+// The slab, that shadow rays pass otherwise than paths: a light past it is its light samples' alone
+bool fcptShadowlessUsed() { return apart; }
+uint32_t HookScene_shadowless_0(Hit hit, Hit) { return apart && !hit.is_point_light && hit.instance_index == 3 ? 15 : 0; }
 bool fcptWorldReadsPath() { return by_path || limited; }
 bool fcptHairUsed() { return hairy; }
 bool fcptReliefUsed() { return relief; }
@@ -1729,20 +1732,11 @@ int main(int argc, char** argv) {
                 }
             }
             if (scene == 'D' || scene == 'E') {
-                // Straight light by the sky's samples alone, whose weight against a path's own ray, which the pane stops, is
-                // PDF_env / (PDF_env + PDF_ray): of the light without the pane that weight's mean over the bright cells,
-                // PDF_env = 0.25 * 128 / (2 PI^2 sin(theta)), by the phase function 1 / (4 PI) and by the cosine over PI
-                double part = 0, all = 0;
-                for (int i = 0; i < 400; i++) for (int j = 0; j < 400; j++) {
-                    const double theta = M_PI * (3 + (i + 0.5) / 200) / 8, phi = M_PI * (3 + (j + 0.5) / 200) / 8,
-                        cosine = sin(theta) * sin(phi), env = 32 / (2 * M_PI * M_PI * sin(theta)),
-                        ray = scene == 'D' ? 1 / (4 * M_PI) : cosine / M_PI, light = ray * sin(theta);
-                    part += light * env / (env + ray), all += light;
-                }
+                // Straight light by the sky's samples alone, as the pane stops a path's own rays: whole, as without the pane
                 covered = false, buildScene(scene);
                 const Image open = render(0, spp);
                 covered = true, buildScene(scene);
-                const double truth = open.whole[0].mean() * part / all;
+                const double truth = open.whole[0].mean();
                 for (const Image* image : {&pt, &bd}) if (image->frames) {
                     const double mean = image->whole[0].mean(), error = hypot(image->whole[0].se(), open.whole[0].se());
                     failed += line(image == &pt ? "pt through its pane" : "bdpt through its pane", mean, error, truth,
