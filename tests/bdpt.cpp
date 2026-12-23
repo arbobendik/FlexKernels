@@ -795,7 +795,7 @@ static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which th
 static long crooked_surfaces = 0;  // Asked along no unit direction, as one of two points rounding to one is
 static long transmitted = 0, met = 0;  // Surfaces a transmitted ray met, of all met by paths
 static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
-Hit HookScene_traverseInstanceBVH_0(Ray ray, bool with_lamps, float max_len, bool surface, Hit left, bool) {
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool with_lamps, float max_len, bool surface, Hit left, bool, uint32_t = 30) {
     const Hit hit = intersect(ray, max_len, surface, left, with_lamps);
     last_dir = ray.unit_direction;
     if (trace_on) trace_log.push_back(hit.instance_index == NONE ? 0x80000000u : hit.is_point_light ?
