@@ -30,6 +30,9 @@ public static const uint LOBE_LIGHT = 16u;
 [ForceInline] func bdptMis(x: float) -> float {
     return x * x;
 }
+// The least density of a lobe in the weights, which any density alike for all strategies keeps whole: the one height of
+// rough glass's facets lets next to nothing leave along the face, height^Lambda, and 1 over it was no number
+static const float BDPT_LEAST_DENSITY = 1e-12f;
 // The partial weights dVCM and dVC, sums of squares, are kept by their roots: rough glass of an IOR near 1 has
 // densities of a million, whose squares over a path leave a float's range, and infinity times a density of 0 is no
 // number. The root of a sum of squares, a, b >= 0, by the larger, so that no square leaves it either
@@ -201,7 +204,8 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
     metalGlossy(material, throughputs, pdfs);
     var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += pdfs[i];
+        if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += select(pdfs[i], max(pdfs[i], BDPT_LEAST_DENSITY),
+            roughGlassUsed());
     }
     return density;
 }
