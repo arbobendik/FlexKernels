@@ -113,7 +113,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
             break;
         }
     }
-    if (lamps && lamp_radius > 0) {
+    if (lamps && lamp_radius > 0 && !left.is_point_light) {  // The one lamp, left out where the ray goes on past it
         const V to = LAMP - ray.origin;
         const float t = lamp_soft ? dotv(to, to) / dotv(ray.unit_direction, to)
             : raySphere_0(LAMP, lamp_radius, &ray, hit.distance);
