@@ -2,4 +2,4 @@
 bool fcptVaryingUsed(), fcptHairUsed(), fcptDispersionUsed(), fcptLampsUsed(), fcptShadowFirst(), fcptWorldReadsPath(),
     fcptShadowsApart(), fcptFlagsEscapes(), fcptSceneUnchanged(), fcptPreviousScenes(), fcptTemporalQueued(), fcptRegenerates(),
     fcptCameraMediaUsed(), fcptMediaUsed(), fcptManifoldUsed(), fcptReservoirsKept(),
-    fcptRoughGlassUsed(), fcptPassesSeen(), fcptVeiledUsed(), fcptReliefUsed(), fcptSubsurfaceUsed();
+    fcptRoughGlassUsed(), fcptPassesSeen(), fcptVeiledUsed(), fcptReliefUsed(), fcptSubsurfaceUsed(), fcptPassUsed();

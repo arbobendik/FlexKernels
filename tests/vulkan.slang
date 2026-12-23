@@ -64,6 +64,8 @@ struct TestScene : IScene {
     bool shadowsApart() { return false; }
     bool flagsEscapes() { return true; }
     bool reliefUsed() { return true; }
+    bool passUsed() { return true; }
+    void viewedLight(uint item, float3 light) {}
     bool manifoldUsed() { return false; }
     bool subsurfaceUsed() { return false; }
     Surface manifoldSurfaceAt(Hit hit, float3 origin, uint init_random_state, float3 dir, float length) {
