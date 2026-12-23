@@ -204,7 +204,8 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
     // Rough glass's facets stand by one number at every vertex, alike for all strategies
     var throughputs: float3[6];
     var pdfs: float[6];
-    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), 0u, throughputs, pdfs);
+    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, facetsAt(in_dir, n_i, h, coat_h, material,
+        coatFace(material, n_i)), 0u, throughputs, pdfs);
     metalGlossy(material, throughputs, pdfs);
     var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
@@ -834,7 +835,7 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
             let n_i: float3 = faced.smooth_n * sign(dot(faced.smooth_n, v));
             let facets: Facets = drawFacets(in_dir, faced.smooth_n, closure, state);
             let coat_frame: CoatFrame = coatFrame(closure, n_i);
-            passing += weight * lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, facets.h, facets.coat_h,
+            passing += weight * lobeWeights(in_dir, v, n_i, facets, facets.h, facets.coat_h,
                 anisotropicFrame(closure, n_i), sheenProfile(v, n_i, closure), coat_frame, closure,
                 1.0f, 1.0f).p_refract;
         }
