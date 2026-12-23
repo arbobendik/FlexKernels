@@ -104,14 +104,16 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 brushed;
     // sqrt(F0) of the gloss over the diffuse, 0 without, -1 seen from inside
     __extern_cpp public float gloss;
-    // What the layers above the gloss pass toward the reflection's l, and the mean of what all leave a diffuse, a facet's
+    // What the layers above the gloss pass toward the reflection's l, and the mean of what all leave a diffuse, a facet's;
+    // under a round gloss alone its GlossHeld, mean.x below 0
     __extern_cpp public float3 over;
     __extern_cpp public float3 mean;
 }
 
 // A vertex's facets, drawn once from its random_state for sampleBSDF and every BSDF toward its lights: the VNDF's
 // half vector h and the coat's microfacet coat_h; what the layers above the gloss pass toward h's reflection, and the mean
-// of what all leave a diffuse under them, 0 without: neither depends on a light
+// of what all leave a diffuse under them: neither depends on a light. Under a round gloss alone over and mean are its
+// GlossHeld, mean.x below 0; else 1 and 0
 __extern_cpp public struct Facets {
     __extern_cpp public float3 h;
     __extern_cpp public float3 coat_h;
@@ -1221,35 +1223,44 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     }
     return max(mean, float3(BIAS));
 }
-// (1 - glossReturn) / (1 - glossMean) of a round gloss alone, in two divisions for their nine, by each quotient's own two terms:
-// c^2 = m^2 + bent / width
+// (1 - glossReturn) / (1 - glossMean) of a round gloss alone, over one denominator by each quotient's own two terms:
+// c^2 = m^2 + bent * (1 + (0.3297 + 3.7907 a) m) - lean * m^2 (1.6685 - 0.9795 m)
 // Fresnel's by cos_t = p / (1 + r), p^2 = 4 r + (1 - r)^2 c^2: F = (s.x^2 t.y^2 + t.x^2 s.y^2) / (2 s.y^2 t.y^2),
 //    s = (1 + r)^2 c -+ (1 - r) p, t = (1 - r) c -+ p
-// G = open / all, both times a^2; glossMean = kept / whole
-// => (1 - F G) / (1 - glossMean) = (lit - returned) * whole / (lit * (whole - kept))
-[ForceInline] func glossLight(r: float, alpha: float, mu: float) -> float {
+// G = open / all, both times a^2
+// => (1 - F G) / (1 - glossMean) = (lit - returned) / lit * even
+// What of it depends on r and alpha alone, once a vertex: even below 0 tells it from a layered vertex's mean
+__extern_cpp public struct GlossHeld {
+    __extern_cpp public float3 mean;
+    __extern_cpp public float3 over;
+}
+[CudaDeviceExport] public func glossHeld(r: float, alpha: float) -> GlossHeld {
+    let a: float = max(alpha, 1e-4f);
+    let q: float = min(r, 0.6f);  // glossMean's, whose fit goes on past 1 from 0.76
+    let kept: float = max(0.00839f + q * (0.38094f - 0.34247f * q) + alpha * (- 0.08315f + q * (0.00065f + 2.64851f * q)
+        + alpha * (0.08274f - q * (0.33346f + 0.58610f * q))), 0.0f);
+    let whole: float = 1.0f - 1.18564f * q + alpha * (1.18445f + 2.18221f * alpha + 1.83207f * q);
+    let even: float = whole / (whole - kept);
+    let bent: float = a * a / (0.18957f + a * (2.12650f + 1.52453f * a));
+    let lean: float = a / (1.0f - 0.54520f * a);
+    return GlossHeld(float3(- even, bent, lean), float3((0.59986f - 0.17709f * a) * (0.59986f - 0.17709f * a),
+        a * a * (0.10527f + a * (0.23215f + 0.05449f * a)), a * (0.02944f + a * (0.46638f * a - 0.05540f))));
+}
+[ForceInline] func glossLight(r: float, alpha: float, held: GlossHeld, mu: float) -> float {
     let a: float = max(alpha, 1e-4f);
     let m: float = min(mu, 1.0f);
-    let width: float = 0.18957f + a * (2.12650f + 1.52453f * a);
-    let steep: float = 1.0f - 0.54520f * a;
-    let bent: float = a * (a * (1.0f + (0.32970f + 3.79067f * a) * m) * steep - m * m * (1.66846f - 0.97955f * m) * width);
-    let c2: float = clamp(m * m + bent / (width * steep), 0.0f, 1.0f);
+    let c2: float = clamp(m * m + held.mean.y * (1.0f + (0.32970f + 3.79067f * a) * m)
+        - held.mean.z * m * m * (1.66846f - 0.97955f * m), 0.0f, 1.0f);
     let c: float = sqrt(c2);
     let p: float = sqrt(4.0f * r + (1.0f - r) * (1.0f - r) * c2);
     let near: float2 = float2((1.0f + r) * (1.0f + r), 1.0f - r) * c;
     let far: float2 = float2((1.0f - r) * p, p);
     let less: float2 = (near - far) * (near - far);
     let more: float2 = (near + far) * (near + far);
-    let all: float = a * a + (a * (0.19257f + 0.15214f * a) - 0.34041f) * a * m
-        + (0.59986f - 0.17709f * a) * (0.59986f - 0.17709f * a) * m * m;
-    let open: float = clamp(all - a * (a * (0.10527f + a * (0.23215f + 0.05449f * a))
-        + (0.02944f + a * (0.46638f * a - 0.05540f)) * m), 0.0f, all);
-    let q: float = min(r, 0.6f);  // glossMean's, whose fit goes on past 1 from 0.76
-    let kept: float = max(0.00839f + q * (0.38094f - 0.34247f * q) + alpha * (- 0.08315f + q * (0.00065f + 2.64851f * q)
-        + alpha * (0.08274f - q * (0.33346f + 0.58610f * q))), 0.0f);
-    let whole: float = 1.0f - 1.18564f * q + alpha * (1.18445f + 2.18221f * alpha + 1.83207f * q);
+    let all: float = a * a + ((a * (0.19257f + 0.15214f * a) - 0.34041f) * a + held.over.x * m) * m;
+    let open: float = clamp(all - held.over.y - held.over.z * m, 0.0f, all);
     let lit: float = 2.0f * more.x * more.y * all;
-    return (lit - (less.x * more.y + less.y * more.x) * open) * whole / (lit * (whole - kept));
+    return - held.mean.x * (lit - (less.x * more.y + less.y * more.x) * open) / lit;
 }
 [noinline] func layersLight(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
     let r: float = max(w.gloss, 0.0f);
@@ -1261,7 +1272,12 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     }
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let alpha: float = material.roughness * material.roughness;
-    if (!layered && !(frame.alphas.x > 0.0f)) return float3(glossLight(r, alpha, mu));
+    if (!layered && !(frame.alphas.x > 0.0f)) {
+        var held: GlossHeld = GlossHeld(w.mean, w.over);
+        // Held for material.ior; here r is the wavelength's
+        if (dispersiveUsed() && dispersive(material)) held = glossHeld(r, alpha);
+        return float3(glossLight(r, alpha, held, mu));
+    }
     var toward: float = alpha;
     if (frame.alphas.x > 0.0f) {
         // Stretched: its alpha toward l
@@ -1287,12 +1303,15 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 }
 
 // Facets of half vector h and coat microfacet coat_h with what the layers pass toward h's reflection, without their mean,
-// which a light on the diffuse alone reads
+// which a light on the diffuse alone reads; a round gloss alone over a diffuse with its glossHeld in place of both
 [ForceInline] func facetsAt(in_dir: float3, n_i: float3, h: float3, coat_h: float3, material: Material,
     coat_frame: CoatFrame) -> Facets {
-    var over: float3 = float3(1.0f);
-    if (layeredBy(material, coat_frame) && glossR(material, 1.0f, material.ior) > 0.0f) over = layersOver(reflect(in_dir, h), n_i, sheenRow(material), material, coat_frame);
-    return Facets(h, coat_h, over, float3(0.0f));
+    var held: GlossHeld = GlossHeld(float3(0.0f), float3(1.0f));
+    let r: float = glossR(material, 1.0f, material.ior);
+    if (layeredBy(material, coat_frame)) {
+        if (r > 0.0f) held.over = layersOver(reflect(in_dir, h), n_i, sheenRow(material), material, coat_frame);
+    } else if (r > 0.0f && diffuses(material)) held = glossHeld(r, material.roughness * material.roughness);
+    return Facets(h, coat_h, held.over, held.mean);
 }
 // Whether a diffuse lies under its gloss: a metal and clear glass have none
 [ForceInline] func diffuses(material: Material) -> bool {
