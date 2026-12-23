@@ -784,6 +784,21 @@ int main() {
         failed |= bad;
         printf("glass of specular level 2 passes from %s %.4f of 0.8569%s\n", inside ? "inside" : "outside", passed, bad ? "  FAILED" : "");
     }
+    {
+        // Behind the face no lobe of an opaque one has a density, nor one below 0, a coat's facets on the normal's far side none
+        Material m = {WHITE, BLACK, 0.5f, 0, 0, 1.5f, BLACK, WHITE, 1};
+        m.coat = 1, m.coat_roughness = 0.8f, m.coat_ior = 1.5f, m.coat_tint = WHITE;
+        const V in(-0.9797959f, 0, -0.2f), behind(0.6f, 0, -0.8f);
+        double least = 0, most = 0;
+        for (unsigned i = 0; i < 1000; i++) {
+            FixedArray<V, 6> f; FixedArray<float, 6> p;
+            BSDF(in, behind, UP, m, 1, 1.5f, false, drawFacets(in, UP, m, hash(i)), &f, &p);
+            for (int k = 0; k < 6; k++) least = fmin(least, p[k]), most = fmax(most, p[k]);
+        }
+        const bool bad = !(least == 0 && most == 0);
+        failed |= bad;
+        printf("densities behind a coated face: %.3g to %.3g of 0%s\n", least, most, bad ? "  FAILED" : "");
+    }
     // Light from one side
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
