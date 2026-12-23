@@ -1817,6 +1817,25 @@ int main() {
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO, stepped = celled = false;
     }
     {
+        // 3 units of white fog of extinction 0.9, 0.6 and 0.3, with cells for the last two alone, whose bounds lie below
+        // the first's: 1 - exp(-0.9) scatters in the first
+        camera_fog = {ZERO, scaled(ONE, 1.5f)}, stepped = celled = true;
+        double first = 0;
+        const unsigned N = 1u << 20;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO, weight = ONE;
+            MediumRay ray = {false, 0, 0, 3};
+            Medium at = camera_fog;
+            const float along = track_0(&at, Vector<uint32_t, 2>(0, 0xFFFFFFFFu), V(0.5f, 0.5f, 3), V(0, 0, -1), 3, &state,
+                &weight, &glow, &ray, false, false, 0);
+            first += along < 1 ? double(weight.x) / N : 0;
+        }
+        const bool off = fabs(first - (1 - exp(-0.9))) > 0.002;
+        failed += off, camera_fog = {ZERO, ZERO}, stepped = celled = false;
+        printf("fog before its cells: scattered %.4f of %.4f%s\n", first, 1 - exp(-0.9), off ? "  FAILED" : "");
+    }
+    {
         auto buildSheet = [](int nx, int ny, float x0, float x1, float y0, float y1, auto hz, auto grad) {
             mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
             auto vtx = [&](int ix, int iy, V& p, V& n) {
