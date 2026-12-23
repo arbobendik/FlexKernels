@@ -245,6 +245,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/bdpt-cpu scene=lnopqrstuvwxyz012389ACDEFGHIKLMNOPQRTVWXYZ spp=128 out=
 	# Glass clear to shadow rays alone: few paths light a pixel, whose errors 128 samples misjudge at 32 of 576, 2048 at 1
 	build/bdpt-cpu scene=B spp=2048 out=
+	build/bdpt-cpu scene=JU spp=2048 out=
 	# Two tinted panes that part light a little, past a bounce: a wavelength a path, whose colours 128 samples leave 15 % off
 	build/bdpt-cpu scene=S spp=8192 out=
 	# Media 4000 off the origin, where light scatters within a rounding of its start: every pixel finite
