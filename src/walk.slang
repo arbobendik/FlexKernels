@@ -2362,11 +2362,12 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     // Tracking weight and emission up to the next collision
     weight = float3(1.0f);
     glowed = float3(0.0f);
+    let g_around: float = g_in;  // A volume alone scattering by its own g leaves the medium's around it as it is
     while (hit.instance_index != UINT_MAX) {
         var along: float = hit.distance;
         if (varying) {
             var tracking: uint = stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA, b == UINT_MAX));
-            var medium: Medium = Medium(scatter_in, extinction_in, g_in);
+            var medium: Medium = Medium(scatter_in, extinction_in, g_around);
             along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
                 glowed, MediumRay(prev.lobe == LOBE_NONE, prev.lobe,
                 select(b, 0u, b == UINT_MAX), hit.distance, 0.0f));
@@ -2467,6 +2468,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         }
         hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false);
     }
+    g_in = g_around;
     return false;
 }
 

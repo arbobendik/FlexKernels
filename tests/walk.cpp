@@ -321,9 +321,10 @@ Vector<float, 4> HookScene_environmentCdf_0(Vector<uint32_t, 2> cell) {
         : Vector<float, 4>((cell.x + 1) / 4.0f, 0.25f, 0, 0);
 }
 static bool varying = false;
+static bool beside = false;  // A volume alone in the camera's constant fog, as dense, of g 0.9999
 Medium HookScene_cameraMedium_0(V direction, float distance, Vector<uint32_t, 2>* filling) {
     handed_direction = direction, handed_distance = distance;
-    *filling = Vector<uint32_t, 2>(varying ? 0 : 0xFFFFFFFFu, 0xFFFFFFFFu);
+    *filling = Vector<uint32_t, 2>(varying ? 0 : 0xFFFFFFFFu, beside ? 0 : 0xFFFFFFFFu);
     return camera_fog;
 }
 static int majorants_of_none = 0;
@@ -428,7 +429,7 @@ static bool stepped = false, celled = false;
 Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay ray, V* glow) {
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
     const V step = scaled(ONE, 0.3f * (1 + floorf(p.z) + 2 * floorf(p.x)));
-    return *glow = fog_glow, stepped ? Medium{step, step} : camera_fog;
+    return *glow = fog_glow, stepped ? Medium{step, step} : beside ? Medium{ONE, ONE, 0.9999f} : camera_fog;
 }
 // A scattering vertex's medium as the walk hands it on, checked in the homogeneous fog of albedo 1
 static bool scatters_checked = false;
@@ -2469,6 +2470,19 @@ int main() {
         printf("escapes replayed in fog: %d of %d shifted%s\n", shifted, connected, connected < 100 || shifted ? "  FAILED"
             : "");
         camera_fog = none, bounces = 64;
+    }
+    {
+        // White isotropic fog under half a sky, with and without a volume alone in it that scatters nearly straight on,
+        // which leaves the light as it is, and the fog's own scattering
+        camera_fog = {ONE, ONE}, below = V(0, 0, 1), bounces = 1024, summing = true;
+        scene = {{center, 1, false, dielectric(1), 1, true, camera_fog}};
+        const double due = furnace("fog under half a sky", center, V(0, 0, -1), 0, NAN, failed), due_se = furnace_se;
+        beside = true;
+        const double got = furnace("  with a volume alone", center, V(0, 0, -1), 0, NAN, failed);
+        const bool same = fabs(got - due) < 0.005 + 4 * hypot(due_se, furnace_se);
+        failed += !same;
+        printf("volume alone scattering straight on: %.4f of %.4f%s\n", got, due, same ? "" : "  FAILED");
+        beside = summing = false, below = ZERO, camera_fog = none, bounces = 64;
     }
     return failed;
 }
