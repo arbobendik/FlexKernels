@@ -899,8 +899,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return frame;
 }
 
-[ForceInline] func coatNone() -> CoatFrame { return CoatFrame(float3(0.0f), 0.0f, 0.0f, 0.0f); }
-
 // A layer returns r of the light on it, of which what lies above passes o and sends the rest back to it:
 // out = r * o * A, below = (1 - r) * A, A = sum_k (r * (1 - o))^k = 1 / (1 - r * (1 - o)), out + below = 1
 [ForceInline] func layerAgain(r: float3, o: float3) -> float3 {
