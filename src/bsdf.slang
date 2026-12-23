@@ -1523,12 +1523,12 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let behind: bool = through && share > 0.0f;
     var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind)
         * (select(material.albedo, material.translucent, behind) / side);
-    if (!behind && (w.gloss > 0.0f || w.mean.x > 0.0f)) f *= layersLight(w, l, n_i, max(dot(n_i, l), 0.0f), material);
+    if (!behind && w.mean.x > 0.0f) f *= layersLight(w, l, n_i, max(dot(n_i, l), 0.0f), material);
 #ifdef FK_TOON
     // Rough: * its BSDF over Lambert's, in front
     if (!through && roughDiffuseUsed() && material.diffuse_roughness > 0.0f) {
         var uneven: float3 = float3(0.0f);
-        if (w.gloss > 0.0f || w.mean.x > 0.0f) {
+        if (w.mean.x > 0.0f) {
             var straight: Weights = w;
             if (w.mean.x > 0.0f) straight.over = layersOver(n_i, n_i, sheenRow(material), material, coatFace(material, n_i));
             uneven = layersLight(straight, n_i, n_i, 1.0f, material) - 1.0f;
