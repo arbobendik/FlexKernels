@@ -817,6 +817,21 @@ int main() {
         failed |= bad > 0;
         printf("light straight behind the view: %d densities or halves off 0%s\n", bad, bad > 0 ? "  FAILED" : "");
     }
+    {
+        // Half a brushed metal of albedo 0: what its facets return in front is the same whether the other half, black in
+        // front, lets light through behind or not
+        double front[2] = {};
+        for (const int leaf : {0, 1}) for (unsigned i = 0; i < 1u << 20; i++) {
+            Material m = {BLACK, BLACK, 0.8f, 0.5f, 0, 1.5f, BLACK, WHITE, 1};
+            m.anisotropy = 0.8f, m.tangent = V(1, 0, 0), m.translucent = leaf ? WHITE : BLACK;
+            const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
+            const float s = sqrtf(u.value), z = sqrtf(1 - u.value);
+            front[leaf] += faceBSDF(V(-0.7141428f, 0, -0.7f), V(s * cosf(TAU * v.value), s * sinf(TAU * v.value), z), UP, UP, m, 1, 1.5f, hash(i)).x / z * TAU / 2 / (1 << 20);
+        }
+        const bool bad = !(fabs(front[1] / front[0] - 1) < 5e-3);
+        failed |= bad;
+        printf("half brushed metal in front %.5f, over a leaf %.5f%s\n", front[0], front[1], bad ? "  FAILED" : "");
+    }
     // Light from one side
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
