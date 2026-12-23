@@ -1017,7 +1017,8 @@ static void behindParting(int& failed) {
 }
 
 // White bumps absorb nothing: what they send into all directions of a sun's light is what the face receives of it, and
-// under an even sky they are as bright as it is, whichever samples bring the light
+// under an even sky they are as bright as it is, whichever samples bring the light. Grey ones pay their albedo again for
+// what meets the other side: due what real V grooves of matte walls return, traced wall to wall by furnace's own rays
 static void bumped(int& failed) {
     summing = true, seen = false, sky = 0, sun = true, bounces = 1;
     for (const float slope : {0.14f, 0.3f}) for (const float degrees : {3.0f, 10.0f, 45.0f}) {
@@ -1051,9 +1052,11 @@ static void bumped(int& failed) {
     sky = 1, sun = false, bounces = 64;
     fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
     closure_mats[0] = closure_mats[1] = lambert(1, 0), closure_weights[0] = 0.7f, closure_weights[1] = 0.3f;
-    for (const float slope : {0.14f, 0.3f, 1.0f}) for (const float albedo : {1.0f, 0.5f, 2.0f}) {
+    // furnace sees the ball by the cone of its angle, 0.3 about the center: out to 62 degrees off the face
+    for (const auto& [slope, grey] : {std::pair{0.14f, 0.49757}, std::pair{0.3f, 0.48919}, std::pair{1.0f, 0.41315}})
+    for (const float albedo : {1.0f, 0.5f, 2.0f}) {
         closure_count = albedo > 1 ? 2 : 0;  // White mixed with itself
-        double first = albedo >= 1 ? 1 : NAN;
+        const double due = albedo >= 1 ? 1 : grey;
         for (int way = 0; way < 4; way++) {
             resampled = way % 2, summing = !resampled, cdf = way < 2, bumps = atanf(slope);
             scene = {{ZERO, 1, false, lambert(fminf(albedo, 1), 0), 1, false, Medium{ZERO, ZERO}}};
@@ -1061,9 +1064,17 @@ static void bumped(int& failed) {
             snprintf(name, sizeof name, "bumps of slope %.2f, albedo %g%s, sky %ssampled%s", slope, fminf(albedo, 1),
                 closure_count ? " mixed" : "", cdf ? "" : "un",
                 resampled ? ", resampled" : "");
-            const double mean = furnace(name, V(0, 0, 3), ZERO, 0.3f, first, failed);
-            if (first != first) first = mean;
+            furnace(name, V(0, 0, 3), ZERO, 0.3f, due, failed);
         }
+    }
+    // A flat face seen from 60 degrees off its normal alone, across the bumps, which lean along x, and along them
+    closure_count = 0, resampled = false, summing = cdf = true;
+    scene = {{V(0, 0, -1000), 1000, false, lambert(0.5f, 0), 1, false, Medium{ZERO, ZERO}}};
+    for (const auto& [slope, across, along] : {std::tuple{0.3f, 0.48919, 0.48919}, std::tuple{1.0f, 0.42939, 0.41215}}) {
+        bumps = atanf(slope);
+        printf("bumps of slope %.2f, albedo 0.5, on a flat face\n", slope);
+        furnace("  from 60 degrees across", V(2.598076f, 0, 1.5f), ZERO, 1e-3f, across, failed);
+        furnace("  from 60 degrees along", V(0, 2.598076f, 1.5f), ZERO, 1e-3f, along, failed);
     }
     // A gloss's bumps send light on as glossy rays: a black shell hidden from those takes none of it, one that they alone
     // meet takes all
