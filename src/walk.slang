@@ -3046,13 +3046,13 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 
 // The sky an escape along ray after vertex b brings, not yet weighed against its light sampling
 [ForceInline] func skyMet<S: IScene>(scene: S, r: Reservoir, b: uint, ray: Ray, throughput: float3, prev: Vertex, nee_vertex: NEEVertex,
-    spectral_weight: float3, wavelength: float, counts: uint, spared: uint) -> float3 {
+    counts: uint, spared: uint) -> float3 {
     var met: float3 = throughput * environment(scene, ray.unit_direction
         , seenDepth(scene, b, spared, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
         );
     if (scene.veiledUsed() && any(met != float3(0.0f)))
         met *= veiled(scene, nee_vertex, ray.unit_direction, POW32, noHit(), true, noiseAddress(r.seed, b));
-    return pathColor(met, spectral_weight, wavelength);
+    return met;
 }
 
 // An escape along ray, which ends the walk: its environment weighed against the sky's light sampling, returned
@@ -3070,7 +3070,8 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     }
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
-    let f: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, spectral_weight, wavelength, counts, spared);
+    let met: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, counts, spared);
+    let f: float3 = pathColor(met, spectral_weight, wavelength);
     if (replay) {
         if (b == stop && rc == RC_ENV) {
             return Shift(f * weight / r.jac, density / r.jac);
@@ -4054,8 +4055,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // more a last vertex's light sample took it
                 dark = select(!replay && nee_vertex.has(VERTEX_LAST), replay, manifold_state == 2u);
                 if (manifold_state == 2u && !replay) {
-                    let sky: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, spectral_weight, wavelength,
-                        counts, spared);
+                    let sky: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, counts, spared);
                     trail.kind = (trail.kind & 3u) | 4u; trail.wavelength = wavelength;
                     dark = all(sky == float3(0.0f)) || scene.manifoldRefound(trail, ray.unit_direction, noHit(),
                         hash(stream(r.seed, b + STREAM_MANIFOLD)));
