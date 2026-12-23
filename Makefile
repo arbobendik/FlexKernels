@@ -48,7 +48,7 @@ build/restir-passes/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_RE
 
 # Prelude included by name, Matrix renamed SlangMatrix
 # In a wave the walk without ReSTIR (walkPaths_1) is written into the callable and the one with it called, as NVVM writes
-# in but one of the two, by chance the other
+# in but one of the two, by chance the other; the regenerating walk into its callable too, which past some size NVVM calls
 build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
 		build/cuda-restir/wave.cuh build/cuda-restir/bdpt.cuh: \
 		$(SOURCE) $(SLANGC)
@@ -71,6 +71,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (float3  manifold_hook)\(/static __device__ \1(/' $@
 	sed -i -E 's/^__device__ (__noinline__ float3  glassToward)\(/static __device__ \1(/' $@
 	case $@ in *-restir/*) sed -i -E 's/^__device__ (float childShare|uint pickChild|float importance)\(/__device__ __forceinline__ \1(/' $@;; esac
+	case $@ in */regen.cuh) sed -i -E 's/^static __device__ (Shift walkPaths_0)\(/static __device__ __forceinline__ \1(/; s/^__device__ (Shift walk_regen_hook)\(/__device__ __forceinline__ \1(/' $@;; esac
 	echo '#undef Matrix' >> $@
 	case '$(SLANGFLAGS)' in *-DFK_WAVE=1*) sed -i '1i #define FK_WAVE 1' $@; \
 		sed -i -E 's/^static __device__ (Shift walkPaths_0)\(/static __device__ __noinline__ \1(/; s/^static __device__ (Shift walkPaths_1)\(/static __device__ __forceinline__ \1(/' $@;; esac
