@@ -2650,13 +2650,14 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
         manifoldCaster(scene, c.hits[i], i, from, false, c, rng);
         c.m[i] = float3(0.0f, 0.0f, 1.0f); from = manifoldPoint(scene, c.hits[i]);
     }
-    // A soft lamp's disk is met, its sphere sampled: the near point of it on the ray, at the rim, by rounding, the nearest
+    // A soft lamp's disk is met, its sphere sampled: where the ray enters it, or from within
+    // leaves it; at the rim, missed by rounding, its nearest point
     if (scene.lampsUsed() && lit.is_point_light == 1u && !is_distant && lampShape(scene, scene.lightSlot(lit)) == 3u) {
         let lamp: Light = scene.light(lit.instance_index); let way: float3 = normalize(light - from);
         let near: float3 = from + dot(lamp.position - from, way) * way - lamp.position; let d2: float = dot(near, near);
-        let r2: float = lamp.variance * lamp.variance;
+        let r2: float = lamp.variance * lamp.variance; let within: bool = dot(from - lamp.position, from - lamp.position) < r2;
         L_vec = lamp.position + select(near * (lamp.variance * rsqrt(max(d2, LEAST_NORMAL))),
-            near - sqrt(max(r2 - d2, 0.0f)) * way, d2 < r2);
+            near + select(-1.0f, 1.0f, within) * sqrt(max(r2 - d2, 0.0f)) * way, d2 < r2);
     }
     let solve: ManifoldAim = manifoldAim(trail.x, trail.lift, (trail.kind & 2u) != 0u, is_surface, L_vec, is_distant, lit);
     var steps: ManifoldStep[MANIFOLD_CHAIN] = {}; var err2: float; var facing: bool;
