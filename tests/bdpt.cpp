@@ -21,8 +21,9 @@
 // sky; I j with a block of hair scattering alike all round; T C, its panes skipped by their shader; M a
 // closed box seen from outside, in it a sphere lamp touching its wall and a glowing square 1e-5 off it: black; L the
 // two outside at that wall and a rectangle 1e-5 off it; P a matte plate 0.1 before a tilted glowing square of edge 40,
-// lit as its geometry tells, its rays met in single precision, as L's and M's; U a's walls with bumps of 35 degrees,
-// one glossy, one clear coated, and a lamp without size.
+// lit as its geometry tells, its rays met in single precision, as L's and M's; O a rectangle, a ball lamp and another
+// in a row, seen by the camera alone; U a's walls with bumps of 35 degrees, one glossy, one clear coated, and a lamp
+// without size.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -512,6 +513,12 @@ static void buildScene(char id) {
             addQuad(1, V(-x, y - x, z), V(x, y - x, z), V(x, y + x, z), V(-x, y + x, z), lambert(ZERO, 8),
                 V(0, 0, side));
         }
+        if (id == 'O') {
+            tris.clear(), offsets.clear();
+            addTri(0, V(0, 0, 9), V(1, 0, 9), V(0, 1, 9), lambert(ZERO), V(0, 0, 1));  // Behind the camera
+            lamps = {{V(0, 0, 0), ZERO, ZERO, 0.5f, 0, V(1, 1, 1)}, {V(0, 0, 1), V(0, 0.2f, 0), V(0.2f, 0, 0), 0, 1,
+                V(4, 4, 4)}, {V(-0.3f, 0, -3), ZERO, ZERO, 0.6f, 0, V(8, 8, 8)}};
+        }
         if (id == 'C' || id == 'T') {
             tris.clear(), offsets.clear();
             const auto level = [&](uint32_t instance, float x0, float x1, float z, const Material& m, float up) {
@@ -794,8 +801,8 @@ static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which th
 static long crooked_surfaces = 0;  // Asked along no unit direction, as one of two points rounding to one is
 static long transmitted = 0, met = 0;  // Surfaces a transmitted ray met, of all met by paths
 static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
-Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool, float = 0) {
-    const Hit hit = intersect(ray, max_len, surface, left);
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool with_lamps, float max_len, bool surface, Hit left, bool, float = 0) {
+    const Hit hit = intersect(ray, max_len, surface, left, with_lamps);
     last_dir = ray.unit_direction;
     if (trace_on) trace_log.push_back(hit.instance_index == NONE ? 0x80000000u : hit.is_point_light ?
         0x40000000u | hit.instance_index : hit.triangle_index);
@@ -1401,7 +1408,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGHIKLMNPTU" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGHIKLMNOPTU" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1426,7 +1433,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities();
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGHIKLMNPTU", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGHIKLMNOPTU", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1513,6 +1520,21 @@ int main(int argc, char** argv) {
                 if (bd.frames) {
                     const double mean = bd.whole[0].mean(), error = bd.whole[0].se();
                     failed += line("bdpt A of its closed form", mean, error, truth, fabs(mean - truth) < 0.01 * truth + 3 * error);
+                }
+            }
+            if (scene == 'O') {
+                // Each lamp a camera's ray meets shines once, as lamps block nothing
+                double truth = 0;
+                for (int i = 0; i < 1000000; i++) {
+                    const V d = unit(scaled(camera.x, (i % 1000 + 0.5f) / 500 - 1) + scaled(camera.y, (i / 1000 + 0.5f) / 500 - 1)
+                        + camera.z);
+                    const double from[3] = {camera.origin.x, camera.origin.y, camera.origin.z}, dir[3] = {d.x, d.y, d.z};
+                    for (const Lamp& l : lamps) if (hitLamp(l, from, dir) > 0) truth += l.L.x / 1e6;
+                }
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = image->whole[0].se();
+                    failed += line(image == &pt ? "pt O each lamp once" : "bdpt O each lamp once", mean, error, truth,
+                        fabs(mean - truth) < 0.002 * truth + 3 * error);
                 }
             }
             if (scene == 'D' || scene == 'E') {
