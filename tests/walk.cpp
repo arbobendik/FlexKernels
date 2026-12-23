@@ -23,6 +23,7 @@ static bool mesh_mirrored = false;  // The mesh's faces against its corners' ord
 static bool mesh_halved = false;  // The mesh of IOR 1.2 where its first corner lies at x < 0, a material of its own
 static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
+static bool tree_empty = false;  // Or in no leaf of the tree, which draws none
 static int kind_glowing = -1;  // The sphere that glows by the ray meeting it: 1 a camera's, 0.5 a diffuse, else 0
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2;
@@ -246,10 +247,10 @@ static bool sun = false; static const V SUN(1e4f, 0, 0); static V sun_pos = SUN;
 static int light_reads = 0;
 Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return Vector<uint32_t, 4>(1, MESH_INST, mesh_light, 0);
-    return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, 0, 0, lamp_soft ? 3 : 0);
+    return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, lamp_sampled ? 1000000u : 0, 0, lamp_soft ? 3 : 0);
 }
 LightBounds HookScene_lightBounds_0(uint32_t) {
-    if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), 1, -1};
+    if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), tree_empty ? 0.0f : 1.0f, -1};
     return lamp_sampled ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
@@ -257,7 +258,7 @@ uint32_t HookScene_lightSlot_0(Hit hit) {
     return mesh_light == 0xFFFFFFFFu || (hit.instance_index == MESH_INST && hit.triangle_index == mesh_light) ? 0 : 0xFFFFFFFFu;
 }
 static bool slot_leaf = false;
-bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot_leaf || lamp_sampled || mesh_light != 0xFFFFFFFFu; }
+bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return !tree_empty && (slot_leaf || lamp_sampled || mesh_light != 0xFFFFFFFFu); }
 Light HookScene_light_0(uint32_t) {
     return lamp_sampled ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
@@ -433,8 +434,11 @@ bool HookScene_isManifoldCaster_0(Hit hit) { return mesh.empty() ? hit.instance_
 static long caster_draws = 0, caster_draws_max = 0, sms_lit = 0;
 // Seeds thinned to one in so many, or all of a path's past its first lost
 static float seed_thinning = 1;
-static bool seeds_once = false;
+static bool seeds_once = false, seeds_stopped = false;  // Or stopped by a half clear sheet
 static int path_draws = 0;
+// The most seeds of one solve and of one check of a path's light, the checks and those that kept it, and the trials and finds of the solves that
+// lit, one of solve_cap seeds having found nothing again
+static long solve_draws_max = 0, check_draws_max = 0, checks = 0, checks_kept = 0, solve_trials = 0, solve_finds = 0, solve_cap = 1L << 40;
 Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
     caster_draws++, path_draws++;
     if (mesh.empty() || fmodf(4096 * u.z, 1) * seed_thinning >= 1 || (seeds_once && path_draws > 1)) return NO_HIT;
@@ -452,7 +456,7 @@ Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
         total += h.distance;
         if (h.instance_index == MESH_INST) return Hit{h.uv, MESH_INST, h.triangle_index, 0, total};
         const Shape& s = scene[h.instance_index];
-        if (!(s.material.transmission == 1 && s.material.ior == 1)) return NO_HIT;
+        if (!((refracted_share && !seeds_stopped ? s.material.transmission > 0 : s.material.transmission == 1) && s.material.ior == 1)) return NO_HIT;
         pos = pos + scaled(dir, h.distance), left = h;
     }
     return NO_HIT;
@@ -462,9 +466,21 @@ static Medium world = {ZERO, ZERO};
 V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, V spectral_weight) {
     if (mesh.empty()) return ZERO;
     chained = true;
+    const long drawn = caster_draws;
     const V lit = manifold_hook(v, seed, throughput, spectral_weight);
     chained = false;
+    solve_draws_max = std::max(solve_draws_max, caster_draws - drawn);
+    // Of a solve that found light: its trials past the first, and whether one of them found it again
+    if (lit.x > 0) solve_trials += caster_draws - drawn - 1, solve_finds += caster_draws - drawn < solve_cap;
     return lit;
+}
+bool HookScene_manifoldRefound_0(ManifoldTrail_0 trail, V light, Hit lit, uint32_t seed) {
+    chained = true;
+    const long drawn = caster_draws;
+    const bool found = manifold_refound_hook(trail, light, lit, seed);
+    chained = false;
+    check_draws_max = std::max(check_draws_max, caster_draws - drawn), checks++, checks_kept += !found;
+    return found;
 }
 // The last, to the light or the sky, as a shadow ray's, but blocked by what shadow rays alone pass
 V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fill, uint32_t state, uint32_t depth, uint32_t lobe,
@@ -740,6 +756,9 @@ void HookScene_waveSave_0(uint32_t path, WaveState_0 s, uint32_t key) {
 }
 void HookScene_waveLoad_0(uint32_t path, WaveState_0* s) { *s = wave_states[path]; }
 static WaveRestir_0 wave_restirs[RP];
+static ManifoldTrail_0 wave_trails[RP];
+void HookScene_waveTrailSave_0(uint32_t path, ManifoldTrail_0 trail) { wave_trails[path] = trail; }
+void HookScene_waveTrailLoad_0(uint32_t path, ManifoldTrail_0* trail) { *trail = wave_trails[path]; }
 void HookScene_waveSaveRestir_0(uint32_t path, WaveRestir_0 s) { wave_restirs[path] = s; }
 void HookScene_waveLoadRestir_0(uint32_t path, WaveRestir_0* s) { *s = wave_restirs[path]; }
 uint32_t HookScene_waveKey_0(Hit hit) { return hit.instance_index == 0xFFFFFFFFu ? 1000u : hit.instance_index; }
@@ -3523,7 +3542,7 @@ int main(int argc, char** argv) {
         {
             const float kept = sun_rad;
             buildBall(ZERO, 1, 11, 16);
-            scene = {}, sun_rad = 0, sky = 1, cdf = false, manifold_on = false, bounces = 64;
+            scene = {}, sun_rad = 0, sky = 1, cdf = false, manifold_on = false, bounces = 1024;
             for (const float rough : {0.0f, 0.3f}) for (const bool rim : {false, true}) {
                 mesh_mat = dielectric(1.5f), mesh_mat.roughness = rough;
                 double sum = 0, squares = 0;
