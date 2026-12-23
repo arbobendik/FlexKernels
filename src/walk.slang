@@ -2580,7 +2580,10 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
         let mag: float = resamplingTarget(contrib);
         if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
         for (var i: uint = 0u; i < c.k; i++) {
-            let dup_tol: float = max(MANIFOLD_SAME * steps[i].d1, MANIFOLD_ULPS * manifoldRadius(steps[i]));
+            var scale: float = steps[i].d1;
+            // Under a mapped normal solutions lie as near as C turns there: by 1 over |dp| = 1 / sqrt(|det dC/dA|)
+            if (scene.manifoldNormalUsed()) scale = min(scale, rsqrt(max(steps[i].det_area, LEAST_NORMAL)));
+            let dup_tol: float = max(MANIFOLD_SAME * scale, MANIFOLD_ULPS * manifoldRadius(steps[i]));
             star[i] = steps[i].p;
             dup_tol2[i] = dup_tol * dup_tol;
         }
