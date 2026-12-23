@@ -219,9 +219,7 @@ int main() {
     std::vector<uint32_t> sorted = run;
     std::sort(sorted.begin(), sorted.end()), std::sort(expected.begin(), expected.end());
     const bool once = sorted == expected && !expected.empty();
-    failed += !once;
-    printf("spatial queue: %zu jobs run, %zu expected, each once%s\n", run.size(), expected.size(),
-        once ? "" : "  FAILED");
+    failed += failedIf(!once, "spatial queue: %zu jobs run, %zu expected, each once", run.size(), expected.size());
     // Jobs run bin after bin
     uint32_t last = 0, unordered = 0;
     for (const uint32_t job : run) {
@@ -229,8 +227,7 @@ int main() {
         const uint32_t bin = shiftBin_0(&r);
         unordered += bin < last, last = bin;
     }
-    failed += unordered > 0;
-    printf("spatial queue: %u jobs before a lower bin%s\n", unordered, unordered > 0 ? "  FAILED" : "");
+    failed += failedIf(unordered > 0, "spatial queue: %u jobs before a lower bin", unordered);
     // Temporal round: every job's domain is its sample's, none for the identity in an unchanged scene, t = 1 none
     // without previous scenes, and restir_temporal reads no shift the round ran none for
     for (int i = 0; i < W * H; i++) {
@@ -264,10 +261,10 @@ int main() {
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) restir_temporal_hook(Vector<uint32_t, 3>(x, y, 0));
     const bool temporal = misfits == 0 && moved_current == W * H && moved_previous == W * H && unkept == 0 && still == 0
         && slot_reads == 0;
-    failed += !temporal;
-    printf("temporal round: %d domains off their sample's seed; jobs %d and %d in a changed scene, %d for t = 1 "
-        "without previous scenes, %d unchanged; %d shifts read%s\n", misfits, moved_current, moved_previous, unkept,
-        still, slot_reads, temporal ? "" : "  FAILED");
+    failed += failedIf(!temporal,
+        "temporal round: %d domains off their sample's seed; jobs %d and %d in a changed scene, %d for t = 1 without "
+        "previous scenes, %d unchanged; %d shifts read", misfits, moved_current, moved_previous, unkept, still,
+        slot_reads);
     // A still view's reprojection rounded off by a pixel keeps q = p
     edge = -0.5f - 1e-4f;
     int off = 0;
@@ -276,8 +273,7 @@ int main() {
         off += q.x != x || q.y != y;
     }
     edge = 0;
-    failed += off > 0;
-    printf("temporal neighbour at a pixel's edge: %d of %d off their pixel%s\n", off, W * H, off > 0 ? "  FAILED" : "");
+    failed += failedIf(off > 0, "temporal neighbour at a pixel's edge: %d of %d off their pixel", off, W * H);
     // Shift passes: job 1 into the previous frame's scene, job 0 and the spatial round through the consumer's walk
     const auto drain = [&](void (*count)(Vector<uint32_t, 3>, uint32_t), void (*prepass)(Vector<uint32_t, 3>, uint32_t),
         void (*shift)(Vector<uint32_t, 3>, uint32_t)) {
@@ -303,9 +299,9 @@ int main() {
     }
     const bool through = shifted_previous == W * H && temporal_walked == W * H && walked == found
         && rewritten == 0;
-    failed += !through;
-    printf("shift passes: %d previous-scene shifts, %d walks in the temporal and %d in the spatial round, %d shifts not "
-        "stored once%s\n", shifted_previous, temporal_walked, walked, rewritten, through ? "" : "  FAILED");
+    failed += failedIf(!through,
+        "shift passes: %d previous-scene shifts, %d walks in the temporal and %d in the spatial round, %d shifts not "
+        "stored once", shifted_previous, temporal_walked, walked, rewritten);
     // Reprojection by the consumer's pixelOf; a center that misses keeps its own pixel's, found at infinity once
     // the camera moved, a blind pixel's none
     asked[0] = asked[1] = 0;
@@ -322,9 +318,9 @@ int main() {
     }
     moved = slid = 0;
     const bool projected = kept == W * H && far == W * H && blind == W * H && asked[1] == 2 * W * H;
-    failed += !projected;
-    printf("reprojection: %d previous pixels asked of pixelOf; missed centers %d kept still, %d at infinity "
-        "moved, %d blind without a neighbour%s\n", asked[1], kept, far, blind, projected ? "" : "  FAILED");
+    failed += failedIf(!projected,
+        "reprojection: %d previous pixels asked of pixelOf; missed centers %d kept still, %d at infinity moved, %d "
+        "blind without a neighbour", asked[1], kept, far, blind);
     // Reuse between two frames of half covered pixels keeps their mean, 1/2, over fresh and stored samples that hit or
     // miss alike, whether the center hits or misses, the camera still or panned
     const std::vector<Reservoir> held(initial, initial + W * H), held_previous(previous, previous + W * H);
@@ -345,9 +341,8 @@ int main() {
             for (int i = 0; i < W * H; i++) mean[i] += reused[i].f.x * reused[i].w / 4;
         }
         const int dark = std::count_if(mean.begin(), mean.end(), [](float m) { return !(fabsf(m - 0.5f) < 1e-6f); });
-        failed += dark > 0;
-        printf("half covered pixels, center %s, camera %s: %d of %d off 1/2, the first %.4f%s\n", open ? "missed"
-            : "hit", panned ? "panned" : "still", dark, W * H, mean.front(), dark > 0 ? "  FAILED" : "");
+        failed += failedIf(dark > 0, "half covered pixels, center %s, camera %s: %d of %d off 1/2, the first %.4f",
+            open ? "missed" : "hit", panned ? "panned" : "still", dark, W * H, mean.front());
     }
     std::copy(held.begin(), held.end(), initial), std::copy(held_previous.begin(), held_previous.end(), previous);
     queued_round = true, halved = open = false, panned = moved = 0;
@@ -357,9 +352,8 @@ int main() {
     drain(restir_temporal_count_hook, restir_temporal_prepass_hook, restir_temporal_shift_hook);
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) restir_temporal_hook(Vector<uint32_t, 3>(x, y, 0));
     previous_unseen = false, moved = 0;
-    failed += slot_reads == 0 || stale_reads > 0;
-    printf("unseen previous samples: %d shift slots read, %d not written this frame%s\n", slot_reads, stale_reads,
-        slot_reads == 0 || stale_reads > 0 ? "  FAILED" : "");
+    failed += failedIf(slot_reads == 0 || stale_reads > 0,
+        "unseen previous samples: %d shift slots read, %d not written this frame", slot_reads, stale_reads);
     // An unchanged view asks no domain in the whole round and runs no job; a pixel whose own sample misses keeps
     // its previous reservoir
     unchanged = true, all_miss = true, domain_asks = previous_asks = walked = shifted_previous = 0;
@@ -370,10 +364,9 @@ int main() {
     unchanged = all_miss = false;
     const bool still_view = domain_asks == 0 && previous_asks == 0 && walked + shifted_previous == 0 && queue[0] == 0
         && history == W * H;
-    failed += !still_view;
-    printf("unchanged view: %d domains and %d previous domains asked, %d jobs run; %d of %d missed samples keep their "
-        "history%s\n", domain_asks, previous_asks, walked + shifted_previous, history, W * H,
-        still_view ? "" : "  FAILED");
+    failed += failedIf(!still_view,
+        "unchanged view: %d domains and %d previous domains asked, %d jobs run; %d of %d missed samples keep their "
+        "history", domain_asks, previous_asks, walked + shifted_previous, history, W * H);
     // A changed view asks each pixel's center's domain once in the count pass, a target per job in the shift pass, and
     // none in restir_temporal, which reads the neighbour the count pass stored
     unchanged = false, scenes = true, moved = 1, walked = shifted_previous = 0;
@@ -396,10 +389,10 @@ int main() {
     const bool lookups = count_asks == 0 && centers == W * H && prepass_asks == 0 && shift_asks == shift_jobs
         && shift_jobs > 0 && domain_asks + previous_asks + center_asks[0] + center_asks[1] == 0
         && neighbor_loads == W * H;
-    failed += !lookups;
-    printf("changed view: %d domains and %d centers asked by the count pass, %d by the prepass, %d for %d jobs, %d by "
-        "restir_temporal reading %d stored neighbours%s\n", count_asks, centers, prepass_asks, shift_asks, shift_jobs,
-        domain_asks + previous_asks, neighbor_loads, lookups ? "" : "  FAILED");
+    failed += failedIf(!lookups,
+        "changed view: %d domains and %d centers asked by the count pass, %d by the prepass, %d for %d jobs, %d by "
+        "restir_temporal reading %d stored neighbours", count_asks, centers, prepass_asks, shift_asks, shift_jobs,
+        domain_asks + previous_asks, neighbor_loads);
     // Unqueued, restir_temporal makes each pixel's two shifts itself: the queued round's output bit for bit, reading no
     // stored neighbour or shift slot
     moved = 1;
@@ -412,9 +405,9 @@ int main() {
     int differ = 0;
     for (int i = 0; i < W * H; i++) differ += memcmp(&from_queue[i], &reused[i], sizeof(Reservoir)) != 0;
     const bool inline_round = differ == 0 && slot_reads == 0 && neighbor_loads == 0;
-    failed += !inline_round;
-    printf("unqueued temporal round: %d of %d pixels differ from the queued round's, %d slots and %d neighbours "
-        "read%s\n", differ, W * H, slot_reads, neighbor_loads, inline_round ? "" : "  FAILED");
+    failed += failedIf(!inline_round,
+        "unqueued temporal round: %d of %d pixels differ from the queued round's, %d slots and %d neighbours read",
+        differ, W * H, slot_reads, neighbor_loads);
     // Initial pass: a domain per path by its seed, missed paths to the consumer keeping c = 1, the winner's hit stored,
     // and ReSTIR off summing every path
     const auto initial_pass = [&]() {
@@ -444,10 +437,10 @@ int main() {
     for (const auto& c : added) summed += fabsf(c.x - 1) < 1e-6f && c.w == 1;
     const bool initial = asked_seeds.size() == 4 * W * H && seeds_off == 0 && hits_off == 0 && colored == 0
         && missed_paths == 4 * W * H && unmet == W * H && summed == W * H;
-    failed += !initial;
-    printf("initial pass: %d of %zu domains off their path's seed, %d winners' hits off, %d missed paths, %d of %d "
-        "all-missed pixels kept, %d of %d summed to 1%s\n", seeds_off, asked_seeds.size(), hits_off, missed_paths,
-        unmet, W * H, summed, W * H, initial ? "" : "  FAILED");
+    failed += failedIf(!initial,
+        "initial pass: %d of %zu domains off their path's seed, %d winners' hits off, %d missed paths, %d of %d "
+        "all-missed pixels kept, %d of %d summed to 1", seeds_off, asked_seeds.size(), hits_off, missed_paths, unmet,
+        W * H, summed, W * H);
     // The camera medium's glow of 4 paths, 0.2 each, adds 0.2; missed paths' colours, 0.5 each at the paths' share, add
     // 0.5 with the glow in one call per pixel
     path_glow = Vector<float, 3>(0.2f, 0.2f, 0.2f), add_calls = 0;
@@ -461,9 +454,9 @@ int main() {
     for (const auto& c : added) seen += fabsf(c.x - 0.5f) < 1e-6f;
     path_glow = missed_color = Vector<float, 3>(0, 0, 0), all_miss = false;
     const bool shared = glowing == W * H && seen == W * H && glow_calls == W * H && add_calls == W * H;
-    failed += !shared;
-    printf("initial colour: %d of %d pixels add the glow once, %d of %d their missed paths' colour, %d and %d "
-        "calls%s\n", glowing, W * H, seen, W * H, glow_calls, add_calls, shared ? "" : "  FAILED");
+    failed += failedIf(!shared,
+        "initial colour: %d of %d pixels add the glow once, %d of %d their missed paths' colour, %d and %d calls",
+        glowing, W * H, seen, W * H, glow_calls, add_calls);
     // Count and prepass trace no target, an unchanged view none at all; a target missing at the shift runs none
     unchanged = false, scenes = true, moved = 1;
     using Pass = void (*)(Vector<uint32_t, 3>, uint32_t);
@@ -483,19 +476,17 @@ int main() {
     previous_unseen = false, moved = 0;
     const bool lazy = changed_temporal == 0 && changed_spatial == 0 && unchanged_temporal == 0 && walked == 0
         && shifted_previous == W * H;
-    failed += !lazy;
-    printf("judging jobs: %d and %d targets traced in a changed scene, %d unchanged; unseen targets %d walks, %d "
-        "previous-scene shifts%s\n", changed_temporal, changed_spatial, unchanged_temporal, walked, shifted_previous,
-        lazy ? "" : "  FAILED");
+    failed += failedIf(!lazy,
+        "judging jobs: %d and %d targets traced in a changed scene, %d unchanged; unseen targets %d walks, %d "
+        "previous-scene shifts", changed_temporal, changed_spatial, unchanged_temporal, walked, shifted_previous);
     // Spatial reuse's colour to the consumer unclamped, without the primary surface
     for (int i = 0; i < W * H; i++)
         ::temporal[i].f = Vector<float, 3>(1e9f, 1e9f, 1e9f), ::temporal[i].c = 1, added[i] = Vector<float, 4>(0);
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) restir_spatial_hook(Vector<uint32_t, 3>(x, y, 0));
     int unclamped = 0, offered = 0;
     for (int i = 0; i < W * H; i++) offered += ::temporal[i].w > 0, unclamped += added[i].x > 65519 && added[i].w == 0;
-    failed += unclamped != offered;
-    printf("spatial colour: %d of %d pixels above 65519 to addColor%s\n", unclamped, offered,
-        unclamped != offered ? "  FAILED" : "");
+    failed += failedIf(unclamped != offered, "spatial colour: %d of %d pixels above 65519 to addColor", unclamped,
+        offered);
     // The sample selected stored whole, with its shifted target and the confidences' sum; a frame whose reservoirs nobody
     // reads stores and loads none, its colour the same bit for bit
     for (int i = 0; i < W * H; i++) {
@@ -524,9 +515,9 @@ int main() {
     }
     const bool whole = own > 0 && others > 0 && mixed == 0 && stores[1] == W * H && stores[0] == 0 && loads[0] == 0
         && loads[1] <= W * H && !memcmp(colors[0].data(), colors[1].data(), sizeof(added));
-    failed += !whole;
-    printf("spatial reservoirs: %d own and %d neighbours' samples selected, %d not whole; %d stored by %d loads, %d by %d "
-        "where nobody reads them%s\n", own, others, mixed, stores[1], loads[1], stores[0], loads[0], whole ? "" : "  FAILED");
+    failed += failedIf(!whole,
+        "spatial reservoirs: %d own and %d neighbours' samples selected, %d not whole; %d stored by %d loads, %d by %d "
+        "where nobody reads them", own, others, mixed, stores[1], loads[1], stores[0], loads[0]);
     // Asked for more neighbours than the 3 a pixel has, it takes these
     shifted_f = 1, neighbours = 5;
     for (auto& color : added) color = Vector<float, 4>(0);

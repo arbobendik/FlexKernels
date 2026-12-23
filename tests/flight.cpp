@@ -30,15 +30,12 @@ int main() {
         const double mp = pass[k] / N, mf = first[k] / N;
         const double sp = sqrt((pass2[k] / N - mp * mp) / N), sf = sqrt((first2[k] / N - mf * mf) / N);
         const bool ok = fabs(mp - tp) < 4 * sp && fabs(mf - tf) < 4 * sf;
-        failed += !ok;
-        printf("channel %d: unscattered %.5f +- %.5f of %.5f, first scattered %.5f +- %.5f of %.5f%s\n", k, mp, sp, tp,
-            mf, sf, tf, ok ? "" : "  FAILED");
+        failed += failedIf(!ok, "channel %d: unscattered %.5f +- %.5f of %.5f, first scattered %.5f +- %.5f of %.5f", k,
+            mp, sp, tp, mf, sf, tf);
     }
     const double mz = z1 / N, mz2 = z2 / N, sz = sqrt(1.0 / 3 / N), sz2 = sqrt((z4 / N - mz2 * mz2) / N);
     const bool iso = fabs(mz) < 4 * sz && fabs(mz2 - 1.0 / 3) < 4 * sz2;
-    failed += !iso;
-    printf("isotropic: z mean %.5f +- %.5f, z^2 mean %.5f +- %.5f of 0.33333%s\n", mz, sz, mz2, sz2,
-        iso ? "" : "  FAILED");
+    failed += failedIf(!iso, "isotropic: z mean %.5f +- %.5f, z^2 mean %.5f +- %.5f of 0.33333", mz, sz, mz2, sz2);
     // Henyey-Greenstein: 2 * PI * integral_-1^1 p(mu) dmu = 1, PDF = p(mu), E[mu] = g
     for (const float g : {-0.9f, -0.3f, 0.3f, 0.9f}) {
         const int M = 1 << 16, K = 1 << 20;
@@ -56,9 +53,9 @@ int main() {
         }
         const double mean = mu1 / K, se = sqrt((mu2 / K - mean * mean) / K);
         const bool ok = fabs(integral - 1) < 1e-4 && misfits == 0 && fabs(mean - g) < 4 * se;
-        failed += !ok;
-        printf("Henyey-Greenstein g %.1f: integral %.6f of 1, mean mu %.5f +- %.5f of %.1f, %d densities off%s\n", g,
-            integral, mean, se, g, misfits, ok ? "" : "  FAILED");
+        failed += failedIf(!ok,
+            "Henyey-Greenstein g %.1f: integral %.6f of 1, mean mu %.5f +- %.5f of %.1f, %d densities off", g, integral,
+            mean, se, g, misfits);
     }
     return failed;
 }

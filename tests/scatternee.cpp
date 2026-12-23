@@ -58,9 +58,8 @@ int main() {
         }
         const double mean = sum / N, se = sqrt((sum2 / N - mean * mean) / N);
         const bool ok = fabs(mean - omega) < 4 * se && hook_filling == 9 && emission_misfits == 0;
-        failed += !ok;
-        printf("ray along (%g, %g, %g): %.5f +- %.5f of %.5f sr%s\n", dir.x, dir.y, dir.z, mean, se, omega,
-            ok ? "" : "  FAILED");
+        failed += failedIf(!ok, "ray along (%g, %g, %g): %.5f +- %.5f of %.5f sr", dir.x, dir.y, dir.z, mean, se,
+            omega);
     }
     {
         from = V(0, 0, 2);
@@ -78,8 +77,7 @@ int main() {
         }
         const double mean = sum / N, se = sqrt((sum2 / N - mean * mean) / N);
         const bool ok = fabs(mean - behind) < 4 * se && emission_misfits == 0;
-        failed += !ok;
-        printf("from behind the light: %.5f +- %.5f of %.5f sr%s\n", mean, se, behind, ok ? "" : "  FAILED");
+        failed += failedIf(!ok, "from behind the light: %.5f +- %.5f of %.5f sr", mean, se, behind);
         from = V(0, 0, 0);
     }
     int unlike = 0;
@@ -105,8 +103,8 @@ int main() {
         split = fmin(split, escapeWeight_0(0.25f / 3.14159265f, dir));
     }
     const bool whole = least == 1 && split < 1;
-    failed += !whole;
-    printf("escape after scattering: least weight %.5f of 1 (a vertex of density 1/(4 pi) would weigh %.5f)%s\n", least,
-        split, whole ? "" : "  FAILED");
+    failed += failedIf(!whole,
+        "escape after scattering: least weight %.5f of 1 (a vertex of density 1/(4 pi) would weigh %.5f)", least,
+        split);
     return failed;
 }
