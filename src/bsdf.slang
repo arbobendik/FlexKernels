@@ -1724,8 +1724,8 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return vertexEta(refractive, n_dot_v);
 }
 
-// Colour at accumulation: f_c = w_c(λ) / p(λ) * upsample(f, λ), f a spectral path's throughput times the radiance
-// it meets; RGB paths (wavelength 0) unchanged
+// Colour at accumulation: f_c = w_c(λ) / p(λ) * upsample(f, λ), f the light a path of λ's indices brings by the scene's
+// three colours: E_λ[f_c] = f_c, so that tints and media multiply as on any path; of wavelength 0 unchanged
 [CudaDeviceExport] public func pathColor(f: float3, weight: float3, wavelength: float) -> float3 {
     if (wavelength > 0.0f) {
         return weight * upsample(f, wavelength);
@@ -1983,8 +1983,9 @@ public func closureWeight(offset: uint, k: uint) -> float {
 // MIS weighs sampleClosures' directions by, the same toward a light and toward a sampled direction: each closure's
 // lobes as BSDF weighs them by the microfacets sampleBSDF draws for it from random_state, as a material's light sample
 // weighs its own, so a light sample's terms match what sampling the closure reaches
+// AT: with the colours of the wavelength, as Bidirectional takes them past dispersive glass
 // => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
-[ForceInline] func closuresLobes<let TERMS: bool = true>(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
+[ForceInline] func closuresLobes<let TERMS: bool = true, let AT: bool = false>(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
     wavelength: float, refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6],
     out density: float) {
     terms = {};
@@ -1998,9 +1999,9 @@ public func closureWeight(offset: uint, k: uint) -> float {
         return;
     }
     for (var k: uint = 0u; k < count; k++) {
-        let closure: Material = closureMaterial(offset, k);
-        let material: Material = pathMaterial(closure, wavelength);
-        let eta: float2 = wavelengthEta(closure, dot(n, negate(in_dir)), wavelength); // Its own IOR's
+        var material: Material = closureMaterial(offset, k);
+        let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
+        if (AT) material = pathMaterial(material, wavelength);
         float3 throughputs[6];
         float lp[6];
         BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state),
@@ -2062,9 +2063,8 @@ struct ClosurePick {
 #ifdef FK_BDPT
     picked.index = pick;
 #endif
-    let closure: Material = closureMaterial(offset, pick);
-    picked.material = pathMaterial(closure, wavelength);
-    picked.eta = wavelengthEta(closure, dot(smooth_n, negate(in_dir)), wavelength);
+    picked.material = closureMaterial(offset, pick);
+    picked.eta = wavelengthEta(picked.material, dot(smooth_n, negate(in_dir)), wavelength);
     picked.facets = drawFacets(in_dir, smooth_n, picked.material, random_state);
     return picked;
 }
@@ -2076,7 +2076,7 @@ struct ClosurePick {
     for (var k: uint = 0u; k < count; k++) {
         let closure: Material = closureMaterial(offset, k);
         let eta: float2 = wavelengthEta(closure, n_dot_v, wavelength);
-        nee = nee || neeDecision(pathMaterial(closure, wavelength), n_dot_v, eta.x, eta.y);
+        nee = nee || neeDecision(closure, n_dot_v, eta.x, eta.y);
     }
     return nee;
 }

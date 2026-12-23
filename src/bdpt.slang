@@ -173,7 +173,7 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
     var pdfs: float[6];
     if ((fullTarget() && surfaceClosureCount(faced) >= 2u)) {
         var density: float;
-        closuresLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
+        closuresLobes<true, true>(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
             wavelength, refracted, faced.random_state, terms, pdfs, density);
     } else {
         let material: Material = pathMaterial(faced.material, wavelength);
@@ -1069,7 +1069,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
             if (!(total > 0.0f)) {
                 break;
             }
-            material = pick.material;
+            material = pathMaterial(pick.material, wavelength);
             facets = pick.facets;
             eta = pick.eta;  // The picked closure's own IOR's, for its sample and its delta
             picked = pick.index;
@@ -1674,7 +1674,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
                 surfaceClosureCount(faced), wavelength, faced.random_state);
             total = picked.total;
-            material = picked.material;
+            material = pathMaterial(picked.material, wavelength);
             facets = picked.facets;
             eta = picked.eta;  // The picked closure's own IOR's
         } else {
