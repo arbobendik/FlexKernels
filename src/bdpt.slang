@@ -598,7 +598,7 @@ func bdptSplat<S: IScene>(scene: S, vertex: BdptVertex, start: BdptStart, scale:
         color += vertex.beta * f[k] * cos_y * seen.importance / seen.pdf * transmitted
             * bdptSky(scene, start, vertex, k, vertex.index - 1u) * bdptStrategy(1.0f / (1.0f + w_light), 3u);
     }
-    scene.splat(seen.raster, pathColor(color, spectral_weight, hero) * scale);
+    scene.splat(seen.raster, finite(pathColor(color, spectral_weight, hero) * scale));
 }
 
 // A light subpath's start: the sky, the sun or an emitter of the light tree by the host's shares. An emitter's uniform
@@ -1825,9 +1825,9 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
                 var met: float3 = float3(0.0f);
                 var glow: float3 = float3(0.0f);
                 bdptSample(scene, path, seed, last, share, count, lights, start, hero, parts, met, glow);
-                color += by * pathColor(met, spectral_weight, hero);
+                color += by * finite(pathColor(met, spectral_weight, hero));
                 // Once a sample, its other parts seeing directly the same
-                if (scene.passUsed() && part == 0u) scene.viewedLight(UINT_MAX, glow * scale);
+                if (scene.passUsed() && part == 0u) scene.viewedLight(UINT_MAX, finite(glow) * scale);
             }
         }
     }
