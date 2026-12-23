@@ -29,7 +29,8 @@
 // its lamp, past a clear body, its image known; F a flat matte sheet of 1 along no axis, 1e-4 below a tinted pane under
 // an even sky, lifted by its corners; Y a matte plate below a rectangle lying in a tilted black ceiling of edge 100,
 // met in single precision; Z a plate below a clear pane and right above that a soft lamp, its image known; U a's walls
-// with bumps of 35 degrees, one glossy, one clear coated, and a lamp without size.
+// with bumps of 35 degrees, one glossy, one clear coated, and a lamp without size; 5 a's box open to a sky dimmer by the
+// clear panes on the way to it, two of them before the camera.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -114,6 +115,7 @@ static bool skipped = false;        // Whether instances 2 and 3 are no surface 
 static bool hairy = false;          // Whether instance 2 is hair scattering alike all round (I)
 static bool relief = false;         // Whether the normals painted are a relief's, a groove (U)
 static bool by_path = false;        // Whether the world reads Light Path (H)
+static bool passed_seen = false;     // Whether the world is dimmer by the straight passes to it, its camera's rays told apart (5)
 static bool limited = false;        // Whether the first lamp or the sky has a limit of bounces of its own (W, X)
 static uint32_t limit = 0xFFFFFFFFu;  // That limit, none by default
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
@@ -258,7 +260,7 @@ static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f, single = strchr("LMPY", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     deepening = id == 'Q', volumes = strchr("pqGQ", id), dispersion_on = strchr("rRS", id);
-    backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN", id), limited = strchr("WX", id), hairy = id == 'I', relief = id == 'U', skipped = id == 'T';
+    backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN5", id), passed_seen = id == '5', limited = strchr("WX", id), hairy = id == 'I', relief = id == 'U', skipped = id == 'T';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -310,7 +312,7 @@ static void buildScene(char id) {
     } else {
         const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
             green = wall(V(0.1f, 0.5f, 0.1f));
-        const bool open = strchr("jlBHIX", id);
+        const bool open = strchr("5jlBHIX", id);
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
         if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
@@ -370,6 +372,14 @@ static void buildScene(char id) {
         }
         if (id == 'H') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.4f));
         if (id == 'I') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, lambert(V(0.9f, 0.7f, 0.5f)));
+        // Two clear panes before the camera alone, past which a sky above the box lights it, and a lamp in it
+        if (id == '5') {
+            for (const float z : {2.8f, 2.9f}) addQuad(3, V(-1, -1, z), V(1, -1, z), V(1, 1, z), V(-1, 1, z), glass(1.0f), V(0, 0, 1));
+            setSky(16, 8, ZERO);
+            for (const int x : {3, 4}) for (const int y : {3, 4}) sky_texels[y * 16 + x] = V(12, 10, 8);
+            p_sky = 0.5f;
+            lamps.push_back({V(-0.3f, 0.1f, -0.3f), ZERO, ZERO, 0.15f, 0, V(3, 4, 5)});
+        }
         if (id == 'j' || id == 'B' || id == 'H' || id == 'I' || id == 'X') {
             // The sky alone, bright about +y above the open ceiling
             setSky(16, 8, V(0.25f, 0.3f, 0.45f));
@@ -883,6 +893,8 @@ static std::vector<uint32_t> trace_log;
 static bool trace_on = false;
 static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which the walks never should
 static long crooked_surfaces = 0;  // Asked along no unit direction, as one of two points rounding to one is
+// Of what 5's camera rays meet, told of bounces, or a lamp not of the two panes before it
+static long mistold = 0;
 static long transmitted = 0, met = 0;  // Surfaces a transmitted ray met, of all met by paths
 static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool with_lamps, float max_len, bool surface, Hit left, bool, uint32_t = 30,
@@ -943,9 +955,9 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2 filling, 
     fog(l);
     return attenuated(through, extinction, l - before);
 }
-Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t lobe, V dir, V2) {
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t lobe, V dir, V2) {
     crooked_surfaces += dotv(dir, dir) != 0 && !(fabsf(lengthv(dir) - 1) < 1e-3f);
-    met++, transmitted += lobe == 1;
+    met++, transmitted += lobe == 1, mistold += passed_seen && lobe == 3 && (depth & 0xFFFFu) != 0;
     if (hit.is_point_light) {
         lamp_surfaces++;
         Surface none = {};
@@ -983,8 +995,9 @@ Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
 static bool lightReaches(uint32_t depth) { return !limited || limit == NONE || (depth & 0xFFFFu) <= limit + 1; }
 bool fcptPassesSeen() { return by_path || limited; }
 uint32_t HookScene_lampLimit_0(uint32_t k) { return limited && k == 0 ? limit : NONE; }
-V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t depth, uint32_t, float) {
+V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t depth, uint32_t lobe, float) {
     const Lamp& l = lamps[k];
+    mistold += passed_seen && lobe == 3 && depth != 2u << 16;
     if (k == 0 && !lightReaches(depth)) return ZERO;
     return l.shape == 0 || l.shape == 3 || dotv(dir, crossv(l.a, l.b)) > 0 ? l.L : ZERO;
 }
@@ -1048,7 +1061,8 @@ uint32_t HookScene_triangleOffset_0(uint32_t instance) { return offsets[instance
 // H's sky by the ray's kind and depth, as a world reading Light Path: camera rays (LOBE_NONE) 5 times, glossy ones half
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (!lightReaches(depth + 1)) return ZERO;
-    return scaled(sky(dir), !by_path ? 1 : (lobe == 3 ? 5 : lobe == 2 || lobe == 5 ? 0.5f : 1) / ((depth + 1) & 0xFFFFu));
+    return scaled(sky(dir), !by_path ? 1 : (lobe == 3 ? 5 : lobe == 2 || lobe == 5 ? 0.5f : 1) / ((depth + 1) & 0xFFFFu)
+        / (passed_seen ? 1 + ((depth + 1) >> 16) : 1));
 }
 Vector<float, 4> HookScene_environmentCdf_0(U2 cell) {
     return sky_w ? sky_cdf[cell.y * (sky_w + 1) + cell.x] : Vector<float, 4>(0, 0, 0, 0);
@@ -1378,7 +1392,8 @@ static int report(const char* what, char scene, const Image& image) {
         printf("%s %c%s: %ld of %ld surfaces met by a transmitted ray%s\n", what, scene, row.c_str(), transmitted, met,
             transmitted > 0 || met == 0 ? "  FAILED" : "");
     }
-    lamp_surfaces = crooked_surfaces = transmitted = met = 0;
+    if (scene == '5') failed += line((std::string(what) + " 5 depths mistold").c_str(), double(mistold), 0, 0, mistold == 0);
+    lamp_surfaces = mistold = crooked_surfaces = transmitted = met = 0;
     return failed;
 }
 // Differences b - a in combined standard errors: the image's by channel past 4, blocks' and pixels' past 3
@@ -1549,7 +1564,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEFGHIKLMNOPQRSTUVWXYZ" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz1234589ABCDEFGHIKLMNOPQRSTUVWXYZ" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1574,7 +1589,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEFGHIKLMNOPQRSTUVWXYZ", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("1234589ABCDEFGHIKLMNOPQRSTUVWXYZ", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
