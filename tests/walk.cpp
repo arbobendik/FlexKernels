@@ -332,6 +332,8 @@ bool fcptMediaUsed() { return media; }
 static bool rough_glass = true;  // As a consumer without any may deny
 bool fcptRoughGlassUsed() { return rough_glass; }
 bool fcptDispersionUsed() { return true; }
+static bool fog_sky = true;  // Whether fog samples a mapped sky
+bool fcptFogSkyUsed() { return fog_sky; }
 bool fcptManifoldUsed() { return manifold_on; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
@@ -963,6 +965,38 @@ int main(int argc, char** argv) {
         furnace("sun in fog 0.2, volume limit 0", center, V(0, 0, -1), 0, 0.0123111280712487, failed);
         fkBounceLimits = 0x1F05F7DFu;
         furnace("sun in fog 0.2, volume limit 1", center, V(0, 0, -1), 0, 0.014264, failed);
+        // White fog under an even sky, which its vertices sample too: 1, and those samples replayed on their own domains
+        sun = false, sky = 1, bounces = 16, fkBounceLimits = 0x1F7DF7DFu;
+        std::vector<std::pair<Domain, Reservoir>> foggy;
+        keeping = &foggy;
+        furnace("white fog under the sky", center, V(0, 0, -1), 0, 1, failed);
+        keeping = nullptr;
+        int again = 0, off = 0;
+        for (const auto& [dom, r] : foggy) {
+            if ((r.path >> 12 & 7) != 4 || !(r.f[0] > 0)) continue;  // Its type END_SKY
+            Selection sel = {};
+            again++, off += !(fabsf(walk_hook(dom, r, true, 1, &sel).f[0] - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += again == 0 || off > 0;
+        printf("sky sampled in fog, replayed: %d, %d differ%s\n", again, off, again == 0 || off > 0 ? "  FAILED" : "");
+        // Without its sample phase rays alone bring the sky, 1 as well; under glass, which stops every sample, the same light
+        // to the digit, by a sky of one bright texel too
+        fog_sky = false;
+        furnace("white fog, its sky unsampled", center, V(0, 0, -1), 0, 1, failed);
+        const auto glassy = scene;
+        scene[0].material = dielectric(1.5f);
+        for (const float texel : {0.0f, 50.0f}) {
+            double seen_by[2];
+            sun_rad = texel;
+            for (const bool sampled : {true, false}) {
+                fog_sky = sampled;
+                seen_by[sampled] = furnace(sampled ? "fog in glass, sky sampled" : "fog in glass, unsampled", center, V(0, 0, -1), 0, NAN, failed);
+            }
+            const bool bad = !(seen_by[0] == seen_by[1] && seen_by[0] > 0);
+            failed += bad;
+            printf("fog in glass under a mapped sky: %.9g unsampled, %.9g sampled%s\n", seen_by[0], seen_by[1], bad ? "  FAILED" : "");
+        }
+        fog_sky = true, sun_rad = 0, scene = glassy;
         // Kinds as Cycles counts them, by lobe and passing through: diffuse, glossy, transmission
         const uint32_t table[][3] = {{0, 0, 0}, {0, 1, 12}, {1, 0, 12}, {2, 0, 6}, {4, 0, 0}, {5, 0, 6}, {6, 0, 0}};
         int wrong = 0;
