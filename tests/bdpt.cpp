@@ -320,7 +320,7 @@ static void buildScene(char id) {
         if (id == 'g') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.0f));
         if (id == 'h') {
             Material m = glass(1.5f);
-            m.roughness = 0.3f;
+            m.roughness = 0.8f;
             addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
         }
         if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
@@ -1304,7 +1304,7 @@ static int densities() {
         if (dotv(h, n) < 0) h = scaled(h, -1);
         FixedArray<V, 6> throughputs;
         FixedArray<float, 6> pdfs;
-        BSDF(in, out, n, m, 1, 1.5f, refracted, Facets{h, ZERO}, &throughputs, &pdfs);
+        BSDF(in, out, n, m, 1, 1.5f, refracted, Facets{h, ZERO}, 0, &throughputs, &pdfs);
         double due = 0;
         for (int i = 0; i < 6; i++) if (pdfs[i] > 0) due += pdfs[i];
         const V got = bdptLobesDensity_0(in, out, n, &m, V2(1, 1.5f), refracted);
