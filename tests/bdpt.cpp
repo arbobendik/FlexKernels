@@ -28,7 +28,8 @@
 // beside a rectangle of none, X j's sky limited so, a clear pane in both, no bounce; Q a plate in fog thinning toward
 // its lamp, past a clear body, its image known; F a flat matte sheet of 1 along no axis, 1e-4 below a tinted pane under
 // an even sky, lifted by its corners; Y a matte plate below a rectangle lying in a tilted black ceiling of edge 100,
-// met in single precision; Z a plate below a clear pane and right above that a soft lamp, its image known.
+// met in single precision; Z a plate below a clear pane and right above that a soft lamp, its image known; 0 a's walls
+// with bumps of 35 degrees, one glossy, one clear coated, and a lamp without size.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -112,6 +113,7 @@ static bool apart = false;          // Whether a shadow ray passes what a path's
 static bool covered = true;         // Whether D and E have their pane
 static bool skipped = false;        // Whether instances 2 and 3 are no surface to their shader (T)
 static bool hairy = false;          // Whether instance 2 is hair scattering alike all round (I)
+static bool relief = false;         // Whether the normals painted are a relief's, a groove (0)
 static bool by_path = false;        // Whether the world reads Light Path (H)
 static bool limited = false;        // Whether the first lamp or the sky has a limit of bounces of its own (W, X)
 static uint32_t limit = 0xFFFFFFFFu;  // That limit, none by default
@@ -258,7 +260,7 @@ static void buildScene(char id) {
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     deepening = id == 'Q' || id == 'U', volumes = strchr("pqGQU", id), dispersion_on = strchr("rRSJU", id);
     deepened_scatter = id == 'U' ? V(0.2f, 0.7f, 2) : ZERO, deepened_extinction = id == 'U' ? deepened_scatter : ONE;
-    backfacing_black = id == 't', apart = strchr("BDENJ", id), by_path = strchr("HN", id), limited = strchr("WX", id), hairy = id == 'I', skipped = id == 'T';
+    backfacing_black = id == 't', apart = strchr("BDENJ", id), by_path = strchr("HN", id), limited = strchr("WX", id), hairy = id == 'I', relief = id == '0', skipped = id == 'T';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -623,6 +625,17 @@ static void buildScene(char id) {
             level(4, 0.7f, 4, 2, metal(V(0.9f, 0.9f, 0.9f), 0), -1);
         }
         if (id == '9') for (Tri& t : tris) if (t.instance == 0 && t.n.x < -0.5f) t.na = t.nb = t.nc = V(0.5f, 0, -0.8660254f);
+        if (relief) {
+            // Every face of the box leaning by 35 degrees to one side in one half and to the other in the other
+            for (Tri& t : tris) if (t.instance == 0) {
+                const V along = unit(fabsf(t.n.y) > 0.5f ? V(1, 0, 0.6f) : crossv(t.n, V(0.4f, 1, 0)));
+                t.na = t.nb = t.nc = scaled(t.n, 0.8191520f) + scaled(along, t.local % 2 ? 0.5735764f : -0.5735764f);
+                if (fabsf(t.n.x) > 0.5f) t.m.ior = 1.5f, t.m.roughness = t.n.x > 0 ? 0 : 0.4f;
+                if (t.n.z > 0.5f) t.m.metallic = 1, t.m.roughness = 0.9f;
+                if (t.n.z < -0.5f) t.m = glass(1.5f), t.m.roughness = 0.4f;
+            }
+            lamps.push_back({V(0.5f, 0.6f, 0.3f), ZERO, ZERO, 0, 0, V(3, 3, 3)});
+        }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
             addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
@@ -975,6 +988,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     s.skip = skipped && (t.instance == 2 || t.instance == 3);
     if (hairy && t.instance == 2) s.hair = V(0, 1, 0), s.geometry_offset = 0;
     s.coverage = t.coverage;
+    if (relief && t.instance == 0) s.relief_n = t.n;
     s.closure_offset = t.closure_offset, s.closure_count = t.closures;
     s.encloses = t.encloses, s.volume = t.volume, s.fills = t.fills;
     return s;
@@ -1071,6 +1085,7 @@ bool fcptLampsUsed() { return !lamps.empty(); }
 bool fcptShadowsApart() { return apart; }
 bool fcptWorldReadsPath() { return by_path || limited; }
 bool fcptHairUsed() { return hairy; }
+bool fcptReliefUsed() { return relief; }
 // I's hair, alike all round: f cos = albedo / (4 PI), white under a sky of 1 as bright as it
 SampleBSDF HookScene_connectHair_0(V, V albedo, V, V, V out) {
     return SampleBSDF{out, albedo, 0, false, 2, 0.25f / PI_F};
@@ -1563,7 +1578,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEFGHIJKLMNOPQRSTUVWXYZ" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz0123489ABCDEFGHIJKLMNOPQRSTUVWXYZ" : value;
         else if (key == "apart") parts_apart = atoi(value.c_str());
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
@@ -1589,7 +1604,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEFGHIJKLMNOPQRSTUVWXYZ", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("0123489ABCDEFGHIJKLMNOPQRSTUVWXYZ", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
