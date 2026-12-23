@@ -67,6 +67,7 @@ struct TestScene : IScene {
     }
     bool shadowsApart() { return false; }
     bool flagsEscapes() { return true; }
+    bool reliefUsed() { return true; }
     bool passUsed() { return true; }
     void viewedLight(uint item, float3 light) {}
     bool clears(float share) { return false; }
