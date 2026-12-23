@@ -57,7 +57,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (Weights lobeWeights)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (Facets drawFacets)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (ToonProfile toonProfile|SheenProfile sheenProfile)\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (CoatFrame coatFrame|float3  coatSeries)\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (CoatFrame coatFrame)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float (toonP|toonIntegral|coatFresnel))\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  (diffuse|refract|reflect|sheenVelvet|toon|coat)BSDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (SampleBSDF [a-zA-Z]+Sample|float [a-zA-Z]+PDF)\(/__device__ __forceinline__ \1(/' $@

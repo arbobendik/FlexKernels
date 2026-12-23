@@ -29,14 +29,13 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     const AnisotropicFrame frame = anisotropicFrame(m, n_i);
     const SheenProfile sheen_profile = sheenProfile(v, n_i, m);
     const CoatFrame coat_frame = coatFrame(m, n_i);
-    const TermsV coat_series = coatSeries(coat_frame, m);
     TermsV h = reflectedHalf(in_dir, out_dir);
     if (lobe == 1) h = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
     const Facets facets = drawFacets(in_dir, n, m, random_init);
     // The coat's own microfacet out_dir's reflective one, over the vertex's half vector
     const TermsV coat_n = dot_0(facets.coat_h, facets.coat_h) > 0 ? reflectedHalf(in_dir, out_dir) : TermsV{};
     const Weights w = lobeWeights(in_dir, v, n_i, facets.h, facets.coat_h, h, coat_n, frame, sheen_profile, coat_frame,
-        coat_series, m, eta_i, eta_o);
+        m, eta_i, eta_o);
     float pdf;
     TermsV throughput;
     if (lobe == 0) {
