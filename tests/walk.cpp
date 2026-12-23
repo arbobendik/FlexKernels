@@ -1633,7 +1633,7 @@ int main() {
         uint32_t state = hash(N);
         MediumRay ray = {false, 0, 0, 1e6f};
         const float at = track_0(&met, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), ZERO, V(0, 0, 1), 1e6f, &state, &weight,
-            &glowing, &ray, false, false);
+            &glowing, &ray, false, false, 0);
         const bool apart = fabs(passed / N - T) > 0.005 || fabs(glowed / N - (1 - T) / sigma) > 0.01 || !(at < 1e6f)
             || fabs(met.extinction.x - sigma / 2) > 1e-6f || keyless;
         failed += apart;
@@ -1698,7 +1698,7 @@ int main() {
                 V weight = ONE;
                 MediumRay ray = {false, 0, 0, 2.5f};
                 met[c] += (track_0(&at, fog, ZERO, V(0.48f, 0.36f, 0.8f), 2.5f, &state, &weight, &glowed, &ray, false,
-                    false) < 2.5f) * weight.x / (1 << 18);
+                    false, 0) < 2.5f) * weight.x / (1 << 18);
             }
         }
         const bool off = fabs(pass[1] - T) > 0.005 || fabs(pass[0] - T) > 0.005 || fabs(glow[1] - light) > 0.01
@@ -1742,7 +1742,7 @@ int main() {
             const V through = passing_hook(Medium{s, e}, alone, ZERO, dir, 0, d, &state, ray, false, &glow);
             Medium at = {s, e};
             state = hash(i + N);
-            const float along = track_0(&at, alone, ZERO, dir, d, &state, &weight, &glowing, &ray, false, false);
+            const float along = track_0(&at, alone, ZERO, dir, d, &state, &weight, &glowing, &ray, false, false, 0);
             kept &= at.extinction.x == e.x && at.scatter.z == s.z;
             for (int c = 0; c < 3; c++) {
                 passed[c] += double(through[c]) / N, lit[c] += double(glow[c]) / N, met[c][1] += double(glowing[c]) / N;
@@ -2487,6 +2487,22 @@ int main() {
         failed += !same;
         printf("volume alone scattering straight on: %.4f of %.4f%s\n", got, due, same ? "" : "  FAILED");
         beside = summing = false, below = ZERO, camera_fog = none, bounces = 64;
+    }
+    {
+        // Dark fog of its own extinction per channel about a dispersive ball: tracked, it dims each wavelength inside the
+        // ball as the same fog told as constant does, by exp(-extinction(λ) d)
+        camera_fog = {ZERO, V(3, 0, 0)}, summing = true;
+        scene = {{center, 1, false, dispersive, 1, false, none}};
+        for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
+            varying = false;
+            const double due = furnace("constant fog, dispersive ball", camera, center, 0.3f, NAN, failed), se = furnace_se;
+            varying = true;
+            const double got = furnace("  tracked", camera, center, 0.3f, NAN, failed);
+            const bool same = fabs(got - due) < 4 * hypot(se, furnace_se);
+            failed += !same;
+            printf("tracked fog by wavelength, %c: %.4f of %.4f%s\n", "rgb"[furnace_channel], got, due, same ? "" : "  FAILED");
+        }
+        furnace_channel = 0, varying = summing = false, camera_fog = none;
     }
     {
         // A black ball in a glowing fog in a black shell, the number of its roulette 0, as one white number in 2^24 is:
