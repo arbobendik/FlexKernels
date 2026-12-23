@@ -249,6 +249,9 @@ V HookScene_hitPosition_0(Hit hit) {
     const V on(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x));
     return s.center + scaled(on, s.radius);
 }
+// Deepening: a fog that absorbs alone, 0.05 (3 - z) up to z = 3, which a body's face is left into
+static bool deepening = false;
+static float deepened(float z) { return 0.05f * fmaxf(3 - z, 0); }
 // Shadows as flex-cuda-pt casts them where set: one layer's face passes occluderTransmittance at its smooth normal
 static bool occluder_rule = false;
 // Shadows pass index-matched clear surfaces and the uncovered share of others, media by exp(-extinction * d)
@@ -307,7 +310,7 @@ static bool lobe_world = false;
 // A sky drawn from cell (1, 0) of its 4 x 2 alone, its draws' directions held to that cell, z up
 static bool one_cell = false;
 static int cell_draws = 0, cell_misses = 0;
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2>, uint32_t, uint32_t depth, uint32_t,
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2> filling, uint32_t, uint32_t depth, uint32_t,
     bool surface, float length, float, Hit left, Hit) {
     const V from = ray.origin - segment_start;
     if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
@@ -321,6 +324,9 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint3
     const float inside = first.instance_index == 0xFFFFFFFFu && !(l < 4294967296.0f)
         ? (left.instance_index == MESH_INST ? 100.0f : 0.0f) : fminf(first.distance, l);
     const V through = scaled(shadowThrough(ray, l, surface, left), lobe_world && !(l < 4294967296.0f) ? 1 : halved(depth));
+    // Up through the deepening fog by its integral, or by the extinction handed where no key of a varying one is
+    if (deepening) return scaled(through, expf(-(filling.x == 0 ? 0.025f * (3 - ray.origin.z) * (3 - ray.origin.z)
+        / ray.unit_direction.z : extinction.x * l)));
     // Fog that casts no shadow passes them whole, those that start within it too
     for (const Shape& s : scene) {
         const V o = ray.origin - s.center;
@@ -464,7 +470,7 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
 static int outside_asked = 0, outside_misfits = 0;
 Medium HookScene_outsideMedium_0(Hit hit) {
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
-    return world;
+    return deepening ? Medium{ZERO, scaled(ONE, deepened(last_point.z))} : world;
 }
 static bool exact = false;  // The fog's extinction constant, as its majorant's sign tells
 float HookScene_majorant_0(uint32_t filling) {
@@ -476,7 +482,9 @@ static int tracked = 0, tracked_misfits = 0;
 // Stepped: a white fog whose extinction 0.3 (1 + floor(z) + 2 floor(x)) steps from cell to cell of 2^3 unit cells, each
 // bound 1.25 times its own extinction where celled
 static bool stepped = false, celled = false;
+uint32_t HookScene_outsideFills_0(Hit) { return deepening ? 0 : 0xFFFFFFFFu; }
 Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay ray, V* glow) {
+    if (deepening) return *glow = ZERO, Medium{ZERO, scaled(ONE, deepened(p.z))};
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
     const V step = scaled(ONE, 0.3f * (1 + floorf(p.z) + 2 * floorf(p.x)));
     return *glow = fog_glow, stepped ? Medium{step, step} : beside ? Medium{ONE, ONE, 0.9999f} : camera_fog;
@@ -2979,6 +2987,23 @@ int main(int argc, char** argv) {
         failed += segments == 0 || misfits > 0;
         printf("  %d fog shadow rays, %d of another length%s\n", segments, misfits, segments == 0 || misfits > 0 ? "  FAILED" : "");
         checking = sun = passes_seen = false, sky = 1, camera_fog = none;
+    }
+    {
+        // A target behind a clear body of its own medium, none, in fog that deepens toward it, from z = 3 to -3 but for the
+        // body's 1 => T = exp(-0.025 (6^2 - (3.5^2 - 2.5^2))) = exp(-0.75), with the fog taken constant past the body
+        // exp(-0.594). What it glows, and what a sun of irradiance 1 at a cosine of 0.6 lights, 1.5 of the fog's depth up
+        varying = deepening = summing = seen = true, resampled = cdf = false, bounces = 1, sky = 0;
+        camera_fog = {ZERO, scaled(ONE, 0.31f)}, lamp_radius = lamp_glow = 0;
+        for (const bool body : {false, true}) {
+            const double passed = exp(body ? -0.75 : -0.9);
+            scene = {{V(0, 0, -4), 1, false, lambert(0, 1), 1, false, none}};
+            if (body) scene.push_back({ZERO, 0.5f, false, dielectric(1), 1, true, none});
+            furnace(body ? "deepening fog past a body" : "deepening fog", camera, center, 0, passed, failed);
+            scene[0].material = lambert(0.5f, 0), sun = true, sun_pos = V(8000, 0, 6000);
+            furnace("  lit by a sun", camera, center, 0, 0.5 / M_PI * 0.6 * exp(-1.5) * passed, failed);
+            sun = false;
+        }
+        varying = deepening = summing = seen = false, sky = 1, camera_fog = none, sun_pos = SUN, bounces = 64;
     }
     {
         // Subsurface scattering at Blender's limits, 12 bounces, 4 diffuse, 4 glossy, none in a volume: white returns all
