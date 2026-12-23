@@ -23,7 +23,8 @@
 // two outside at that wall and a rectangle 1e-5 off it; P a matte plate 0.1 before a tilted glowing square of edge 40,
 // lit as its geometry tells, its rays met in single precision, as L's and M's; O a rectangle, a ball lamp and another
 // in a row, V the first two in one another, a ball lamp cutting
-// them and one about all and the camera, before a mirror.
+// them and one about all and the camera, before a mirror; S a floor below a tinted pane that parts light a little, below
+// one of another tint, below a ball lamp.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -98,7 +99,7 @@ static V environment_color = ZERO;     // Black world: ambient and missed rays
 static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is in
 static float at = 0;                // The scene's triangles and its camera moved by this along each axis
 static bool volumes = false;        // Whether the scene has volumes (p, q)
-static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
+static bool dispersion_on = false;  // fcptDispersionUsed(), scenes r's and S's
 static bool apart = false;          // Whether a shadow ray passes what a path's ray doesn't (scenes B, D, E)
 static bool covered = true;         // Whether D and E have their pane
 static bool skipped = false;        // Whether instances 2 and 3 are no surface to their shader (T)
@@ -245,7 +246,7 @@ static float lift = 1e-4f;  // Of a ray's start off its surface
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f, single = strchr("LMP", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    volumes = id == 'p' || id == 'q' || id == 'G', dispersion_on = id == 'r';
+    volumes = id == 'p' || id == 'q' || id == 'G', dispersion_on = strchr("rS", id);
     backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN", id), hairy = id == 'I', skipped = id == 'T';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
@@ -502,6 +503,16 @@ static void buildScene(char id) {
             if (id == 'L') lamps.push_back({V(0.5f, 0.3f, z), V(x, 0, 0), V(0, -x, 0), 0, 1, V(8, 8, 8)});
             addQuad(1, V(-x, y - x, z), V(x, y - x, z), V(x, y + x, z), V(-x, y + x, z), lambert(ZERO, 8),
                 V(0, 0, side));
+        }
+        if (id == 'S') {
+            tris.clear(), offsets.clear();
+            addQuad(0, V(-6, 0, -6), V(6, 0, -6), V(6, 0, 6), V(-6, 0, 6), lambert(V(0.5f, 0.5f, 0.5f)), V(0, 1, 0));
+            addBox(1, V(0, 1.5f, 0), V(3, 0.05f, 3), 0, glass(1.5f, V(0.9f, 0.3f, 0.1f)));
+            Material m = glass(1.5f, V(0.3f, 0.8f, 0.5f));
+            m.dispersion = 0.1f;
+            addBox(2, V(0, 1.2f, 0), V(3, 0.1f, 3), 0, m);
+            lamps.push_back({V(0, 2.2f, 0), ZERO, ZERO, 0.5f, 0, V(3, 5, 6)});
+            camera = Camera{V(0, 0.55f, 0), V(1.2f, 0, 0), V(0, 0, -1.2f), V(0, -1, 0)};
         }
         if (id == 'O' || id == 'V') {
             tris.clear(), offsets.clear();
@@ -1386,7 +1397,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCDEGHIKLMNOPTV" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCDEGHIKLMNOPSTV" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1411,7 +1422,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities();
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEGHIKLMNOPTV", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEGHIKLMNOPSTV", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1548,6 +1559,21 @@ int main(int argc, char** argv) {
                     const double mean = image->whole[0].mean(), error = image->whole[0].se();
                     failed += line(image == &pt ? "pt L of its geometry" : "bdpt L of its geometry", mean, error, truth,
                         fabs(mean - truth) < 0.005 * truth + 3 * error);
+                }
+            }
+            if (scene == 'S') {
+                // So little parting leaves each colour that of panes that part none, by the same random numbers
+                dispersion_on = false;
+                for (Tri& t : tris) t.m.dispersion = 0;
+                for (const int kernel : {0, 1}) {
+                    const Image& image = kernel ? bd : pt;
+                    if (!image.frames) continue;
+                    const Image whole = render(kernel, spp);
+                    for (int c = 1; c < 4; c++) {
+                        const double mean = image.whole[c].mean(), due = whole.whole[c].mean();
+                        failed += line(kernel ? "bdpt S of panes alike" : "pt S of panes alike", mean, image.whole[c].se(),
+                            due, fabs(mean - due) < 0.05 * due);
+                    }
                 }
             }
             if (scene == 'P') {
