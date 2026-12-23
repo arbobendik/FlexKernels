@@ -1079,9 +1079,18 @@ int main(int argc, char** argv) {
             {center, 2, false, dielectric(1), 1, false, none},
             {center, 4, true, lambert(0, 1), 1, false, none}};
         furnace("diffuse limit 0, past a clear shell", camera, center, 0.3f, 1, failed);
+        // A metal has no diffuse lobe: a limit of diffuse bounces takes nothing of what bounces about in a bowl of it
+        scene = {{center, 5, true, {ONE, ZERO, 1, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO}, 1, false, none},
+            {center, 8, true, lambert(0, 1), 1, false, none}};
+        scene[0].axis = V(0, 0, -1), scene[0].cap = -0.5f;
+        const double limited = furnace("bowl of metal, diffuse limit 0", inside, center, 0.5f, NAN, failed);
+        fkBounceLimits = 0x1F7DF7DFu;
+        const double whole = furnace("  as without a limit", inside, center, 0.5f, NAN, failed);
+        failed += limited != whole;
+        if (limited != whole) printf("  FAILED: the limit takes %.5f\n", whole - limited);
         // Translucency is transmission: a translucent sphere's two passes light it under transmission limit 1 alone
-        scene[0].material = Material{ZERO, ZERO, 1, 0, 0, 1, ONE, ONE, 1, ONE, ZERO, 0.5f, 0, 0, ZERO};
-        scene.erase(scene.begin() + 1);
+        scene = {{center, 1, false, Material{ZERO, ZERO, 1, 0, 0, 1, ONE, ONE, 1, ONE, ZERO, 0.5f, 0, 0, ZERO}, 1, false, none},
+            {center, 4, true, lambert(0, 1), 1, false, none}};
         fkBounceLimits = 0x1F7C17C0u;
         furnace("translucent, transmission limit 1", camera, center, 0.3f, 1, failed);
         fkBounceLimits = 0x1F7C07DFu;
