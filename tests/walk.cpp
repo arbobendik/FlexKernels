@@ -290,12 +290,12 @@ static V below(0, 0, 0);
 static bool lobe_world = false;
 bool fcptWorldReadsPath() { return lobe_world; }
 bool fcptFlagsEscapes() { return true; }
-static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
+static V sun_tint = ONE; static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (sun_rad > 0) {
         const float s = atan2f(-dir.y, dir.x) / 6.283185307f + 0.5f, t = acosf(fmaxf(-1.0f, fminf(1.0f, dir.z))) / 3.141592654f;
         const uint32_t c = uint32_t(fminf(fmaxf(s * sun_w, 0.0f), float(sun_w - 1u))), r = uint32_t(fminf(fmaxf(t * sun_h, 0.0f), float(sun_h - 1u)));
-        return scaled(ONE, c == sun_col && r == sun_row ? sun_rad : 0.0f);
+        return scaled(sun_tint, c == sun_col && r == sun_row ? sun_rad : 0.0f);
     }
     lobe &= ~8u;  // An escape's flag, bsdf.slang's LOBE_ESCAPE
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
@@ -2340,6 +2340,30 @@ int main() {
         sun_row = 0, sun_col = 4, mesh_mat = dielectric(1.5f);
         contact("contact 1e-3 below a sheet at the origin", ZERO, 1e-3f);
         contact("contact 1e-2 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-2f);
+        // A tinted sheet that parts light under a tinted clear one and a coloured sun: flat, it parts none of the sun's
+        // light from the rest, so that its colours are the same sheet's of one index
+        mesh_mat.albedo = V(0.9f, 0.6f, 0.3f), sun_tint = V(0.4f, 1, 2), occluder_rule = manifold_on = true;
+        buildSheet(4, 4, -4, 4, -4, 4, [](float, float) { return 0.5f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}, {ZERO, 3, false, dielectric(1), 1, false, none}};
+        scene[1].material.albedo = V(0.9f, 0.5f, 0.2f);
+        {
+            double one[3], one_se[3], many[3], many_se[3], sd[3];
+            runRay3(V(0, 0, 0.3f), V(0, 0, -1), 1 << 18, one, one_se, sd, 1u << 20);
+            mesh_mat.dispersion = 0.2f;
+            runRay3(V(0, 0, 0.3f), V(0, 0, -1), 1 << 20, many, many_se, sd, 1u << 21);
+            bool ok = true;
+            for (int c = 0; c < 3; c++) ok &= one[c] > 0 && fabs(many[c] - one[c]) <= 0.01 * one[c] + 3 * hypot(one_se[c], many_se[c]);
+            failed += !ok;
+            printf("manifold tinted sheet parting light: %.5f %.5f %.5f +- %.5f %.5f %.5f of %.5f %.5f %.5f%s\n", many[0], many[1],
+                many[2], many_se[0], many_se[1], many_se[2], one[0], one[1], one[2], ok ? "" : "  FAILED");
+        }
+        mesh_mat = dielectric(1.5f), sun_tint = ONE, occluder_rule = false;
+        // A soft lamp whose ball reaches through a clear pane, its disk beyond it
+        buildSheet(4, 2, -1, 7, -4, 4, [](float, float) { return -0.2f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+        scene = {{V(3, 0, -101), 100, false, lambert(0.8f, 0), 1, false, none}};
+        sun_rad = 0, cdf = false, lamp_radius = 0.4f, lamp_glow = 1, lamp_sampled = lamp_soft = true, bounces = 4;
+        check("pane into a soft lamp's ball", V(3, 0, -0.5f), V(0, 0, -1), 1, 1 << 16);
+        lamp_radius = lamp_glow = 0, lamp_sampled = lamp_soft = false, sun_rad = 50, cdf = true, bounces = 8;
         contact("0.5 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 0.5f);
         // The float32 geometry limit: 1e-3 below it there, 8-16 ulps, measured alone
         contact("float32 geometry limit, contact 1e-3 below a sheet at |p| 1.4e3", V(1000, 1000, 0), 1e-3f, true);

@@ -2186,9 +2186,8 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             }
             if (all(L_term == float3(0.0f))) return float3(0.0f);
         }
-        // contrib = pre post, pre: x .. segment into p_split, post: p_split's BSDF .. L
-        let split: uint = select(0u, c.drawn, c.drawn < MANIFOLD_CHAIN && v.wavelength == 0.0f);
-        var pre: float3 = throughput * f_x; var post: float3 = float3(1.0f);
+        // Its colours three all along, though it parts at c.drawn: those of the same casters parting no light
+        var f: float3 = throughput * f_x;
         var p_start: float3 = x_start; var left: Hit = noHit(); var lobe_p: uint = v.context.lobe;
         var surface: bool = v.is_surface; var seg1_len: float = v.context.length;
         for (var i: uint = 0u; i < c.k; i++) {
@@ -2198,8 +2197,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             let seg1: float3 = st.p - p_start;
             let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, st.p, shading, wi_x, length(seg1));
             if (surf_p.skip || !manifoldSameCaster(surf_p.material, c, i)) return float3(0.0f);
-            let wavelength: float = select(0.0f, c.wavelength, i >= c.drawn);
-            let mat_p: Material = pathMaterial(surf_p.material, wavelength);
+            let mat_p: Material = pathMaterial(surf_p.material, v.wavelength);
             let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i]) * surfaceCoverage(surf_p);
             if (all(w_p == float3(0.0f))) return float3(0.0f);
             let t1: float3 = scene.manifoldSegment(Ray(p_start, seg1 / max(length(seg1), LEAST_NORMAL)), shadowLength(seg1),
@@ -2208,18 +2206,16 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             seg1_len = length(seg1);
             var beer: float3 = float3(1.0f);
             if (mat_p.transmission > 0.0f && arrivesBehind(wi_x, st.n_g)) {
-                beer = beerLambert(seg1_len, pathMaterial(surf_p.material, select(0.0f, c.wavelength,
-                    v.wavelength > 0.0f || i > c.drawn)).absorption);
+                beer = beerLambert(seg1_len, mat_p.absorption);
             }
             let g_gen: float = abs(dot(st.n_g, st.v_p)) / (st.d1 * st.d1 * select(1.0f, det_area, i == 0u));
-            if (i <= split) pre = pre * t1 * beer; else post = post * t1 * beer;
-            if (i < split) pre = pre * (w_p * g_gen); else post = post * (w_p * g_gen);
+            f *= t1 * beer * (w_p * g_gen);
             let faced_n: float3 = select(st.n_g, -st.n_g, facingSign(mat_p.transmission, st.n_g, wi_x) < 0.0f);
             let sides: MediumSides = mediumSides(scene, surf_p, faced_n, Medium(float3(0.0f), ext_1, 0.0f), fill_1, wi_x,
                 hit_star);
             let front_p: bool = (dot(st.wo_p, st.n_g) > 0.0f) == (dot(st.n_g, faced_n) > 0.0f);
             ext_1 = select(sides.behind.extinction, sides.front.extinction, front_p);
-            ext_1 = select(ext_1, float3(upsample(ext_1, wavelength)), wavelength > 0.0f);
+            ext_1 = select(ext_1, float3(upsample(ext_1, v.wavelength)), v.wavelength > 0.0f);
             fill_1 = select(front_p, sides.fillings.zw, sides.fillings.xy);
             // On the side of the face that wo_p leaves by, also where the shaded normal points through it
             let along: bool = (dot(st.n_g, st.wo_p) > 0.0f) == (dot(st.n_g, st.n_s) > 0.0f);
@@ -2238,11 +2234,8 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             L_soft), ext_1, fill_1, hash(shading ^ 0x27d4eb2fu),
             v.b + c.k, lobe_p, true, seg1_len, v.context.width, left, L_hit);
         if (all(t2 == float3(0.0f))) return float3(0.0f);
-        post = post * t2 * L_term;
-        // λ drawn at p_split: w(λ) / p(λ) upsample(pre) upsample(post)
-        contrib = select(pathColor(pre * post, spectral_weight, v.wavelength),
-            c.spectral_weight * upsample(pre, c.wavelength) * upsample(post, c.wavelength),
-            c.drawn < MANIFOLD_CHAIN && v.wavelength == 0.0f);
+        // The path's λ, that drawn at c.drawn or none
+        contrib = pathColor(f * t2 * L_term, c.spectral_weight, c.wavelength);
         let mag: float = resamplingTarget(contrib);
         if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
         for (var i: uint = 0u; i < c.k; i++) {
