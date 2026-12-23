@@ -1850,6 +1850,7 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
             seen += scene.missed(p, path, scale);
         }
     }
+    if (scene.passUsed()) scene.viewedLight(UINT_MAX, glow * scale);
     scene.addColor(p, float4(seen + (color + glow) * scale, 1.0f));
 }
 [CudaDeviceExport] public func bdpt_hook(global_invocation_id: uint3) { HookScene scene; bdpt(scene, global_invocation_id); }
