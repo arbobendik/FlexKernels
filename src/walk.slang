@@ -5387,7 +5387,9 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     if (resume) {
         scene.waveLoad(path, wave.s);
         sel.color = wave.s.color; sel.glow = wave.s.glow; r.seed = wave.s.seed; r.path = wave.s.rpath;
-        if (!sel.sums) {
+        if (scene.restirUsed()) {
+            // A sample's part of one wavelength sums, beside the selection its path of three colours ended with (nextPart)
+            sel.sums = scene.dispersionUsed() && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u;
             scene.waveLoadRestir(path, wave.x);
             sel.w_sum = wave.x.sel_w_sum; sel.random_state = wave.x.sel_random_state;
             sel.r = waveReservoir(wave.x.sel_r, select(stream(pixel_seed, 0u), r.seed, sel.w_sum > 0.0f));
@@ -5410,7 +5412,8 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
             return;
         }
     }
-    wave.stop = select(stop, max(stop, wave.s.b + 1u), resume);
+    // Resumed, a vertex further each, a part begun at a later wave too; to its end in the last
+    wave.stop = select(stop, select(wave.s.b + 1u, stop, stop == UINT_MAX), resume);
     wave.resume = resume;
     var next: uint = 0u;
     var told: float3 = float3(0.0f);
@@ -5424,7 +5427,7 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
             // Of resampled paths nextPart alone reads the sum
             wave.s.color = select(float3(0.0f), sel.color, sel.sums || scene.dispersionUsed());
             wave.s.glow = sel.glow; wave.s.seed = r.seed; wave.s.rpath = r.path;
-            if (!sel.sums) {
+            if (scene.restirUsed()) {
                 wave.x.sel_r = waveSample(sel.r); wave.x.sel_f = sel.r.f; wave.x.sel_radiance = sel.r.radiance;
                 wave.x.sel_w_sum = sel.w_sum; wave.x.sel_random_state = sel.random_state;
                 scene.waveSaveRestir(path, wave.x);
@@ -5441,8 +5444,10 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
         }
         // Its three colours are the pixel's by now, not kept over the part's traces
         if (next != PART_NEXT) scene.addColor(p, float4(told * scale, 1.0f));
-        // The next part of a sample past dispersive glass, to its end in this launch, by the walks above
+        // The next part of a sample past dispersive glass, suspended at its first vertex as a path is, so that it goes on
+        // sorted among the others: walked to its end here, the threads beside it waited
         wave = noWave();
+        if (stop != UINT_MAX) wave.stop = 1u;
         scene.currentDomain(p, dom);
         seedDomain(scene, p, r.seed, dom);
     }
