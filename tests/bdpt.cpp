@@ -1258,6 +1258,31 @@ static int ranks() {
     }
     return failed;
 }
+// bdptLobesDensity by the pair's own half vector: a refraction's, facing the side seen, of glass half translucent, whose
+// matte share it sets; a coat's none where its normal leans past the view
+static int densities() {
+    const V n = V(0, 0, 1), in = unit(V(-0.985f, 0, -0.174f)), v = scaled(in, -1);
+    int failed = 0;
+    for (const bool refracted : {true, false}) {
+        Material m = lambert(V(0.8f, 0.8f, 0.8f));
+        m.roughness = 0.3f, m.ior = 1.5f;
+        if (refracted) m.transmission = 0.5f, m.translucent = ONE;
+        else m.coat = 1, m.coat_roughness = 0.3f, m.coat_ior = 1.5f, m.coat_tint = ONE, m.coat_normal = unit(V(-0.9f, 0, 0.43f));
+        const V out = refracted ? unit(V(-0.656f, 0, -0.754f)) : unit(V(-0.5f, 0.3f, 0.8f));
+        V h = unit(refracted ? scaled(v + scaled(out, 1.5f), -1) : v + out);
+        if (dotv(h, n) < 0) h = scaled(h, -1);
+        FixedArray<V, 6> throughputs;
+        FixedArray<float, 6> pdfs;
+        BSDF(in, out, n, m, 1, 1.5f, refracted, Facets{h, ZERO}, &throughputs, &pdfs);
+        double due = 0;
+        for (int i = 0; i < 6; i++) if (pdfs[i] > 0) due += pdfs[i];
+        const V got = bdptLobesDensity_0(in, out, n, &m, V2(1, 1.5f), refracted);
+        const double sum = double(got.x) + got.y + got.z;
+        failed += line(refracted ? "density through glass" : "density under a leaning coat", sum, 0, due,
+            fabs(sum - due) <= 1e-4 * due);
+    }
+    return failed;
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -1287,7 +1312,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks();
+    int failed = ranks() + densities();
     for (const char scene : scenes) {
         if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEK", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;

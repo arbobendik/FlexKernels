@@ -166,9 +166,11 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
 // facets, the coat's the reflective one, 0 for delta lobes
 func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Material, eta: float2, refracted: bool)
     -> float3 {
-    let n_i: float3 = n * sign(dot(n, - in_dir));
-    let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(in_dir, out_dir, n, eta.x, eta.y), refracted);
-    let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted), material.coat > 0.0f);
+    let n_i: float3 = select(n, - n, dot(n, in_dir) > 0.0f);
+    let h: float3 = select(reflectedHalf(in_dir, out_dir), refractedHalf(- in_dir, out_dir, n_i, eta.x, eta.y),
+        refracted);
+    let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted),
+        dot(coatFrame(material, n_i).normal, in_dir) < 0.0f);
     var throughputs: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), throughputs, pdfs);
