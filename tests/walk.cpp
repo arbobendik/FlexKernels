@@ -74,7 +74,7 @@ static int sides = 0, side_misfits = 0;
 // A lamp of this radius and radiance no light sample picks, which rays pass, shadow rays without meeting it
 static float lamp_radius = 0, lamp_glow = 0;
 static const V LAMP(3, 0, 0);
-static bool lamp_soft = false;  // Or a soft one, a disk facing the ray's origin
+static bool lamp_soft = false;  // Or a soft one, a disk facing where the ray was last bent
 static uint32_t lamp_veiled = 0;  // The kinds of rays it is hidden from
 static bool lamp_sampled = false;  // Light samples pick it
 // Every ray but the camera's goes past all to the sky: one meeting with a surface
@@ -83,7 +83,7 @@ static bool met_once = false;
 static bool veils = false, veils_alone = false; static uint32_t shadow_kind = 30;
 bool fcptVeiledUsed() { return veils; }
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed,
-    uint32_t kind = 30) {
+    uint32_t kind = 30, float gone = 0) {
     if (met_once) return NO_HIT;
     if (sides_checked && last_shaded.instance_index != 0xFFFFFFFFu) {
         const Shape& s = scene[last_shaded.instance_index];
@@ -122,8 +122,8 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
         }
     }
     if (lamps && lamp_radius > 0 && !(kind < 24 && lamp_veiled >> kind / 6 & 1) && !left.is_point_light) {  // The one lamp, left out where the ray goes on past it
-        const V to = LAMP - ray.origin;
-        const float t = lamp_soft ? dotv(to, to) / dotv(ray.unit_direction, to)
+        const V to = LAMP - ray.origin, faced = to + scaled(ray.unit_direction, gone);
+        const float t = lamp_soft ? dotv(to, faced) / dotv(ray.unit_direction, faced)
             : raySphere_0(LAMP, lamp_radius, &ray, hit.distance);
         const V on = scaled(ray.unit_direction, t) - to;
         if (!lamp_soft || t > 0 && dotv(on, on) <= lamp_radius * lamp_radius)
@@ -2952,11 +2952,13 @@ int main(int argc, char** argv) {
         // light and a soft lamp's from both sides of the face, by bounces alone, by light samples too, and by them
         // alone past the last bounce. The lamp fills a cone of cosine cos_max about its centre:
         // L = 0.5 / PI * glow * integral |n.l| dl
+        // Alike with a clear ball about the lamp, whose faces its rays pass straight
         Material leaf = lambert(0.5f, 0);
         leaf.translucent = scaled(ONE, 0.5f);
-        scene = {{V(2, 0, -1000.1f), 1000, false, leaf, 1, false, none}};
         lamp_radius = 0.5f, lamp_glow = 10;
-        for (const bool soft : {false, true}) {
+        for (const bool past : {false, true}) for (const bool soft : {false, true}) {
+            scene = {{V(2, 0, -1000.1f), 1000, false, leaf, 1, false, none}};
+            if (past) scene.push_back({LAMP, 0.6f, false, clear, 1, false, none});
             const double d2 = 1.01, cos_max = soft ? sqrt(d2 / (d2 + 0.25)) : sqrt(1 - 0.25 / d2);
             double due = 0;
             for (int i = 0; i < 1000; i++) for (int j = 0; j < 1000; j++) {
@@ -2964,7 +2966,8 @@ int main(int argc, char** argv) {
                 due += fabs(c * 0.1 + sqrt(1 - c * c) * cos(phi)) / sqrt(d2) * (1 - cos_max) * 1e-6 * lamp_glow;
             }
             lamp_soft = soft;
-            const std::string lamp = soft ? "soft lamp cut by a face" : "lamp cut by a face";
+            const std::string lamp = std::string(soft ? "soft lamp cut by a face" : "lamp cut by a face")
+                + (past ? ", past a clear ball" : "");
             bounces = 1, lamp_sampled = false;
             furnace((lamp + ", bounces").c_str(), V(2, 0, 3), V(2, 0, 0), 0, due, failed, 0, SPARSE_ROW_ERROR);
             lamp_sampled = true;
