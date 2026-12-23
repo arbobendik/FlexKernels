@@ -2222,8 +2222,8 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
 }
 
 // Newton manifold walk across a curved triangle mesh with backtracking and BVH reprojection across triangle edges
-// k > 1: p_i' off its triangle => trace p_i-1' -> p_i' (p_-1' = x_proj), same instance
-[noinline] func manifoldWalk<S: IScene>(scene: S, x: float3, x_proj: float3, x_is_surface: bool, L_vec: float3,
+// k > 1: p_i' off its triangle => trace p_i-1' -> p_i' (p_-1' = x), same instance
+[noinline] func manifoldWalk<S: IScene>(scene: S, x: float3, x_is_surface: bool, L_vec: float3,
     is_distant: bool, ref: float3, inout c: ManifoldChain, out det_area: float, out steps: ManifoldStep[MANIFOLD_CHAIN])
     -> bool {
     det_area = 0.0f; steps = {};
@@ -2260,7 +2260,7 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
         }
         if (iter == MANIFOLD_MAX_ITER || !solvable) return false;
         var cand: ManifoldChain = c; var projected: bool = true;
-        var origin: float3 = x_proj; var surface: bool = x_is_surface; var own: Hit = noHit();
+        var origin: float3 = x; var surface: bool = x_is_surface; var own: Hit = noHit();
         for (var i: uint = 0u; i < c.k && projected; i++) {
             let scale: float = beta * step[i].w;
             let next_uv: float2 = c.hits[i].uv + duv[i] * scale;
@@ -2331,27 +2331,26 @@ public struct ManifoldVertex {
 }
 
 // Evaluate vertex F_x(wi_x) (phaseHG at volume scatter or BSDF * cos at surface) and segment-1 ray origin/medium
-func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out x_start: float3, out ext_1: float3,
+func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out passes: bool, out ext_1: float3,
     out fill_1: uint2, slots: uint) -> float3 {
     if (!v.is_surface) {
-        x_start = v.x; ext_1 = v.context.extinction_front; fill_1 = v.context.fillings.zw;
+        passes = false; ext_1 = v.context.extinction_front; fill_1 = v.context.fillings.zw;
         return float3(phaseHG(v.g_in, dot(v.in_dir, wi_x)));
     }
     let front: bool = dot(v.context.side, wi_x) > 0.0f;
     ext_1 = select(v.context.extinction_behind, v.context.extinction_front, front);
     fill_1 = select(front, v.context.fillings.zw, v.context.fillings.xy);
-    let refracted_x: bool = wrongSide(v.is_inside, false, wi_x, v.surface.geometry_n);
-    x_start = v.x + v.surface.geometry_offset * select(v.surface.smooth_n, -v.surface.smooth_n, v.is_inside != refracted_x);
+    passes = wrongSide(v.is_inside, false, wi_x, v.surface.geometry_n);
     if (fullTarget() && v.mixed) {
         var density_x: float; var terms: float3[6]; var lobes: float[6];
         closuresLobes(v.in_dir, wi_x, v.surface.smooth_n, surfaceClosureOffset(v.surface), surfaceClosureCount(v.surface),
-            v.wavelength, refracted_x, v.surface.random_state, terms, lobes, density_x);
+            v.wavelength, passes, v.surface.random_state, terms, lobes, density_x);
         var f_mixed: float3 = float3(0.0f);
         for (var i: uint = 0u; i < 6u; i++) { if ((slots >> i & 1u) != 0u) f_mixed += terms[i]; }
         return f_mixed;
     }
     var throughputs: float3[6]; var pdfs: float[6];
-    BSDF(v.in_dir, wi_x, v.surface.smooth_n, v.material, v.eta.x, v.eta.y, refracted_x, v.facets, v.surface.random_state,
+    BSDF(v.in_dir, wi_x, v.surface.smooth_n, v.material, v.eta.x, v.eta.y, passes, v.facets, v.surface.random_state,
         throughputs, pdfs);
     var f_x: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) { if (pdfs[i] > 0.0f && (slots >> i & 1u) != 0u) f_x += throughputs[i] * pdfs[i]; }
@@ -2448,13 +2447,12 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
 [noinline] func manifoldSolve<S: IScene>(scene: S, v: ManifoldVertex, L_vec: float3, is_distant: bool, L_rad: float3,
     L_n: float3, L_hit: Hit, L_one_sided: bool, L_r: float, inout rng: uint, throughput: float3,
     spectral_weight: float3, L_soft: bool, L_hidden: uint) -> float3 {
-    let axis: float3 = select(normalize(L_vec - v.x), L_vec, is_distant);
-    // x_proj: x offset to the side the path arrived from
-    let x_proj: float3 = select(v.x, v.x + v.surface.geometry_offset * select(v.surface.smooth_n,
-        -v.surface.smooth_n, dot(v.surface.geometry_n, v.in_dir) > 0.0f), v.is_surface);
-    // x_seed = x_proj or x_back, 1 / 2 each, where x transmits; else x_proj
-    let x_back: float3 = 2.0f * v.x - x_proj;
-    let sided: bool = v.is_surface && (v.material.transmission > 0.0f || isTranslucent(v.material));
+    // x lifted to the side the light leaves by, as a path's ray sets out there: behind x's face 1 / 2 where it may pass it
+    let sided: bool = v.is_surface && (v.mixed || v.material.transmission > 0.0f || isTranslucent(v.material));
+    let behind: bool = sided && random(rng) < 0.5f;
+    let x: float3 = v.x + select(0.0f, v.surface.geometry_offset, v.is_surface)
+        * select(v.surface.smooth_n, -v.surface.smooth_n, v.is_inside != behind);
+    let axis: float3 = select(normalize(L_vec - x), L_vec, is_distant);
     let ref: float3 = manifoldRef(axis);
     let seen_b: uint = v.context.depth;
     let most: uint = select(MANIFOLD_CHAIN, 1u, is_distant); // Sky past two or more casters: the path tracer's
@@ -2466,12 +2464,11 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
     c.wavelength = v.wavelength; c.spectral_weight = spectral_weight;
     var counted: uint = 0u;
     for (var t: uint = 0u; ; t++) {
-        let x_seed: float3 = select(x_proj, x_back, sided && random(rng) < 0.5f);
-        let seed_hit: Hit = scene.sampleManifoldCaster(x_seed, axis, float3(random(rng), random(rng), random(rng)));
+        let seed_hit: Hit = scene.sampleManifoldCaster(x, axis, float3(random(rng), random(rng), random(rng)));
         if (t == 0u && seed_hit.instance_index == UINT_MAX) return float3(0.0f);
         var trial: ManifoldChain = c; trial.hits[0] = seed_hit;
         var walked: bool = (t == 0u || seed_hit.instance_index == c.hits[0].instance_index)
-            && manifoldContinue(scene, v.x, ref, L_hit, t == 0u, most, trial, rng);
+            && manifoldContinue(scene, x, ref, L_hit, t == 0u, most, trial, rng);
         if (t == 0u) {
             c = trial;
             let kinds: uint3 = uint3(uint(manifoldLive(v, c, BOUNCE_DIFFUSE)), uint(manifoldLive(v, c, BOUNCE_TRANSMISSION)),
@@ -2491,7 +2488,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             }
         }
         var det_area: float = 0.0f;
-        walked = walked && manifoldWalk(scene, v.x, x_seed, v.is_surface, L_vec, is_distant, ref, trial, det_area, steps);
+        walked = walked && manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, ref, trial, det_area, steps);
         if (t > 0u) {
             for (var i: uint = 0u; i < c.k && walked; i++) {
                 let diff: float3 = steps[i].p - star[i];
@@ -2513,9 +2510,9 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
         c = trial;
         // Random states apart from the trials': T correlated with N biases E[T N]
         var shading: uint = hash(rng ^ 0x68e31da4u);
-        var x_start: float3; var ext_1: float3; var fill_1: uint2;
-        let f_x: float3 = manifoldVertexWeight(v, -steps[0].v_p, x_start, ext_1, fill_1, slots);
-        if (all(f_x == float3(0.0f))) return float3(0.0f);
+        var passes: bool; var ext_1: float3; var fill_1: uint2;
+        let f_x: float3 = manifoldVertexWeight(v, -steps[0].v_p, passes, ext_1, fill_1, slots);
+        if (passes != behind || all(f_x == float3(0.0f))) return float3(0.0f);
         let last: ManifoldStep = steps[c.k - 1u];
         if (((L_hidden >> (manifoldKind(c, c.k, true) / 6u)) & 1u) != 0u) return float3(0.0f);
         var L_term: float3 = sky_rad;
@@ -2532,8 +2529,8 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             }
             if (all(L_term == float3(0.0f))) return float3(0.0f);
         }
-        var f: float3 = throughput * f_x;
-        var p_start: float3 = x_start; var left: Hit = noHit(); var lobe_p: uint = v.context.lobe;
+        var f: float3 = throughput * f_x * select(1.0f, 2.0f, sided);
+        var p_start: float3 = x; var left: Hit = noHit(); var lobe_p: uint = v.context.lobe;
         var surface: bool = v.is_surface; var seg1_len: float = v.context.length;
         for (var i: uint = 0u; i < c.k; i++) {
             let hit_star: Hit = c.hits[i]; let st: ManifoldStep = steps[i];
