@@ -491,9 +491,9 @@ int main() {
         TreeSample lamp = {dir(3.1f * (s / 64) / 64, 2.3f * s), ONE};
         const F2 eta = in_dir.z > 0 ? F2(1.5f, 1) : F2(1, 1.5f);
         Facets facets = drawFacets(in_dir, n, MIX[0], face.random_state);
-        const float mix = lightSeen_0(in_dir, &lamp, &face, 0, eta, true, &facets, 6).x;
+        const float mix = lightSeen(in_dir, &lamp, &face, 0, eta, true, &facets, 6).x;
         face.closure_count = 1;
-        const float one = lightSeen_0(in_dir, &lamp, &face, 0, eta, true, &facets, 6).x;
+        const float one = lightSeen(in_dir, &lamp, &face, 0, eta, true, &facets, 6).x;
         off = fmax(off, fabs(mix - one) / fmax(one, 1)), whole += one;
         float density;
         onward += one - closuresBSDF(in_dir, lamp.dir, n, 0, 2, 0, (in_dir.z > 0) == (lamp.dir.z > 0), face.random_state, &density).x;
