@@ -210,6 +210,16 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
     return density;
 }
 
+// What rough glass's facets bounce on toward out_dir, which bdptTerms leaves out as no strategy but the camera's ray and a
+// light sample none competes with holds it
+func bdptOnward(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3 {
+    var eta: float2;
+    let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
+    let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
+    return facetsToward(in_dir, out_dir, faced, wavelength, eta, refracted,
+        drawFacets(in_dir, faced.smooth_n, pathMaterial(faced.material, wavelength), faced.random_state), 1.0f, false, false);
+}
+
 // The MIS densities of sampling out_dir from v = -in_dir by the kind of bounce, closures by their weights' shares, a
 // dispersive material's at the sample's wavelength hero whichever subpath holds it, the rest in RGB
 func bdptDensity(surface: Surface, in_dir: float3, out_dir: float3, hero: float) -> float3 {
@@ -1299,6 +1309,8 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
             // A point light of no radius, no other strategy reaching it
             color += bdptColor(beta * (f[0] + f[1] + f[2]) * light.radiance, wavelength, spectral_weight)
                 * bdptStrategy(1.0f, 2u);
+            if (roughGlassUsed() && !medium) color += bdptColor(beta * bdptOnward(surface, in_dir, light.dir, wavelength)
+                * light.radiance, wavelength, spectral_weight) * bdptStrategy(1.0f, 2u);
         } else {
             let l: float3 = normalize(light.emitter_point - p);
             let direct: float = bdptNeePdf(scene, nee, scene.lightSlot(light.emitter), light.emitter_point);
