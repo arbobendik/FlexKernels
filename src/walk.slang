@@ -3005,7 +3005,10 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
     for (var i: uint = 0u; i < c.k; i++) c.m[i] = float3(steps[i].C, sqrt(max(1.0f - dot(steps[i].C, steps[i].C), 0.0f)));
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
     manifoldStar(scene, c.k, steps, star, dup_tol2);
-    for (var t: uint = 0u; t <= MANIFOLD_TRIALS; t++) {
+    // MANIFOLD_TRIALS, as no chain is longer, but no constant: by one NVIDIA's compiler writes all nine out, whose
+    // frames OptiX keeps each, 40 KB of a thread's stack
+    let trials: uint = select(MANIFOLD_TRIALS, 0u, c.k > MANIFOLD_CHAIN);
+    for (var t: uint = 0u; t <= trials; t++) {
         if (manifoldFinds(scene, solve, c, star, dup_tol2, rng)) return true;
     }
     return false;
