@@ -109,7 +109,7 @@ struct BdptStart {
     uint kind;
     float3 omega;
     float4 lamp;  // A soft lamp's centre and radius
-    float size;  // What its ray's start errs by (offFace), 0 of a flat lamp or at infinity, starting past a margin
+    float size;  // What its ray's start errs by (offFace), 0 of a soft lamp or at infinity, starting past a margin
     // For a world reading Light Path: the lobe y_1 scatters by toward y_2, and the one light crossing its face takes
     uint first;
     uint crossing;
@@ -779,6 +779,7 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, out start: BdptStart, out
             pdf_dir *= 0.5f;
         }
         var triangle_index: uint = UINT_MAX;
+        start.size = sceneSize(scene);
         if (!lamp) {
             triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
             start.size = largest(t);
@@ -909,7 +910,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
     // against the camera's n_C = 1): the C strategies s = 0 and s = 1 enter the light side through these alone
     var dvcm: float = 1.0f / (emission * share);
     var dvc: float = start.cos / (emission * share);
-    // Off a triangle or a sphere past no margin, as where a wall may stand; a flat lamp, which may lie on one, past it
+    // Off a triangle or a lamp past no margin, as where a wall may stand; a soft lamp's beam, from no surface, past it
     var ray: Ray = Ray(offFace(start.p, start.omega, start.size), dir);
     var left: Hit = emitter;
     if (start.size > 0.0f) left = noHit();

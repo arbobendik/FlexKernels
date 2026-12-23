@@ -18,16 +18,16 @@
 // 0.003 and 0.01; B under j's sky, below a slab of glass that passes shadow rays straight, tinted; D thin fog and E a
 // matte floor under a small bright sky, below a pane black to all but shadow rays, their light known; G p's fog over a
 // plate with a clear volume under it; H j with a rough metal block, its sky by the ray's kind and depth; N D with that
-// sky; I j with a block of hair scattering alike all round; T C, its panes skipped by their shader; M a
-// closed box seen from outside, in it a sphere lamp touching its wall and a glowing square 1e-5 off it: black; L the
-// two outside at that wall and a rectangle 1e-5 off it; P a matte plate 0.1 before a tilted glowing square of edge 40,
-// lit as its geometry tells, its rays met in single precision, as L's and M's; O a rectangle, a ball lamp and another
-// in a row, V the first two in one another, a ball lamp cutting
-// them and one about all and the camera, before a mirror; S a floor below a tinted pane that parts light a little, below
-// one of another tint, below a ball lamp; W a ball lamp of a limit of bounces of its
-// own, none, 0, 1 and 3, beside a rectangle of none, X j's sky limited so, a clear pane in both, no bounce;
-// Q a plate in fog thinning toward its lamp, past a clear body, its image known; F a flat matte sheet of 1 along no axis,
-// 1e-4 below a tinted pane under an even sky, lifted by its corners.
+// sky; I j with a block of hair scattering alike all round; T C, its panes skipped by their shader; M a closed box seen
+// from outside, in it a sphere lamp touching its wall and 1e-5 off it a glowing square and a rectangle lamp: black; L
+// the three outside at that wall; P a matte plate 0.1 before a tilted glowing square of edge 40, lit as its geometry
+// tells, its rays met in single precision, as L's and M's; O a rectangle, a ball lamp and another in a row, V the first
+// two in one another, a ball lamp cutting them and one about all and the camera, before a mirror; S a floor below a
+// tinted pane that parts light a little, below one of another tint, below a ball lamp; W a ball lamp of a limit of
+// bounces of its own, none, 0, 1 and 3, beside a rectangle of none, X j's sky limited so, a clear pane in both, no
+// bounce; Q a plate in fog thinning toward its lamp, past a clear body, its image known; F a flat matte sheet of 1 along
+// no axis, 1e-4 below a tinted pane under an even sky, lifted by its corners; Y a matte plate below a rectangle lying in
+// a tilted black ceiling of edge 100, met in single precision.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -252,7 +252,7 @@ static double margin = 1e-4;
 static bool single = false;  // Whether rays meet triangles in single precision, as a graphics card's
 static float lift = 1e-4f;  // Of a ray's start off its surface, below 0 the kernels' by its corners (geometryOffset)
 static void buildScene(char id) {
-    margin = 1e-4, lift = 1e-4f, single = strchr("LMP", id);
+    margin = 1e-4, lift = 1e-4f, single = strchr("LMPY", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     deepening = id == 'Q', volumes = strchr("pqGQ", id), dispersion_on = strchr("rS", id);
     backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN", id), limited = strchr("WX", id), hairy = id == 'I', skipped = id == 'T';
@@ -515,7 +515,7 @@ static void buildScene(char id) {
                 addQuad(0, V(-1, y, 0.1f), V(1, y, 0.1f), V(1, y, 1), V(-1, y, 1), white, V(0, -y, 0));
             lamps.push_back({V(-0.5f, 0.3f, side * 0.1f), ZERO, ZERO, 0.1f, 0, V(12, 12, 12)});
             const float x = 0.2f, y = -0.3f, z = side * 1e-5f;
-            if (id == 'L') lamps.push_back({V(0.5f, 0.3f, z), V(x, 0, 0), V(0, -x, 0), 0, 1, V(8, 8, 8)});
+            lamps.push_back({V(0.5f, 0.3f, z), V(x, 0, 0), V(0, -x, 0), 0, 1, V(8, 8, 8)});
             addQuad(1, V(-x, y - x, z), V(x, y - x, z), V(x, y + x, z), V(-x, y + x, z), lambert(ZERO, 8),
                 V(0, 0, side));
         }
@@ -528,6 +528,16 @@ static void buildScene(char id) {
             addBox(2, V(0, 1.2f, 0), V(3, 0.1f, 3), 0, m);
             lamps.push_back({V(0, 2.2f, 0), ZERO, ZERO, 0.5f, 0, V(3, 5, 6)});
             camera = Camera{V(0, 0.55f, 0), V(1.2f, 0, 0), V(0, 0, -1.2f), V(0, -1, 0)};
+        }
+        if (id == 'Y') {
+            const V n = unit(V(0.3f, 0.5f, 0.8f)), a = unit(crossv(n, V(0, 1, 0))), b = crossv(a, n);
+            lift = 0, tris.clear(), offsets.clear();
+            for (const uint32_t i : {0u, 1u}) {
+                const V c = scaled(n, i ? 1 : -1), x = scaled(a, i ? 50 : 0.2f), y = scaled(b, i ? 50 : 0.2f);
+                addQuad(i, c - x - y, c + x - y, c + x + y, c - x + y, i ? lambert(ZERO) : white, scaled(n, i ? -1 : 1));
+            }
+            lamps.push_back({n, scaled(b, 0.2f), scaled(a, 0.2f), 0, 1, V(8, 8, 8)});
+            camera = Camera{scaled(n, -0.6f), scaled(a, -0.38f), scaled(b, 0.38f), scaled(n, -1)};
         }
         if (id == 'F') {
             // Turned until its normal's square falls short of 1 by rounding, as a renderer's flat faces' may
@@ -1498,7 +1508,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCDEFGHIKLMNOPQSTVWX" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCDEFGHIKLMNOPQSTVWXY" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1523,7 +1533,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEFGHIKLMNOPQSTVWX", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEFGHIKLMNOPQSTVWXY", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1699,6 +1709,23 @@ int main(int argc, char** argv) {
                             due, fabs(mean - due) < 0.05 * due);
                     }
                 }
+            }
+            if (scene == 'Y') {
+                // The plate's 0.7 of a rectangle of radiance 8 and edge 0.4, 2 over it, by 8 cos^2 / d^2 / PI over it and
+                // the 0.304 wide view
+                double truth = 0;
+                for (int i = 0; i < 160000; i++) {
+                    const double x = 0.4 * ((i % 20 + 0.5) / 20 - 0.5) - 0.304 * ((i / 400 % 20 + 0.5) / 20 - 0.5),
+                        z = 0.4 * ((i / 20 % 20 + 0.5) / 20 - 0.5) - 0.304 * ((i / 8000 + 0.5) / 20 - 0.5),
+                        d2 = x * x + z * z + 4;
+                    truth += 0.7 * 8 * 0.16 / M_PI * 4 / (d2 * d2) / 160000;
+                }
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = image->whole[0].se();
+                    failed += line(image == &pt ? "pt Y of its geometry" : "bdpt Y of its geometry", mean, error, truth,
+                        fabs(mean - truth) < 0.005 * truth + 3 * error);
+                }
+                failed += line("Y's shadow rays stopped", double(stopped), 0, NAN, stopped == 0);
             }
             if (scene == 'F') {
                 // Of a sky of 1 the pane passes half down to the sheet and half of its 0.8 back up
