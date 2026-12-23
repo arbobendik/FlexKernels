@@ -231,6 +231,25 @@ int main() {
             sum / (1 << 18), through / (1 << 18), worst);
         failed |= fabs(sum / (1 << 18) - 1) > 0.002f || fabs(through / (1 << 18) - (m ? 0.5f : 1)) > 0.01f || worst > 1e-5;
     }
+    // The same sheet under a smooth coat, and a sheen over it: returns and passes at most all; the coat, met from the air on
+    // both sides, passes as much from behind as from in front, 1 - F(mu)
+    for (const bool sheened : {false, true}) for (const float mu : COSINES) for (const float side : {1.0f, -1.0f}) {
+        Material sheet = {ONE, ZERO, 0.3f, 0, 1, 1.5f, ZERO, ONE, 1};
+        sheet.dispersion = -1, sheet.coat = 1, sheet.coat_roughness = 0, sheet.coat_ior = 1.5f, sheet.coat_tint = ONE;
+        if (sheened) sheet.sheen = ONE, sheet.sheen_roughness = 0.3f;
+        const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, -mu * side);
+        double sum = 0, passed = 0, squares = 0;
+        for (unsigned i = 0; i < 1u << 18; i++) {
+            const SampleBSDF s = sampleBSDF(in_dir, n, sheet, side > 0 ? 1 : 1.5f, side > 0 ? 1.5f : 1, hash(i), Vector<float, 2>(0, 0));
+            sum += s.throughput.x / (1 << 18), squares += double(s.throughput.x) * s.throughput.x / (1 << 18);
+            if (s.unit_direction.z * side < 0) passed += s.throughput.x / (1 << 18);
+        }
+        const double error = 4 * sqrt(fmax(squares - sum * sum, 0) / (1 << 18)) + 1e-3, due = 1 - fresnel(mu, 1, 1.5f);
+        const bool bad = !(sum <= 1 + error) || (!sheened && (fabs(sum - 1) > error || fabs(passed - due) > 4e-3));
+        printf("coated thin sheet%s, cosine %g, side %g: all %.4f of 1, passed %.4f, by Fresnel %.4f%s\n", sheened ? ", sheen over it" : "",
+            mu, side, sum, passed, due, bad ? "  FAILED" : "");
+        failed |= bad;
+    }
     // A sheet of no thickness (dispersion below 0) of index 1.5, white, from either side: all light goes on behind it, none
     // of it bent on the mean at little roughness, sampled as evaluated, and its density's integral over what lies behind 1
     for (const float r : {0.1f, 0.5f, 1.0f}) for (const float mu : COSINES) for (const float side : {1.0f, -1.0f}) {
