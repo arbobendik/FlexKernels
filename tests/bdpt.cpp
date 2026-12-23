@@ -311,7 +311,7 @@ static void buildScene(char id) {
         addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
         addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
         const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
-        if (!open && id != 's' && id != 'y' && id != '8')
+        if (!open && id != 's' && id != 'y' && id != '8' && id != '4')
             addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits), V(0, -1, 0));
         if (id == 's') {
             // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
@@ -336,6 +336,14 @@ static void buildScene(char id) {
             m.roughness = 0.8f;
             addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
             lamps.push_back({V(0.5f, 0.6f, 0.3f), ZERO, ZERO, 0, 0, V(9, 9, 9)});  // And a lamp without size
+        }
+        // Brushed metal and rough glass under a ball lamp of radius 0.02, which few of the rays off their facets meet
+        if (id == '4') {
+            Material brushed = metal(V(0.9f, 0.9f, 0.9f), 0.7f), m = glass(1.5f);
+            brushed.anisotropy = 0.8f, brushed.tangent = V(0.8f, 0.6f, 0), m.roughness = 0.8f;
+            addBox(2, V(-0.4f, -0.5f, -0.2f), V(0.3f, 0.5f, 0.3f), 0.35f, brushed);
+            addBox(3, V(0.4f, -0.6f, 0.2f), V(0.35f, 0.35f, 0.35f), -0.5f, m);
+            lamps.push_back({V(0, 0.95f, 1.6f), ZERO, ZERO, 0.02f, 0, V(9600, 9600, 9600)});  // Above the view
         }
         if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
         if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
@@ -1427,7 +1435,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCDEGHIKLMNOPSTV" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGHIKLMNOPSTV" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1452,7 +1460,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12389ABCDEGHIKLMNOPSTV", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGHIKLMNOPSTV", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1634,6 +1642,9 @@ int main(int argc, char** argv) {
                     fabs(bd.whole[0].mean() - pt.whole[0].mean()) < 4 * error);
                 continue;
             }
+            // Its lamp's light by its light samples, not by rays that happen to meet it: no dots, which a mean hides
+            if (scene == '4' && mode == "compare")
+                failed += line("bdpt 4 largest sample", bd.most, 0, pt.most, bd.most < 4 * pt.most);
             // A's image is known, and the path tracer never finds it
             if (mode == "compare" && scene != 'A')
                 failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);
