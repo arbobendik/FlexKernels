@@ -15,7 +15,7 @@
 // wall with normals painted into it; A a wall alone under a pane of clear glass and a sun of 0.01 degrees, its image
 // known; C two clear panes before a glowing wall, seen past a diffuse wall's edge and lighting that wall by a mirror
 // alone: black with 1 transparent pass, as each path to the light takes 2; K two hollow balls of glass as good as
-// smooth, of roughness 0.003 and 0.01.
+// smooth, of roughness 0.003 and 0.01; B under j's sky, below a slab of glass that passes shadow rays straight, tinted.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -91,6 +91,7 @@ static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is i
 static float at = 0;                // The scene's triangles and its camera moved by this along each axis
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scene r's
+static bool apart = false;          // Whether a shadow ray passes what a path's ray refracts at (scene B)
 static bool backfacing_black = false;  // Scene t: emitters black and dark from behind
 static bool emissive(const Tri& t) { return t.m.emissive.x + t.m.emissive.y + t.m.emissive.z > 0; }
 // A triangle facing hint, its corner normals those given or its face's
@@ -226,7 +227,7 @@ static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
-    backfacing_black = id == 't';
+    backfacing_black = id == 't', apart = id == 'B';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -278,7 +279,7 @@ static void buildScene(char id) {
     } else {
         const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
             green = wall(V(0.1f, 0.5f, 0.1f));
-        const bool open = id == 'j' || id == 'l';
+        const bool open = id == 'j' || id == 'l' || apart;
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
         if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
@@ -317,6 +318,8 @@ static void buildScene(char id) {
         }
         if (id == 'i') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, glass(1.0001f));
         if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
+        // B: under j's sky, a slab of glass that lets shadow rays pass tinted, as a Mix Shader by Is Shadow Ray does
+        if (id == 'B') addBox(3, V(0, 0.8f, 0), V(0.99f, 0.05f, 0.99f), 0, glass(1.333f));
         // Two hollow balls of glass: a light path through one meets four faces, each multiplying the last one's error
         if (id == 'K') for (int i = 0; i < 4; i++) {
             Material m = glass(1.185f);
@@ -325,7 +328,7 @@ static void buildScene(char id) {
             if (i % 2) for (Tri& t : tris) if (t.instance == uint32_t(2 + i))
                 std::swap(t.b, t.c), t.n = t.na = t.nb = t.nc = scaled(t.n, -1);
         }
-        if (id == 'j') {
+        if (id == 'j' || id == 'B') {
             // The sky alone, bright about +y above the open ceiling
             setSky(16, 8, V(0.25f, 0.3f, 0.45f));
             sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
@@ -662,7 +665,8 @@ static V straight(const Material& m) {
         m.transmission * (1 - m.metallic)) : ZERO;
 }
 // A mix's: its closures' by their weights' shares, each by its own IOR
-static V occluder(const Tri& t) {
+static V occluder(const Tri& t, bool passing = true) {
+    if (apart && !passing && t.instance == 3) return V(0.9f, 0.6f, 0.3f);  // Scene B's slab to a shadow ray
     V through = straight(t.m);
     if (t.closures >= 2) {
         float total = 0;
@@ -698,8 +702,8 @@ static V attenuated(V through, V extinction, double d) {
     return V(through.x * float(exp(-extinction.x * d)), through.y * float(exp(-extinction.y * d)),
         through.z * float(exp(-extinction.z * d)));
 }
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t, uint32_t, uint32_t, bool surface,
-    float, float, Hit left, Hit) {
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t, uint32_t, uint32_t lobe,
+    bool surface, float, float, Hit left, Hit) {
     const double near = surface ? margin : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
         d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
     static std::vector<std::pair<double, uint32_t>> crossed;
@@ -710,7 +714,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t
         for (uint32_t i = offsets[instance]; i < end; i++) {
             double along, u, v;
             if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v) || !(along > near) || !(along < l)) continue;
-            const V t = occluder(tris[i]);
+            const V t = occluder(tris[i], lobe & 32u);
             if (t.x == 0 && t.y == 0 && t.z == 0) return ZERO;
             crossed.push_back({along, i});
         }
@@ -720,7 +724,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2, uint32_t
     double before = 0;
     for (const auto& [at, i] : crossed) {
         through = attenuated(through, extinction, at - before);
-        const V t = occluder(tris[i]);
+        const V t = occluder(tris[i], lobe & 32u);
         through = V(through.x * t.x, through.y * t.y, through.z * t.z);
         if (tris[i].encloses) extinction = dotv(tris[i].n, ray.unit_direction) > 0 ? ZERO : tris[i].volume.extinction;
         before = at;
@@ -814,6 +818,7 @@ static uint32_t bounces = 8;
 uint32_t HookScene_maxBounces_0() { return bounces; }
 bool fcptDispersionUsed() { return dispersion_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
+bool fcptShadowsApart() { return apart; }
 // SMS's hooks, none of which a bidirectional path takes
 
 // ---- Camera: FCPT's pinhole, plane = x (2u / W - 1) + y (1 - 2v / H) + z, looking down -z into the box
@@ -1229,7 +1234,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ACK" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz12389ABCK" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1253,7 +1258,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("12389ACK", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("12389ABCK", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
