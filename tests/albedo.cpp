@@ -971,7 +971,7 @@ int main() {
                 one += a * (1 + r / M_PI * (s * (t - s * c) + 2.0 / 3 * (s / c * (1 - s * s * s) - s))) / (1 << 12);
             }
             for (int c = 0; c < 3; c++) (&smooth.albedo.x)[c] = (&COLOR.x)[c] * one / (1 - (&COLOR.x)[c] * (1 - one));
-            const Vector<float, 3> x = coatSeries(coatFrame(rough, up), rough), y = coatSeries(coatFrame(smooth, up), smooth);
+            const Vector<float, 3> x = normalWeights(-up, up, rough, 1, 1).diffuse_weight, y = normalWeights(-up, up, smooth, 1, 1).diffuse_weight;
             const float off = fmaxf(fabsf(x.x / y.x - 1), fmaxf(fabsf(x.y / y.y - 1), fabsf(x.z / y.z - 1)));
             failed |= !(off < 1e-4f);
             printf("rough diffuse %g between coats' bounces: off its mean by %.2g%s\n", r, off, off < 1e-4f ? "" : "  FAILED");
