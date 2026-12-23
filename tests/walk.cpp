@@ -2514,6 +2514,22 @@ int main() {
         beside = summing = false, below = ZERO, camera_fog = none, bounces = 64;
     }
     {
+        // Dark fog of its own extinction per channel about a dispersive ball: tracked, it dims each wavelength inside the
+        // ball as the same fog told as constant does, by exp(-extinction(λ) d)
+        camera_fog = {ZERO, V(1, 0.3f, 0.05f)}, summing = true;
+        scene = {{center, 1, false, dispersive, 1, false, none}};
+        for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
+            varying = false;
+            const double due = furnace("constant fog, dispersive ball", camera, center, 0.3f, NAN, failed), se = furnace_se;
+            varying = true;
+            const double got = furnace("  tracked", camera, center, 0.3f, NAN, failed);
+            const bool same = fabs(got - due) < 4 * hypot(se, furnace_se);
+            failed += !same;
+            printf("tracked fog by wavelength, %c: %.4f of %.4f%s\n", "rgb"[furnace_channel], got, due, same ? "" : "  FAILED");
+        }
+        furnace_channel = 0, varying = summing = false, camera_fog = none;
+    }
+    {
         // A black ball in a glowing fog in a black shell, the number of its roulette 0, as one white number in 2^24 is:
         // it reflects nothing, so its path ends there and gathers the fog's glow before it alone
         scene = {{center, 1, false, lambert(0, 0), 1, false, none}, {center, 4, true, lambert(0, 0), 1, false, none}};

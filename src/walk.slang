@@ -1065,9 +1065,10 @@ public float random(inout uint state) {
 //   the volume alone's at t: it passed t, as passing d
 // flightWeight's terms, each at most 3 as e >= s; shadow rays draw none, exp(-e d). The draws depend on the uniforms
 // alone, not on the throughput, so a replay of the same uniforms meets the same collisions under the same PDF
+// wavelength > 0: a spectral path's, whose media have their coefficients there, as a constant one's do, in all channels
 float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 origin, float3 direction, float distance,
     inout uint state, inout float3 weight, inout float3 glowed, MediumRay ray, bool passing = false,
-    bool absorbing = false) {
+    bool absorbing = false, float wavelength = 0) {
     const uint material = materials.x;
     const bool alone = materials.y != UINT_MAX;
     const bool apart = material == UINT_MAX;  // The medium around constant
@@ -1158,6 +1159,11 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         Medium at = {}, part = {};
         if (material != UINT_MAX) at = scene.mediumAt(material, origin + direction * along, direction, ray, glow);
         if (alone && adds) part = scene.mediumAt(materials.y, origin + direction * along, direction, ray, lone);
+        if (scene.dispersionUsed() && wavelength > 0) {
+            at.scatter = float3(upsample(at.scatter, wavelength)), at.extinction = float3(upsample(at.extinction, wavelength));
+            part.scatter = float3(upsample(part.scatter, wavelength));
+            part.extinction = float3(upsample(part.extinction, wavelength));
+        }
         const float own = (at.scatter.x + at.scatter.y + at.scatter.z) / 3, theirs = (part.scatter.x + part.scatter.y
             + part.scatter.z) / 3;
         at.scatter = at.scatter + part.scatter;
@@ -2378,7 +2384,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             var medium: Medium = Medium(scatter_in, extinction_in, g_around);
             along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
                 glowed, MediumRay(prev.lobe == LOBE_NONE, prev.lobe,
-                select(b, 0u, b == UINT_MAX), hit.distance, 0.0f));
+                select(b, 0u, b == UINT_MAX), hit.distance, 0.0f), false, false, wavelength);
             scatter_in = medium.scatter, extinction_in = medium.extinction, g_in = medium.g;
         } else if (collides) {
             // c = floor(3 u), PDF_c(t) = scatter_c * exp(-scatter_c * t)
@@ -2401,8 +2407,6 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         ray.origin += along * ray.unit_direction;
         if (!varying) {
             throughput *= flightWeight(scatter_in, extinction_in, along, true);
-        } else if (wavelength > 0.0f) {
-            throughput *= float3(upsample(weight, wavelength));
         } else {
             throughput *= weight;
         }
