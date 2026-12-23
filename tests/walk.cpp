@@ -2974,14 +2974,15 @@ int main(int argc, char** argv) {
             solve_cap = 1L << 40, solve_draws_max = 0, seeds_once = true, manifold_on = true;
             runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 10, m, se, sd, 1u << 20);
             seeds_once = false, solve_cap = solve_draws_max;
-            const auto capped = [&](const char* name, double truth, int paths, V cam = V(0, 0, 0.5f), V dir = V(0, 0, -1)) {
+            const auto capped = [&](const char* name, double truth, int paths, V cam = V(0, 0, 0.5f), V dir = V(0, 0, -1), double keeps = 1) {
                 const clock_t t0 = clock();
                 manifold_on = false, runRay3(cam, dir, 1 << 20, pm, pse, psd);
                 solve_draws_max = check_draws_max = checks = checks_kept = solve_trials = solve_finds = 0, sms_sum = sms_sum2 = 0;
                 manifold_on = true, runRay3(cam, dir, paths, m, se, sd, 1u << 21);
                 const double z = zOf(m[0], se[0], pm[0], pse[0]), p = double(solve_finds) / fmax(solve_trials, 1);
                 const bool ok = pm[0] > 0 && z <= 4 && (truth == 0 || fabs(m[0] - truth) <= 4 * se[0])
-                    && solve_draws_max <= solve_cap && check_draws_max <= solve_cap;
+                    && solve_draws_max <= solve_cap && check_draws_max <= solve_cap
+                    && checks_kept <= keeps * checks;
                 failed += !ok;
                 printf("manifold capped, %s: p %.4f, PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)", name, p,
                     pm[0], pse[0], psd[0], m[0], se[0], sd[0], z);
@@ -3026,7 +3027,18 @@ int main(int argc, char** argv) {
                     scene = {{V(0, 0, -100), 100, false, thin, 1, false, none}};
                     scene[0].axis = V(0, 0, 1), scene[0].cap = 0.9998f;
                     waves(0.25f, 8), capped(glassy ? "through a rough glass receiver" : "through a translucent receiver", 0, 1 << 17,
-                        V(0, 0, -0.5f), V(0, 0, 1));
+                        V(0, 0, -0.5f), V(0, 0, 1), thinning > 1 ? 1 : 0.001);  // Solves bring nearly all: checks miss none
+                }
+                // A sheet half diffuse and half clear between the floor and the wave, passed straight on the way to it
+                {
+                    Material veil = lambert(0.8f, 0);
+                    veil.transmission = 0.5f, veil.ior = 1;
+                    scene = {{V(0, 0, 100.5f), 100, false, veil, 1, false, none}, {V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+                    scene[0].axis = V(0, 0, -1), scene[0].cap = 0.9998f, refracted_share = true;
+                    closure_mats[0] = lambert(0.8f, 0), closure_mats[1] = dielectric(1), closure_weights[0] = closure_weights[1] = 0.5f;
+                    closure_count = 2;
+                    waves(0.25f, 8), capped("past a half clear sheet", 0, 1 << 17, V(0, 0, 0.3f));
+                    closure_count = 0, refracted_share = false;
                 }
                 // A curved receiver whose rays start well off it, under a steep fine wave, smooth and rough
                 scene = {{V(0, 0, -1), 1, false, lambert(0.8f, 0), 1, false, none}};
@@ -3035,7 +3047,7 @@ int main(int argc, char** argv) {
                     mesh_mat.roughness = rough;
                     const V from = normv(V(0.3f, 0.1f, 0.6f));
                     waves(0.5f, 40), capped(rough > 0 ? "lifted ball under a rough wave" : "lifted ball under a fine wave", 0, 1 << 17,
-                        from, normv(V(0.1f, 0, 0) - from));
+                        from, normv(V(0.1f, 0, 0) - from), thinning > 1 ? 1 : 0.01);
                 }
                 mesh_mat.roughness = 0, shape_lift = 1e-4f;
                 // A soft lamp, small and near, by its rim
