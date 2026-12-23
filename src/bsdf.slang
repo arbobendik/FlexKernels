@@ -2,7 +2,6 @@ module pathtracer;
 __exported import noise;
 
 public static const float PI = 3.141592653589793;
-public static const float MAX_SAFE_INTEGER_FOR_F32 = 8388607.0;
 public static const float BIAS = 0.0000152587890625;
 public static const float INV_PI = 0.3183098861837907;
 public static const float LEAST_NORMAL = 1.17549435e-38f;
@@ -17,6 +16,8 @@ public static const uint LOBE_COAT = 5u;  // The coat's, a glossy reflection
 public static const uint LOBE_TOON = 6u;  // The toon lobe, which Light Path reads as a diffuse reflection
 // Flagging the lobe an escape leaves by where the scene asks, for a renderer's denoising guides, which take its sky
 public static const uint LOBE_ESCAPE = 8u;
+// Flagging the lobe shadowTransmittanceIn is asked with for light passing surfaces as a path's ray, not as a shadow ray
+public static const uint LOBE_PASSING = 32u;
 
 // On CUDA the consumer's BSDFMaterial, whose fields a native build folds to constants where its scene lacks their
 // features
@@ -56,11 +57,6 @@ __extern_cpp public struct Material {
     __extern_cpp public float3 coat_tint = float3(1.0f);
     // Coat normal, the shading normal where 0
     __extern_cpp public float3 coat_normal = float3(0.0f);
-};
-
-__extern_cpp public struct RandomSphere {
-    __extern_cpp public uint state;
-    __extern_cpp public float3 value;
 };
 
 __extern_cpp public struct SampleBSDF {
@@ -400,65 +396,23 @@ public float inverseSqrt(float x) {
 [ForceInline] public float2 select(float2 f, float2 t, bool cond) { return select(cond, t, f); }
 // A light's area over its triangle's of the same corners: 1, of a rectangle (w 1) 8, of an ellipse (w 2) 2 PI
 [ForceInline] public float areaOver(uint w) { return select(select(1.0f, 8.0f, w == 1u), 2.0f * PI, w >= 2u); }
-[ForceInline] public bool sheenUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(SHEEN)";
+// Whether any surface of the scene has a feature: a constant a consumer's shader defines, true where it defines none
+#define FEATURE(USED, GLSL, WGSL) [ForceInline] public bool USED() { \
+    __target_switch { GLSL WGSL default: return true; } }
+#define ON_GLSL(NAME) case glsl: __intrinsic_asm NAME;
 #ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(SHEEN)";
+#define ON_WGSL(NAME) case wgsl: __intrinsic_asm NAME;
+#else
+#define ON_WGSL(NAME)
 #endif
-    default: return true;
-    }
-}
-[ForceInline] public bool velvetUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(VELVET)";
-    default: return true;
-    }
-}
-[ForceInline] public bool anisotropyUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(ANISOTROPY)";
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(ANISOTROPY)";
-#endif
-    default: return true;
-    }
-}
-[ForceInline] public bool translucencyUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(TRANSLUCENT)";
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(TRANSLUCENT)";
-#endif
-    default: return true;
-    }
-}
-[ForceInline] public bool coatUsed() {
-    __target_switch {
-    case glsl: __intrinsic_asm "(COAT)";
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(COAT)";
-#endif
-    default: return true;
-    }
-}
-[ForceInline] public bool dispersiveUsed() {
-    __target_switch {
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(DISPERSION)";
-#endif
-    default: return true;
-    }
-}
+FEATURE(sheenUsed, ON_GLSL("(SHEEN)"), ON_WGSL("(SHEEN)"))
+FEATURE(velvetUsed, ON_GLSL("(VELVET)"), )
+FEATURE(anisotropyUsed, ON_GLSL("(ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
+FEATURE(translucencyUsed, ON_GLSL("(TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
+FEATURE(coatUsed, ON_GLSL("(COAT)"), ON_WGSL("(COAT)"))
+FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 // Whether any surface is both rough and clear
-[ForceInline] public bool roughClearUsed() {
-    __target_switch {
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(ROUGH_GLASS)";
-#endif
-    default: return true;
-    }
-}
+FEATURE(roughClearUsed, , ON_WGSL("(ROUGH_GLASS)"))
 // Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
 [ForceInline] public bool absorptiveUsed() {
     __target_switch {
@@ -502,22 +456,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 [CudaDeviceExport] public func rgb_to_greyscale(rgb: float3) -> float {
     return dot(rgb, float3(0.299, 0.587, 0.114));
-}
-
-[CudaDeviceExport] public func normal_distribution(state: uint) -> Random {
-    let r1: Random = pcg(state);
-    let r2: Random = pcg(r1.state);
-    // Sample normal distribution
-    let theta: float = 2.0f * PI * r1.value;
-    let rho: float = sqrt(-2.0f * clamp(log(r2.value), - MAX_SAFE_INTEGER_FOR_F32, 0.0f));
-    return Random(r2.state, rho * cos(theta));
-}
-
-[CudaDeviceExport] public func random_sphere(state: uint) -> RandomSphere {
-    let x: Random = normal_distribution(state);
-    let y: Random = normal_distribution(x.state);
-    let z: Random = normal_distribution(y.state);
-    return RandomSphere(z.state, normalize(float3(x.value, y.value, z.value)));
 }
 
 [CudaDeviceExport] public func trowbridgeReitz(alpha: float, n: float3, h: float3) -> float {
@@ -595,22 +533,22 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return float3(x, y, z);
 }
 
-[CudaDeviceExport] public func tangentToWorld(v: float3, n: float3) -> float3 {
+// Some tangent of n
+[ForceInline] func tangentOf(n: float3) -> float3 {
     var a: float3 = float3(0.0, 1.0, 0.0);
     if (abs(dot(n, a)) > 1.0f - BIAS) {
         a = float3(1.0, 0.0, 0.0);
     }
-    let tangent: float3 = normalize(cross(n, a));
+    return normalize(cross(n, a));
+}
+[CudaDeviceExport] public func tangentToWorld(v: float3, n: float3) -> float3 {
+    let tangent: float3 = tangentOf(n);
     let bitangent: float3 = cross(n, tangent);
     return v.x * tangent + v.y * n + v.z * bitangent;
 }
 
 [CudaDeviceExport] public func worldToTangent(v: float3, n: float3) -> float3 {
-    var a: float3 = float3(0.0, 1.0, 0.0);
-    if (abs(dot(n, a)) > 1.0f - BIAS) {
-        a = float3(1.0, 0.0, 0.0);
-    }
-    let tangent: float3 = normalize(cross(n, a));
+    let tangent: float3 = tangentOf(n);
     let bitangent: float3 = cross(n, tangent);
     return float3(dot(v, tangent), dot(v, n), dot(v, bitangent));
 }
@@ -789,11 +727,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var tangent: float3 = frame.tangent;
     var alphas: float2 = frame.alphas;
     if (!(frame.alphas.x > 0.0f)) {
-        var a: float3 = float3(0.0, 1.0, 0.0);
-        if (abs(dot(n_i, a)) > 1.0f - BIAS) {
-            a = float3(1.0, 0.0, 0.0);
-        }
-        tangent = normalize(cross(n_i, a));
+        tangent = tangentOf(n_i);
         alphas = float2(alpha);
     }
     // Stretch Ve to alpha = 1, sample the isotropic VNDF, unstretch
@@ -1700,7 +1634,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // n_F - n_C = B (1 / λ_F^2 - 1 / λ_C^2) = (n_d - 1) dispersion
 // => n(λ) = n_d + (n_d - 1) dispersion (1 / λ^2 - 1 / λ_d^2) / (1 / λ_F^2 - 1 / λ_C^2)
 [CudaDeviceExport] public func dispersedIor(ior: float, dispersion: float, wavelength: float) -> float {
-    if (!(dispersion > 0.0f)) {
+    // From 1 on flat: the colour of its part past the point, met by every index as at the d line (DISPERSION_EVERY)
+    if (!(dispersion > 0.0f) || wavelength >= 1.0f) {
         return ior;
     }
     let b: float = (ior - 1.0f) * dispersion / (1.0f / (LINE_F * LINE_F) - 1.0f / (LINE_C * LINE_C));
@@ -1752,7 +1687,7 @@ public static const uint STREAM_WAVELENGTH = 512u;
 // integral w_c(λ) r(λ) dλ = rgb_c, 0 <= r(λ) <= max(rgb) for rgb >= 0
 // r(λ) = dot(rgb, S_i + (S_i+1 - S_i) * (x - i)), x = (λ - 0.38) / 0.005
 [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float) -> float {
-    let x: float = clamp((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f, 80.0f);
+    let x: float = clamp((frac(wavelength) - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f, 80.0f);
     let i: uint = min(uint(x), 79u);
     let k: uint = 3u * i;
     let a: float3 = float3(SPECTRAL_PRIMARIES[k], SPECTRAL_PRIMARIES[k + 1u], SPECTRAL_PRIMARIES[k + 2u]);
@@ -2080,18 +2015,6 @@ public func closureWeight(offset: uint, k: uint) -> float {
             }
         }
     }
-}
-
-[noinline] [CudaDeviceExport] public func closuresBSDF(in_dir: float3, out_dir: float3, n: float3, offset: uint,
-    count: uint, wavelength: float, refracted: bool, random_state: uint, out density: float) -> float3 {
-    var terms: float3[6];
-    var pdfs: float[6];
-    closuresLobes(in_dir, out_dir, n, offset, count, wavelength, refracted, random_state, terms, pdfs, density);
-    var f: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < 6u; i++) {
-        f += terms[i];
-    }
-    return f;
 }
 
 // Mixture density of a surface's closures toward out_dir for MIS, out of line for walk_0

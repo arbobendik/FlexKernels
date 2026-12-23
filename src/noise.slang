@@ -15,36 +15,24 @@ public static const uint NOISE_LAYERS = 32u;
 // The consumer's texel where no tensor is bound
 public static const uint NOISE_UNBOUND = 0xFFFFFFFFu;
 
-// Random variables of a vertex, each its own texel offset, a pair's second member channel 1 of its first's texel
+// Random variables of a vertex, each its own texel offset, a pair's second member channel 1 of its first's texel,
+// named by the first alone; 12, 13 and 16 are free
 public static const uint NOISE_SECOND = 0x80000000u;
 public static const uint NOISE_HALF_1 = 0u;
-public static const uint NOISE_HALF_2 = NOISE_HALF_1 | NOISE_SECOND;
 public static const uint NOISE_COAT_1 = 1u;
-public static const uint NOISE_COAT_2 = NOISE_COAT_1 | NOISE_SECOND;
 public static const uint NOISE_LOBE = 2u;
 public static const uint NOISE_DIR_1 = 3u;
-public static const uint NOISE_DIR_2 = NOISE_DIR_1 | NOISE_SECOND;
 public static const uint NOISE_LIGHT_PICK = 4u;
 public static const uint NOISE_LIGHT_U = 5u;
-public static const uint NOISE_LIGHT_V = NOISE_LIGHT_U | NOISE_SECOND;
 public static const uint NOISE_SKY_ROW = 6u;
-public static const uint NOISE_SKY_COLUMN = NOISE_SKY_ROW | NOISE_SECOND;
 public static const uint NOISE_SKY_U = 7u;
-public static const uint NOISE_SKY_V = NOISE_SKY_U | NOISE_SECOND;
 public static const uint NOISE_RR = 8u;
 public static const uint NOISE_COVERAGE = 9u;
 public static const uint NOISE_FLIGHT = 10u;
 public static const uint NOISE_PHASE_1 = 11u;
-public static const uint NOISE_PHASE_2 = NOISE_PHASE_1 | NOISE_SECOND;
-public static const uint NOISE_HAIR_1 = 12u;
-public static const uint NOISE_HAIR_2 = NOISE_HAIR_1 | NOISE_SECOND;
-public static const uint NOISE_HAIR_LOBE = 13u;
 // Random variables of a path, read at bounce 0 past the vertex's
 public static const uint NOISE_CAMERA_X = 14u;
-public static const uint NOISE_CAMERA_Y = NOISE_CAMERA_X | NOISE_SECOND;
 public static const uint NOISE_LENS_X = 15u;
-public static const uint NOISE_LENS_Y = NOISE_LENS_X | NOISE_SECOND;
-public static const uint NOISE_SELECT = 16u;
 // Texels per vertex, the stride of noiseAddress's steps
 public static const uint NOISE_VARIABLES = 17u;
 
@@ -57,8 +45,8 @@ __extern_cpp public struct Random {
     __target_switch {
     case wgsl:
     case glsl:
-    // PCG random number generator
-    return Random(state * 747796405u + 2891336453u, float(hash(state)) / float(UINT_MAX));
+    // PCG random number generator, in [0, 1): the hash's upper 24 bits, which a float holds exactly
+    return Random(state * 747796405u + 2891336453u, float(hash(state) >> 8u) * 0x1p-24f);
     default:
         const float value = ((state = hash(state)) >> 8) * 0x1p-24f;
         return Random(state, value);
@@ -76,9 +64,10 @@ __extern_cpp public struct Random {
 }
 
 // The start: texel (x, y) of layer t takes its index's place in a permutation of the layer's S^2 texels per channel c,
-// a Feistel network of four rounds over (x, y) keyed by t and c, scaled to 16 bits, so every channel of every layer is
-// exactly uniform; S a power of two. A texel whose ranks both came out 65535, which reads as NOISE_UNBOUND, trades its
-// channel 1 with the texel S / 2 across, which keeps every channel a permutation
+// a Feistel network of four rounds over (x, y) keyed by t and c, scaled to 16 bits, below S = 256 to the middle of each
+// index's share, so every channel of every layer is exactly uniform; S a power of two. A texel whose ranks both came out
+// 65535, which reads as NOISE_UNBOUND, trades its channel 1 with the texel S / 2 across, which keeps every channel a
+// permutation
 [CudaDeviceExport] public func noiseWhite(x: uint, y: uint, t: uint, size: uint) -> uint {
     // Channels 0 and 1 of (x, y), then of the texel across
     var ranks: uint[4];
@@ -92,7 +81,7 @@ __extern_cpp public struct Random {
         }
         let index: uint = l + r * size;
         if (size * size >= 65536u) ranks[i] = index / (size * size / 65536u);
-        else ranks[i] = index * (65536u / (size * size));
+        else ranks[i] = index * (65536u / (size * size)) + 32768u / (size * size);
     }
     let unbound: bool = ranks[0] == 0xFFFFu && ranks[1] == 0xFFFFu;
     let across_unbound: bool = ranks[2] == 0xFFFFu && ranks[3] == 0xFFFFu;
