@@ -1118,7 +1118,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 // Its cosine mean, 2 * integral_0^1 mu * E(mu) dmu, of the fit, not of the integral it stands for: only then is an even
 // sky returned whole. Within 0.0012 for r from 0.07 to 0.43
-[ForceInline] func glossMean(r: float, a: float) -> float {
+[ForceInline] func glossMean(sharp: float, a: float) -> float {
+    let r: float = min(sharp, 0.6f);  // The fit goes on past 1 from 0.76
     return clamp((0.00839f + r * (0.38094f - 0.34247f * r) + a * (- 0.08315f + r * (0.00065f + 2.64851f * r)
         + a * (0.08274f - r * (0.33346f + 0.58610f * r)))) / (1.0f - 1.18564f * r + a * (1.18445f + 2.18221f * a + 1.83207f * r)),
         0.0f, 1.0f);
@@ -1128,11 +1129,13 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // first axis, what a stretched one does: G1's there, a = sqrt(alpha_x^2 * cos2 + alpha_y^2 * (1 - cos2)), toward the
 // mean m of both axes the more the rougher the gloss and the steeper the light, as its facets then turn it off that
 // azimuth: a + (m - a) * s / (1 + s), s = min(m * sqrt(alpha_x * alpha_y), 1) * (0.3 + 4 mu + 12 mu^2), a fit
+// At most 1, up to where glossReturn and glossMean are fitted: past it, near 1.83, they return all light. A rougher gloss
+// returns next to what one of alpha 1 does, a white under it keeps 0.98 to 1.014 of one light
 [ForceInline] func stretchedAlpha(alphas: float2, cos2: float, mu: float) -> float {
     let a: float = sqrt(alphas.x * alphas.x * cos2 + alphas.y * alphas.y * (1.0f - cos2));
     let m: float = 0.5f * (alphas.x + alphas.y);
     let s: float = min(m * sqrt(alphas.x * alphas.y), 1.0f) * (0.3f + mu * (4.0f + 12.0f * mu));
-    return a + (m - a) * s / (1.0f + s);
+    return min(a + (m - a) * s / (1.0f + s), 1.0f);
 }
 
 // sqrt(F0) of a coat
