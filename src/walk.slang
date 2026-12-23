@@ -817,6 +817,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(float3, lobeTransmittance, (Ray ray, float3 extinction, uint2 filling, uint random_state, uint depth, uint lobe, \
         uint sampled, uint kind, bool surface, float length, float width), "vec3<f32>(1.0)", \
         "fcptLobeTransmittance($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)") \
+    /* The kinds of rays a light is hidden from itself, bit k that of bounceKind 6 k */ \
+    X(uint, lightHidden, (Hit light), "0u", "fcptLightHidden($0)") \
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint2 filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
@@ -1409,6 +1411,13 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
+    // The kinds of rays the light is hidden from in its density's last four bits, a millionth of it, which lightVeils
+    // takes out again
+    if (scene.veiledUsed()) {
+        var own: Hit = emitter;
+        if (lamp) own = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);  // One without size has no hit
+        sample.density = asfloat((asuint(sample.density) & ~15u) | scene.lightHidden(own));
+    }
 #ifdef FK_BDPT
     sample.emitter_point = emitter_point;
     sample.emitter = emitter;
@@ -1534,6 +1543,21 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 // Per lobe: w_power = PDF_light^2 / (PDF_light^2 + PDF_lobe^2) = 1 / (1 + (PDF_lobe / PDF_light)^2)
 func lightSeen(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2, competing: bool,
     facets: Facets, skip_slot: uint) -> float3 {
+    return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, 0u);
+}
+// The kinds of rays a sampled light is hidden from, where the scene hides any (veiledUsed), out of its density
+[ForceInline] func lightVeils(inout light: TreeSample) -> uint {
+    let hidden: uint = asuint(light.density) & 15u;
+    light.density = asfloat(asuint(light.density) & ~15u);
+    return hidden;
+}
+// And of a light hidden from kinds of rays, to the lobes whose rays would meet it
+func lightSeenPast(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2, competing: bool,
+    facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
+    return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, hidden);
+}
+[ForceInline] func lightLobes(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2,
+    competing: bool, facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
     let refracted: bool = dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, light.dir) <= 0.0f;
     var terms: float3[6];
     var pdfs: float[6];
@@ -1542,7 +1566,9 @@ func lightSeen(in_dir: float3, light: TreeSample, surface: Surface, wavelength: 
     var f: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         let ratio: float = select(0.0f, mis[i] / light.density, competing && light.density != 0.0f);
-        if (pdfs[i] > 0.0f) f += terms[i] / (1.0f + ratio * ratio);
+        if (pdfs[i] > 0.0f && (hidden == 0u
+            || ((hidden >> (bounceKind(slotLobe(i), i == 0u && refracted) / 6u)) & 1u) == 0u))
+            f += terms[i] / (1.0f + ratio * ratio);
     }
     return f * light.radiance;
 }
@@ -2285,7 +2311,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
 // p = L - d wo inside it iff |p - c|^2 = L_r^2 + 2 L_r d L_n.wo + d^2 < L_r^2 <=> d < -2 L_r L_n.wo
 [noinline] func manifoldSolve<S: IScene>(scene: S, v: ManifoldVertex, L_vec: float3, is_distant: bool, L_rad: float3,
     L_n: float3, L_hit: Hit, L_one_sided: bool, L_r: float, inout rng: uint, throughput: float3,
-    spectral_weight: float3, L_soft: bool) -> float3 {
+    spectral_weight: float3, L_soft: bool, L_hidden: uint) -> float3 {
     let axis: float3 = select(normalize(L_vec - v.x), L_vec, is_distant);
     // x_proj: x offset to the side the path arrived from
     let x_proj: float3 = select(v.x, v.x + v.surface.geometry_offset * select(v.surface.smooth_n,
@@ -2358,6 +2384,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
         let f_x: float3 = manifoldVertexWeight(v, -steps[0].v_p, x_start, ext_1, fill_1, slots);
         if (all(f_x == float3(0.0f))) return float3(0.0f);
         let last: ManifoldStep = steps[c.k - 1u];
+        if (((L_hidden >> (manifoldKind(c, c.k, true) / 6u)) & 1u) != 0u) return float3(0.0f);
         var L_term: float3 = sky_rad;
         if (!is_distant) {
             if (L_hit.instance_index == UINT_MAX) L_term = L_rad / (last.d2 * last.d2);
@@ -2461,6 +2488,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         var L_vec: float3 = float3(0.0f); var L_rad: float3 = float3(0.0f); var L_n: float3 = float3(0.0f);
         var L_hit: Hit = noHit(); var is_distant: bool = false; var one_sided: bool = false; var ok: bool = false;
         var soft: bool = false; var radius: float = 0.0f;
+        var hidden: uint = 0u;  // From the ray of its last caster, by its kind
         if (pass == 0u && scene.lightBounds(0u).phi > 0.0f) {
             var pick: float = random(rng); var prob: float = 1.0f; var n: uint = 0u;
             var leaf: uint4 = scene.lightNode(0u);
@@ -2474,6 +2502,11 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             if (prob > 0.0f && (n > 0u || importance(manifoldBounds(scene, 0u), v.x, float3(0.0f)) > 0.0f)) {
                 let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
                 let shape: uint = select(0u, leaf.w, scene.lampsUsed());
+                if (scene.veiledUsed()) {
+                    var own: Hit = Hit(float2(0.0f), leaf.y, 0u, uint(lamp), 0.0f);
+                    if (!lamp) own.triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
+                    hidden = scene.lightHidden(own);
+                }
                 // Soft lamp (3): y ~ its sphere, kept iff rayLight(p_k, wo_k) meets its disk
                 if (lamp && (shape == 0u || shape == 3u)) {
                     let light: Light = scene.light(leaf.y);
@@ -2515,7 +2548,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             if (pdf > 0.0f) { L_vec = dir; is_distant = true; L_rad = float3(1.0f / pdf); ok = true; }
         }
         if (ok) sum += manifoldSolve(scene, v, L_vec, is_distant, L_rad, L_n, L_hit, one_sided, radius, rng,
-            throughput, spectral_weight, soft);
+            throughput, spectral_weight, soft, hidden);
     }
     return sum / q;
 }
@@ -2591,6 +2624,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     seenDepth(scene, b, counts), arrivalLobe(b, prev.lobe), false, seen_length, width,
                 noHit(), false)
                 );
+            if (scene.veiledUsed() && (lightVeils(light) & 8u) != 0u) light.radiance = float3(0.0f);
             // radiance = L * T / PDF_light
             // f = throughput * p(mu) * radiance * w_light, w_light = powerHeuristic(PDF_light, p(mu))
             // Delta lights and the last bounce: no competing phase sample, w_light = 1
@@ -3207,9 +3241,15 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             light = sampleLightTree(scene, ray.origin, light_n, surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
                 , context
                 );
+            var hidden: uint = 0u;
+            if (scene.veiledUsed()) hidden = lightVeils(light);
             if (any(light.radiance != float3(0.0f))) {
                 let competing: bool = b < last_b;
-                if (hair) lit = hairLight(scene, surface, ray.unit_direction, light, competing);
+                if (hair) {
+                    lit = hairLight(scene, surface, ray.unit_direction, light, competing);
+                    if ((hidden & 2u) != 0u) lit = float3(0.0f);
+                } else if (scene.veiledUsed()) lit = lightSeenPast(ray.unit_direction, light, surface, wavelength, eta,
+                    competing, facets, skip_slot, hidden);
                 else lit = lightSeen(ray.unit_direction, light, surface, wavelength, eta, competing, facets, skip_slot);
             }
         }

@@ -74,6 +74,7 @@ static int sides = 0, side_misfits = 0;
 static float lamp_radius = 0, lamp_glow = 0;
 static const V LAMP(3, 0, 0);
 static bool lamp_soft = false;  // Or a soft one, a disk facing the ray's origin
+static uint32_t lamp_veiled = 0;  // The kinds of rays it is hidden from
 static bool lamp_sampled = false;  // Light samples pick it
 // Every ray but the camera's goes past all to the sky: one meeting with a surface
 static bool met_once = false;
@@ -119,7 +120,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
             break;
         }
     }
-    if (lamps && lamp_radius > 0 && !left.is_point_light) {  // The one lamp, left out where the ray goes on past it
+    if (lamps && lamp_radius > 0 && !(kind < 24 && lamp_veiled >> kind / 6 & 1) && !left.is_point_light) {  // The one lamp, left out where the ray goes on past it
         const V to = LAMP - ray.origin;
         const float t = lamp_soft ? dotv(to, to) / dotv(ray.unit_direction, to)
             : raySphere_0(LAMP, lamp_radius, &ray, hit.distance);
@@ -286,6 +287,7 @@ V HookScene_veilTransmittance_0(Ray ray, float l, uint32_t kind, uint32_t, uint3
     shadow_kind = 30, veils_alone = false;
     return through;
 }
+uint32_t HookScene_lightHidden_0(Hit light) { return light.is_point_light ? lamp_veiled : 0; }
 bool HookScene_insideVeiled_0(Ray ray, uint32_t kind) {
     for (const Shape& s : scene) {
         const V o = ray.origin - s.center;
@@ -807,7 +809,29 @@ static void hiddenKinds(int& failed) {
             furnace("  lamp in a globe", LAMP + V(0, 0, 4.8f), LAMP + V(0.1f, 0, 5.8f), 0.3f,
                 !unshadowed ? 0 : bounces ? 1.5 : 0.6, failed);
         }
-        sky = 1, lamp_sampled = false, lamp_radius = lamp_glow = 0;
+        // The lamp hidden itself from kinds of rays lights by the others alone, by its samples as by the rays that meet it:
+        // a grey ball, a mirror and rough metal, and fog, whose light of a lamp hidden from glossy rays is the open lamp's
+        for (const float radius : {2.0f, 0.2f, 0.0f}) {  // Of no size, no ray meets it, nor does a mirror
+            lamp_radius = radius, lamp_glow = 25 / (radius * radius);
+            printf("  radius %.2f\n", radius);
+            for (int body = 0; body < 3 + (bounces > 0); body++) {
+                const char* names[] = {"  matte", "  mirror", "  rough metal", "  fog"};
+                const uint32_t sees[] = {1, 2, 2, 8};
+                Shape shape = {LAMP - V(0, 0, 3), 0.5f, false, body == 3 ? dielectric(1) : lambert(0.6f, 0), 1, body == 3, body == 3 ? fog : none};
+                if (body == 1 && radius == 0) continue;
+                if (body == 1 || body == 2) shape.material.metallic = 1, shape.material.roughness = body == 1 ? 0 : 0.5f;
+                double open = NAN;
+                for (const uint32_t veiled : {0u, 15u - sees[body], 15u}) {
+                    lamp_veiled = veiled, scene = {shape};
+                    printf("  %s, the lamp hidden from kinds %u\n", names[body], veiled);
+                    const double lit = furnace(names[body], LAMP + V(0, 2.5f, -3), shape.center + V(0, 0, 0.41f), 0.03f,
+                        !veiled ? NAN : veiled == 15 ? 0 : open, failed, 0, 0.1);
+                    if (!veiled && !(lit > 1e-3)) printf("  dark  FAILED\n"), failed++;
+                    if (!veiled) open = lit;
+                }
+            }
+        }
+        lamp_veiled = 0, sky = 1, lamp_sampled = false, lamp_radius = lamp_glow = 0;
     }
     veils = resampled = summing = false, cdf = true, bounces = 64;
 }
