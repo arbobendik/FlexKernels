@@ -1618,7 +1618,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         }
         if (hit.instance_index == UINT_MAX) {
             // Escaped after z_t-1: s = 0 against the sky's sample from it and its light subpaths
-            if (t <= last && lit) {
+            // A camera ray's, on a transparent film: its share told once a sample, by its part of three colours (hero 0)
+            if (t <= last && lit && !(prev_lobe == LOBE_NONE && scene.clears(select(0.0f,
+                clearShare(bdptColor(beta, wavelength, spectral_weight)) / float(scene.samples()), hero == 0.0f)))) {
                 var w_camera: float = bdptMis(bdptSkyEmission(scene, in_dir) * share * dvc);
                 if (!prev_delta && environmentMapped(scene)) {
                     w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
