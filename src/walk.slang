@@ -824,6 +824,11 @@ static const uint RELIEF_BOUNCES = 32u;
         surface.groove = 1.0f - pcg(random_side.state).value * min(1.0f, 2.0f / select(shown, 2.0f - shown, other));
     }
 }
+// The normal rays set out along: a groove's sides', what stands above the mesh
+[ForceInline] func liftNormal<S: IScene>(scene: S, surface: Surface) -> float3 {
+    if (scene.reliefUsed() && surfaceGroove(surface) != 0.0f) return normalize(surfaceRelief(surface));
+    return surface.smooth_n;
+}
 
 // How far up the other side a ray along d meets it, 0 where it leaves
 func reliefAhead(m: float3, G: float3, height: float, d: float3) -> float {
@@ -1846,7 +1851,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 [noinline] func skyPassed<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_inside: bool, dir: float3,
     HELD context: ShadowContext, random_state: uint, inout terms: float3[6], pdfs: float[6]) {
     let far: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
-    let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != far),
+    let ray: Ray = Ray(origin + surface.geometry_offset * select(liftNormal(scene, surface), - liftNormal(scene, surface), is_inside != far),
         dir);
     let front: bool = dot(context.side, dir) > 0.0f;
     // Out of subsurface scattering, by the switch of diffuse light (crossMedium)
@@ -1887,7 +1892,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     , HELD context: ShadowContext, random_state: uint
     ) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
-    let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
+    let ray: Ray = Ray(origin + surface.geometry_offset * select(liftNormal(scene, surface), - liftNormal(scene, surface), inside), dir);
     let front: bool = dot(context.side, dir) > 0.0f;
     var transmitted: float3 = float3(1.0f);  // Within each lobe's term where kinds of rays differ (skyPassed)
     if (!scene.veiledUsed()) {
@@ -2591,7 +2596,7 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
     let sided: bool = v.is_surface && (v.mixed || v.material.transmission > 0.0f || isTranslucent(v.material));
     let behind: bool = sided && random(rng) < 0.5f;
     let x: float3 = v.x + select(0.0f, v.surface.geometry_offset, v.is_surface)
-        * select(v.surface.smooth_n, -v.surface.smooth_n, v.is_inside != behind);
+        * select(liftNormal(scene, v.surface), - liftNormal(scene, v.surface), v.is_inside != behind);
     let axis: float3 = select(normalize(L_vec - x), L_vec, is_distant);
     let ref: float3 = manifoldRef(axis);
     let seen_b: uint = v.context.depth;
@@ -3613,9 +3618,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             context = shadowContext(scene, surface, turned, extinction_in, filling, ray.unit_direction, seen_b,
                 arrivalLobe(b, prev.lobe), seen_length, width, hit, hair);
         }
-        // A groove's two sides see what stands above the mesh
-        var lit_n: float3 = surface.smooth_n;
-        if (scene.reliefUsed() && surfaceGroove(surface) != 0.0f) lit_n = normalize(surfaceRelief(surface));
+        let lit_n: float3 = liftNormal(scene, surface);
         if (samples_light) {
             let light_n: float3 = select(lit_n, float3(0.0f), hair);
             light = sampleLightTree(scene, ray.origin, light_n, surface.geometry_n, surface.geometry_offset, sided, noiseAddress(r.seed, b)
@@ -3788,7 +3791,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // A translucent material's diffuse lobe connects through to the other side of its smooth normal too
                 refracted = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(surface.smooth_n, select(r.dir, reconnection - ray.origin, rc == RC_SURFACE)) * n_dot_v < 0.0f);
                 if (rc == RC_SURFACE) {
-                    dir = normalize(reconnection - (ray.origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != refracted)));
+                    dir = normalize(reconnection - (ray.origin + surface.geometry_offset * select(liftNormal(scene, surface), - liftNormal(scene, surface), is_inside != refracted)));
                 }
                 // The path tracer samples again or mirrors directions sampled to the wrong side of the face, which no density reaches
                 if (!hair && wrongSide(is_inside, refracted, dir, surface.geometry_n)) {
@@ -3991,10 +3994,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
             }
             ray.unit_direction = dir;
-            ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
+            ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(liftNormal(scene, surface), - liftNormal(scene, surface), is_inside != through);
             if (scene.veiledUsed() && !straight && !unbent) {
                 if (!nee_vertex.has(VERTEX_LIT)) { // No light sample's vertex, its rays start as the path's
-                    nee_vertex.smooth_n = surface.smooth_n;
+                    nee_vertex.smooth_n = liftNormal(scene, surface);
                     nee_vertex.offset = select(surface.geometry_offset, - surface.geometry_offset, is_inside != through);
                 }
                 nee_vertex.flags = (nee_vertex.flags & ((1u << VERTEX_KIND) - 1u) & ~VERTEX_VIEWED)

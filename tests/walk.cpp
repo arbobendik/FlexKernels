@@ -2967,6 +2967,19 @@ int main(int argc, char** argv) {
                 [](float x, float) { return Vector<float, 2>(-0.25f * sinf(8 * x), 0.0f); });
             const V from = normv(V(0.3f, 0.1f, 0.6f));
             check("ball its rays leave by a fifth", from, normv(V(0.1f, 0, 0) - from), 1, 1 << 18);
+            // Bumps of the ball, whose grooves' sides both set out as it does, leave it the same light but for what a wall
+            // of albedo 0.8 takes once more where a groove sends light on
+            double level[3], level_se[3], sd[3], rough[3], rough_se[3];
+            manifold_on = false, runRay3(from, normv(V(0.1f, 0, 0) - from), 1 << 19, level, level_se, sd);
+            bumps = 0.5f;
+            for (const bool on : {false, true}) {
+                manifold_on = on, runRay3(from, normv(V(0.1f, 0, 0) - from), 1 << 19, rough, rough_se, sd);
+                const bool ok = fabs(rough[0] - 0.995 * level[0]) < 0.01 * level[0] + 3 * hypot(level_se[0], rough_se[0]);
+                failed += !ok;
+                printf("manifold bumped ball its rays leave by a fifth, SMS %d: %.5f +- %.5f of %.5f%s\n", on, rough[0], rough_se[0], 0.995 * level[0],
+                    ok ? "" : "  FAILED");
+            }
+            bumps = 0;
             scene = kept, shape_lift = 1e-4f, sun_w = 16, sun_h = 8, sun_col = 4;
         }
         // 5b1. A caster lifting the rays that leave it: SMS's shadow ray ends at the light's point all the same. Beside it
