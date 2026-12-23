@@ -643,6 +643,7 @@ static void buildScene(char id) {
                 t.na = t.nb = t.nc = scaled(t.n, 0.8191520f) + scaled(along, t.local % 2 ? 0.5735764f : -0.5735764f);
                 if (fabsf(t.n.x) > 0.5f) t.m.ior = 1.5f, t.m.roughness = t.n.x > 0 ? 0 : 0.4f;
                 if (t.n.z > 0.5f) t.m.metallic = 1, t.m.roughness = 0.4f;
+                if (t.n.z < -0.5f) t.m = glass(1.5f), t.m.roughness = 0.4f;
             }
             lamps.push_back({V(0.5f, 0.6f, 0.3f), ZERO, ZERO, 0, 0, V(3, 3, 3)});
         }
