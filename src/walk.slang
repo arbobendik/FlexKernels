@@ -1492,11 +1492,13 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 }
 
 // What rough glass's facets bounce on toward a light sample of PDF density, over it, weighed as glassToward does; a mix's
-// not at all, whose sampled rays bring it whole
+// only where no sampled ray competes, as else that ray brings it whole
 func facetsToward(in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2, refracted: bool,
     facets: Facets, density: float, competing: bool, sky: bool) -> float3 {
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
-        return float3(0.0f);
+        if (competing) return float3(0.0f);
+        return closuresToward(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface),
+            wavelength, refracted, surface.random_state, density, sky);
     }
     let material: Material = pathMaterial(surface.material, wavelength);
     if (!roughGlass(material, eta.x, eta.y)) return float3(0.0f);

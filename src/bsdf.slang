@@ -2247,6 +2247,20 @@ public func closureWeight(offset: uint, k: uint) -> float {
     return density;
 }
 
+// glassToward of a surface's rough glass closures by their weights
+[noinline] func closuresToward(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint, wavelength: float,
+    refracted: bool, random_state: uint, density: float, sky: bool) -> float3 {
+    var f: float3 = float3(0.0f);
+    for (var k: uint = 0u; k < count; k++) {
+        let closure: Material = closureMaterial(offset, k);
+        let material: Material = pathMaterial(closure, wavelength);
+        let eta: float2 = wavelengthEta(closure, dot(n, negate(in_dir)), wavelength);
+        if (roughGlass(material, eta.x, eta.y)) f += closureWeight(offset, k) * glassToward(in_dir, out_dir, n, material,
+            eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state), random_state, density, false, sky);
+    }
+    return f;
+}
+
 struct ClosurePick {
     Material material;
     Facets facets;
