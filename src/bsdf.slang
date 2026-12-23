@@ -2199,12 +2199,12 @@ func facetPDF(v: float3, h: float3, l: float3, n: float3, alpha: float, frame: A
 
 // A light sample toward l of PDF density, a sky's or a lamp's, and what rough glass's further bounces send there, each
 // weighed as lobeSum weighs a lobe or, sky, skyLobes
-public struct Toward {
-    public float3 l;
-    public float density;
-    public bool competing;
-    public bool sky;
-    public float3 lit;
+struct Toward {
+    float3 l;
+    float density;
+    bool competing;
+    bool sky;
+    float3 lit;
 }
 
 // What a facet of glass, or METAL, mirrors or passes, and glass's chance to draw it
