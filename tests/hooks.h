@@ -3,3 +3,4 @@ bool fcptVaryingUsed(), fcptHairUsed(), fcptDispersionUsed(), fcptFogSkyUsed(), 
     fcptShadowsApart(), fcptFlagsEscapes(), fcptSceneUnchanged(), fcptPreviousScenes(), fcptTemporalQueued(), fcptRegenerates(),
     fcptCameraMediaUsed(), fcptMediaUsed(), fcptManifoldUsed(), fcptReservoirsKept(),
     fcptRoughGlassUsed(), fcptPassesSeen(), fcptVeiledUsed(), fcptSubsurfaceUsed(), fcptPassUsed(), fcptClears(float);
+bool fcptManifoldNormalUsed();
