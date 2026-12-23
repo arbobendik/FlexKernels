@@ -835,6 +835,10 @@ int main() {
             Material rough = {ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 1};
             rough.diffuse_roughness = r;
             for (const float c : LIGHTS) failed |= lightRow("white rough diffuse", rough, 1, c, 0, true);
+            // A white leaf that reflects 0.4 and passes 0.6 returns all to both sides, its light sent on between facets whole too
+            Material leaf = rough;
+            leaf.albedo = Vector<float, 3>(0.4f, 0.4f, 0.4f), leaf.translucent = Vector<float, 3>(0.6f, 0.6f, 0.6f);
+            for (const float c : LIGHTS) failed |= lightRow("white rough leaf", leaf, 1, c, 0, true, true);
             // Coated, its mean over even light 2 * integral E(mu) mu dmu of the form above, by its middles
             rough.albedo = COLOR, rough.coat = 1, rough.coat_roughness = 0, rough.coat_ior = 1.5f, rough.coat_tint = ONE;
             Material smooth = rough;

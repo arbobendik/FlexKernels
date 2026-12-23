@@ -1145,6 +1145,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return (0.2877934f - g * INV_PI) / 0.2153052f;
 }
 
+// What a rough face's facets return of the light they send one another: of a leaf's what it passes too, as a share of a
+// white face is no darker colour
+[ForceInline] func roughColor(material: Material) -> float3 { return min(material.albedo + material.translucent, float3(1.0f)); }
+
 // lost of roughDiffuse
 [ForceInline] func roughLost(r: float) -> float { return 0.2153052f * r / (1.0f + 0.2877934f * r); }
 
@@ -1191,7 +1195,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 #ifdef FK_TOON
     // Rough: * its BSDF over Lambert's, in front
     if (!through && material.diffuse_roughness > 0.0f) {
-        f *= roughDiffuse(l, v, n_i, material.albedo, material.diffuse_roughness);
+        f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness);
     }
 #endif
     // A round metal's rebounces in front: + rebound * loss(l) / mean
@@ -1447,7 +1451,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Rough: of even light albedo * (1 - lost) / (1 - albedo * lost), roughDiffuse's cosine mean
     if (material.diffuse_roughness > 0.0f) {
         let lost: float = roughLost(material.diffuse_roughness);
-        diffuse *= (1.0f - lost) / (1.0f - diffuse * lost);
+        diffuse *= (1.0f - lost) / (1.0f - roughColor(material) * lost);
     }
 #endif
     return mix(diffuse, metalMean(material), material.metallic);
