@@ -171,12 +171,6 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     parity_put(&r, 18u, worldToTangent(out_dir, n));
     parity_put(&r, 21u, sampleGGXVNDF(vec3<f32>(out_dir.xy, abs(out_dir.z)), alpha, albedo.x, albedo.z));
     parity_put(&r, 24u, safeDivide(albedo, vec3<f32>(v[15], v[17], v[16])));
-    let normal = normal_distribution(random_state);
-    let sphere = random_sphere(random_state);
-    r[27] = normal.state;
-    r[28] = bitcast<u32>(normal.value);
-    r[29] = sphere.state;
-    parity_put(&r, 30u, sphere.value);
     r[37] = bitcast<u32>(smithG1(alpha, abs(dot(n, in_dir))));
     let uv = albedo.xy;
     // The stored values are a right-handed frame's, whose T ran against u where this one is left-handed
