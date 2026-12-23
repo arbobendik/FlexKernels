@@ -1291,15 +1291,16 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 // one light would leave up to 1.75 times what arrives. Alike from both sides:
 // BSDF = K * p(v) * p(l) / sqrt(M(v) * M(l)), M(w) = integral K(w, l) * p(l) * n_dot_l dl
 // => toward v integral BSDF * n_dot_l dl = p(v) / sqrt(M(v)) * integral K * p / sqrt(M) = p(v) as M turns slowly over a lobe
-// M(w) = p(w) + (A - p(w)) * t^e, A = 2 * integral_0^1 mu * p dmu, t = a^2 * b / (mu^2 + a^2 * (c + b)), a the lobe's alpha
-// along w: p(w) of a mirror, A of a rough one. b, c and e fitted to white metals of every roughness, even and stretched by
-// 0.8: what leaves of one light and of an even sky lies off 1 by -0.030 to 0.006 and -0.014 to 0 under a coat, by -0.033 to
-// 0.007 and -0.023 to 0 under a sheen, by -0.042 to 0.009 and -0.025 to 0 under a velvet; stretched by -0.059 to 0.042 and
-// -0.049 to 0.031, under a velvet -0.087 to 0.080 and -0.068 to 0.053
-static const float3 METAL_COAT = float3(0.132f, 35.683f, 0.458f);  // b = x + y * a^2, c = z
-static const float3 METAL_SHEEN = float3(0.121f, 15.031f, 0.400f);
-static const float3 METAL_VELVET = float3(0.013f, 19.071f, 1.490f);
-static const float3 METAL_TURNS = float3(0.599f, 0.620f, 0.368f);  // e of each
+// M(w) = p(w) + t * (A - p(w) + A^2 * (1 - A) * (d * D + g * (1 - t))): p(w) of a mirror, A = 2 * integral_0^1 mu * p dmu of a
+// rough one. t = (n / (mu^2 + c * a^2 + n))^e, n = (y * a^2)^2, a^2 the lobe's alpha along w squared, toward the normal the
+// mean s of both alphas' squares; D = a^2 / s - 1 as a brush throws light higher along it than across, where p is A too.
+// M > 0: A * (1 - A) <= 1/4, |d| + |g| < 4. Fitted to white metals of every roughness, even and stretched, by 0.8 and less
+// within: an even sky's mean over views -0.013 to 0.003 off 1, stretched -0.016 to 0.018; one light -0.055 to 0.043, under a
+// velvet to 0.052, most above 1 at roughness 0.25 along the face. Stretched by 1: -0.023 to 0.023, and -0.096 to 0.055
+static const float4 METAL_COAT = float4(8.362f, 11.882f, 0.4556f, -0.3692f);  // y, c, d, g
+static const float4 METAL_SHEEN = float4(19.01f, 82.555f, 0.7371f, -0.1886f);
+static const float4 METAL_VELVET = float4(0.8138f, 0.01888f, 1.289f, -0.881f);
+static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of each
 [ForceInline] func metalLayered(material: Material, behind: bool) -> bool {
     return !behind && material.metallic > 0.0f && ((coatUsed() && material.coat > 0.0f)
         || (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f));
@@ -1315,14 +1316,20 @@ static const float3 METAL_TURNS = float3(0.599f, 0.620f, 0.368f);  // e of each
         pass *= layerAgain(float3(coat.x), sheenPass(coat.y, row, material));
     }
     let across: float3 = anisotropicLocal(w, frame.tangent, n_i) * float3(frame.alphas, 0.0f);
+    let brushed: bool = frame.alphas.x > 0.0f;
     let rough: float = material.roughness * material.roughness;
-    let a2: float = select(rough * rough, (dot(across, across) + BIAS * frame.alphas.x * frame.alphas.y)
-        / (1.0f - mu * mu + BIAS), frame.alphas.x > 0.0f);
-    let fit: float3 = select(METAL_COAT, select(METAL_SHEEN, METAL_VELVET, isVelvet(material)), row.on);
-    let turn: float = select(METAL_TURNS.x, select(METAL_TURNS.y, METAL_TURNS.z, isVelvet(material)), row.on);
-    let b: float = fit.x + fit.y * a2;
+    let even: float = select(rough * rough, 0.5f * dot(frame.alphas, frame.alphas), brushed);
+    let mu2: float = mu * mu;
+    let a2: float = select(even, mu2 * even + dot(across, across), brushed);
+    var fit: float4 = METAL_COAT;
+    var turn: float = METAL_TURNS.x;
+    if (row.on) { fit = METAL_SHEEN; turn = METAL_TURNS.y; }
+    if (row.on && isVelvet(material)) { fit = METAL_VELVET; turn = METAL_TURNS.z; }
+    let n: float = fit.x * fit.x * a2 * a2;
+    let t: float = pow(n / max(mu2 + fit.y * a2 + n, LEAST_NORMAL), turn);
+    let bent: float = fit.z * (a2 / max(even, LEAST_NORMAL) - 1.0f) + fit.w * (1.0f - t);
     return select(float3(1.0f), pass, passed)
-        / sqrt(max(pass + (mean - pass) * pow(a2 * b / max(mu * mu + a2 * (fit.z + b), LEAST_NORMAL), turn), float3(LEAST_NORMAL)));
+        / sqrt(max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL)));
 }
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
