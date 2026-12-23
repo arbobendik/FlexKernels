@@ -3037,12 +3037,13 @@ int main(int argc, char** argv) {
     }
     {
         // A soft lamp of radius 0.3 within 2 white mean free paths, seen whole from afar: as bright as a walk apart from
-        // FlexKernels returned it, its light samples counting whichever side of the arriving ray they lie on
+        // FlexKernels returned it, 0.5455 +- 0.0004, its disk facing the camera and past that where the light last
+        // scattered, its light samples counting whichever side of the arriving ray they lie on
         camera_fog = none, sun = varying = resampled = seen = false, cdf = summing = true, sky = 0;
         lamp_soft = lamp_sampled = true, bounces = 30, furnace_channel = 0, lamp_radius = 0.3f, lamp_glow = 1 / 0.09f;
         Material clear = dielectric(1);
         scene = {{LAMP, 1, false, clear, 1, true, fog}};
-        furnace("soft lamp within a volume", LAMP + V(0, 0, 100), LAMP, 0.01f, 0.5221, failed);
+        furnace("soft lamp within a volume", LAMP + V(0, 0, 100), LAMP, 0.01f, 0.5455, failed);
         // A translucent face whose plane cuts a lamp of radius 0.5, 1 away along it, 0.1 below its centre: a sphere's
         // light and a soft lamp's from both sides of the face, by bounces alone, by light samples too, and by them
         // alone past the last bounce. The lamp fills a cone of cosine cos_max about its centre:
