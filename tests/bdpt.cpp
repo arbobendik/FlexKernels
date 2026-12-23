@@ -566,7 +566,7 @@ static void buildScene(char id) {
             tris.clear(), offsets.clear();
             addQuad(0, V(-3, -3, -1), V(3, -3, -1), V(3, 3, -1), V(-3, 3, -1), white, V(0, 0, 1));
             addQuad(1, V(-9, -9, 0.9f), V(9, -9, 0.9f), V(9, 9, 0.9f), V(-9, 9, 0.9f), glass(1.0f), V(0, 0, -1));
-            lamps.push_back({V(0, 0, 1), ZERO, ZERO, 0.5f, 3, V(10, 10, 10)});
+            lamps.push_back({V(0, 0, 1), ZERO, ZERO, 1, 3, V(10, 10, 10)});
             camera = Camera{V(0, 0, 0.5f), V(0.8f, 0, 0), V(0, 0.8f, 0), V(0, 0, -1)};
         }
         if (id == 'O' || id == 'V') {
@@ -1715,13 +1715,13 @@ int main(int argc, char** argv) {
                 }
             }
             if (scene == 'Z') {
-                // The lamp fills a cone about its centre at distance d, sin^2 = r^2 / (d^2 + r^2):
+                // The lamp fills a cone about its centre at distance d, sin^2 = 1 / (d^2 + 1):
                 // L = 0.7 / PI * 10 * PI * sin^2 * 2 / d
                 double truth = 0;
                 for (int i = 0; i < 40000; i++) {
                     const double x = 1.2 * ((i % 200 + 0.5) / 100 - 1), y = 1.2 * ((i / 200 + 0.5) / 100 - 1),
                         d2 = x * x + y * y + 4;
-                    truth += 7 * 0.25 / (d2 + 0.25) * 2 / sqrt(d2) / 40000;
+                    truth += 7 / (d2 + 1) * 2 / sqrt(d2) / 40000;
                 }
                 for (const Image* image : {&pt, &bd}) if (image->frames) {
                     const double mean = image->whole[0].mean(), error = image->whole[0].se();
