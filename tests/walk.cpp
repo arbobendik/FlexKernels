@@ -1316,12 +1316,15 @@ static void longPaths(int& failed) {
 // what meets the other side: due what real V grooves of matte walls return, traced wall to wall by furnace's own rays
 static void bumped(int& failed) {
     summing = true, seen = false, sky = 0, sun = true, bounces = 1;
-    for (const float slope : {0.14f, 0.3f}) for (const float degrees : {3.0f, 10.0f, 45.0f}) {
+    for (const float slope : {0.14f, 0.3f, 1.0f}) for (const float degrees : {3.0f, 10.0f, 45.0f}) for (const float rough : {0.0f, 0.3f, 0.6f}) {
+        if (slope == 1 && rough == 0) continue;
+        Material white = lambert(1, 0);
+        if (rough > 0) white.metallic = 1, white.roughness = rough;
         const float up = degrees / 57.29578f;
         const V g(sinf(up), 0, cosf(up)), across(0, 1, 0), along(cosf(up), 0, -sinf(up));
-        scene = {{scaled(g, -1000), 1000, false, lambert(1, 0), 1, false, Medium{ZERO, ZERO}}};
+        scene = {{scaled(g, -1000), 1000, false, white, 1, false, Medium{ZERO, ZERO}}};
         scene[0].axis = g, scene[0].cap = 0.999f, bumps = atanf(slope);
-        const int N = 1 << 17;
+        const int N = rough > 0 ? 1 << 18 : 1 << 17;
         double sum = 0, squares = 0;
         for (int i = 0; i < N; i++) {
             Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
@@ -1339,9 +1342,10 @@ static void bumped(int& failed) {
             sum += y / N, squares += y * y / N;
         }
         const double error = sqrt(fmax(squares - sum * sum, 0) / N);
-        const bool ok = fabs(sum - 1) < 4 * error + 0.002;
+        const bool ok = fabs(sum - 1) < 4 * error + (rough > 0 ? 0.01 : 0.002);  // A flat metal's own share too
         failed += !ok;
-        printf("white bumps of slope %.2f under a sun %g degrees high send out %.4f +- %.4f of 1%s\n", slope, degrees, sum, error,
+        printf("white bumps of slope %.2f, %s %.1f, under a sun %g degrees high send out %.4f +- %.4f of 1%s\n", slope,
+            rough > 0 ? "metal of roughness" : "matte", rough, degrees, sum, error,
             ok ? "" : "  FAILED");
     }
     sky = 1, sun = false, bounces = 64;

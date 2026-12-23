@@ -798,15 +798,15 @@ func facingRay(inout surface: Surface, dir: float3) {
 static const uint STREAM_RELIEF = 704u;
 static const uint RELIEF_BOUNCES = 32u;
 
-// Whether a surface faced is a groove to a ray along dir: what isn't opaque and other than metal keeps its bump's normal
-// as it is, and a strand of hair has none; shown x_n
+// Whether a surface faced is a groove to a ray along dir: what isn't opaque keeps its bump's normal as it is, and a strand
+// of hair has none; shown x_n
 [ForceInline] func reliefShown(surface: Surface, dir: float3, out G: float3, out shown: float) -> bool {
     let g: float3 = surfaceRelief(surface);
     G = 2.0f * dot(surface.smooth_n, g) * g;
     let up: float = - dot(G, dir);
     shown = - 2.0f * dot(surface.smooth_n, dir) / up;
-    return up > 0.0f && !(surface.material.metallic > 0.0f || surface.material.transmission > 0.0f
-        || isTranslucent(surface.material) || dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f
+    return up > 0.0f && !(surface.material.transmission > 0.0f || isTranslucent(surface.material)
+        || dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f
         || dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f);
 }
 // The side and the height the view meets, by a number of the vertex's own; relief_n is G from here on
