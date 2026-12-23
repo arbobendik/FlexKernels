@@ -191,8 +191,13 @@ __extern_cpp public struct ToonProfile {
 
 // What reads a table is one function in SPIR-V, where every read fills an array of its own with the whole of it: copied into
 // each call, tables came to half a million numbers in a program, and to most of the memory compiling it took
+// And there such a function's material comes by one place of the thread's: as an argument each of 272 calls kept a copy of its
+// own in the frame of the bidirectional program, 48 of its 59 KB a thread
 #ifdef FK_NOISE_LINKED
 #define TABLED(ELSEWHERE) [noinline]
+static Material lent_material;
+[ForceInline] public void lend(Material material) { lent_material = material; }
+[ForceInline] public Material lent() { return lent_material; }
 #else
 #define TABLED(ELSEWHERE) ELSEWHERE
 #endif
@@ -1206,7 +1211,16 @@ static const float LAYER_NODES[8] = {0.068371f, 0.287131f, 0.624548f, 0.917471f,
 static const float LAYER_WEIGHTS[8] = {0.018633f, 0.170167f, 0.436017f, 0.375182f, 0.013621f, 0.100178f, 0.349875f, 0.536326f};
 static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.9238795f};
 static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
+#ifdef FK_NOISE_LINKED
+[ForceInline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
+    lend(material);
+    return layersMeanLent(r, n_i, coat_frame);
+}
+[noinline] func layersMeanLent(r: float, n_i: float3, coat_frame: CoatFrame) -> float3 {
+    let material: Material = lent();
+#else
 [noinline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
+#endif
     let row: SheenRow = sheenRow(material);
     let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
     let even: float2 = evenAlphas(anisotropicFrame(material, n_i), material.roughness * material.roughness);
@@ -1257,7 +1271,16 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let lit: float = 2.0f * more.x * more.y * all;
     return (lit - (less.x * more.y + less.y * more.x) * open) * whole / (lit * (whole - kept));
 }
+#ifdef FK_NOISE_LINKED
+[ForceInline] func layersLight(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
+    lend(material);
+    return layersLightLent(w, l, n_i, mu);
+}
+[noinline] func layersLightLent(w: Weights, l: float3, n_i: float3, mu: float) -> float3 {
+    let material: Material = lent();
+#else
 [noinline] func layersLight(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
+#endif
     let r: float = max(w.gloss, 0.0f);
     let layered: bool = (sheenUsed() || coatUsed()) && w.mean.x > 0.0f;
     if (!(r > 0.0f)) {
@@ -1337,7 +1360,16 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         / sqrt(max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL)));
 }
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
+#ifdef FK_NOISE_LINKED
+[ForceInline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
+    lend(material);
+    return metalUnderLent(v, l, n_i, known);
+}
+[noinline] func metalUnderLent(v: float3, l: float3, n_i: float3, known: float3) -> float3 {
+    let material: Material = lent();
+#else
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
+#endif
     let coat_frame: CoatFrame = coatFace(material, n_i);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     var mean: float3 = known;
@@ -1661,7 +1693,16 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     return velvetUsed() && material.velvet > 0.0f;
 }
 
+#ifdef FK_NOISE_LINKED
+[ForceInline] func sheenRow(material: Material) -> SheenRow {
+    lend(material);
+    return sheenRowLent();
+}
+[noinline] func sheenRowLent() -> SheenRow {
+    let material: Material = lent();
+#else
 TABLED([ForceInline]) func sheenRow(material: Material) -> SheenRow {
+#endif
     var row: SheenRow = SheenRow(false, false, 0u, 0.0f, 0.0f);
     if (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f) {
         let velvet: bool = isVelvet(material);
