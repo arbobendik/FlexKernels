@@ -104,12 +104,14 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 brushed;
     // sqrt(F0) of the gloss over the diffuse, 0 without, -1 seen from inside
     __extern_cpp public float gloss;
+    // What the layers above the gloss pass toward the reflection's l, and the mean of what all leave a diffuse, a facet's
     __extern_cpp public float3 over;
     __extern_cpp public float3 mean;
 }
 
 // A vertex's facets, drawn once from its random_state for sampleBSDF and every BSDF toward its lights: the VNDF's
-// half vector h and the coat's microfacet coat_h
+// half vector h and the coat's microfacet coat_h; what the layers above the gloss pass toward h's reflection, and the mean
+// of what all leave a diffuse under them, 0 without: neither depends on a light
 __extern_cpp public struct Facets {
     __extern_cpp public float3 h;
     __extern_cpp public float3 coat_h;
@@ -899,8 +901,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return frame;
 }
 
-[ForceInline] func coatNone() -> CoatFrame { return CoatFrame(float3(0.0f), 0.0f, 0.0f, 0.0f); }
-
 // A layer returns r of the light on it, of which what lies above passes o and sends the rest back to it:
 // out = r * o * A, below = (1 - r) * A, A = sum_k (r * (1 - o))^k = 1 / (1 - r * (1 - o)), out + below = 1
 [ForceInline] func layerAgain(r: float3, o: float3) -> float3 {
@@ -1146,8 +1146,8 @@ func layersOver(l: float3, n_i: float3, row: SheenRow, material: Material, coat_
     return pass;
 }
 
-// What all layers leave the diffuse of the light at cosine mu, coat what a coat returns of it and the cosine it does at:
-// what the sheen passes, below of layerAgain for the coat and below for the gloss
+// What all layers leave the diffuse of the light at cosine mu, past what those above the gloss pass, coat what a coat
+// returns of it and the cosine it does at: below of layerAgain for the coat and below for the gloss
 [ForceInline] func layersLeave(past: float3, coat: float2, mu: float, r: float, alpha: float, row: SheenRow,
     material: Material, coat_frame: CoatFrame) -> float3 {
     var left: float3 = past;
