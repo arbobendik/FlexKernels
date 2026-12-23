@@ -17,7 +17,8 @@ const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
 // 0.06, and lets it over 1 by no more than METAL_OVER, at roughness 0.13 seen head on
 const double METAL_REST = 0.0172, METAL_OVER = 0.0002;
 // How far a white metal under a coat or a sheen, or under a velvet, may lie off 1 of one light, by metalUnder's fits
-const double UNDER_REST = 0.075, VELVET_REST = 0.12;
+const double UNDER_REST = 0.051, VELVET_REST = 0.056;
+const double SKY_REST = 0.011, BRUSHED_SKY_REST = 0.017;  // And of an even sky, as a mean over views
 // What the fits of a layer's return and of its mean leave: everywhere, and wider only at a light of cosine 0.05
 const double FIT_REST = 0.01;
 const double GLOSS_REST = 0.0012;  // A white plastic toward a view lies below 1 by the fit of its gloss's mean, most at roughness 0.2
@@ -130,6 +131,26 @@ static bool evenRow(const char* name, const Material& m) {
     printf("%s, roughness %g, anisotropy %g, sends back into 64 bins of a sky of 1: off 1 by %.4f at most, +- %.4f%s\n", name,
         m.roughness, m.anisotropy, off, error, off > LIMIT * error ? "  FAILED" : "");
     return off > LIMIT * error;
+}
+// White under layers returns to a sky of 1 toward a view at each azimuth, in eight sectors from the x axis to the y axis, the
+// mean over views by their cosine: at most rest off 1
+static bool skyRow(const char* name, const Material& m, double rest) {
+    Mean sectors[8];
+    for (int i = 0; i < 1 << 20; i++) {
+        const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
+        const float s = sqrtf(1 - u.value), phi = TAU / 4 * v.value;
+        sectors[int(fmin(8 * v.value, 7))].add(sampleBSDF(-V(s * cosf(phi), s * sinf(phi), sqrtf(u.value)), UP, m, 1, m.ior,
+            hash(3 * i + 2), Vector<float, 2>(0, 0)).throughput.x);
+    }
+    double low = 9, high = 0;
+    bool bad = false;
+    for (const Mean& x : sectors) {
+        low = fmin(low, x.value()), high = fmax(high, x.value());
+        bad |= fabs(x.value() - 1) > rest + LIMIT * x.error();
+    }
+    printf("%s, roughness %g, anisotropy %g, of a sky of 1 toward eight azimuths: %.4f to %.4f, +- %.4f, 1 +- %g due%s\n", name,
+        m.roughness, m.anisotropy, low, high, sectors[0].error(), rest, bad ? "  FAILED" : "");
+    return bad;
 }
 // Glass that mirrors and bends without spread, smooth or of index 1: drawn from the light, and lit = the draws that two
 // views, mirrored and bent, send back along d
@@ -1040,11 +1061,19 @@ int main() {
         {"velvet over metal", 0.3f, 1.5f, 0, 0, 1, 0.3f, 1}, {"velvet over metal", 1, 1.5f, 0, 0, 1, 0.3f, 1},
         {"sheen, coat and metal", 0.6f, 1.5f, 1, 0.3f, 1, 0.3f}, {"coat over brushed metal, along", 0.6f, 1.5f, 1, 0.3f, 0, 0, 0, 0.8f},
         {"coat over brushed metal, across", 0.6f, 1.5f, 1, 0.3f, 0, 0, 0, -0.8f},
-        {"sheen over brushed metal, along", 0.6f, 1.5f, 0, 0, 1, 0.3f, 0, 0.8f}};
-    for (const float c : LIGHTS) for (const Layers& a : METALS_UNDER) {
+        {"sheen over brushed metal, along", 0.6f, 1.5f, 0, 0, 1, 0.3f, 0, 0.8f},
+        {"velvet over brushed metal, along", 0.6f, 1.5f, 0, 0, 1, 0.6f, 1, 0.8f},
+        {"velvet over brushed metal, across", 0.6f, 1.5f, 0, 0, 1, 0.6f, 1, -0.8f}};
+    const auto metalUnderLayers = [](const Layers& a) {
         Material m = {WHITE, BLACK, a.roughness, 1, 0, a.ior, BLACK, WHITE, 1, BLACK, a.sheen > 0 ? WHITE : BLACK, a.sheen_roughness,
             fabsf(a.anisotropy), 0, a.anisotropy < 0 ? V(0, 1, 0) : V(1, 0, 0), a.velvet};
         m.coat = a.coat, m.coat_roughness = a.coat_roughness, m.coat_ior = 1.5f, m.coat_tint = WHITE;
+        return m;
+    };
+    for (const Layers& a : METALS_UNDER) if (!(a.anisotropy < 0))
+        failed |= skyRow(a.name, metalUnderLayers(a), a.anisotropy > 0 ? BRUSHED_SKY_REST : SKY_REST);
+    for (const float c : LIGHTS) for (const Layers& a : METALS_UNDER) {
+        const Material m = metalUnderLayers(a);
         failed |= lightRow(a.name, m, a.coat > 0 ? fminf(a.coat_roughness, a.roughness) : a.roughness, c, 0, true, false, false,
             a.velvet > 0 ? VELVET_REST : UNDER_REST);
     }
