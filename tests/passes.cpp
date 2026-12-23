@@ -106,6 +106,10 @@ static Reservoir stored[W * H];
 static Hit stored_hit[W * H];
 bool HookScene_restirUsed_0() { return reuse; }
 uint32_t HookScene_samples_0() { return 4; }
+bool fcptPartsApart() { return false; }
+uint32_t HookScene_partingTurn_0(uint32_t) { return 0xFFFFFFFFu; }
+void HookScene_addParting_0(Vector<int32_t, 2>, Vector<float, 4>) {}
+void HookScene_storeParting_0(uint32_t, Vector<float, 4>) {}
 // A missed path sees 0.5 at its scale
 static Vector<float, 3> missed_color(0, 0, 0);
 Vector<float, 3> HookScene_missed_0(Vector<int32_t, 2>, Domain, float scale) {
