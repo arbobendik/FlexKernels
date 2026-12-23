@@ -850,11 +850,12 @@ static void hiddenKinds(int& failed) {
             failed += !(glass[0] < 0.1 && glass[1] > 0.99);
             // Skin keeps its light whatever kinds it is hidden from but the camera's: within it the light meets its face
             subsurface = seen = true;
-            for (const float ior : {1.4f, 1.0f}) for (const uint32_t veiled : {0u, 2u, 4u, 8u}) {
+            for (const float ior : {1.4f, 1.0f}) for (const uint32_t veiled : {0u, 1u, 2u, 4u, 8u}) {
                 const double skin = simulated(0.1, 0.95, ior);
                 scene = {{ZERO, 1, false, dielectric(ior), 1, true, {scaled(ONE, 9.5f), scaled(ONE, 10), 0x1p-11f}}};
                 scene[0].veiled = veiled;
-                furnace(veiled == 0 ? "  skin" : veiled == 2 ? "  skin, hidden from glossy" : veiled == 4
+                furnace(veiled == 0 ? "  skin" : veiled == 1 ? "  skin, hidden from diffuse" : veiled == 2
+                    ? "  skin, hidden from glossy" : veiled == 4
                     ? "  skin, hidden from transmitted" : "  skin, hidden from scattered", camera, ZERO, 0.3f, skin, failed);
             }
             subsurface = seen = false;
@@ -895,24 +896,30 @@ static void hiddenKinds(int& failed) {
                 !unshadowed ? 0 : bounces ? 1.5 : 0.6, failed);
         }
         // The lamp hidden itself from kinds of rays lights by the others alone, by its samples as by the rays that meet it:
-        // a grey ball, a mirror and rough metal, and fog, whose light of a lamp hidden from glossy rays is the open lamp's
+        // a grey ball, a mirror and rough metal, fog, and skin, diffuse by its kind but for its face's reflection, left out
+        // where it has one. The light of a lamp hidden from glossy rays is the open lamp's
         for (const float radius : {2.0f, 0.2f, 0.0f}) {  // Of no size, no ray meets it, nor does a mirror
             lamp_radius = radius, lamp_glow = 25 / (radius * radius);
             printf("  radius %.2f\n", radius);
-            for (int body = 0; body < 3 + (bounces > 0); body++) {
-                const char* names[] = {"  matte", "  mirror", "  rough metal", "  fog"};
-                const uint32_t sees[] = {1, 2, 2, 8};
+            for (int body = 0; body < (bounces > 0 ? 7 : 3); body++) {
+                const char* names[] = {"  matte", "  mirror", "  rough metal", "  fog", "  skin", "  skin, smooth face",
+                    "  skin, rough face"};
+                const uint32_t sees[] = {1, 2, 2, 8, 1, 1, 1};
                 Shape shape = {LAMP - V(0, 0, 3), 0.5f, false, body == 3 ? dielectric(1) : lambert(0.6f, 0), 1, body == 3, body == 3 ? fog : none};
-                if (body == 1 && radius == 0) continue;
+                if (body == 1 && radius == 0 || body == 5 && radius < 2) continue;  // Few rays or none meet it
+                subsurface = seen = body > 3;
+                if (subsurface) shape.material = dielectric(body == 4 ? 1 : 1.4f), shape.encloses = true,
+                    shape.volume = {scaled(ONE, 9.5f), scaled(ONE, 10), 0x1p-11f};
+                if (body == 6) shape.material.roughness = 0.5f;
                 if (body == 1 || body == 2) shape.material.metallic = 1, shape.material.roughness = body == 1 ? 0 : 0.5f;
                 double open = NAN;
-                for (const uint32_t veiled : {0u, 15u - sees[body], 15u}) {
+                for (const uint32_t veiled : {body > 4 ? 2u : 0u, 15u - sees[body], 15u}) {
                     lamp_veiled = veiled, scene = {shape};
                     printf("  %s, the lamp hidden from kinds %u\n", names[body], veiled);
                     const double lit = furnace(names[body], LAMP + V(0, 2.5f, -3), shape.center + V(0, 0, 0.41f), 0.03f,
-                        !veiled ? NAN : veiled == 15 ? 0 : open, failed, 0, 0.1);
-                    if (!veiled && !(lit > 1e-3)) printf("  dark  FAILED\n"), failed++;
-                    if (!veiled) open = lit;
+                        veiled < 3 ? NAN : veiled == 15 ? 0 : open, failed, 0, 0.1);
+                    if (veiled < 3 && !(lit > 1e-3)) printf("  dark  FAILED\n"), failed++;
+                    if (veiled < 3) open = lit;
                 }
             }
         }
@@ -933,7 +940,7 @@ static void hiddenKinds(int& failed) {
                 if (!veiled) open = lit;
             }
         }
-        lamp_veiled = 0, sky = 1, lamp_sampled = false, lamp_radius = lamp_glow = 0;
+        subsurface = seen = false, lamp_veiled = 0, sky = 1, lamp_sampled = false, lamp_radius = lamp_glow = 0;
     }
     veils = resampled = summing = false, cdf = true, bounces = 64;
 }
