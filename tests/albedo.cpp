@@ -878,6 +878,12 @@ int main() {
         failed |= bad;
         printf("half brushed metal in front %.5f, over a leaf %.5f%s\n", front[0], front[1], bad ? "  FAILED" : "");
     }
+    {
+        // No glass bends light by an index below 1, however strong its dispersion: Cauchy's curve at 0.78 um falls to -0.0091
+        const float n = dispersedIor(1.5f, 4.6f, 0.78f);
+        failed |= !(n >= 1);
+        printf("index 1.5 of dispersion 4.6 at 0.78 um: %.4f, at least 1%s\n", n, n >= 1 ? "" : "  FAILED");
+    }
     // Light from one side
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
