@@ -1773,6 +1773,22 @@ int main() {
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO, stepped = celled = false;
     }
     {
+        // Past 3 units of fog of extinction 0.9, 0.6 and 0.3, with cells for the last two alone, whose bounds lie below
+        // the first's: exp(-1.8)
+        camera_fog = {ZERO, scaled(ONE, 1.5f)}, stepped = celled = true;
+        double passed = 0;
+        const unsigned N = 1u << 20;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO;
+            passed += double(passing_hook(camera_fog, Vector<uint32_t, 2>(0, 0xFFFFFFFFu), V(0.5f, 0.5f, 3), V(0, 0, -1), 0,
+                3, &state, MediumRay{false, 0, 0, 3, 0}, false, &glow).x) / N;
+        }
+        const bool off = fabs(passed - exp(-1.8)) > 0.002;
+        failed += off, camera_fog = {ZERO, ZERO}, stepped = celled = false;
+        printf("fog before its cells: passed %.4f of %.4f%s\n", passed, exp(-1.8), off ? "  FAILED" : "");
+    }
+    {
         auto buildSheet = [](int nx, int ny, float x0, float x1, float y0, float y1, auto hz, auto grad) {
             mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
             auto vtx = [&](int ix, int iy, V& p, V& n) {
