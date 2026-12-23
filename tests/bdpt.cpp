@@ -1,6 +1,6 @@
 // Bidirectional path tracing against the unidirectional walk on a small Cornell box of triangles, on the CPU
 // build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8]
-//     [rows=all|default] [at=X] [out=DIR]
+//     [rows=all|default] [at=X] [wide=X] [out=DIR]
 // Scenes: a the empty box, b a brushed metal block in it, c a smooth glass block, d the light 10 times smaller across at
 // 100 times the emission, e a smooth glass ball of flat triangles, f..i a block of smooth glass, mirror, rough glass
 // and glass of IOR 1.0001; j the ceiling open to a mapped sky alone, bright above; k lamps besides the ceiling's light:
@@ -1191,6 +1191,7 @@ static uint32_t asuint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 // w: whether the scene has volumes, where light subpaths may start in a medium; past it the light subpaths per sample
 // (lightpaths=N, 0 for one per pixel)
 static uint32_t light_paths = 0;
+static float wide = 1;                         // wide=K: the scene's sphere K times as large, as by a far object unseen
 Vector<uint32_t, 4> HookScene_bdptLights_0() {
     return Vector<uint32_t, 4>(sun, asuint(p_sky), asuint(p_sun), (volumes ? 1u : 0u) | light_paths << 1);
 }
@@ -1208,7 +1209,7 @@ Vector<float, 4> HookScene_sceneSphere_0() {
     for (uint32_t k = 0; k < lamps.size(); k++)
         if (k != sun) box = {minv(box[0], lampBounds(lamps[k])[0]), maxv(box[1], lampBounds(lamps[k])[1])};
     const V c = scaled(box[0] + box[1], 0.5f);
-    return Vector<float, 4>(c.x, c.y, c.z, lengthv(box[1] - c));
+    return Vector<float, 4>(c.x, c.y, c.z, wide * lengthv(box[1] - c));
 }
 // sampleCamera and cameraPdf, defined once pathtracer.cpp has CameraSample and CameraPdf, which Slang emits only where
 // bdpt calls them, each apart (a strategy alone may leave one out): the friends of SampleIf<true> and PdfIf<true>
@@ -1603,6 +1604,7 @@ int main(int argc, char** argv) {
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
         else if (key == "lightpaths") light_paths = uint32_t(atoi(value.c_str()));
+        else if (key == "wide") wide = float(atof(value.c_str()));
         else if (key == "wh") W = uint32_t(atoi(value.c_str())), H = uint32_t(atoi(value.c_str() + value.find('x') + 1));
         else if (key == "cam") camera = value == "blender" ? BLEND_CAMERA : BOX_CAMERA;
         else if (key == "at") at = float(atof(value.c_str()));
@@ -1611,7 +1613,7 @@ int main(int argc, char** argv) {
         else if (key == "out") out = value;
         else if (key == "rows") rows = value;
         else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
-            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] [at=X] "
+            "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] [at=X] [wide=X] "
             "[out=DIR]\n", argv[0]); return 1; }
     }
     camera.origin = camera.origin + V(at, at, at);
@@ -1701,6 +1703,9 @@ int main(int argc, char** argv) {
                 bd = render(1, spp);
                 failed += report(BDPT_NAME, scene, bd);
                 if (mode == "bdpt") ascii(bd);
+                // Light paths alone, of which a wide scene's even starts brought the box one in thousands
+                if (BDPT_STRATEGY == 3 && wide > 1) failed += line("light paths' error in a wide scene", bd.whole[0].se(), 0,
+                    NAN, bd.whole[0].se() < 0.1 * bd.whole[0].mean());
                 if (!out.empty()) writePFM(stem + "bdpt.pfm", bd), writePFM(stem + "bdpt-splat.pfm", bd, true);
             }
             if (scene == 'A') {
