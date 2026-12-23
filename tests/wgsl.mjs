@@ -464,7 +464,13 @@ const results = buffer(lines.length * OUTPUTS * 4, GPUBufferUsage.STORAGE | GPUB
 const readback = buffer(results.size, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
 device.queue.writeBuffer(cases, 0, inputs);
 let source = readFileSync(process.argv[2], "utf8");
-if (FLEXLIGHT) {
+if (!FLEXLIGHT) {
+  // The other targets' random numbers, FlexLight's own differing, so that every column is the processor's
+  const others = source.replace(/(fn pcg\([^]*?\n\{\n)[^]*?\n\}/, `$1    let state = hash(state_1);
+    return Random(state, f32(state >> 8u) * 5.9604644775390625e-08f);\n}`);
+  if (others === source) throw new Error("no pcg to replace");
+  source = others;
+} else {
   source = source.replace("return vec3<f32>(lobes.refract_weight * G1_l * (1.0f - lobes.F_greyscale) / lobes.p_refract);",
     "return lobes.refract_weight * G1_l * material.albedo / lobes.p_refract;")
     .replace("mix(lobes.F, vec3<f32>(lobes.F_greyscale), lobes.colorless_reflection)", "lobes.F")

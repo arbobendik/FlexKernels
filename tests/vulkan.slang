@@ -48,7 +48,7 @@ struct TestScene : IScene {
     bool worldReadsPath() { return false; }
     bool shadowsApart() { return false; }
     bool flagsEscapes() { return true; }
-    bool manifoldUsed() { return false; }
+    bool manifoldUsed() { return true; }
     Surface manifoldSurfaceAt(Hit hit, float3 origin, uint init_random_state, float3 dir, float length) {
         return surfaceAt(hit, origin, init_random_state);
     }
@@ -157,6 +157,15 @@ struct TestScene : IScene {
     uint4 shiftData(int2 p, uint layer) { return uint4(queue[uint(p.y) + layer]); }
     void storeShiftData(int2 p, uint layer, uint4 value) { queue[uint(p.x) + layer] = value.z; }
     uint4 reservoirTemporal(int2 q, uint layer) { return uint4(queue[uint(q.x) + layer]); }
+#ifdef FK_BDPT
+    void splat(float2 raster, float3 value) { queue[uint(raster.x)] = asuint(value.x + raster.y); }
+    CameraSample sampleCamera(float3 p, float2 u) { return CameraSample(float3(u, 0.0f), p * u.x, p.xy, p.z, u.y); }
+    CameraPdf cameraPdf(float3 x0, float3 dir) { return CameraPdf(x0, dir.z); }
+    float4 sceneSphere() { return float4(0.0f, 0.0f, 0.0f, 2.0f); }
+    uint4 bdptLights() { return uint4(1u, asuint(0.25f), asuint(0.125f), 1u + 2u * queue[3]); }
+    uint bdptPick(float u) { return uint(u * 3.0f); }
+    float bdptShare(uint j) { return 1.0f / float(j + 2u); }
+#endif
 }
 #endif
 
@@ -205,6 +214,10 @@ void queueRound(uint3 id, uint local, uint3 group, uint3 local3) {
 void main(uint3 id: SV_DispatchThreadID, uint local: SV_GroupIndex, uint3 group: SV_GroupID, uint3 local3: SV_GroupThreadID) {
 #ifdef FK_RESTIR_PASSES
     queueRound(id, local, group, local3);
+#endif
+#ifdef FK_BDPT
+    TestScene scene;
+    bdpt(scene, id);
 #endif
     const Reservoir r = reservoirs[id.x];
     const float3 n = normalize(mix(r.dir, r.radiance, sign(r.w)));

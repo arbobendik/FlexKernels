@@ -16,7 +16,7 @@ jobs:
       - name: Install the software Vulkan driver Dawn runs the WGSL on, and the SPIR-V, whose test is built with its headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers spirv-tools libvulkan-dev
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers spirv-tools glslang-tools libvulkan-dev
       - name: Install the CUDA compiler the CUDA test is built with
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
@@ -75,7 +75,7 @@ jobs:
           git update-index --cacheinfo 160000,"$GITHUB_SHA",flexkernels
           git submodule update --init --depth 1 flexkernels
           ${{ matrix.build }}
-          git commit -m "chore(flexkernels): pin FlexKernels ${GITHUB_SHA::7}" -m "$(git -C .. log -1 --format=%s)"
+          git commit -m "chore(flexkernels): pin FlexKernels ${GITHUB_SHA::7}, $(git -C .. log -1 --format=%s)"
           git push origin HEAD:main && exit 0
           git pull --rebase --autostash origin main
           ${{ matrix.build }}

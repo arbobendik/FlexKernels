@@ -18,7 +18,7 @@ all: build/cuda-restir/noise.cuh build/cuda-restir/noise.cpp \
 	build/wgsl/pathtracer.wgsl build/glsl/pathtracer.glsl \
 	build/cuda-restir/pathtracer.cuh build/wgsl-restir/pathtracer.wgsl \
 	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
-	build/cuda-restir/wave.cuh
+	build/cuda-restir/wave.cuh build/cuda-restir/bdpt.cuh build/cuda-bdpt/pathtracer.slang-module
 
 # The bidirectional walk alone, a module of its own a consumer compiles only where it is the integrator
 build/cuda-restir/bdpt.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1 -DFK_REGEN_ALONE=1 \
@@ -104,9 +104,8 @@ build/cuda/noise.slang-module build/cuda-restir/noise.slang-module build/restir-
 	$(SLANGC) $< -warnings-as-errors 30081 -DFK_NOISE_LINKED=1 -o $@
 
 build/cuda/pathtracer.slang-module build/cuda-restir/pathtracer.slang-module \
-		build/restir-passes/pathtracer.slang-module build/cuda-bdpt/pathtracer.slang-module: $(SOURCE) $(SLANGC) \
-		build/cuda/noise.slang-module build/cuda-restir/noise.slang-module build/restir-passes/noise.slang-module \
-		build/cuda-bdpt/noise.slang-module
+		build/restir-passes/pathtracer.slang-module build/cuda-bdpt/pathtracer.slang-module: \
+		build/%/pathtracer.slang-module: $(SOURCE) $(SLANGC) build/%/noise.slang-module
 	mkdir -p $(@D)
 	$(SLANGC) $< -warnings-as-errors 30081 $(MODULEFLAGS) -DFK_NOISE_LINKED=1 -o $@
 
@@ -200,11 +199,11 @@ $(ACTIONLINT):
 	curl -sSfL https://github.com/rhysd/actionlint/releases/download/v$(ACTIONLINT_VERSION)/actionlint_$(ACTIONLINT_VERSION)_linux_amd64.tar.gz \
 		| tar -xz -C .deps actionlint
 
-.PHONY: all lint test test-cpu test-wgsl compile-cuda test-cuda test-vulkan golden-wgsl clean
+.PHONY: all lint test test-cpu test-wgsl test-glsl compile-cuda test-cuda test-vulkan golden-wgsl clean
 lint: $(ACTIONLINT)
 	$(ACTIONLINT)
 
-test: test-cpu test-wgsl test-vulkan $(CUDA_TEST)
+test: test-cpu test-wgsl test-glsl test-vulkan $(CUDA_TEST)
 
 test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/coverage-cpu build/noise-cpu \
 		build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
@@ -242,7 +241,11 @@ test-wgsl: build/wgsl/pathtracer.wgsl build/wgsl-restir/pathtracer.wgsl build/pa
 	node tests/parse-wgsl.mjs build/wgsl/pathtracer.wgsl build/wgsl-restir/pathtracer.wgsl
 	node tests/wgsl.mjs $< < tests/golden-wgsl.txt > build/wgsl.txt
 	build/parity-cpu < tests/golden-wgsl.txt > build/cpu-wgsl.txt
-	node tests/compare.mjs build/cpu-wgsl.txt build/wgsl.txt 58
+	node tests/compare.mjs build/cpu-wgsl.txt build/wgsl.txt
+
+test-glsl: tests/parse.glsl build/glsl/pathtracer.glsl
+	cat $^ > build/glsl/pathtracer.frag
+	glslangValidator build/glsl/pathtracer.frag
 
 compile-cuda: build/parity-cuda  # Needs no GPU
 	@echo "CUDA: compiled, not run"
@@ -255,8 +258,12 @@ test-cuda: build/parity-cuda build/parity-cpu
 	node tests/compare.mjs tests/golden-wgsl.txt build/cuda.txt 58
 
 test-vulkan: tests/vulkan.slang build/cuda/pathtracer.slang-module build/cuda-restir/pathtracer.slang-module \
-		build/restir-passes/pathtracer.slang-module build/parity.spv build/parity-vulkan build/parity-cpu
+		build/restir-passes/pathtracer.slang-module build/cuda-bdpt/pathtracer.slang-module \
+		build/cuda-restir/noise-start.spv build/cuda-restir/noise-sweep.spv \
+		build/parity.spv build/parity-vulkan build/parity-cpu
 	spirv-val --target-env vulkan1.3 build/parity.spv
+	spirv-val --target-env vulkan1.3 build/cuda-restir/noise-start.spv
+	spirv-val --target-env vulkan1.3 build/cuda-restir/noise-sweep.spv
 	node tests/wgsl.mjs build/parity.spv build/parity-vulkan < tests/golden-cuda.txt > build/vulkan.txt
 	build/parity-cpu < tests/golden-cuda.txt > build/cpu-vulkan.txt
 	node tests/compare.mjs build/cpu-vulkan.txt build/vulkan.txt
@@ -269,6 +276,9 @@ test-vulkan: tests/vulkan.slang build/cuda/pathtracer.slang-module build/cuda-re
 	$(SLANGC) -Ibuild/restir-passes -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -warnings-as-errors 30081 $< -target spirv \
 		-o build/vulkan-passes.spv
 	spirv-val --target-env vulkan1.3 build/vulkan-passes.spv
+	$(SLANGC) -Ibuild/cuda-bdpt -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_BDPT=1 -warnings-as-errors 30081 $< \
+		-target spirv -o build/vulkan-bdpt.spv
+	spirv-val --target-env vulkan1.3 build/vulkan-bdpt.spv
 
 golden-wgsl: tests/wgsl.mjs tests/golden-cuda.txt $(WGSL_REFERENCE)
 	node tests/wgsl.mjs $(WGSL_REFERENCE) --flexlight < tests/golden-cuda.txt > tests/golden-wgsl.txt

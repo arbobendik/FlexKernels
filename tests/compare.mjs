@@ -1,4 +1,5 @@
-// Columns within ABSOLUTE + (RELATIVE + ULPS * EPSILON / alpha^2) * |golden|, integers exactly
+// Columns within ABSOLUTE + RELATIVE * |golden|, integers exactly; the density of the direction drawn, D's peak in it,
+// within (RELATIVE + ULPS * EPSILON / alpha^2) * |golden|
 // Usage: node compare.mjs golden.txt outputs.txt [first]
 import { readFileSync } from "node:fs";
 
@@ -14,6 +15,7 @@ const NEE_COLUMNS = [...Array(6).keys()].map((i) => 131 + i);
 const dot = (v, a, b) => v[a] * v[b] + v[a + 1] * v[b + 1] + v[a + 2] * v[b + 2];
 const draws = (v) => (dot(v, 0, 9) <= 0) === (dot(v, 3, 9) > 0) && (1 - v[17]) * (1 - v[15]) > 0;
 const ROUGHNESS_COLUMN = 16;
+const DENSITY_COLUMN = 98;
 const REFRACTED_COLUMNS = [64, 65, 66];
 const FIRST = Number(process.argv[4] ?? 0);
 
@@ -32,7 +34,7 @@ golden.forEach((expected, i) => expected.forEach((g, column) => {
   if (REFRACTED_COLUMNS.includes(column) && (expected[17] === 0 || Number.isNaN(g))) return;
   const o = outputs[i][column];
   const alpha = expected[ROUGHNESS_COLUMN] ** 2;
-  const tolerance = ABSOLUTE + (RELATIVE + (alpha > 0 ? ULPS * EPSILON / alpha ** 2 : 0)) * Math.abs(g);
+  const tolerance = ABSOLUTE + (RELATIVE + (alpha > 0 && column === DENSITY_COLUMN ? ULPS * EPSILON / alpha ** 2 : 0)) * Math.abs(g);
   const error = Math.abs(o - g) / tolerance;
   const pass = INTEGER_COLUMNS.includes(column) ? o === g : error <= 1 || Object.is(o, g);
   if (!pass && failures++ < 10) console.error(`case ${i} column ${column}: ${o} instead of ${g}`);
