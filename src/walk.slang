@@ -74,7 +74,9 @@ static const uint MANIFOLD_MAX_ITER = 20u;
 static const uint MANIFOLD_SURE_TRIALS = 1024u;
 // Trials past the first of a solve whose light a path may meet: it finds the solution of chance p a trial again within
 // them, or a path does: sum_{t=0..T} p (1 - p)^t + (1 - p)^(T + 1) = 1 (manifoldAgain)
-static const uint MANIFOLD_TRIALS = 64u;
+static const uint MANIFOLD_TRIALS = 128u;
+// |det dC/dA| down to which a solution counts, SMS's and a path's alike: at a fold its light has no bound
+static const float MANIFOLD_FOLD = 1e-20f;
 // Same solution: |p_i - p_i*| < max(MANIFOLD_SAME d_i, MANIFOLD_ULPS r_i), d_i = |p_i - p_i-1|,
 // r_i = |p_i| + |dp/du| + |dp/dv| >= |corners|; converged: sum |C_i|^2 < sum (MANIFOLD_EPS + MANIFOLD_ULPS r_i / d_i)^2
 static const float MANIFOLD_SAME = 1e-4f;
@@ -2542,7 +2544,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
     }
     var det_area: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN] = {};
     if (!manifoldWalk(scene, v.x, x_seed, v.is_surface, L_vec, is_distant, solve.ref, c, det_area, steps)
-        || !(det_area > 0.0f)) return float3(0.0f);
+        || !(det_area > MANIFOLD_FOLD)) return float3(0.0f);
     for (var i: uint = 0u; i < c.k; i++) {
         if (scene.manifoldMaterial(c.hits[i]) != c.material[i]) return float3(0.0f);
     }
@@ -2633,7 +2635,8 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
 }
 
 // Whether SMS finds the light that a path met through casters again within MANIFOLD_TRIALS + 1 trials: P = 1 - (1 - p)^(T + 1),
-// the share of it manifoldSolve brings, so that a path not found again brings the rest. Its facets, m_i = C_i about n_i, stay
+// the share of it manifoldSolve brings, so that a path not found again brings the rest. Its own points are the solution, of
+// the facets m_i = C_i about n_i it met, a smooth face's too: its rays set out lifted off the faces, by which C_i isn't 0
 [noinline] public func manifoldAgain<S: IScene>(scene: S, trail: ManifoldTrail, light: float3, lit: Hit, seed: uint) -> bool {
     var rng: uint = seed; var L_vec: float3 = light; let is_distant: bool = lit.instance_index == UINT_MAX;
     let is_surface: bool = (trail.kind & 1u) != 0u;
@@ -2646,19 +2649,20 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
         manifoldCaster(scene, c.hits[i], i, from, false, c, rng);
         c.m[i] = float3(0.0f, 0.0f, 1.0f); from = manifoldPoint(scene, c.hits[i]);
     }
-    // A soft lamp's disk is met, its sphere sampled
-    if (scene.lampsUsed() && lit.is_point_light == 1u && !is_distant) {
+    // A soft lamp's disk is met, its sphere sampled: the near point of it on the ray, at the rim, by rounding, the nearest
+    if (scene.lampsUsed() && lit.is_point_light == 1u && !is_distant && lampShape(scene, scene.lightSlot(lit)) == 3u) {
         let lamp: Light = scene.light(lit.instance_index); let way: float3 = normalize(light - from);
-        let along: float = raySphere(lamp.position, lamp.variance, Ray(from, way), POW32);
-        if (lampShape(scene, scene.lightSlot(lit)) == 3u && along < POW32) L_vec = from + along * way;
+        let near: float3 = from + dot(lamp.position - from, way) * way - lamp.position; let d2: float = dot(near, near);
+        let r2: float = lamp.variance * lamp.variance;
+        L_vec = lamp.position + select(near * (lamp.variance * rsqrt(max(d2, LEAST_NORMAL))),
+            near - sqrt(max(r2 - d2, 0.0f)) * way, d2 < r2);
     }
     let solve: ManifoldAim = manifoldAim(trail.x, trail.lift, (trail.kind & 2u) != 0u, is_surface, L_vec, is_distant, lit);
-    var steps: ManifoldStep[MANIFOLD_CHAIN] = {}; var err2: float; var facing: bool; var det_area: float;
-    if (!manifoldChainEval(scene, solve.x, L_vec, is_distant, solve.ref, c, steps, err2, facing)) return false;
-    for (var i: uint = 0u; i < c.k; i++) {
-        if (c.alpha[i] > 0.0f) c.m[i] = float3(steps[i].C, sqrt(max(1.0f - dot(steps[i].C, steps[i].C), 0.0f)));
-    }
-    if (!manifoldWalk(scene, solve.x, solve.x + solve.lift, is_surface, L_vec, is_distant, solve.ref, c, det_area, steps)) return false;
+    var steps: ManifoldStep[MANIFOLD_CHAIN] = {}; var err2: float; var facing: bool;
+    var duv: float2[MANIFOLD_CHAIN]; var solvable: bool;
+    if (!manifoldChainEval(scene, solve.x, L_vec, is_distant, solve.ref, c, steps, err2, facing) || !facing
+        || !(manifoldChainStep(c.k, steps, duv, solvable) > MANIFOLD_FOLD)) return false;
+    for (var i: uint = 0u; i < c.k; i++) c.m[i] = float3(steps[i].C, sqrt(max(1.0f - dot(steps[i].C, steps[i].C), 0.0f)));
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
     manifoldStar(scene, c.k, steps, star, dup_tol2);
     for (var t: uint = 0u; t <= MANIFOLD_TRIALS; t++) {
