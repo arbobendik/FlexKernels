@@ -272,6 +272,10 @@ __extern_cpp public struct Surface {
     __extern_cpp public uint closure_count = 0u;
     // Of a volume alone, no surface around it: its faces change the ray's second slot alone, the medium kept
     __extern_cpp public bool alone = false;
+    // The mesh's smooth normal before a bump or normal map, on geometry_n's side: 0 without one; and the height at which
+    // the view meets its groove (reliefMet), 0 without, below 0 where the ray drawn there is known to leave it at once
+    __extern_cpp public float3 relief_n = float3(0.0f);
+    __extern_cpp public float groove = 0.0f;
 }
 
 // Media on either side of the vertex and the segment reaching it, for its shadow rays
@@ -792,6 +796,77 @@ func facingRay(inout surface: Surface, dir: float3) {
     }
 }
 
+// A bump stands for the relief it paints. Its normal n over the mesh's g is one side of a groove whose other one has
+// n' = G - n, G = 2 (n.g) g = 2 (n'.g) g: half n, half n', each over 2 (n.g), give g, so that the relief's mean is the mesh.
+// A view v sees of the side m the share x_m = (m.v) / ((m.g) (g.v)) = 2 (m.v) / (G.v), x_n + x_n' = 2: a texel shows n by
+// the chance min(1, x_n), else n', whose neighbours, of n' by the same chance, show the rest.
+// Heights s go from 0 at the bottom to 1 on top; the view sees s even in [1 - min(1, 2 / x_m), 1]: from x_m = 2 on the other
+// side faces away and hides what lies below.
+// Off side m at s toward d the ray meets the other side at height s' = s (m.d) / -(m'.d) where m'.d < 0: it leaves
+// where s' > 1, else it goes on from there as from a next surface (reliefOn), so that white returns 1.
+// s' <= 1 <=> s (m.d) <= (m.d) - (G.d) <=> G.d <= (1 - s) (m.d) where m.d > 0, else m'.d < 0 <=> G.d < m.d (reliefStops)
+static const uint STREAM_RELIEF = 704u;
+static const uint RELIEF_BOUNCES = 32u;
+static const uint RELIEF_MOST = 1024u;
+
+// Past glass the same groove from within: m, G and s to -m, -G and 1 - s (reliefPast).
+// Whether a surface faced is a groove to a ray along dir, glass from either side where clear, but for one that bends
+// nothing: what is translucent keeps its bump's normal as it is, and a strand of hair has none; shown x_n
+[ForceInline] func reliefShown(surface: Surface, dir: float3, out G: float3, out shown: float, clear: bool = false) -> bool {
+    let g: float3 = surfaceRelief(surface);
+    let glass: bool = surface.material.transmission > 0.0f;
+    G = 2.0f * dot(surface.smooth_n, g) * g;
+    if (glass && dot(G, dir) > 0.0f) G = -G;
+    let up: float = - dot(G, dir);
+    shown = - 2.0f * dot(surface.smooth_n, dir) / up * select(1.0f, sign(dot(surface.smooth_n, G)), glass);
+    return up > 0.0f && !((glass && !(clear && surface.material.ior != 1.0f)) || isTranslucent(surface.material)
+        || dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f
+        || dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f);
+}
+// The side and the height the view meets, by a number of the vertex's own; relief_n is G from here on, toward the view,
+// while glass' smooth_n points out as ever
+[ForceInline] func reliefMet(inout surface: Surface, dir: float3, clear: bool = false) {
+    __target_switch {
+    case wgsl: break;
+    default:
+        var G: float3;
+        var shown: float;
+        if (!reliefShown(surface, dir, G, shown, clear)) return;
+        let random_side: Random = pcg(stream(surface.random_state, STREAM_RELIEF));
+        let other: bool = random_side.value >= shown;
+        surface.smooth_n = select(surface.smooth_n, select(-G, G, dot(G, surface.smooth_n) > 0.0f) - surface.smooth_n, other);
+        surface.relief_n = G;
+        // Its rays lift along the mesh's normal, not the bump's, which facingRay may have found behind the face
+        if (!(surface.material.transmission > 0.0f)) surface.geometry_offset = select(- abs(surface.geometry_offset),
+            abs(surface.geometry_offset), dot(G, surface.geometry_n) > 0.0f);
+        surface.groove = 1.0f - pcg(random_side.state).value * min(1.0f, 2.0f / select(shown, 2.0f - shown, other));
+    }
+}
+// The normal rays set out along: a groove's sides', what stands above the mesh, glass' pointing out as its smooth_n
+[ForceInline] func liftNormal<S: IScene>(scene: S, surface: Surface) -> float3 {
+    if (!(scene.reliefUsed() && surfaceGroove(surface) != 0.0f)) return surface.smooth_n;
+    let G: float3 = normalize(surfaceRelief(surface));
+    return select(-G, G, dot(G, surface.smooth_n) > 0.0f);
+}
+
+// How far up the other side a ray along d meets it, 0 where it leaves
+func reliefAhead(m: float3, G: float3, height: float, d: float3) -> float {
+    let toward: float = dot(m, d) - dot(G, d);
+    let ahead: float = height * max(dot(m, d), 0.0f) / max(toward, LEAST_NORMAL);
+    return select(0.0f, max(ahead, LEAST_NORMAL), toward > 0.0f && ahead <= 1.0f);
+}
+// Whether it meets it at all, past glass from within
+[ForceInline] func reliefStops(surface: Surface, d: float3) -> bool {
+    var along: float = dot(surface.smooth_n, d);
+    var over: float = dot(surfaceRelief(surface), d);
+    var above: float = 1.0f - abs(surfaceGroove(surface));
+    if (surface.material.transmission > 0.0f) {
+        if (dot(surface.smooth_n, surfaceRelief(surface)) < 0.0f) along = -along;
+        if (along < 0.0f) { along = -along; over = -over; above = 1.0f - above; }
+    }
+    return surfaceGroove(surface) != 0.0f && over <= min(above * along, along);
+}
+
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
 }
@@ -809,6 +884,8 @@ SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wg
 SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
 SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
+SURFACE_FIELD(float3, relief_n, surfaceRelief, float3(0.0f))
+SURFACE_FIELD(float, groove, surfaceGroove, 0.0f)
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
 #define SCENE_DECL_CUDA(T, N, P, C) public T N P;
 #ifdef FK_BDPT
@@ -826,6 +903,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* objects, their media too, let through of a vertex's shadow ray, of its lobe and depth, up to l; and a light */ \
     /* sample's ray to the sky for a lobe: past what is hidden from its kind, for a diffuse one from shadow rays */ \
     XB(bool, veiledUsed, (), false, "fcptVeiledUsed()") \
+    /* Whether any surface has a bump or a normal map (Surface's relief_n) */ \
+    XB(bool, reliefUsed, (), false, "fcptReliefUsed()") \
     X(float3, veilTransmittance, (Ray ray, float l, uint kind, uint lobe, uint depth, Hit light, uint random_state), \
         "vec3<f32>(1.0)", "fcptVeilTransmittance($0, $1, $2, $3, $4, $5, $6)") \
     /* Whether a ray starts within a body, a medium's or a transmitting one, hidden from its kind: it is outside it */ \
