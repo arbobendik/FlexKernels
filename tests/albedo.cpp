@@ -12,6 +12,11 @@ const int DRAWS = 1 << 18, LATTICES = 32, POINTS = 1024;
 // Standard errors a row may lie off what is due: by chance once in 1.7 million means of draws, 50,000 of lattices
 const double LIMIT = 5;
 const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
+// What the fits of a layer's return and of its mean leave: everywhere, and wider only at a light of cosine 0.05
+const double FIT_REST = 0.01;
+const double SHARP_REST = 0.012;  // Two returns of roughness 0.1, each a spike along the face, fall on one light
+const double FAINT_REST = 0.036;  // An index of 1.05 returns 0.0006 head on and nearly all along the face
+const double ACROSS_REST = 0.019;  // Across a brushed gloss a round one's fit stands for the stretched
 
 static double along(V a, V b) { return double(a.x) * b.x + double(a.y) * b.y + double(a.z) * b.z; }
 static V unit(V a) { return a * V(float(1 / sqrt(along(a, a)))); }
@@ -75,14 +80,15 @@ static Light lightFrom(V d, const Material& m, float width_x, float width_y, boo
     return light;
 }
 // One light's row: at most 1, or 1 where the surface absorbs nothing (white), within LIMIT of its own errors
+// rest: how far all that a white surface returns may lie off 1, by the fits of what its layers return
 static bool lightRow(const char* name, const Material& m, float roughness, float cosine, float azimuth, bool white,
-    bool behind = false, bool inside = false) {
+    bool behind = false, bool inside = false, double rest = 0) {
     const float s = sqrtf(1 - cosine * cosine), aspect = sqrtf(1 - 0.9f * m.anisotropy), width = roughness * roughness;
     const Light l = lightFrom(V(s * cosf(azimuth), s * sinf(azimuth), cosine), m, width / aspect, width * aspect, behind,
         inside ? m.ior : 1, inside ? 1 : m.ior);
     bool bad = fabs(l.drawn.value() - l.seen.value()) > LIMIT * hypot(l.drawn.error() + 1.0 / DRAWS, l.seen.error()) + ROUNDING;
     for (const Mean& x : {l.drawn, l.seen, l.lit})
-        bad |= !((white ? fabs(x.value() - 1) : x.value() - 1) <= LIMIT * x.error() + ROUNDING);
+        bad |= !((white ? fabs(x.value() - 1) : x.value() - 1) <= LIMIT * x.error() + ROUNDING + rest);
     printf("%s%s, roughness %g, anisotropy %g, light at cosine %g, azimuth %.2f: drawn %.5f +- %.5f, seen %.5f +- %.5f, "
         "lit %.5f +- %.5f, %s 1%s\n", name, inside ? " from inside" : "", roughness, m.anisotropy, cosine, azimuth,
         l.drawn.value(), l.drawn.error(), l.seen.value(), l.seen.error(), l.lit.value(), l.lit.error(),
@@ -802,6 +808,21 @@ int main() {
         printf("index 1.5 of dispersion 4.6 at 0.78 um: %.4f, at least 1%s\n", n, n >= 1 ? "" : "  FAILED");
     }
     // Light from one side
+    // Layers over a white diffuse, and pairs of them
+    struct Layers { const char* name; float roughness, ior, coat, coat_roughness, sheen, sheen_roughness, velvet, anisotropy; double rest; };
+    const Layers LAYERS[] = {
+        {"plastic", 0.1f, 1.5f}, {"plastic", 0.3f, 1.5f}, {"plastic", 0.6f, 1.5f}, {"plastic", 1, 1.5f},
+        {"plastic of index 1.05", 0.3f, 1.05f, 0, 0, 0, 0, 0, 0, FAINT_REST}, {"plastic of index 1.2", 0.3f, 1.2f},
+        {"plastic of index 2", 0.3f, 2}, {"brushed plastic, along", 0.6f, 1.5f, 0, 0, 0, 0, 0, 1},
+        {"brushed plastic, across", 0.6f, 1.5f, 0, 0, 0, 0, 0, -1, ACROSS_REST}};
+    for (const float c : LIGHTS) for (const Layers& a : LAYERS) {
+        Material m = {WHITE, BLACK, a.roughness, 0, 0, a.ior, BLACK, WHITE, 1, BLACK, a.sheen > 0 ? WHITE : BLACK, a.sheen_roughness,
+            a.anisotropy, 0, V(1, 0, 0), a.velvet};
+        m.coat = a.coat, m.coat_roughness = a.coat_roughness, m.coat_ior = 1.5f, m.coat_tint = WHITE;
+        // The lattice spreads its light by the sharper of gloss and coat
+        const float r = a.coat > 0 && (a.ior == 1 || a.coat_roughness < a.roughness) ? a.coat_roughness : a.roughness;
+        failed |= lightRow(a.name, m, r, c, 0, true, false, false, a.rest > 0 ? a.rest : FIT_REST);
+    }
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
         failed |= lightRow("white diffuse", lambert, 1, c, 0, true);
