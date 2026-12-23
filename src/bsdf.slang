@@ -441,16 +441,18 @@ public float inverseSqrt(float x) {
 #define FEATURE(USED, GLSL, WGSL) [ForceInline] public bool USED() { \
     __target_switch { GLSL WGSL default: return true; } }
 #define ON_GLSL(NAME) case glsl: __intrinsic_asm NAME;
+// A macro before the generated text, whose PRELUDE makes it true where the consumer defines none
+#define ON_HOST(PRELUDE, NAME) case cuda: case cpp: __requirePrelude(PRELUDE); __intrinsic_asm NAME;
 #ifdef FK_RESTIR_PASSES
 #define ON_WGSL(NAME) case wgsl: __intrinsic_asm NAME;
 #else
 #define ON_WGSL(NAME)
 #endif
-FEATURE(sheenUsed, ON_GLSL("(SHEEN)"), ON_WGSL("(SHEEN)"))
-FEATURE(velvetUsed, ON_GLSL("(VELVET)"), )
+FEATURE(sheenUsed, ON_GLSL("(SHEEN)") ON_HOST("#ifndef FK_SHEEN\n#define FK_SHEEN true\n#endif\n", "(FK_SHEEN)"), ON_WGSL("(SHEEN)"))
+FEATURE(velvetUsed, ON_GLSL("(VELVET)") ON_HOST("#ifndef FK_VELVET\n#define FK_VELVET true\n#endif\n", "(FK_VELVET)"), )
 FEATURE(anisotropyUsed, ON_GLSL("(ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
 FEATURE(translucencyUsed, ON_GLSL("(TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
-FEATURE(coatUsed, ON_GLSL("(COAT)"), ON_WGSL("(COAT)"))
+FEATURE(coatUsed, ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT true\n#endif\n", "(FK_COAT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
 FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
