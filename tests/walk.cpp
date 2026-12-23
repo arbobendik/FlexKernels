@@ -573,31 +573,38 @@ static Vector<float, 4> item_colors[RP * RS];
 static Reservoir item_reservoirs[RP * RS];
 static int item_stores[RP * RS];
 static const V regen_camera(0, 0, 3);
-Vector<uint32_t, 2> HookScene_renderSize_0() { return Vector<uint32_t, 2>(RW, RH); }
+// Or an image of FILM^2 pixels that all look the same way, its light added up by channel, its resampled samples' too
+static const unsigned FILM = 512;
+static bool filming = false;
+static unsigned film_samples = 1;
+static V film_ray(0, 0, -1), film_light = ZERO;
+Vector<uint32_t, 2> HookScene_renderSize_0() { return filming ? Vector<uint32_t, 2>(FILM, FILM) : Vector<uint32_t, 2>(RW, RH); }
 uint32_t HookScene_frame_0() { return regen_frame; }
-uint32_t HookScene_samples_0() { return 1; }
+uint32_t HookScene_samples_0() { return film_samples; }
 bool HookScene_restirUsed_0() { return regen_restir; }
 bool fcptRegenerates() { return regen; }
 uint32_t HookScene_takeItem_0() { return next_item < RP * RS ? next_item++ : 0xFFFFFFFFu; }
 void HookScene_storePathColor_0(uint32_t item, Vector<float, 4> color) { item_colors[item] = color, item_stores[item]++; }
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
+    if (filming) { film_light = film_light + V(color.x, color.y, color.z); return; }
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
     item_colors[item] = color, item_stores[item]++;
 }
 void HookScene_storeReservoirInitial_0(Vector<int32_t, 2> p, Reservoir r, Hit) {
+    if (filming) { if (r.w > 0) film_light = film_light + scaled(r.f, r.w); return; }
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
     item_reservoirs[item] = r;
 }
 // The last pixel is outside the image
 bool HookScene_currentDomain_0(Vector<int32_t, 2> p, Domain* dom) {
     *dom = {};
-    return p.x != int(RW) - 1 || p.y != int(RH) - 1;
+    return filming || p.x != int(RW) - 1 || p.y != int(RH) - 1;
 }
 // The sample of seed at p: a ray through the pixel at a point of the seed, false where it misses
 bool HookScene_storedDomainInitial_0(Vector<int32_t, 2> p, uint32_t seed, Domain* dom) {
     const Random u = pcg(seed), v = pcg(u.state);
     const V d((p.x + u.value) / RW - 0.5f, 0.5f - (p.y + v.value) / RH, -1);
-    const V dir = scaled(d, 1 / sqrtf(dotv(d, d)));
+    const V dir = filming ? film_ray : scaled(d, 1 / sqrtf(dotv(d, d)));
     const Hit hit = HookScene_traverseInstanceBVH_0(Ray{regen_camera, dir}, true, 1e30f, true, NO_HIT, true);
     *dom = {};
     dom->x0 = regen_camera, dom->x1 = regen_camera + scaled(dir, hit.distance), dom->hit = hit;
@@ -819,9 +826,85 @@ static void widelyScattered(int& failed) {
     sky = before[0], sun = false, sun_pos = sun_before, sun_intensity = before[1];
 }
 
+// The mean over an image is right at any count of samples, as each pixel takes its parts at samples of its own: N = 1, 2, 3,
+// 5 and 7, by launches of one sample and by one of N, and frames 0 to 2 joined with 5 more counted on or from 0 again as
+// another view's, against N = 4096. A ball bends the pixels' one ray, by its d line beside a lamp that 0.45 um meets, so
+// that all the lamp's light comes by the parts, where the colours leave side by side and where they part
+static void anyCount(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    bounces = 6, sky = 0.05f, sun = false, cdf = true, camera_fog = none, fkBounceLimits = 0x1F7DF7DFu, filming = true;
+    film_ray = V(0, 0, -1);
+    for (const float parting : {0.0143f, 0.1f}) {
+        Material glass = dielectric(1.5f);
+        glass.dispersion = parting;
+        const V ball(-0.8f, 0, 0);
+        // Where a wavelength leaves the ball: in at n, out at the far face's
+        const auto bent = [&](float wavelength, V& at) {
+            const float n = dispersedIor(1.5f, parting, wavelength), h = 0.8f;
+            const float in = asinf(h), within = asinf(h / n), turn = 2 * (in - within);
+            const V dir(-sinf(turn), 0, -cosf(turn)), entry(0, 0, 0.6f);
+            const V inner(-sinf(in - within), 0, -cosf(in - within));
+            at = entry + scaled(inner, 2 * cosf(within));
+            return dir;
+        };
+        V exit;
+        const V blue = bent(0.45f, exit);
+        scene = {{ball, 1, false, glass, 1, false, none}, {exit + scaled(blue, 50), 50 * 0.14f * parting, false, lambert(0, 20), 1,
+            false, none}};
+        const auto render = [&](unsigned pixels, unsigned first, unsigned frames, unsigned each, double (&mean)[3], double (&se)[3]) {
+            double sums[3] = {}, squares[3] = {};
+            film_samples = each;
+            for (unsigned i = 0; i < pixels; i++) {
+                film_light = ZERO;
+                for (regen_frame = first; regen_frame < first + frames; regen_frame++)
+                    restir_initial_hook(Vector<uint32_t, 3>(i % FILM, i / FILM, 0));
+                for (int c = 0; c < 3; c++) sums[c] += film_light[c] / frames, squares[c] += pow(film_light[c] / frames, 2);
+            }
+            for (int c = 0; c < 3; c++) mean[c] = sums[c] / pixels, se[c] = sqrt((squares[c] / pixels - mean[c] * mean[c]) / pixels);
+        };
+        double due[3], due_se[3];
+        regen_restir = false;
+        render(512, 0, 4096, 1, due, due_se);
+        printf("ball of dispersion %.4f before a lamp, N = 4096: %.5f +- %.5f, %.5f +- %.5f, %.5f +- %.5f\n", parting, due[0],
+            due_se[0], due[1], due_se[1], due[2], due_se[2]);
+        const auto held = [&](const char* what, const double (&mean)[3], const double (&se)[3]) {
+            bool wrong = false;
+            printf("  %-34s", what);
+            for (int c = 0; c < 3; c++) {
+                const double error = hypot(se[c], due_se[c]);
+                wrong |= !(fabs(mean[c] - due[c]) < 4 * error && error < 0.1 * fabs(due[2]));
+                printf(" %.5f +- %.5f%s", mean[c], se[c], c < 2 ? "," : "");
+            }
+            failed += wrong;
+            printf("%s\n", wrong ? "  FAILED" : "");
+        };
+        for (const bool restir : {false, true}) {
+            regen_restir = restir;
+            double mean[3], se[3];
+            char what[64];
+            for (const unsigned n : {1u, 2u, 3u, 5u, 7u}) for (const bool together : {false, true}) {
+                if (n == 1 && together) continue;
+                render(FILM * FILM, 0, together ? 1 : n, together ? n : 1, mean, se);
+                snprintf(what, sizeof what, "N = %u %s%s", n, together ? "in a launch" : "launches", restir ? ", ReSTIR on" : "");
+                held(what, mean, se);
+            }
+            for (const unsigned from : {3u, 0u}) {
+                double more[3], more_se[3];
+                render(FILM * FILM, 0, 3, 1, mean, se), render(FILM * FILM, from, 5, 1, more, more_se);
+                // The same pixels' frames: errors that may go together, added up
+                for (int c = 0; c < 3; c++) mean[c] = (3 * mean[c] + 5 * more[c]) / 8, se[c] = (3 * se[c] + 5 * more_se[c]) / 8;
+                snprintf(what, sizeof what, "3 frames and 5 from %u%s", from, restir ? ", ReSTIR on" : "");
+                held(what, mean, se);
+            }
+        }
+    }
+    filming = false, film_samples = 1, regen_restir = false, regen_frame = 0;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "counts")) return anyCount(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "past")) return widelyScattered(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
@@ -2810,5 +2893,6 @@ int main(int argc, char** argv) {
     }
     behindParting(failed);
     widelyScattered(failed);
+    anyCount(failed);
     return failed;
 }
