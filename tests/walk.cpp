@@ -85,6 +85,16 @@ bool fcptVeiledUsed() { return veils; }
 static float bumps = 0;  // The angle a normal map leans every normal by, to +x or away from it by chance
 static bool flattened = false;  // As before the groove: walk-cpu bumps before
 bool fcptReliefUsed() { return bumps != 0 && !flattened; }
+// Shapes that shadow rays pass by: a light past one is its light sample's alone to the kinds of rays that meet it, past its
+// own glow the paths'; and all to a lamp casting none
+static bool shadowless = false, lamp_unshadowed = false;
+bool fcptShadowlessUsed() { return shadowless; }
+uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
+    if (!shadowless || hit.instance_index == MESH_INST) return 0;
+    const Shape& s = scene[hit.instance_index];
+    if (!s.unshadowed && !(lamp_unshadowed && light.is_point_light)) return 0;
+    return !light.is_point_light && light.instance_index == hit.instance_index && s.material.emissive.x > 0 ? 16 : 15 & ~s.veiled;
+}
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed,
     uint32_t kind = 30, float gone = 0) {
     if (met_once) return NO_HIT;
@@ -320,7 +330,8 @@ static bool lobe_world = false;
 static bool one_cell = false;
 static int cell_draws = 0, cell_misses = 0;
 V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2> filling, uint32_t, uint32_t depth, uint32_t,
-    bool surface, float length, float, Hit left, Hit) {
+    bool surface, float length, float, Hit left, Hit light) {
+    if (lamp_unshadowed && light.is_point_light) return ONE;
     const V from = ray.origin - segment_start;
     if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
     if (one_cell && !(l < 4294967296.0f)) {
@@ -413,7 +424,7 @@ bool fcptManifoldUsed() { return manifold_on; }
 bool fcptSubsurfaceUsed() { return subsurface; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
-bool HookScene_isManifoldCaster_0(Hit hit) { return !mesh.empty() && hit.instance_index == MESH_INST; }
+bool HookScene_isManifoldCaster_0(Hit hit) { return mesh.empty() ? hit.instance_index == 1 : hit.instance_index == MESH_INST; }
 // FCPT's seeding (adapter.cuh's fcptSampleManifoldCaster): a direction from origin in a cone about axis, of cosine
 // 0.94, 0.57 or -1 (the sphere) for u.x < 0.5, < 0.85, else; the first caster along it, past up to 31 clear surfaces.
 // Seeds drawn, the reference and the trials one each, and the most of one path's; SMS paths lit
@@ -447,6 +458,7 @@ Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
 static Medium world = {ZERO, ZERO};
 // SMS at a vertex: FK's own, as the host's direct callable runs it on CUDA
 V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, V spectral_weight) {
+    if (mesh.empty()) return ZERO;
     chained = true;
     const V lit = manifold_hook(v, seed, throughput, spectral_weight);
     chained = false;
@@ -1148,6 +1160,61 @@ static void widelyScattered(int& failed) {
     sky = before[0], sun = false, sun_pos = sun_before, sun_intensity = before[1];
 }
 
+// A light past a shape that shadow rays pass by reaches a surface by its light samples alone, whole, however strong another
+// light is, by which the tree picks it seldom and a path's weight took its place
+static void pastShadowless(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    camera_fog = none, sun = false, bounces = 64, fkBounceLimits = 0x1F7DF7DFu, shadowless = true;
+    // A grey room about a lamp within a black globe: its wall lit alike all over, by the lamp, 1, and by itself but for the
+    // globe's share r^2 / R^2, which its rays meet: a small lamp, and one so wide that a bounce would find it as often as its
+    // sample, as one of little light beside others would
+    struct Room { float wide, globe, lamp; };
+    // And the globe one of the caustics' casters, whose bent light alone they bring
+    for (const bool casts : {false, true}) for (const bool kept : {false, true}) for (const Room room : {Room{5, 0.21f, 0.2f}, Room{2.5f, 2.1f, 2}}) {
+        manifold_on = casts, resampled = kept, summing = !kept, cdf = false;
+        const float R = room.wide;
+        scene = {{LAMP, R, true, lambert(0.6f, 0), 1, false, none}, {LAMP, room.globe, false, lambert(0, 0), 1, false, none}};
+        scene[1].unshadowed = true, lamp_sampled = true, lamp_radius = room.lamp, lamp_glow = R * R / (room.lamp * room.lamp), sky = 0;
+        char name[80];
+        snprintf(name, sizeof name, "lamp of %.1f in a globe%s, %s", room.lamp, casts ? " that casts caustics" : "", kept ? "resampled" : "summed");
+        furnace(name, LAMP + V(0, 0, 0.92f * R), LAMP + V(1, 0, 0.92f * R + 1), 0.3f, 0.6 / (1 - 0.6 * (1 - room.globe * room.globe / (R * R))), failed);
+    }
+    manifold_on = false;
+    // The globe half clear, before a lamp that casts no shadow: whole by its samples, not once more by the paths let through. Or
+    // black and hidden from diffuse rays, which reach the lamp as its samples do: each by its share
+    for (const bool kept : {false, true}) for (const Room room : {Room{5, 0.21f, 0.2f}, Room{2.5f, 2.1f, 2}}) for (const bool hides : {false, true}) {
+        resampled = kept, summing = !kept, cdf = false, veils = hides, lamp_unshadowed = !hides;
+        const float R = room.wide, met = hides ? 0 : 0.75f * room.globe * room.globe / (R * R);
+        scene = {{LAMP, R, true, lambert(0.6f, 0), 1, false, none}, {LAMP, room.globe, false, lambert(0, 0), hides ? 1 : 0.5f, false, none}};
+        scene[1].unshadowed = hides, scene[1].veiled = hides;
+        lamp_sampled = true, lamp_radius = room.lamp, lamp_glow = R * R / (room.lamp * room.lamp), sky = 0;
+        char name[80];
+        snprintf(name, sizeof name, "lamp of %.1f %s, %s", room.lamp, hides ? "past what diffuse rays pass" : "without shadow in half a globe",
+            kept ? "resampled" : "summed");
+        furnace(name, LAMP + V(0, 0, 0.92f * R), LAMP + V(1, 0, 0.92f * R + 1), 0.3f, 0.6 / (1 - 0.6 * (1 - met)), failed);
+    }
+    veils = lamp_unshadowed = false;
+    for (const bool kept : {false, true}) {
+        resampled = kept, summing = !kept, cdf = true;
+        lamp_sampled = false, lamp_radius = lamp_glow = 0, sky = 1;
+        // A grey ball under an even sky within a black shell of that kind
+        scene = {{ZERO, 1, false, lambert(0.6f, 0), 1, false, none}, {ZERO, 5, false, lambert(0, 0), 1, false, none}};
+        scene[1].unshadowed = true;
+        furnace(kept ? "ball in a shell, resampled" : "ball in a shell, summed", V(0, 0, 3), ZERO, 0.3f, 0.6, failed);
+        veils = true, scene[1].veiled = 1;
+        furnace(kept ? "ball in a shell hidden from diffuse, resampled" : "ball in a shell hidden from diffuse, summed", V(0, 0, 3), ZERO,
+            0.3f, 0.6, failed);
+        veils = false, scene[1].veiled = 0;
+        // The shell half clear: whole still, not once more by the paths it lets through
+        scene[1].coverage = 0.5f;
+        furnace(kept ? "ball in half a shell, resampled" : "ball in half a shell, summed", V(0, 0, 3), ZERO, 0.3f, 0.6, failed);
+        // And before a sphere glowing by 1 that light sampling never picks: the paths' alone
+        scene.push_back({ZERO, 8, true, lambert(0, 1), 1, false, none}), sky = 0;
+        furnace(kept ? "glow past half a shell, resampled" : "glow past half a shell, summed", V(0, 0, 3), ZERO, 0.3f, 0.3, failed);
+    }
+    shadowless = resampled = summing = lamp_sampled = false, cdf = true, lamp_radius = lamp_glow = 0, sky = 1;
+}
+
 // A clear film behind a shell of glass that parts light, half covering or half a clear closure's: a quarter of the paths pass
 // both its sides straight, each told once, not again by its part of one wavelength
 static void clearFilm(int& failed) {
@@ -1401,6 +1468,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "long")) return longPaths(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "past")) return widelyScattered(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "film")) return clearFilm(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "shades")) return pastShadowless(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
     scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
@@ -3706,6 +3774,7 @@ int main(int argc, char** argv) {
     hiddenKinds(failed);
     widelyScattered(failed);
     clearFilm(failed);
+    pastShadowless(failed);
     anyCount(failed);
     longPaths(failed);
     bumped(failed);
