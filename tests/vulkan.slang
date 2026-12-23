@@ -14,7 +14,8 @@ RWStructuredBuffer<uint> queue;
 
 #ifdef FK_RESTIR
 struct TestScene : IScene {
-    Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed) {
+    Hit traverseInstanceBVH(Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed,
+        uint kind) {
         return Hit(ray.origin.xy, ray.unit_direction.x > 0.0f ? 0u : UINT_MAX, uint(consider_point_lights) + uint(surface) + left.triangle_index + uint(viewed), 0u, max_len * 0.5f);
     }
     float3 shadowTransmittance(Ray ray, float l) { return float3(l > ray.origin.x ? 0.0f : 1.0f, 1.0f, 0.5f); }
@@ -57,12 +58,12 @@ struct TestScene : IScene {
     }
     bool isManifoldCaster(Hit hit) { return hit.instance_index == 0u; }
     uint manifoldMaterial(Hit hit) { return hit.triangle_index; }
-    Hit sampleManifoldCaster(float3 origin, float3 axis, float3 u) { return Hit(u.yz, 0u, 0u, 0u, 0.0f); }
+    Hit sampleManifoldCaster(float3 origin, float3 axis, float3 u, uint kind) { return Hit(u.yz, 0u, 0u, 0u, 0.0f); }
     float3 manifoldCallable(ManifoldVertex v, uint seed, float3 throughput, float3 spectral_weight) {
         return manifoldSample(this, v, seed, throughput, spectral_weight);
     }
     float3 manifoldSegment(Ray ray, float l, inout float3 extinction, inout uint2 filling, uint random_state,
-        uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light) {
+        uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light, uint kind) {
         return shadowTransmittanceIn(ray, l, extinction, filling, random_state, depth, lobe, surface, length, width,
             left, light);
     }
