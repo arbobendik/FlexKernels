@@ -28,7 +28,7 @@
 // beside a rectangle of none, X j's sky limited so, a clear pane in both, no bounce; Q a plate in fog thinning toward
 // its lamp, past a clear body, its image known; F a flat matte sheet of 1 along no axis, 1e-4 below a tinted pane under
 // an even sky, lifted by its corners; Y a matte plate below a rectangle lying in a tilted black ceiling of edge 100,
-// met in single precision.
+// met in single precision; Z a plate below a clear pane and right above that a soft lamp, its image known.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -569,6 +569,13 @@ static void buildScene(char id) {
             for (Tri& t : tris) t.n = t.na = t.nb = t.nc = scaled(t.n, 0.9999998f);
             camera = Camera{n, scaled(a, 0.38f), scaled(b, -0.38f), scaled(n, -1)};
         }
+        if (id == 'Z') {
+            tris.clear(), offsets.clear();
+            addQuad(0, V(-3, -3, -1), V(3, -3, -1), V(3, 3, -1), V(-3, 3, -1), white, V(0, 0, 1));
+            addQuad(1, V(-9, -9, 0.9f), V(9, -9, 0.9f), V(9, 9, 0.9f), V(-9, 9, 0.9f), glass(1.0f), V(0, 0, -1));
+            lamps.push_back({V(0, 0, 1), ZERO, ZERO, 1, 3, V(10, 10, 10)});
+            camera = Camera{V(0, 0, 0.5f), V(0.8f, 0, 0), V(0, 0.8f, 0), V(0, 0, -1)};
+        }
         if (id == 'O' || id == 'V') {
             tris.clear(), offsets.clear();
             addTri(0, V(0, 0, 9), V(1, 0, 9), V(0, 1, 9), lambert(ZERO), V(0, 0, 1));  // Behind the camera
@@ -777,7 +784,7 @@ static bool slab(const double o[3], const double d[3], const std::array<V, 2>& b
     return true;
 }
 static const double LAMP_BIAS = 0.0000152587890625;  // FK's BIAS, rayLight's least distance
-static double hitLamp(const Lamp& l, const double o[3], const double d[3]) {
+static double hitLamp(const Lamp& l, const double o[3], const double d[3], double gone = 0) {
     const double c[3] = {l.c.x, l.c.y, l.c.z}, L[3] = {c[0] - o[0], c[1] - o[1], c[2] - o[2]};
     if (l.shape == 0) {
         const double tca = L[0] * d[0] + L[1] * d[1] + L[2] * d[2];
@@ -788,10 +795,12 @@ static double hitLamp(const Lamp& l, const double o[3], const double d[3]) {
         return tca - thc > LAMP_BIAS ? tca - thc : tca + thc > LAMP_BIAS ? tca + thc : -1;
     }
     if (l.shape == 3) {
-        // A soft lamp's disk facing the ray's origin (rayLight's): across L at the centre, within the radius
-        const double facing = d[0] * L[0] + d[1] * L[1] + d[2] * L[2];
+        // A soft lamp's disk facing the point gone before the ray's origin (rayLight's): across n at the centre, within
+        // the radius
+        const double n[3] = {L[0] + gone * d[0], L[1] + gone * d[1], L[2] + gone * d[2]};
+        const double facing = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
         if (!(facing > 0)) return -1;
-        const double t = (L[0] * L[0] + L[1] * L[1] + L[2] * L[2]) / facing;
+        const double t = (L[0] * n[0] + L[1] * n[1] + L[2] * n[2]) / facing;
         if (!(t > LAMP_BIAS)) return -1;
         const double p[3] = {o[0] + t * d[0] - c[0], o[1] + t * d[1] - c[1], o[2] + t * d[2] - c[2]};
         return p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <= double(l.r) * l.r ? t : -1;
@@ -810,7 +819,8 @@ static double hitLamp(const Lamp& l, const double o[3], const double d[3]) {
 static bool leftTri(Hit left, uint32_t i) {
     return left.instance_index != NONE && left.is_point_light == 0 && left.triangle_index == i;
 }
-static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_lamps = true) {
+static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_lamps = true,
+    float gone = 0) {
     Hit hit = {V2(0, 0), NONE, 0, 0, max_len};
     const double near = surface ? margin : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
         d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
@@ -829,7 +839,7 @@ static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_l
     if (with_lamps)
         for (uint32_t k = 0; k < lamps.size(); k++) {
             if (left.is_point_light == 1 && left.instance_index == k) continue;
-            const double t = hitLamp(lamps[k], o, d);
+            const double t = hitLamp(lamps[k], o, d, gone);
             if (t > near && t < best) best = t, hit = {V2(0, 0), k, 0, 1, float(t)};
         }
     return hit;
@@ -864,8 +874,9 @@ static long lamp_surfaces = 0;  // surfaceAtPath asked of a lamp's hit, which th
 static long crooked_surfaces = 0;  // Asked along no unit direction, as one of two points rounding to one is
 static long transmitted = 0, met = 0;  // Surfaces a transmitted ray met, of all met by paths
 static V last_dir = ZERO;  // The last traced ray's direction, toward the surface the path tracer shades next
-Hit HookScene_traverseInstanceBVH_0(Ray ray, bool with_lamps, float max_len, bool surface, Hit left, bool, uint32_t = 30) {
-    const Hit hit = intersect(ray, max_len, surface, left, with_lamps);
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool with_lamps, float max_len, bool surface, Hit left, bool, uint32_t = 30,
+    float gone = 0) {
+    const Hit hit = intersect(ray, max_len, surface, left, with_lamps, gone);
     last_dir = ray.unit_direction;
     if (trace_on) trace_log.push_back(hit.instance_index == NONE ? 0x80000000u : hit.is_point_light ?
         0x40000000u | hit.instance_index : hit.triangle_index);
@@ -1523,7 +1534,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEFGHIKLMNOPQRSTVWXY" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEFGHIKLMNOPQRSTVWXYZ" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1548,7 +1559,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEFGHIKLMNOPQRSTVWXY", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEFGHIKLMNOPQRSTVWXYZ", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1707,6 +1718,21 @@ int main(int argc, char** argv) {
                 for (const Image* image : {&pt, &bd}) if (image->frames) {
                     const double mean = image->whole[0].mean(), error = image->whole[0].se();
                     failed += line(image == &pt ? "pt Q of its geometry" : "bdpt Q of its geometry", mean, error, truth,
+                        fabs(mean - truth) < 0.005 * truth + 3 * error);
+                }
+            }
+            if (scene == 'Z') {
+                // The lamp fills a cone about its centre at distance d, sin^2 = 1 / (d^2 + 1):
+                // L = 0.7 / PI * 10 * PI * sin^2 * 2 / d
+                double truth = 0;
+                for (int i = 0; i < 40000; i++) {
+                    const double x = 1.2 * ((i % 200 + 0.5) / 100 - 1), y = 1.2 * ((i / 200 + 0.5) / 100 - 1),
+                        d2 = x * x + y * y + 4;
+                    truth += 7 / (d2 + 1) * 2 / sqrt(d2) / 40000;
+                }
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = image->whole[0].se();
+                    failed += line(image == &pt ? "pt Z of its geometry" : "bdpt Z of its geometry", mean, error, truth,
                         fabs(mean - truth) < 0.005 * truth + 3 * error);
                 }
             }
