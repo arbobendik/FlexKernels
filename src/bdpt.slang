@@ -182,6 +182,7 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
         BSDF(in_dir, out_dir, faced.smooth_n, material, eta.x, eta.y, refracted,
             drawFacets(in_dir, faced.smooth_n, material, faced.random_state), faced.random_state, terms, pdfs);
         for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
+        metalGlossy(material, terms, pdfs);
     }
     var f: float3x3 = float3x3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
@@ -203,6 +204,7 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
     var throughputs: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), 0u, throughputs, pdfs);
+    metalGlossy(material, throughputs, pdfs);
     var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += pdfs[i];
@@ -819,7 +821,7 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
         dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l) <= 0.0f,
         drawFacets(- o, camera.smooth_n, material, camera.random_state), camera.random_state, throughputs, pdfs);
     let slot: uint = sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
-        - select(0u, 2u, sampled.lobe == LOBE_TOON);
+        - select(0u, 2u, sampled.lobe == LOBE_TOON) - select(0u, 7u, sampled.lobe == LOBE_METAL);
     return select(float3(0.0f), throughputs[slot] * pdfs[slot], pdfs[slot] > 0.0f) * total * reweigh / sampled.pdf
         * cos_out / cos_l;
 }
@@ -970,10 +972,11 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
                 // y's label: the kind of bounce of the lobe sampled, across the face or not between its camera's side
                 // and its light's
                 let kind: uint = bdptSlotKind(sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
-                    - select(0u, 2u, sampled.lobe == LOBE_TOON), dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l)
+                    - select(0u, 2u, sampled.lobe == LOBE_TOON) - select(0u, 5u, sampled.lobe == LOBE_METAL),
+                    dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l)
                     <= 0.0f);
                 if (y.index >= 2u) counts = counted(counts, 6u * kind);
-                else start.first = sampled.lobe;
+                else start.first = lobeRead(sampled.lobe);
                 if (sampled.pdf > 0.0f) {
                     let forward: float = bdptDensity(surface, - y.l, o, hero)[kind];
                     if (!(forward > 0.0f)) {
@@ -1564,7 +1567,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (hit.instance_index != UINT_MAX) collision = bdptFlight(scene, ray, hit.distance, medium, filling,
             3.0f * draw(noiseAddress(seed, b - 1u), NOISE_FLIGHT).value,
             stream(seed, select(b - 1u + STREAM_MEDIUM, STREAM_CAMERA, b == 0u)),
-            MediumRay(prev_lobe == LOBE_NONE, prev_lobe, select(b - 1u, 0u, b == 0u), hit.distance,
+            MediumRay(prev_lobe == LOBE_NONE, lobeRead(prev_lobe), select(b - 1u, 0u, b == 0u), hit.distance,
             0.0f), weight, glowed);
         if (t + 1u <= last) color += bdptColor(beta * glowed, wavelength, spectral_weight);
         if (wavelength > 0.0f && scene.varyingUsed() && any(filling != UINT_MAX)) {
@@ -1614,7 +1617,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 if (!prev_delta && environmentMapped(scene)) {
                     w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
                 }
-                color += bdptColor(beta * environment(scene, in_dir, b - 1u, prev_lobe
+                color += bdptColor(beta * environment(scene, in_dir, b - 1u, lobeRead(prev_lobe)
                     | select(0u, LOBE_ESCAPE, scene.flagsEscapes())), wavelength, spectral_weight)
                     * bdptStrategy(1.0f / (1.0f + w_camera), 1u);
             }
