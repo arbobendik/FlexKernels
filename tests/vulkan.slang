@@ -46,10 +46,14 @@ struct TestScene : IScene {
     bool mediaUsed() { return true; }
     bool dispersionUsed() { return true; }
     bool fogSkyUsed() { return true; }
+    bool shadowlessUsed() { return true; }
+    uint shadowless(Hit hit, Hit light) { return hit.instance_index == light.instance_index ? 16u : 15u; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
     bool passesSeen() { return false; }
     float4 sceneSphere() { return float4(0.0f, 0.0f, 0.0f, 10.0f); }
+    bool veiledUsed() { return true; }
+    uint lightHidden(Hit light) { return light.instance_index & 7u; }
     bool shadowsApart() { return false; }
     bool flagsEscapes() { return true; }
     bool manifoldUsed() { return false; }
