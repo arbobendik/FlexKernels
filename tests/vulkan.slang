@@ -47,6 +47,7 @@ struct TestScene : IScene {
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
     bool passesSeen() { return false; }
+    bool shadowsApart() { return false; }
     bool flagsEscapes() { return true; }
     bool manifoldUsed() { return false; }
     bool subsurfaceUsed() { return false; }
