@@ -1040,12 +1040,6 @@ public struct HookScene : IScene {
 public float random(inout uint state) {
     return float((state = hash(state)) >> 8) * (1.0f / 16777216.0f);
 }
-// Where along d from c, in cells, a ray enters and leaves its cells' [0, w]^3, both alike where it misses them
-float2 cellsSpan(float4 c, float3 d) {
-    const float3 v = select(float3(1e-30f), d, d != 0), lo = -c.xyz / v, hi = (c.w - c.xyz) / v;
-    const float enter = max(0.0f, max(min(lo.x, hi.x), max(min(lo.y, hi.y), min(lo.z, hi.z))));
-    return float2(enter, max(enter, min(max(lo.x, hi.x), min(max(lo.y, hi.y), max(lo.z, hi.z)))));
-}
 // Spectral tracking under the majorant, next real scattering, past distance for none
 // PDF(along) = majorant * exp(-majorant * along) => along -= log(1 - u) / majorant
 // P_scatter = mean / majorant, P_null = (majorant - mean) / majorant
@@ -1097,7 +1091,7 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         return along;
     }
     // Of a medium with majorant cells, each cell's own bound along the ray's walk through them (Amanatides-Woo), the
-    // whole's before and past them; a free flight's optical depth carried across cells
+    // whole's past them; a free flight's optical depth carried across cells
     // In a medium of no key, a varying volume alone's cells; a constant one keeps its whole majorant, which each of its
     // cells would equal
     const uint keyed = select(select(UINT_MAX, materials.y, varies), material, material != UINT_MAX);
@@ -1109,8 +1103,7 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     const float3 d = e.xyz - c.xyz, delta = abs(1 / d);
     const int n = int(c.w);
     const int3 step = int3(sign(d));
-    const float2 grid = cellsSpan(c, d);
-    int3 cell = clamp(int3(floor(c.xyz + d * grid.x)), int3(0), int3(n - 1));
+    int3 cell = clamp(int3(floor(c.xyz)), int3(0), int3(n - 1));
     float3 next = select(delta, (float3(cell) + float3(d > 0) - c.xyz) / d, d != 0);
     // A varying volume alone adds only inside its own box, its cells' [0, w]: a face of it a ray misses (one within
     // MARGIN of a vertex) leaves its slot set past the box, where it adds nothing
@@ -1118,10 +1111,9 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     if (alone) {
         const float4 a = scene.majorantCells(materials.y, origin);
         const float4 b = scene.majorantCells(materials.y, origin + direction);
-        if (a.w > 0) {
-            const float2 box = cellsSpan(a, b.xyz - a.xyz);
-            enter = box.x, leave = box.y;
-        }
+        const float3 v = select(float3(1e-30f), b.xyz - a.xyz, b.xyz != a.xyz), lo = -a.xyz / v, hi = (a.w - a.xyz) / v;
+        if (a.w > 0) enter = max(0.0f, max(min(lo.x, hi.x), max(min(lo.y, hi.y), min(lo.z, hi.z))));
+        if (a.w > 0) leave = max(enter, min(max(lo.x, hi.x), min(max(lo.y, hi.y), max(lo.z, hi.z))));
     }
     // passing a constant volume alone: weight *= exp(-extinction * its length in the box), by channel, its majorant but
     // the largest of them (a volume's around, stored negative, is gray); exact at once where the medium around is
@@ -1140,8 +1132,7 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     }
     float along = 0;
     for (float depth = -log(1 - random(state));;) {
-        const bool within = along >= grid.x && grid.y > grid.x && all(cell >= 0) && all(cell < n);
-        const bool adds = along >= enter && along < leave;
+        const bool within = n > 0 && all(cell >= 0) && all(cell < n), adds = along >= enter && along < leave;
         const float first = min(next.x, min(next.y, next.z));
         // Each cell's bound, and the whole's past them, with the volume alone's majorant added inside its box
         float bound = abs(stored);
@@ -1149,7 +1140,6 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         if (adds && !(within && apart)) bound += added;
         float end = select(select(1e30f, leave, along < leave), enter, along < enter);  // Where the bound changes
         if (within) end = min(end, first);
-        else if (along < grid.x) end = min(end, grid.x);
         if (end < 1e30f && !(bound * (max(end, along) - along) > depth)) {  // Through the cell or box, no collision
             depth -= bound * (max(end, along) - along), along = max(end, along);
             if (!(along < limit)) break;
