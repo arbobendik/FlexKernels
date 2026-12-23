@@ -1298,6 +1298,14 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     return coat_frame.ior > 0.0f || (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f);
 }
 
+// Weights.gloss, 0 on CUDA and in C++ without a diffuse under it, whose weight of 0 it would be worked out for
+[ForceInline] func glossOver(r: float, behind: bool, material: Material) -> float {
+    __target_switch {
+    case cuda:
+    case cpp: return select(0.0f, select(r, -1.0f, behind), (1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f);
+    default: return select(r, -1.0f, behind);
+    }
+}
 // r = sqrt(specular_level) * |eta_i - eta_o| / (eta_i + eta_o)
 [ForceInline] func glossR(material: Material, eta_i: float, eta_o: float) -> float {
     return min(sqrt(material.specular_level) * abs(eta_i - eta_o) / (eta_i + eta_o), 1.0f - BIAS);
@@ -1387,7 +1395,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
         sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, round,
-        drawn.translucent_weight, leaving.onward, leaving.brushed, select(r, -1.0f, behind), over, facets.mean);
+        drawn.translucent_weight, leaving.onward, leaving.brushed, glossOver(r, behind, material), over, facets.mean);
 }
 
 // translucent_share = greyscale(translucent) / (greyscale(albedo) + greyscale(translucent))
