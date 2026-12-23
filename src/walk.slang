@@ -401,6 +401,7 @@ func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Mediu
         if (dot(dir, n) > 0.0f) {
             sides.front = scene.outsideMedium(hit);
             sides.fillings.z = UINT_MAX;
+            if (scene.varyingUsed()) sides.fillings.z = scene.outsideFills(hit);
         }
     }
     return sides;
@@ -851,7 +852,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     /* SMS at a vertex (manifoldSample), its one compiled copy: on CUDA a direct callable of the host's */ \
     X(float3, manifoldCallable, (ManifoldVertex v, uint seed, float3 throughput, float3 spectral_weight), \
         "vec3<f32>(0.0)", "fcptManifoldCallable($0, $1, $2, $3)") \
+    /* The medium a ray leaving a volume through the face of hit enters, and its key where it varies, else UINT_MAX */ \
     X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
+    X(uint, outsideFills, (Hit hit), "0xFFFFFFFFu", "fcptOutsideFills($0)") \
     /* Of a volume alone's face, the volume alone a ray leaving it enters, else UINT_MAX */ \
     X(uint, outsideAlone, (Hit hit), "0xFFFFFFFFu", "fcptOutsideAlone($0)") \
     /* Medium the camera is in, its varying material key and its volume alone's, each else UINT_MAX */ \
