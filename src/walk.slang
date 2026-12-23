@@ -2188,9 +2188,9 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
 }
 
 // Trace past every surface a path may cross straight to reach a manifold caster
-// own: the caster it leaves from, never met again, else noHit(); lamp hit: passed, light (the sampled one): noHit();
-// a face of light's mesh that glows: noHit() with chance 1 / 2, else on, as a chain may end on it and, where it is
-// glass or covers partly, pass it
+// own: the caster it leaves from, never met again, else noHit(); lamp hit: passed, light (the sampled one) too, where a
+// chain may end: noHit() with chance 1 / 2 at a caster past it; a face of light's mesh that glows: noHit() with chance
+// 1 / 2, else on, as a chain may end on it and, where it is glass or covers partly, pass it
 func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit, light: Hit,
     inout rng: uint) -> Hit {
     return manifoldTrace(scene, origin, dir, max_d, surface, own, light, rng, KIND_CAMERA);
@@ -2203,22 +2203,30 @@ func manifoldTracePast<S: IScene>(scene: S, origin: float3, dir: float3, max_d: 
 [ForceInline] func manifoldTrace<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit,
     light: Hit, inout rng: uint, kind: uint) -> Hit {
     var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = own;
+    var met: bool = false;
     for (var hop: uint = 0u; hop < 32u; hop++) { // Past all LAST_VERTEX lets a path cross
         let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false, kind,
             select(0.0f, distance(origin, pos), scene.lampsUsed()));
-        if (h.instance_index == UINT_MAX || (h.is_point_light != 0u && light.is_point_light != 0u
-            && h.instance_index == light.instance_index)) return noHit();
+        if (h.instance_index == UINT_MAX) return noHit();
+        // The sampled lamp, which rays pass: a chain may end on it or go on to a caster beyond or within it, by halves
+        met = met || (h.is_point_light != 0u && light.is_point_light != 0u && h.instance_index == light.instance_index);
         if (h.is_point_light == 0u && light.is_point_light == 0u && h.instance_index == light.instance_index
             && scene.lightSlot(h) != UINT_MAX && random(rng) < 0.5f) return noHit();
         let caster: bool = h.is_point_light == 0u && scene.isManifoldCaster(h);
-        if (caster && !(scene.manifoldVeilsUsed() && scene.manifoldVeils(h))) return h;
+        if (caster && !(scene.manifoldVeilsUsed() && scene.manifoldVeils(h))) {
+            if (met && random(rng) < 0.5f) return noHit();
+            return h;
+        }
         let hp: float3 = pos + dir * h.distance;
         if (h.is_point_light == 0u) {
             // Its coverage may read the length
             let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u, dir,
                 select(h.distance, distance(origin, hp), scene.passesSeen()));
             if (scene.manifoldVeilsUsed() && caster) {
-                if (!s.skip && random(rng) < surfaceCoverage(s)) return h;
+                if (!s.skip && random(rng) < surfaceCoverage(s)) {
+                    if (met && random(rng) < 0.5f) return noHit();
+                    return h;
+                }
             } else if (!(s.skip || s.alone || surfaceCoverage(s) < 1.0f || s.material.transmission > 0.0f)) return noHit();
         }
         rem -= h.distance; if (!(rem > 0.0f)) return noHit();

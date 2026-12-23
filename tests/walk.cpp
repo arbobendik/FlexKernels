@@ -3021,6 +3021,10 @@ int main(int argc, char** argv) {
             mesh_light = 0xFFFFFFFFu, mesh_mat = dielectric(1.5f), scene = {{V(3, 0, -101), 100, false, lambert(0.8f, 0), 1, false, none}};
             sun_rad = 0, cdf = false, lamp_radius = 0.4f, lamp_glow = 1, lamp_sampled = true, bounces = 4;
             check("pane through a sphere lamp", V(3, 0, -0.5f), V(0, 0, -1), 1, 1 << 16);
+            // A closed pane whose top reaches into that lamp's lower cap: its light from within, sent on by the top, passes
+            // the cap on its way down
+            buildBox(V(1.6f, -1.3f, -0.7f), V(4.5f, 1.5f, -0.25f));
+            check("closed pane reaching into a sphere lamp", V(3, 0, -0.85f), V(0, 0, -1), 1, 1 << 16);
             lamp_radius = lamp_glow = 0, lamp_sampled = false;
             refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
