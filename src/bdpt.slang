@@ -1029,7 +1029,18 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         if (fullTarget() && surfaceCoverage(surface) < 1.0f) {
             uncovered(surface, draw(state, NOISE_COVERAGE).value);
         }
-        if (surface.skip || bdptHairy(scene, surface)) {
+        if (surface.skip) {
+            // No surface to its shader: a transparent pass, as the path tracer's
+            counts = counted(counts, BOUNCE_TRANSPARENT);
+            if (count > 0u && !withinLimits(counts, limits)) {
+                break;
+            }
+            ray.origin = p;
+            left = hit;
+            on_surface = true;
+            continue;
+        }
+        if (bdptHairy(scene, surface)) {
             break;
         }
         // The light's side samples the next direction, which also tells a straight pass from a vertex; a dispersive
@@ -1602,7 +1613,13 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             }
         }
         if (surface.skip) {
-            finished = true;
+            // No surface to its shader: a transparent pass, as the path tracer's
+            if (bdptPassed(prev_delta, counts, limits)) {
+                finished = true;
+                continue;
+            }
+            counts = counted(counts, BOUNCE_TRANSPARENT);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed);
             continue;
         }
         if (bdptHairy(scene, surface)) {
