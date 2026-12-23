@@ -1146,11 +1146,11 @@ func layersOver(l: float3, n_i: float3, row: SheenRow, material: Material, coat_
 // lobeWeights draws: BSDF = a(v) * a(l) / (PI * A), A = 2 * integral_0^1 mu * a(mu) dmu
 // => toward v integral BSDF * n_dot_l dl = a(v), and of one light from l a(l) leaves: with what the gloss returns, 1 each
 // layersLight = a(l) / A, A the mean of the very a(l) above, not of what it fits
-// Under a coat or a sheen: Gauss' four points in t, mu = t^(3/2), for A: 2 mu dmu = 3 t^2 dt
+// Under a coat or a sheen: Gauss' four points for the weight t^3, mu = t^2, for A: 2 mu dmu = 4 t^3 dt
 // Under a coat tilted by theta, n_c.n_i = cos(theta): what it returns at each, the mean of four azimuths about n_i,
 // mu_l = mu * cos(theta) + sqrt(1 - mu^2) * sin(theta) * cos(phi), phi = (j + 1/2) * PI / 4
-static const float LAYER_NODES[4] = {0.018295f, 0.189579f, 0.548407f, 0.897682f};
-static const float LAYER_WEIGHTS[4] = {0.002515f, 0.106534f, 0.439110f, 0.451841f};
+static const float LAYER_NODES[4] = {0.068371f, 0.287131f, 0.624548f, 0.917471f};
+static const float LAYER_WEIGHTS[4] = {0.018633f, 0.170167f, 0.436017f, 0.375182f};
 static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.9238795f};
 static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
 [noinline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
@@ -1398,6 +1398,8 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 // lost of roughDiffuse
 [ForceInline] func roughLost(r: float) -> float { return 0.2153052f * r / (1.0f + 0.2877934f * r); }
 
+[ForceInline] func roughExcess(x: float3) -> float3 { return x * select(float3(0.1f), float3(0.43f), x > float3(0.0f)); }
+
 // A rough diffuse's BSDF over Lambert's: Fujii's Oren-Nayar and the bounces between its facets (Portsmouth, Kutz and
 // Hill 2024), as Blender's: white returns 1 toward every view, a color less than its albedo
 // t = v.l - n.v * n.l, over max(n.v, n.l) where > 0
@@ -1405,8 +1407,12 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 // => its albedo E(mu) = A * (1 + r * G(mu) / PI), 1 - E(mu) = A * r * (c - G(mu) / PI)
 // => 1 - E's cosine mean = A * r * k = lost, k = c - 2 / 3 + 28 / (15 PI)
 // => f = single + albedo * (1 - lost) / (1 - albedo * lost) * (1 - E(n.v)) * (1 - E(n.l)) / lost
-// Under a gloss, a coat and a sheen it is their share that a smooth diffuse gets of the view, so white returns as much
-[ForceInline] func roughDiffuse(l: float3, v: float3, n_i: float3, albedo: float3, r: float) -> float3 {
+// Layers over it pass uneven more light straight on than on the mean, where rough facets lose the most, so white returns
+// more than a smooth one toward some views and less toward others
+// => over (1 + excess(v)) * (1 + excess(l)), alike from both sides, excess = A * r * uneven * (roughLoss - 1), times 0.43
+// where > 0, else 0.1, a fit from below: under 99 mixes of a gloss, a coat and a sheen white of roughness 1 returns 0.0001
+// to 0.022 less than a smooth one, 0.01 on average
+[ForceInline] func roughDiffuse(l: float3, v: float3, n_i: float3, albedo: float3, r: float, uneven: float3) -> float3 {
     let mu_l: float = max(dot(n_i, l), 0.0f);
     let mu_v: float = max(dot(n_i, v), 0.0f);
     let t: float = dot(v, l) - mu_v * mu_l;
@@ -1414,7 +1420,9 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let lost: float = roughLost(r);
     let single: float = a * (1.0f + r * select(t, t / max(max(mu_v, mu_l), LEAST_NORMAL), t > 0.0f));
     let loss: float2 = float2(roughLoss(mu_v), roughLoss(mu_l));
-    return single + albedo * ((1.0f - lost) * lost * loss.x * loss.y) / (1.0f - albedo * lost);
+    let seen: float3 = roughExcess(a * r * uneven * (loss.x - 1.0f));
+    let lit: float3 = roughExcess(a * r * uneven * (loss.y - 1.0f));
+    return (single + albedo * ((1.0f - lost) * lost * loss.x * loss.y) / (1.0f - albedo * lost)) / ((1.0f + seen) * (1.0f + lit));
 }
 #endif
 
@@ -1442,7 +1450,13 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 #ifdef FK_TOON
     // Rough: * its BSDF over Lambert's, in front
     if (!through && roughDiffuseUsed() && material.diffuse_roughness > 0.0f) {
-        f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness);
+        var uneven: float3 = float3(0.0f);
+        if (w.gloss > 0.0f || w.mean.x > 0.0f) {
+            var straight: Weights = w;
+            if (w.mean.x > 0.0f) straight.over = layersOver(n_i, n_i, sheenRow(material), material, coatFace(material, n_i));
+            uneven = layersLight(straight, n_i, n_i, 1.0f, material) - 1.0f;
+        }
+        f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
     }
 #endif
     // A round metal's rebounces in front: + rebound * loss(l) / mean
