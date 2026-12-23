@@ -396,12 +396,13 @@ static double film_share = 0;
 bool fcptClears(float share) { film_share += film ? share : 0; return film; }
 void HookScene_viewedLight_0(uint32_t, V light) { for (int c = 0; c < 3; c++) light_seen[c] += light[c]; }
 static V sun_tint = ONE; static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
+static float glass_sky = 0;  // Beside the sun, to transmitted rays alone, which the sky's distribution doesn't hold
 static uint32_t sky_deepest = 0;  // The most bounces the sky was told of
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (sun_rad > 0) {
         const float s = atan2f(-dir.y, dir.x) / 6.283185307f + 0.5f, t = acosf(fmaxf(-1.0f, fminf(1.0f, dir.z))) / 3.141592654f;
         const uint32_t c = uint32_t(fminf(fmaxf(s * sun_w, 0.0f), float(sun_w - 1u))), r = uint32_t(fminf(fmaxf(t * sun_h, 0.0f), float(sun_h - 1u)));
-        return scaled(sun_tint, c == sun_col && r == sun_row ? sun_rad : 0.0f);
+        return scaled(sun_tint, c == sun_col && r == sun_row ? sun_rad : (lobe & 7u) == 1u ? glass_sky : 0.0f);
     }
     lobe &= ~8u;  // An escape's flag, bsdf.slang's LOBE_ESCAPE
     sky_deepest = std::max(sky_deepest, depth & 65535);
@@ -2970,6 +2971,15 @@ int main(int argc, char** argv) {
         failed += !ok1b;
         printf("manifold smooth lens: PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)%s\n",
             l_pt, p_se, p_sd, l_sms, s_se, s_sd, l_z, ok1b ? "" : "  FAILED");
+        // 1c. The same lens under a world that beside the sun lights transmitted rays alone, of no density to the sky's samples
+        glass_sky = 0.5f;
+        manifold_on = false; const double g_pt = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 19, p_se, p_sd);
+        manifold_on = true; const double g_sms = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 17, s_se, s_sd);
+        const double g_z = fabs(g_sms - g_pt) / sqrt(s_se * s_se + p_se * p_se);
+        const bool ok1c = g_z <= 3.0 && g_pt > l_pt + 0.05;
+        failed += !ok1c, glass_sky = 0;
+        printf("manifold lens, a sky for transmitted rays: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f), without %.5f%s\n",
+            g_pt, p_se, g_sms, s_se, g_z, l_sms, ok1c ? "" : "  FAILED");
         // 2 & 2b. Rough refractive water sheet (r=0.05, IOR=1.333) + HDRI sun + underwater volume (g=0.9):
         // (2) sheet encloses seawater; (2b) reef.blend layout: separate seawater boundary below non-volume sheet
         const Medium seawater = {scaled(ONE, 0.3f), scaled(ONE, 0.35f), 0.9f};
