@@ -3494,6 +3494,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         let at_caster: bool = scene.manifoldUsed() && !point_light_lighting && scatter && scene.isManifoldCaster(hit);
         // manifold_state s > 0: chain left x s - 1 casters back; casters s <= MANIFOLD_CHAIN and lights past: SMS only
+        var from_here: ManifoldTrail = {};
         let manifold_from_x: bool = at_caster && manifold_state >= 1u && manifold_state <= MANIFOLD_CHAIN;
         if (scene.manifoldUsed() && manifold_from_x)
             trail.at[manifold_state - 1u] = ManifoldPoint(hit.uv, hit.instance_index, hit.triangle_index);
@@ -3686,7 +3687,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 mv.wavelength = wavelength; mv.surface = surface; mv.material = material;
                 mv.eta = eta; mv.facets = facets; mv.context = context; mv.b = b; mv.last_b = last_b; mv.counts = counts;
                 mv.limits = limits;
-                trail = manifoldTrail(mv.x, manifoldLift(surface, mv.in_dir), select(1u, 3u, material.transmission > 0.0f
+                from_here = manifoldTrail(mv.x, manifoldLift(surface, mv.in_dir), select(1u, 3u, material.transmission > 0.0f
                     || isTranslucent(material)));
                 let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
                     spectral_weight);
@@ -3950,6 +3951,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // mixed x: SMS over every non-delta closure lobe (manifoldVertexWeight)
                 else manifold_state = select(0u, 1u, !wrong_side && nee && !hair && !at_caster && b < last_b
                     && ((mixed && !delta) || (!mixed && (spread_out || roughness >= MANIFOLD_ROUGH))));
+                // With the count, not at each vertex: a straight pass keeps both, x's
+                if (manifold_state == 1u) trail = from_here;
                 // Nor does one take a ray that rough glass's facets bounced on
                 if (roughGlassUsed() && bounced > 0.0f) manifold_state = 0u;
             }
