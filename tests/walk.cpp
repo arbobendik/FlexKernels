@@ -906,6 +906,23 @@ static void hiddenKinds(int& failed) {
                 }
             }
         }
+        // Rough glass, what its facets bounce on too, met once: a lamp before it by its glossy rays alone, one within it by
+        // those it transmits
+        if (!bounces) for (const bool within : {false, true}) for (const float radius : {0.2f, 0.0f}) {
+            lamp_radius = radius, lamp_glow = 25 / fmaxf(radius * radius, 1e-2f);
+            Shape glass = {within ? LAMP : LAMP - V(0, 0, 3), within ? 1.0f : 0.5f, false, dielectric(1.5f), 1, false, none};
+            glass.material.roughness = 0.8f;
+            double open = NAN;
+            for (const uint32_t veiled : {0u, within ? 2u : 4u, within ? 4u : 2u}) {
+                lamp_veiled = veiled, scene = {glass};
+                printf("  rough glass, a lamp of radius %.1f %s it, hidden from kinds %u\n", radius, within ? "within" : "before", veiled);
+                const double lit = within ? furnace("  rough glass, lamp within", LAMP + V(0, 0, 3), LAMP, 0.1f,
+                    !veiled ? NAN : veiled == 4 ? 0 : open, failed, 0, 0.1) : furnace("  rough glass, lamp before", LAMP + V(0, 2.5f, -3),
+                    glass.center + V(0, 0, 0.41f), 0.03f, !veiled ? NAN : veiled == 2 ? 0 : open, failed, 0, 0.1);
+                if (!veiled && !(lit > 1e-4)) printf("  dark  FAILED\n"), failed++;
+                if (!veiled) open = lit;
+            }
+        }
         lamp_veiled = 0, sky = 1, lamp_sampled = false, lamp_radius = lamp_glow = 0;
     }
     veils = resampled = summing = false, cdf = true, bounces = 64;
