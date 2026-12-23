@@ -436,6 +436,9 @@ static long caster_draws = 0, caster_draws_max = 0, sms_lit = 0;
 static float seed_thinning = 1;
 static bool seeds_once = false;
 static int path_draws = 0;
+// The most seeds of one solve and of one check of a path's light, the checks, and the trials and finds of the solves that
+// lit, one of solve_cap seeds having found nothing again
+static long solve_draws_max = 0, check_draws_max = 0, checks = 0, solve_trials = 0, solve_finds = 0, solve_cap = 1L << 40;
 static bool seeds_spread = false;  // Or anywhere on the mesh, which a cone would hardly meet
 Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
     caster_draws++, path_draws++;
@@ -468,15 +471,21 @@ static double sms_sum = 0, sms_sum2 = 0;  // Of its light
 // SMS at a vertex: FK's own, as the host's direct callable runs it on CUDA
 V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, V spectral_weight) {
     chained = true;
+    const long drawn = caster_draws;
     const V lit = manifold_hook(v, seed, throughput, spectral_weight);
     chained = false;
+    solve_draws_max = std::max(solve_draws_max, caster_draws - drawn);
+    // Of a solve that found light: its trials past the first, and whether one of them found it again
+    if (lit.x > 0) solve_trials += caster_draws - drawn - 1, solve_finds += caster_draws - drawn < solve_cap;
     sms_sum += lit.x, sms_sum2 += double(lit.x) * lit.x;
     return lit;
 }
 bool HookScene_manifoldRefound_0(ManifoldTrail_0 trail, V light, Hit lit, uint32_t seed) {
     chained = true;
+    const long drawn = caster_draws;
     const bool found = manifold_refound_hook(trail, light, lit, seed);
     chained = false;
+    check_draws_max = std::max(check_draws_max, caster_draws - drawn), checks++;
     return found;
 }
 // The last, to the light or the sky, as a shadow ray's, but blocked by what shadow rays alone pass
@@ -2957,6 +2966,48 @@ int main(int argc, char** argv) {
             printf("manifold mapped normal finer than 1e-4 of the distance: SMS %.4e +- %.1e of %.4e%s\n", lit, error, fine, ok ? "" : "  FAILED");
         }
         map_amp = 0, map_len = 0, sun_row = 0, bounces = kept_bounces, seeds_spread = false;
+        // 5b3. A solve stops T trials past its first and leaves (1 - p)^(T + 1) of a solution of chance p to the paths that
+        // meet its light: all of it together at every p. T + 1 seeds by solves whose solution no seed finds again
+        {
+            buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            double m[3], se[3], sd[3], pm[3], pse[3], psd[3];
+            solve_cap = 1L << 40, solve_draws_max = 0, seeds_once = true, manifold_on = true;
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 10, m, se, sd, 1u << 20);
+            seeds_once = false, solve_cap = solve_draws_max;
+            const auto capped = [&](const char* name, double truth, int paths) {
+                const clock_t t0 = clock();
+                manifold_on = false, runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 19, pm, pse, psd);
+                solve_draws_max = check_draws_max = checks = solve_trials = solve_finds = 0, sms_sum = sms_sum2 = 0;
+                manifold_on = true, runRay3(V(0, 0, 0.5f), V(0, 0, -1), paths, m, se, sd, 1u << 20);
+                const double z = zOf(m[0], se[0], pm[0], pse[0]), p = double(solve_finds) / fmax(solve_trials, 1);
+                const bool ok = pm[0] > 0 && z <= 4 && (truth == 0 || fabs(m[0] - truth) <= 4 * se[0])
+                    && solve_draws_max <= solve_cap && check_draws_max <= solve_cap;
+                failed += !ok;
+                printf("manifold capped, %s: p %.4f, PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)", name, p,
+                    pm[0], pse[0], psd[0], m[0], se[0], sd[0], z);
+                if (truth > 0) printf(" of %.5f", truth);
+                printf(", at most %ld seeds a solve, %ld a check of %ld, of %ld [%.1f s]%s\n", solve_draws_max, check_draws_max,
+                    checks, solve_cap, double(clock() - t0) / CLOCKS_PER_SEC, ok ? "" : "  FAILED");
+                return p;
+            };
+            struct Wave { const char* name; float slope, turns, thinning; };
+            for (const Wave& w : {Wave{"calm sheet", 0.07f, 4, 1}, Wave{"waving sheet", 0.5f, 30, 2}, Wave{"choppy sheet", 0.96f, 60, 5}}) {
+                buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [&](float x, float) { return 1 + w.slope / w.turns * cosf(w.turns * x); },
+                    [&](float x, float) { return Vector<float, 2>(-w.slope * sinf(w.turns * x), 0); });
+                seed_thinning = w.thinning;
+                capped(w.name, 0, 1 << 16);
+            }
+            // The two shares apart: a flat sheet's one solution, of one p
+            buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            seed_thinning = 40, bounces = 1;
+            const double whole = bent(2000), p = capped("flat sheet of rare seeds", whole, 1 << 18);
+            const double solved = sms_sum / (1 << 18) / whole, solved_se = sqrt(sms_sum2 / (1 << 18) - pow(sms_sum / (1 << 18), 2)) / 512 / whole,
+                due = 1 - pow(1 - p, solve_cap);
+            const bool ok = fabs(solved - due) <= 4 * solved_se + 0.01 && due > 0.1 && due < 0.9;
+            failed += !ok;
+            printf("manifold capped, the solver's share %.4f +- %.4f of %.4f%s\n", solved, solved_se, due, ok ? "" : "  FAILED");
+            seed_thinning = 1, bounces = kept_bounces;
+        }
         // 5c. Delta arming: a floor of a smooth specular lobe (IOR 1.5, roughness 0), then of a smooth clear coat, over
         // its diffuse one under the lens and the sun, seen obliquely so its mirror path refracts by the lens toward
         // the sun pixel
