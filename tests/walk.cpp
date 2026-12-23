@@ -666,6 +666,70 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     return !ok;
 }
 
+// A pixel's history reused over ten frames, as temporal reuse weighs it, past dispersive glass that lies beyond the
+// reconnection at a ball seen first, red alone and blue by turns: each colour's mean over reuse stays that of the paths
+// drawn anew, and no weight, value or Jacobian leaves a float's range where a colour red takes whole is 2^64 times larger
+static int recolored() {
+    const Medium none = {ZERO, ZERO};
+    const V camera(0, 0, 3), dir = normv(V(0.004f, 0.002f, -3));
+    Material wall = lambert(1, 0), glass = dielectric(1.5f);
+    wall.albedo = V(0.7f, 0.5f, 0.35f), glass.dispersion = 0.1f, glass.roughness = 0.2f;
+    bounces = 12, sky = 0.05f, sun = cdf = true, sun_pos = V(0, 5, 0), sun_intensity = 2, camera_fog = none;
+    scene = {{ZERO, 6, true, wall, 1, false, none}, {V(2.5f, 0, 0), 1, false, glass, 1, false, none},
+        {V(4.3f, 0.4f, 0), 0.6f, false, lambert(0, 6), 1, false, none}, {ZERO, 0.05f, false, lambert(1, 0), 1, false, none}};
+    const auto seen = [&](int blue) {
+        scene[3].material.albedo = blue ? V(0.2f, 0.5f, 0.8f) : V(0.8f, 0, 0);
+        const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
+        return Domain{camera, camera + scaled(dir, hit.distance), hit};
+    };
+    const int N = 1 << 17, REUSES = 10;
+    double own[2][3] = {}, off[2][3] = {}, sq[2][3] = {};
+    float largest = 0;
+    long broken = 0;
+    for (int i = 0; i < N; i++) {
+        Reservoir history = {};
+        Selection unused = {};
+        double apart[2][3] = {};
+        for (int frame = 0; frame <= REUSES; frame++) {
+            const int blue = frame & 1;
+            const uint seed = hash(16 * i + frame);
+            Reservoir path = {};
+            path.seed = seed, path.path = 2u << 23 | ((i + frame * 37) * 79u % 128) << 25;
+            Selection drawn = {}, sel = {};
+            drawn.random_state = hash(seed + 1), sel.random_state = hash(seed + 2);
+            walk_hook(seen(blue), path, false, 1, &drawn);
+            const Reservoir now = finalize(drawn, 1);
+            Shift here = {}, there = {};
+            if (history.w > 0) here = walk_hook(seen(blue), history, true, 1, &unused);
+            if (frame > 0 && now.w > 0) there = walk_hook(seen(!blue), now, true, 1, &unused);
+            const float c = fminf(history.c, 20), p_now = resamplingTarget(now.f), p_history = resamplingTarget(history.f);
+            const float p_here = resamplingTarget(here.f);
+            if (now.w > 0) offerShifted(&sel, now, Shift{now.f, 1}, p_now / (p_now + c * resamplingTarget(there.f)));
+            if (p_here > 0) {
+                offerShifted(&sel, history, here, c * p_history / (c * p_history + p_here));
+                largest = fmaxf(largest, p_here / p_history);
+            }
+            history = finalize(sel, 1 + c);
+            broken += !(history.w < INFINITY && history.jac < INFINITY && resamplingTarget(history.f) < INFINITY);
+            for (int k = 0; k < 3; k++) {
+                const double alone = now.w > 0 ? double(now.w) * now.f[k] : 0;
+                own[blue][k] += alone, apart[blue][k] += frame > 0 ? sel.color[k] - alone : 0;
+            }
+        }
+        for (int blue : {0, 1}) for (int k = 0; k < 3; k++) off[blue][k] += apart[blue][k], sq[blue][k] += apart[blue][k] * apart[blue][k];
+    }
+    bool ok = broken == 0 && largest > 1e6f;
+    printf("dispersive glass past a red and a blue ball by turns, ten reuses: %ld out of range, up to %.1e times the light;",
+        broken, largest);
+    for (int blue : {0, 1}) for (int k = 0; k < 3; k++) {
+        const double mean = off[blue][k] / N, se = sqrt((sq[blue][k] / N - mean * mean) / N);
+        ok = ok && fabs(mean) <= 4 * se;
+        printf(" %c%c %+.5f +- %.5f of %.5f", "rb"[blue], "rgb"[k], mean, se, own[blue][k] / N);
+    }
+    printf("%s\n", ok ? "" : "  FAILED");
+    return !ok;
+}
+
 int main() {
     int failed = 0;
     const V camera(0, 0, 3), center(0, 0, 0);
@@ -2549,5 +2613,6 @@ int main() {
         printf("black ball in glowing fog, roulette at 0: glow %.4f%s\n", sel.glow.x, ended ? "" : "  FAILED");
         varying = false, camera_fog = none, fog_glow = ZERO;
     }
+    failed += recolored();
     return failed;
 }
