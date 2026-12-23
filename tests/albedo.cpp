@@ -831,7 +831,14 @@ int main() {
         {"brushed plastic, across", 0.6f, 1.5f, 0, 0, 0, 0, 0, -1, ACROSS_REST}, {"coat", 1, 1, 1, 0.1f},
         {"coat", 1, 1, 1, 0.3f}, {"coat", 1, 1, 1, 1}, {"half coat", 1, 1, 0.5f, 0.3f},
         {"coat over plastic", 0.1f, 1.5f, 1, 0.1f, 0, 0, 0, 0, SHARP_REST}, {"coat over plastic", 0.3f, 1.5f, 1, 0.3f},
-        {"coat over plastic", 0.6f, 1.5f, 1, 0.6f}, {"half coat over plastic", 0.6f, 1.5f, 0.5f, 0.1f}};
+        {"coat over plastic", 0.6f, 1.5f, 1, 0.6f}, {"half coat over plastic", 0.6f, 1.5f, 0.5f, 0.1f},
+        {"sheen", 1, 1, 0, 0, 1, 0.05f}, {"sheen", 1, 1, 0, 0, 1, 0.3f}, {"sheen", 1, 1, 0, 0, 1, 1},
+        {"velvet", 1, 1, 0, 0, 1, 0.05f, 1}, {"velvet", 1, 1, 0, 0, 1, 0.3f, 1}, {"velvet", 1, 1, 0, 0, 1, 1, 1},
+        {"sheen over plastic", 0.3f, 1.5f, 0, 0, 1, 0.3f},
+        {"velvet over plastic", 0.1f, 1.5f, 0, 0, 1, 0.1f, 1, 0, SHARP_REST},
+        {"velvet over plastic", 0.3f, 1.5f, 0, 0, 1, 0.3f, 1}, {"sheen over a coat", 1, 1, 1, 0.3f, 1, 0.3f},
+        {"velvet over a coat", 1, 1, 1, 0.3f, 1, 0.3f, 1}, {"sheen, coat and plastic", 0.3f, 1.5f, 1, 0.3f, 1, 0.3f},
+        {"velvet, coat and plastic", 0.3f, 1.5f, 1, 0.3f, 1, 0.3f, 1}};
     for (const float c : LIGHTS) for (const Layers& a : LAYERS) {
         Material m = {WHITE, BLACK, a.roughness, 0, 0, a.ior, BLACK, WHITE, 1, BLACK, a.sheen > 0 ? WHITE : BLACK, a.sheen_roughness,
             a.anisotropy, 0, V(1, 0, 0), a.velvet};
