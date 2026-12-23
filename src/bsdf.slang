@@ -948,9 +948,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         let eta: float = eta_i / eta_o;
         refracted = normalize(refract(in_dir, ggx_n, eta));
     }
-    // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n): the diffuse's and the layers'
+    // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n): the diffuse's, the layers'
+    // and what a round metal loses, 1 - G1_l
     var G1_l: float = 0.0f;
-    if (layered || (1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f) {
+    if (layered || material.metallic > 0.0f || material.transmission < 1.0f) {
         G1_l = maskingG1(reflect(in_dir, ggx_n), n_i, 1.0f, material.roughness * material.roughness, frame);
     }
     // A thin sheet's reflection is a closure of its own beside it
@@ -1054,9 +1055,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var translucent_weight: float3 = float3(0.0f);
     let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * clear
         * scale * layer.through;
-    let rebound_weight: float3 = rebound * scale * layer.metal;
+    // What this half vector's facet loses comes back whole: drawn by F * G1_l and it, white's every draw weighs
+    // G1_l + (1 - G1_l) = 1. Glass draws by F, as what its facets stop bounces on
+    let rebound_weight: float3 = rebound * (1.0f - half.G1_l) * scale * layer.metal;
+    let round: bool = material.metallic > 0.0f && !(material.transmission > 0.0f) && !brushedMetal(material);
     // Add fresnel term for improved sampling performance
-    let reflect_component: float = max(reflect_weight * F_greyscale, 0.0f);
+    let reflect_component: float = max(reflect_weight * F_greyscale * select(1.0f, half.G1_l, round), 0.0f);
     var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
     var share: float = translucentShare(material);
     if (share > 0.0f) {
@@ -1295,7 +1299,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 // rough one. t = (n / (mu^2 + c * a^2 + n))^e, n = (y * a^2)^2, a^2 the lobe's alpha along w squared, toward the normal the
 // mean s of both alphas' squares; D = a^2 / s - 1 as a brush throws light higher along it than across, where p is A too.
 // M > 0: A * (1 - A) <= 1/4, |d| + |g| < 4. Fitted to white metals of every roughness, even and stretched, by 0.8 and less
-// within: an even sky's mean over views -0.013 to 0.003 off 1, stretched -0.016 to 0.018; one light -0.055 to 0.043, under a
+// within: an even sky's mean over views -0.007 to 0.007 off 1, stretched -0.016 to 0.018; one light -0.055 to 0.043, under a
 // velvet to 0.052, most above 1 at roughness 0.25 along the face. Stretched by 1: -0.023 to 0.023, and -0.096 to 0.055
 static const float4 METAL_COAT = float4(8.362f, 11.882f, 0.4556f, -0.3692f);  // y, c, d, g
 static const float4 METAL_SHEEN = float4(19.01f, 82.555f, 0.7371f, -0.1886f);
@@ -1399,24 +1403,24 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     }
 #endif
     // Metal: what one bounce loses to other facets toward v, loss(v), meets them again and leaves as a term of its own,
-    // drawn with the diffuse and alike from both sides (Kulla and Conty 2017):
+    // drawn with the diffuse (Kulla and Conty 2017), by the mean over facets h of what each loses, 1 - G1_l:
     // BSDF = color * loss(v) * loss(l) / (PI * mean), mean = 2 * integral_0^1 mu * loss(mu) dmu
-    // => white returns (1 - loss(v)) + loss(v) = 1 from either side
+    // => white returns (1 - loss(v)) + loss(v) = 1 toward v, alike from both sides as far as loss(l)'s fit is it
     // color = F * (0.03 + 0.97 * F * q / (1 - F * (1 - q))): F = metalMean at the bounce lost and at each after it, which
-    // leaves with the chance q = 1.26 - 1.09 * mean, a fit of light walked between Smith's microfacets, q > 1 for the
-    // first met flatter than F's mean. 0.03 leaves at once: of what G1_v * G1_l calls lost, Smith's G2 = 1 / (1 + L_v
-    // + L_l) lets out 0.015 to 0.052 for roughness 0.25 to 1; one number, between those that coloured balls allow
+    // leaves with the chance q = 1.26 - 1.09 * m, m = 0.496 r^3 / (1 - 1.6 r + 1.4 r^2) what an even sky loses, a fit of
+    // light walked between Smith's microfacets, q > 1 for the first met flatter than F's mean. 0.03 leaves at once: of what
+    // G1_v * G1_l calls lost, Smith's G2 = 1 / (1 + L_v + L_l) lets out 0.015 to 0.052 for roughness 0.25 to 1; one number,
+    // between those that coloured balls allow
     // loss = metalLoss of a round metal; a stretched one's light goes from facet to facet instead (bounceOn)
     var rebound: float3 = float3(0.0f);
     var round: float2 = float2(0.0f);
     if (material.metallic > 0.0f && !brushedMetal(material)) {
-        let alpha: float = material.roughness * material.roughness;
         let mean: float = max(metalLossMean(material.roughness), LEAST_NORMAL);
-        round = float2(alpha, 1.0f / mean);
+        round = float2(material.roughness, 1.0f / mean);
         let F: float3 = metalMean(material);
-        let q: float = 1.26f - 1.09f * mean;
-        rebound = material.metallic * metalLoss(alpha, dot(n_i, v)) * F
-            * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
+        let rough: float = material.roughness;
+        let q: float = 1.26f - 0.541f * rough * rough * rough / (1.0f + rough * (1.4f * rough - 1.6f));
+        rebound = material.metallic * F * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let layered: bool = coat_frame.ior > 0.0f || sheen_profile.on;
@@ -1836,20 +1840,19 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
         float3(0.0f), float3(1.0f));
 }
 
-// What one bounce off round white metal of alpha a loses of light at cosine mu, to facets below the face or behind
-// others: the mean of 1 - G1_l over the visible normals, a fit from below, so that with its mean white returns 0.983 to
-// 1.0002 of what it receives
-[ForceInline] func metalLoss(a: float, mu_n: float) -> float {
-    let mu: float = clamp(mu_n, 0.0f, 1.0f);
-    let lost: float = a * a * (0.06759f + 0.00554f * mu + a * (0.40434f * mu + 0.28094f * a - 0.02045f));
-    let of: float = mu * mu * (0.28983f - 0.07627f * mu)
-        + a * (-0.68562f * mu + a * (1.0f + 1.09728f * mu + a * (0.79754f * a - 0.9452f - 0.41292f * mu)));
-    return lost / max(of, LEAST_NORMAL);
+// What one bounce off round white metal of roughness r loses of light at cosine mu, to facets below the face or behind
+// others, the mean of 1 - G1_l over the visible normals, over that at cosine 0: a fit in u = mu / r^2 by whose share of
+// its own mean white returns 0.996 to 1.002 of one light
+[ForceInline] func metalLoss(r: float, mu_n: float) -> float {
+    let u: float = clamp(mu_n, 0.0f, 1.0f) / max(r * r, 1e-4f);
+    let last: float = 0.5951f + r * (-1.056f - 0.0209f * r);
+    return (1.0f + u * (3.2186f + r * (-8.8944f + 9.3419f * r))) / (1.0f + u * (1.0632f + r * (-5.584f + 6.4395f * r)
+        + u * (-0.2087f + r * (2.636f - 3.0048f * r) + u * last * last)));
 }
-// 2 * integral_0^1 mu * metalLoss(r^2, mu) dmu of roughness r, a fit from above, which goes as r^4 * ln(1 / r) toward 0
+// 2 * integral_0^1 mu * metalLoss(r, mu) dmu, a fit within 0.0018 of what white returns
 [ForceInline] func metalLossMean(r: float) -> float {
-    return r * r * r * (0.00478f + 5.03504f * r)
-        / (1.0f + r * (8.68042f + r * (-22.79719f + r * (29.08713f - 7.88275f * r))));
+    return r * r * r * r * (167.8618f + r * (-194.8177f + 71.6514f * r))
+        / (1.0f + r * (10.8334f + r * (-30.3819f + 46.0889f * r)));
 }
 
 // What the coat's inner face of IOR n returns of the base's diffuse light
