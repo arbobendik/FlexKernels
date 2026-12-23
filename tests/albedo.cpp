@@ -12,8 +12,9 @@ const int DRAWS = 1 << 18, LATTICES = 32, POINTS = 1024;
 // Standard errors a row may lie off what is due: by chance once in 1.7 million means of draws, 50,000 of lattices
 const double LIMIT = 5;
 const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
-// An open fault: the fit of a round metal's loss leaves it off what is due, most at roughness 1 seen head on, 1.0067
-const double METAL_REST = 0.007;
+// An open fault: a round metal's loss is a fit from below, which leaves white short of 1, most at roughness 0.27 at cosine
+// 0.06, and lets it over 1 by no more than METAL_OVER, at roughness 0.13 seen head on
+const double METAL_REST = 0.0172, METAL_OVER = 0.0002;
 
 static double along(V a, V b) { return double(a.x) * b.x + double(a.y) * b.y + double(a.z) * b.z; }
 static V unit(V a) { return a * V(float(1 / sqrt(along(a, a)))); }
@@ -90,7 +91,8 @@ static bool lightRow(const char* name, const Material& m, float roughness, float
         inside ? m.ior : 1, inside ? 1 : m.ior);
     bool bad = fabs(l.drawn.value() - l.seen.value()) > LIMIT * hypot(l.drawn.error() + 1.0 / DRAWS, l.seen.error()) + ROUNDING;
     for (const Mean& x : {l.drawn, l.seen, l.lit})
-        bad |= !((white ? fabs(x.value() - 1) : x.value() - 1) <= LIMIT * x.error() + ROUNDING + rest);
+        bad |= !(x.value() - 1 <= LIMIT * x.error() + ROUNDING + (rest > 0 ? METAL_OVER : 0)
+            && (!white || 1 - x.value() <= LIMIT * x.error() + ROUNDING + rest));
     printf("%s%s, roughness %g, anisotropy %g, light at cosine %g, azimuth %.2f: drawn %.5f +- %.5f, seen %.5f +- %.5f, "
         "lit %.5f +- %.5f, %s 1%s\n", name, inside ? " from inside" : "", roughness, m.anisotropy, cosine, azimuth,
         l.drawn.value(), l.drawn.error(), l.seen.value(), l.seen.error(), l.lit.value(), l.lit.error(),
@@ -152,7 +154,8 @@ int main() {
         const Vector<float, 3> in_dir(sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
         for (unsigned i = 0; i < 1u << 18; i++)
             mean.add(sampleBSDF(in_dir, n, MATERIALS[m], 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
-        const bool bad = !(fabs(mean.value() - ALBEDOS[m][k]) <= LIMIT * mean.error() + (m % 3 ? ROUNDING : METAL_REST));
+        const double off = mean.value() - ALBEDOS[m][k], noise = LIMIT * mean.error() + ROUNDING + (m % 3 ? 0 : METAL_OVER);
+        const bool bad = !(-off <= noise + (m % 3 ? 0 : METAL_REST) && off <= noise + (m < 3 ? 0 : METAL_REST));
         printf("albedo of material %d at cosine %g: %.4f +- %.4f, due %.4f%s\n", m, COSINES[k], mean.value(), mean.error(),
             ALBEDOS[m][k], bad ? "  FAILED" : "");
         failed |= bad;
@@ -505,7 +508,8 @@ int main() {
             const float mu = sqrtf(((i & 1023) + 0.5f) / 1024), phi = 2 * PI * ((i >> 10) + 0.5f) / 1024, s = sqrtf(1 - mu * mu);
             mean.add(sampleBSDF(Vector<float, 3>(s * cosf(phi), s * sinf(phi), -mu), n, ball, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
         }
-        const bool bad = !(fabs(mean.value() - 1) <= LIMIT * mean.error() + (k % 4 ? ROUNDING : METAL_REST));
+        const double off = mean.value() - 1, noise = LIMIT * mean.error() + ROUNDING + (k % 4 ? 0 : METAL_OVER);
+        const bool bad = !(off <= noise && -off <= noise + (k % 4 ? 0 : METAL_REST));
         printf("white metal ball, roughness %g, anisotropy %g: %.4f +- %.4f, due 1%s\n", r[k / 4], a[k % 4], mean.value(), mean.error(),
             bad ? " FAILED" : "");
         failed |= bad;

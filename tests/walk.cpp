@@ -1197,7 +1197,7 @@ int main(int argc, char** argv) {
         // at each meeting (Heitz et al. 2016), over the camera's cone, apart from this code, to 0.0002
         const float ROUGHNESS[3] = {0.25f, 0.5f, 1};
         const float COLOR[3] = {0.9f, 0.5f, 0.2f};
-        const double REST = 0.007;  // Of the fit of a round metal's loss, tests/albedo.cpp's METAL_REST
+        const double REST = 0.0172;  // Of the fit of a round metal's loss, tests/albedo.cpp's METAL_REST, white's from below
         int off = 0;
         const double DUE[3][4] = {{1, 0.9002, 0.5021, 0.2044}, {1, 0.8918, 0.4796, 0.1903}, {1, 0.8146, 0.3083, 0.0945}};
         for (int k = 0; k < 3; k++) for (int c = 0; c < 4; c++) {
@@ -1209,7 +1209,7 @@ int main(int argc, char** argv) {
             snprintf(name, sizeof name, "  metal %s r%g channel %d", c == 0 ? "white" : "coloured", ROUGHNESS[k],
                 furnace_channel);
             const double mean = furnace(name, camera, center, 0.3f, NAN, failed);
-            off += !(fabs(mean - DUE[k][c]) <= REST + 4 * furnace_se);
+            off += !(fabs(mean - DUE[k][c]) <= REST + 4 * furnace_se && (c > 0 || mean <= 1 + 4 * furnace_se));
         }
         furnace_channel = 0, scene[0].material = lambert(1, 0);
         failed += off > 0;

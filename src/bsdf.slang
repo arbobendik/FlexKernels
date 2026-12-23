@@ -1034,7 +1034,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var round: float2 = float2(0.0f);
     if (material.metallic > 0.0f && !brushedMetal(material)) {
         let alpha: float = material.roughness * material.roughness;
-        let mean: float = max(metalLossMean(alpha), BIAS);
+        let mean: float = max(metalLossMean(material.roughness), LEAST_NORMAL);
         round = float2(alpha, 1.0f / mean);
         let F: float3 = metalMean(material);
         let q: float = 1.26f - 1.09f * mean;
@@ -1407,17 +1407,19 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 
 // What one bounce off round white metal of alpha a loses of light at cosine mu, to facets below the face or behind
-// others: the mean of 1 - G1_l over the visible normals, a fit within 0.0047 of it for a in [0, 1], mu in [0.01, 1]
+// others: the mean of 1 - G1_l over the visible normals, a fit from below, so that with its mean white returns 0.983 to
+// 1.0002 of what it receives
 [ForceInline] func metalLoss(a: float, mu_n: float) -> float {
     let mu: float = clamp(mu_n, 0.0f, 1.0f);
-    let lost: float = a * (0.02494f * mu + a * (0.07059f - 0.04617f * mu + a * (0.63796f * mu + 0.37291f * a)));
-    let of: float = mu * mu * (0.37926f - 0.11782f * mu)
-        + a * (-0.59666f * mu + a * (1.0f + 0.86434f * mu + a * (0.65439f * a - 0.52302f - 0.14104f * mu)));
+    let lost: float = a * a * (0.06759f + 0.00554f * mu + a * (0.40434f * mu + 0.28094f * a - 0.02045f));
+    let of: float = mu * mu * (0.28983f - 0.07627f * mu)
+        + a * (-0.68562f * mu + a * (1.0f + 1.09728f * mu + a * (0.79754f * a - 0.9452f - 0.41292f * mu)));
     return lost / max(of, LEAST_NORMAL);
 }
-// 2 * integral_0^1 mu * metalLoss(a, mu) dmu, a fit that moves at most 0.0035 of the light
-[ForceInline] func metalLossMean(a: float) -> float {
-    return a * (0.16567f + 1.58334f * a) / (1.0f + a * (0.33326f + 1.47553f * a));
+// 2 * integral_0^1 mu * metalLoss(r^2, mu) dmu of roughness r, a fit from above, which goes as r^4 * ln(1 / r) toward 0
+[ForceInline] func metalLossMean(r: float) -> float {
+    return r * r * r * (0.00478f + 5.03504f * r)
+        / (1.0f + r * (8.68042f + r * (-22.79719f + r * (29.08713f - 7.88275f * r))));
 }
 
 // What the coat's inner face of IOR n returns of the base's diffuse light
