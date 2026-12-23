@@ -3446,13 +3446,13 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
             && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
             let address: uint = noiseAddress(r.seed, b);
             let dir: float3 = skyDirection(scene, address);
-            let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b && !(scene.shadowlessUsed()
-                && !metAlso(metBy(scene, Ray(ray.origin, dir), POW32, false, noHit(), noHit()), kind)), aim);
-            if (scattered > 0.0f) {
-                sky_f = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
-                    seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(),
-                    noHit());
-                if (any(sky_f != float3(0.0f))) sky_f = throughput * (scattered * sky_f
+            let transmitted: float3 = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
+                seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false,
+                seen_length, width, noHit(), noHit());
+            if (any(transmitted != float3(0.0f))) {
+                let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b && !(scene.shadowlessUsed()
+                    && !metAlso(metBy(scene, Ray(ray.origin, dir), POW32, false, noHit(), noHit()), kind)), aim);
+                if (scattered > 0.0f) sky_f = throughput * (scattered * transmitted
                     * scene.env_map_sample(dir, seenDepth(scene, b, spared, counts), LOBE_DIFFUSE));
             }
             if (replay) f = sky_f;
