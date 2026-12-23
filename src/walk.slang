@@ -3072,6 +3072,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     // Replaying stops sampling at x_k-1 for reconnections and at the path end otherwise
     let stop: uint = select(k - 1u, end + select(0u, 1u, end_type == END_ENV), rc == RC_NONE);
     let rc_hit: Hit = reservoirHit(r);
+    // Whether the path is as long as a reservoir's: a resampled one, and the part of one past dispersive glass, which sums
+#ifdef FK_RESTIR_PASSES
+    let reservoirs: bool = (RESAMPLE && !sel.sums) || (scene.dispersionUsed() && scene.restirUsed());
+#else
+    let reservoirs: bool = RESAMPLE && !sel.sums;
+#endif
     var ray: Ray;
     var hit: Hit;
     var spread: float;
@@ -3197,7 +3203,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // A camera in no medium has none to cross, nor, in a scene of none, its escape before the walk's own
             let in_medium: bool = scene.cameraMediaUsed()
                 && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
-            var camera_last: uint = lastVertex(scene, counts, RESAMPLE && !sel.sums);
+            var camera_last: uint = lastVertex(scene, counts, reservoirs);
             if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
                 width, spread, prev, nee_vertex, sel, wavelength, spectral_weight,
@@ -3239,7 +3245,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let at_raster: float2 = raster; raster = float2(-1.0f);
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
         if (replay && b == end && !withinSubsurface(scene, g_in)
-            && end > lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared
+            && end > lastVertex(scene, counts, reservoirs) + spared
             + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT)) {
             return fail;
         }
@@ -3286,7 +3292,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
         }
         // Formed again past the hit's shading and past the trace, not kept across them
-        var last_b: uint = lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared;
+        var last_b: uint = lastVertex(scene, counts, reservoirs) + spared;
         let footprint: bool = scatter && prev.pdf > 0.0f && prev.pdf * geometry_density * threshold <= 1.0f
             && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
         let n_dot_v: float = dot(surface.smooth_n, - ray.unit_direction);
@@ -3781,7 +3787,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if ((!scatter || straight) && !inner) {
             counts = counted(counts, BOUNCE_TRANSPARENT);
-            last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared;
+            last_b = lastVertex(scene, counts, reservoirs) + spared;
         }
         // A last vertex sampling light ends the walk, one without, or whose ray no light sample stands for (unsampled),
         // traces it for what it meets alone, past which a vertex or medium collision ends it; one whose light sample takes
@@ -3825,7 +3831,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             hit.uv = rc_hit.uv;
             hit.distance = distance(reconnection, ray.origin);
         }
-        last_b = lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared;
+        last_b = lastVertex(scene, counts, reservoirs) + spared;
         // The connection to the environment direction has to escape the scene
         if (replay && b == stop && rc == RC_ENV && hit.instance_index != UINT_MAX) {
             return fail;

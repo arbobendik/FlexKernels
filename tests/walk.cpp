@@ -1231,12 +1231,52 @@ static void anyCount(int& failed) {
     filming = false, film_samples = 1, regen_restir = false, regen_frame = 0;
 }
 
+// ReSTIR's paths end by vertex 30, at 40 bounces allowed too, and with them the parts of those past dispersive glass: seen
+// through a ball of it within a room of white glowing walls, each bounce of which adds as much, the light of 30 bounces
+// with ReSTIR off, by launches and by waves
+static void longPaths(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    Material glass = dielectric(1.5f);
+    glass.dispersion = 0.0143f;
+    scene = {{ZERO, 1, false, glass, 1, false, none}, {ZERO, 4, true, lambert(1, 0.1f), 1, false, none}};
+    sky = 0, sun = false, cdf = true, camera_fog = none, fkBounceLimits = 0x1F7DF7DFu, filming = true, film_samples = 1;
+    film_ray = normv(V(0.05f, 0.03f, -1));
+    double means[3][3] = {}, errors[3][3] = {};
+    const char* names[] = {"ReSTIR off, 30 bounces", "ReSTIR on, 40, launches", "ReSTIR on, 40, waves"};
+    for (int way = 0; way < 3; way++) {
+        bounces = way ? 40 : 30, regen_restir = way > 0;
+        const int FRAMES = 1 << 12;
+        for (int n = 0; n < FRAMES * int(RP); n++) {
+            const unsigned path = n % RP;
+            regen_frame = n / RP, film_light = ZERO;
+            if (way < 2) restir_initial_hook(Vector<uint32_t, 3>(path, 0, 0));
+            else {
+                wave_hook(path, false, 3);
+                for (unsigned stop = 6; wave_keys[path] != 0xFFFFFFFFu; stop += 3) wave_hook(path, true, stop);
+            }
+            for (int c = 0; c < 3; c++) means[way][c] += film_light[c], errors[way][c] += double(film_light[c]) * film_light[c];
+        }
+        bool wrong = false;
+        printf("%-26s", names[way]);
+        for (int c = 0; c < 3; c++) {
+            const double N = FRAMES * RP;
+            means[way][c] /= N, errors[way][c] = sqrt((errors[way][c] / N - means[way][c] * means[way][c]) / N);
+            wrong |= !(fabs(means[way][c] - means[0][c]) <= 4 * hypot(errors[way][c], errors[0][c])) || errors[way][c] > 0.02 * means[0][c];
+            printf(" %.4f +- %.4f%s", means[way][c], errors[way][c], c < 2 ? "," : "");
+        }
+        failed += wrong;
+        printf("%s\n", wrong ? "  FAILED" : "");
+    }
+    filming = regen_restir = false, regen_frame = 0;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "counts")) return anyCount(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "long")) return longPaths(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "past")) return widelyScattered(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "film")) return clearFilm(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
@@ -3528,5 +3568,6 @@ int main(int argc, char** argv) {
     widelyScattered(failed);
     clearFilm(failed);
     anyCount(failed);
+    longPaths(failed);
     return failed;
 }
