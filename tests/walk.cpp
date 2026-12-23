@@ -207,13 +207,11 @@ Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return Vector<uint32_t, 4>(1, MESH_INST, mesh_light, 0);
     return light_reads++, Vector<uint32_t, 4>(sun || lamp_sampled ? 2 : 1, 0, 0, lamp_soft ? 3 : 0);
 }
-uint32_t HookScene_lightSecond_0(uint32_t) { return 0; }
 LightBounds HookScene_lightBounds_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), 1, -1};
     return lamp_sampled ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
-Vector<uint32_t, 4> HookScene_lightTrail_0(uint32_t) { return Vector<uint32_t, 4>(0, 0, 0, 0); }
 uint32_t HookScene_lightSlot_0(Hit hit) {
     return mesh_light == 0xFFFFFFFFu || (hit.instance_index == MESH_INST && hit.triangle_index == mesh_light) ? 0 : 0xFFFFFFFFu;
 }
@@ -222,7 +220,6 @@ bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return slot
 Light HookScene_light_0(uint32_t) {
     return lamp_sampled ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
-uint32_t HookScene_triangleOffset_0(uint32_t) { return 0; }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
 V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return scaled(ONE, lamp_glow); }
@@ -321,22 +318,21 @@ Vector<float, 4> HookScene_environmentCdf_0(Vector<uint32_t, 2> cell) {
         : Vector<float, 4>((cell.x + 1) / 4.0f, 0.25f, 0, 0);
 }
 static bool varying = false;
+static bool beside = false;  // A volume alone in the camera's constant fog, as dense, of g 0.9999
 Medium HookScene_cameraMedium_0(V direction, float distance, Vector<uint32_t, 2>* filling) {
     handed_direction = direction, handed_distance = distance;
-    *filling = Vector<uint32_t, 2>(varying ? 0 : 0xFFFFFFFFu, 0xFFFFFFFFu);
+    *filling = Vector<uint32_t, 2>(varying ? 0 : 0xFFFFFFFFu, beside ? 0 : 0xFFFFFFFFu);
     return camera_fog;
 }
 static int majorants_of_none = 0;
 bool fcptVaryingUsed() { return true; }
 bool fcptHairUsed() { return true; }
 bool fcptLampsUsed() { return true; }
-bool fcptCameraMediaUsed() { return true; }
 static bool media = true;  // Else glass absorbs by its material alone
 bool fcptMediaUsed() { return media; }
 static bool rough_glass = true;  // As a consumer without any may deny
 bool fcptRoughGlassUsed() { return rough_glass; }
 bool fcptDispersionUsed() { return true; }
-bool fcptShadowFirst() { return true; }
 bool fcptManifoldUsed() { return manifold_on; }
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
@@ -410,7 +406,6 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
 }
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
-uint32_t HookScene_outsideAlone_0(Hit) { return 0xFFFFFFFFu; }
 Medium HookScene_outsideMedium_0(Hit hit) {
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return world;
@@ -428,7 +423,7 @@ static bool stepped = false, celled = false;
 Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay ray, V* glow) {
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
     const V step = scaled(ONE, 0.3f * (1 + floorf(p.z) + 2 * floorf(p.x)));
-    return *glow = fog_glow, stepped ? Medium{step, step} : camera_fog;
+    return *glow = fog_glow, stepped ? Medium{step, step} : beside ? Medium{ONE, ONE, 0.9999f} : camera_fog;
 }
 // A scattering vertex's medium as the walk hands it on, checked in the homogeneous fog of albedo 1
 static bool scatters_checked = false;
@@ -530,6 +525,22 @@ static void escapesReplayed(const char* name, const std::vector<std::pair<Domain
     failed += replayed == 0 || bad > 0;
     printf("%s, replayed: %d, %d differ, %d not shifted%s\n", name, replayed, bad, unshifted,
         replayed == 0 || bad > 0 ? "  FAILED" : "");
+}
+
+// The kept paths of a furnace, each replayed onto its own domain: those of another f; and those reconnected at a surface
+static int misreplayed(const std::vector<std::pair<Domain, Reservoir>>& paths) {
+    int bad = 0;
+    for (const auto& [dom, r] : paths) {
+        Selection sel = {};
+        const Shift shift = walk_hook(dom, r, true, 1, &sel);
+        bad += !(fabsf((shift.jac > 0 ? shift.f[0] / shift.jac : 0) - r.f[0]) <= 1e-4f * r.f[0]);
+    }
+    return bad;
+}
+static int reconnected(const std::vector<std::pair<Domain, Reservoir>>& paths) {
+    int surfaces = 0;
+    for (const auto& [dom, r] : paths) surfaces += (r.path >> 10 & 3) == 1;
+    return surfaces;
 }
 
 // Path regeneration: restir_initial over an RW x RH image at one path per pixel, ReSTIR off, each pixel's samples in
@@ -757,14 +768,7 @@ int main() {
         scene.push_back({center, 2, false, dielectric(1), 1, false, none});
         furnace("white sphere behind a clear shell", camera, center, 0.3f, 1, failed);
         keeping = nullptr;
-        int bad = 0;
-        for (const auto& [dom, r] : paths) {
-            Selection sel = {};
-            const Shift shift = walk_hook(dom, r, true, 1, &sel);
-            float f = 0;
-            if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-        }
+        int bad = misreplayed(paths);
         failed += bad > 0;
         printf("clear shell, replayed: %d of %zu differ%s\n", bad, paths.size(), bad > 0 ? "  FAILED" : "");
         // A hole in a covering shell passes alike
@@ -796,16 +800,8 @@ int main() {
             {camera, 0.5f, false, dielectric(1), 1, false, none}};
         furnace("emitting shell past a clear one", camera, center, 0.3f, 2 - pow(0.5, 9), failed);
         keeping = nullptr;
-        int surfaces = 0;
-        bad = 0;
-        for (const auto& [dom, r] : paths) {
-            surfaces += (r.path >> 10 & 3) == 1;
-            Selection sel = {};
-            const Shift shift = walk_hook(dom, r, true, 1, &sel);
-            float f = 0;
-            if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-        }
+        const int surfaces = reconnected(paths);
+        bad = misreplayed(paths);
         failed += surfaces == 0 || bad > 0;
         printf("emitting shell past a clear one: %d reconnections at a surface, %d replays differ%s\n", surfaces, bad,
             surfaces == 0 || bad > 0 ? "  FAILED" : "");
@@ -821,18 +817,8 @@ int main() {
         fkBounceLimits = 0x1F7DF7C1u;
         furnace("diffuse limit 1", camera, center, 0.3f, 0.75, failed);
         keeping = nullptr;
-        int bad = 0;
-        for (const auto& [dom, r] : paths) {
-            Selection sel = {};
-            const Shift shift = walk_hook(dom, r, true, 1, &sel);
-            float f = 0;
-            if (shift.jac > 0) f = shift.f[0] / shift.jac;
-            bad += !(fabsf(f - r.f[0]) <= 1e-4f * r.f[0]);
-        }
-        int surfaces = 0;
-        for (const auto& [dom, r] : paths) {
-            surfaces += (r.path >> 10 & 3) == 1;
-        }
+        const int bad = misreplayed(paths);
+        const int surfaces = reconnected(paths);
         failed += bad > 0 || surfaces == 0;
         printf("diffuse limit 1, replayed: %d of %zu differ, %d reconnected at a surface%s\n", bad, paths.size(),
             surfaces, bad > 0 || surfaces == 0 ? "  FAILED" : "");
@@ -934,6 +920,20 @@ int main() {
         furnace("sun in fog 0.2, volume limit 0", center, V(0, 0, -1), 0, 0.0123111280712487, failed);
         fkBounceLimits = 0x1F05F7DFu;
         furnace("sun in fog 0.2, volume limit 1", center, V(0, 0, -1), 0, 0.014264, failed);
+        // White fog under an even sky, which its vertices sample too: 1, and those samples replayed on their own domains
+        sun = false, sky = 1, bounces = 16, fkBounceLimits = 0x1F7DF7DFu;
+        std::vector<std::pair<Domain, Reservoir>> foggy;
+        keeping = &foggy;
+        furnace("white fog under the sky", center, V(0, 0, -1), 0, 1, failed);
+        keeping = nullptr;
+        int again = 0, off = 0;
+        for (const auto& [dom, r] : foggy) {
+            if ((r.path >> 12 & 7) != 4 || !(r.f[0] > 0)) continue;  // Its type END_SKY
+            Selection sel = {};
+            again++, off += !(fabsf(walk_hook(dom, r, true, 1, &sel).f[0] - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += again == 0 || off > 0;
+        printf("sky sampled in fog, replayed: %d, %d differ%s\n", again, off, again == 0 || off > 0 ? "  FAILED" : "");
         // Kinds as Cycles counts them, by lobe and passing through: diffuse, glossy, transmission
         const uint32_t table[][3] = {{0, 0, 0}, {0, 1, 12}, {1, 0, 12}, {2, 0, 6}, {4, 0, 0}, {5, 0, 6}, {6, 0, 0}};
         int wrong = 0;
@@ -1080,6 +1080,12 @@ int main() {
     furnace("white sphere covered at 0.3", camera, center, 0.3f, 1, failed);
     scene[0].material = lambert(0, 0);
     furnace("black sphere covered at 0.3", camera, center, 0.3f, 0.49, failed);
+    // Its closures mixed, or hair, as black: what is uncovered passes them too
+    fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
+    closure_mats[0] = closure_mats[1] = lambert(0, 0), closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+    furnace("black mix covered at 0.3", camera, center, 0.3f, 0.49, failed);
+    closure_count = 0, scene[0].hair = true;
+    furnace("black hair covered at 0.3", camera, center, 0.3f, 0.49, failed);
     {
         // A rough 2.0 coat over 1.5 glass returns all it receives once the light it traps inside has the bounces to
         // leave
@@ -1174,6 +1180,28 @@ int main() {
         && fmax(summed_se, furnace_se) <= ROW_ERROR * summed;
     failed += !agree;
     printf("dispersive glass on red: resampled %.5f, summed %.5f%s\n", chosen, summed, agree ? "" : "  FAILED");
+    {
+        // A ball that returns no blue before a white wall, turned white before its paths replay: their light then white
+        scene = {{center, 1, false, lambert(1, 0), 1, false, none}, {V(0, 0, 1008), 1000, false, lambert(1, 0), 1, false,
+            none}};
+        scene[0].material.albedo = V(0.8f, 0.2f, 0);
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        furnace("ball of no blue by a wall", camera, center, 0.3f, NAN, failed);
+        keeping = nullptr, scene[0].material.albedo = ONE;
+        int replayed = 0, tinted = 0;
+        for (const auto& [dom, r] : paths) {
+            // RC_SURFACE, ending there: past it none meets the ball again, whose colour was another
+            if ((r.path >> 10 & 3) != 1 || (r.path & 31) != (r.path >> 5 & 31)) continue;
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            if (shift.f[0] == 0) continue;
+            replayed++, tinted += !(fabsf(shift.f[2] - shift.f[0]) < 1e-3f * shift.f[0]);
+        }
+        failed += replayed < 100 || tinted > 0;
+        printf("no blue replayed on white: %d replayed, %d tinted%s\n", replayed, tinted,
+            replayed < 100 || tinted > 0 ? "  FAILED" : "");
+    }
     scene = {{center, 1, false, dielectric(1), 1, true, fog}};
     scatters_checked = true;
     furnace("medium of albedo 1", camera, center, 0.3f, 1, failed);
@@ -1627,7 +1655,7 @@ int main() {
         uint32_t state = hash(N);
         MediumRay ray = {false, 0, 0, 1e6f};
         const float at = track_0(&met, Vector<uint32_t, 2>(0xFFFFFFFFu, 0), ZERO, V(0, 0, 1), 1e6f, &state, &weight,
-            &glowing, &ray, false, false);
+            &glowing, &ray, false, false, 0);
         const bool apart = fabs(passed / N - T) > 0.005 || fabs(glowed / N - (1 - T) / sigma) > 0.01 || !(at < 1e6f)
             || fabs(met.extinction.x - sigma / 2) > 1e-6f || keyless;
         failed += apart;
@@ -1692,7 +1720,7 @@ int main() {
                 V weight = ONE;
                 MediumRay ray = {false, 0, 0, 2.5f};
                 met[c] += (track_0(&at, fog, ZERO, V(0.48f, 0.36f, 0.8f), 2.5f, &state, &weight, &glowed, &ray, false,
-                    false) < 2.5f) * weight.x / (1 << 18);
+                    false, 0) < 2.5f) * weight.x / (1 << 18);
             }
         }
         const bool off = fabs(pass[1] - T) > 0.005 || fabs(pass[0] - T) > 0.005 || fabs(glow[1] - light) > 0.01
@@ -1736,7 +1764,7 @@ int main() {
             const V through = passing_hook(Medium{s, e}, alone, ZERO, dir, 0, d, &state, ray, false, &glow);
             Medium at = {s, e};
             state = hash(i + N);
-            const float along = track_0(&at, alone, ZERO, dir, d, &state, &weight, &glowing, &ray, false, false);
+            const float along = track_0(&at, alone, ZERO, dir, d, &state, &weight, &glowing, &ray, false, false, 0);
             kept &= at.extinction.x == e.x && at.scatter.z == s.z;
             for (int c = 0; c < 3; c++) {
                 passed[c] += double(through[c]) / N, lit[c] += double(glow[c]) / N, met[c][1] += double(glowing[c]) / N;
@@ -1761,6 +1789,25 @@ int main() {
         printf("volume alone in a colored medium: medium kept %d, controls missed %d %d%s\n", kept, missed[0], missed[1],
             off ? "  FAILED" : "");
         camera_fog = {ZERO, ZERO}, fog_glow = ZERO, stepped = celled = false;
+    }
+    {
+        // 3 units of white fog of extinction 0.9, 0.6 and 0.3, with cells for the last two alone, whose bounds lie below
+        // the first's: 1 - exp(-0.9) scatters in the first
+        camera_fog = {ZERO, scaled(ONE, 1.5f)}, stepped = celled = true;
+        double first = 0;
+        const unsigned N = 1u << 20;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t state = hash(i);
+            V glow = ZERO, weight = ONE;
+            MediumRay ray = {false, 0, 0, 3};
+            Medium at = camera_fog;
+            const float along = track_0(&at, Vector<uint32_t, 2>(0, 0xFFFFFFFFu), V(0.5f, 0.5f, 3), V(0, 0, -1), 3, &state,
+                &weight, &glow, &ray, false, false, 0);
+            first += along < 1 ? double(weight.x) / N : 0;
+        }
+        const bool off = fabs(first - (1 - exp(-0.9))) > 0.002;
+        failed += off, camera_fog = {ZERO, ZERO}, stepped = celled = false;
+        printf("fog before its cells: scattered %.4f of %.4f%s\n", first, 1 - exp(-0.9), off ? "  FAILED" : "");
     }
     {
         auto buildSheet = [](int nx, int ny, float x0, float x1, float y0, float y1, auto hz, auto grad) {
@@ -2069,7 +2116,6 @@ int main() {
         // A mixed x: closures, a 0.05 rough (then a smooth) glossy, a metal of albedo 0.9, and a diffuse 0.8, half each,
         // the surface's material their average; SMS takes every closure's lobes but delta ones and the path tracer arms
         // on any non-delta lobe
-        fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
         closure_mats[1] = lambert(0.8f, 0), closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
         for (const float rough : {0.05f, 0.0f}) {
             closure_mats[0] = Material{scaled(ONE, 0.9f), ZERO, rough, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
@@ -2451,6 +2497,71 @@ int main() {
             furnace(row.name, row.view, ZERO, 0, row.cosine / M_PI, failed);
         }
         sky = 1, summing = sun = false, bounces = 0, sun_pos = SUN;
+    }
+    {
+        // An escape to the sky past no fog is no path of a pixel in fog that scatters
+        scene = {{center, 1, false, lambert(1, 0), 1, false, none}}, bounces = 4;
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        furnace("white sphere, kept", camera, center, 0.3f, 1, failed);
+        keeping = nullptr, camera_fog = {scaled(ONE, 0.2f), scaled(ONE, 0.2f)};
+        int connected = 0, shifted = 0;
+        for (const auto& [dom, r] : paths) {
+            if ((r.path >> 10 & 3) != 3) continue;
+            Selection sel = {};
+            connected++, shifted += walk_hook(dom, r, true, 1, &sel).f[0] > 0;
+        }
+        failed += connected < 100 || shifted > 0;
+        printf("escapes replayed in fog: %d of %d shifted%s\n", shifted, connected, connected < 100 || shifted ? "  FAILED"
+            : "");
+        camera_fog = none, bounces = 64;
+    }
+    {
+        // White isotropic fog under half a sky, with and without a volume alone in it that scatters nearly straight on,
+        // which leaves the light as it is, and the fog's own scattering
+        camera_fog = {ONE, ONE}, below = V(0, 0, 1), bounces = 1024, summing = true;
+        scene = {{center, 1, false, dielectric(1), 1, true, camera_fog}};
+        const double due = furnace("fog under half a sky", center, V(0, 0, -1), 0, NAN, failed), due_se = furnace_se;
+        beside = true;
+        const double got = furnace("  with a volume alone", center, V(0, 0, -1), 0, NAN, failed);
+        const bool same = fabs(got - due) < 0.005 + 4 * hypot(due_se, furnace_se);
+        failed += !same;
+        printf("volume alone scattering straight on: %.4f of %.4f%s\n", got, due, same ? "" : "  FAILED");
+        beside = summing = false, below = ZERO, camera_fog = none, bounces = 64;
+    }
+    {
+        // Dark fog of its own extinction per channel about a dispersive ball: tracked, it dims each wavelength inside the
+        // ball as the same fog told as constant does, by exp(-extinction(λ) d)
+        camera_fog = {ZERO, V(3, 0, 0)}, summing = true;
+        scene = {{center, 1, false, dispersive, 1, false, none}};
+        for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
+            varying = false;
+            const double due = furnace("constant fog, dispersive ball", camera, center, 0.3f, NAN, failed), se = furnace_se;
+            varying = true;
+            const double got = furnace("  tracked", camera, center, 0.3f, NAN, failed);
+            const bool same = fabs(got - due) < 4 * hypot(se, furnace_se);
+            failed += !same;
+            printf("tracked fog by wavelength, %c: %.4f of %.4f%s\n", "rgb"[furnace_channel], got, due, same ? "" : "  FAILED");
+        }
+        furnace_channel = 0, varying = summing = false, camera_fog = none;
+    }
+    {
+        // A black ball in a glowing fog in a black shell, the number of its roulette 0, as one white number in 2^24 is:
+        // it reflects nothing, so its path ends there and gathers the fog's glow before it alone
+        scene = {{center, 1, false, lambert(0, 0), 1, false, none}, {center, 4, true, lambert(0, 0), 1, false, none}};
+        varying = true, camera_fog = {ZERO, scaled(ONE, 0.2f)}, fog_glow = ONE;
+        uint32_t seed = 1;
+        while (draw(noiseAddress(seed, 0), 8).value > 0) seed++;
+        const V down(0, 0, -1);
+        const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, down}, true, 1e30f, true, NO_HIT, true);
+        Reservoir path = {};
+        path.seed = seed;
+        Selection sel = {};
+        walk_hook(Domain{camera, camera + scaled(down, hit.distance), hit}, path, false, 1, &sel);
+        const bool ended = sel.glow.x >= 0 && sel.glow.x < INFINITY;
+        failed += !ended;
+        printf("black ball in glowing fog, roulette at 0: glow %.4f%s\n", sel.glow.x, ended ? "" : "  FAILED");
+        varying = false, camera_fog = none, fog_glow = ZERO;
     }
     return failed;
 }
