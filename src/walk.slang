@@ -1861,10 +1861,16 @@ func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float
         f += more;
     }
     if (scene.reliefUsed()) {
-        let more: float3 = reliefToward(in_dir, dir, surface, wavelength, eta, facets, pdf, competing, true);
-        terms[0] = select(float3(0.0f), terms[0], pdfs[0] > 0.0f) + more;
-        pdfs[0] = max(pdfs[0], LEAST_NORMAL);
-        f += more;
+        // By the kind of the lobe it leaves by, as its ray: apart, glossy and diffuse, only where something asks for it
+        let apart: bool = past || scene.worldReadsPath();
+        for (var kind: uint = 0u; kind < select(1u, 2u, apart); kind++) {
+            let more: float3 = reliefToward(in_dir, dir, surface, wavelength, eta, facets, pdf, competing, true,
+                select(0u, 2u >> kind, apart));
+            let slot: uint = 2u * kind;
+            terms[slot] = select(float3(0.0f), terms[slot], pdfs[slot] > 0.0f) + more;
+            pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
+            f += more;
+        }
     }
     if (past) { // Last, of all a lobe brings
         skyPassed(scene, origin, surface, is_inside, dir, context, random_state, terms, pdfs);
