@@ -2754,49 +2754,42 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
     let behind: bool = sided && random(rng) < 0.5f;
     let x: float3 = v.x + select(0.0f, v.surface.geometry_offset, v.is_surface)
         * select(liftNormal(scene, v.surface), - liftNormal(scene, v.surface), v.is_inside != behind);
-    let axis: float3 = select(normalize(L_vec - x), L_vec, is_distant);
-    let ref: float3 = manifoldRef(axis);
+    let solve: ManifoldAim = manifoldAim(x, v.is_surface, L_vec, is_distant, L_hit);
     let seen_b: uint = v.context.depth;
-    let most: uint = select(MANIFOLD_CHAIN, 1u, is_distant); // Sky past two or more casters: the path tracer's
-    var sky_rad: float3 = L_rad; var contrib: float3 = float3(0.0f);
-    var dup_tol2: float[MANIFOLD_CHAIN] = {}; var star: float3[MANIFOLD_CHAIN] = {};
-    var steps: ManifoldStep[MANIFOLD_CHAIN] = {};
-    var slots: uint = 0u;
+    var sky_rad: float3 = L_rad;
     var c: ManifoldChain = {};
+    // A flat path's chains part their light, as its three-coloured one's do
     c.wavelength = v.wavelength; c.spectral_weight = spectral_weight;
-    var counted: uint = 0u;
+    let seed_hit: Hit = manifoldSeed(scene, solve, rng);
+    if (seed_hit.instance_index == UINT_MAX) return float3(0.0f);
+    c.hits[0] = seed_hit;
+    let walked: bool = manifoldContinue(scene, x, solve.ref, L_hit, true, solve.most, c, rng);
+    let kinds: uint3 = uint3(uint(manifoldLive(v, c, BOUNCE_DIFFUSE)), uint(manifoldLive(v, c, BOUNCE_TRANSMISSION)),
+        uint(manifoldLive(v, c, BOUNCE_GLOSSY)));
+    // A mixed x's closures summed per slot: its slots by kind alone
+    let rough: uint = uint(v.mixed || v.material.roughness >= MANIFOLD_ROUGH);
+    let slots: uint = select(kinds.x, kinds.z, !v.mixed && diffuseLobe(v.material) == LOBE_METAL)
+        | kinds.x * MANIFOLD_SLOTS.x | kinds.y * rough * MANIFOLD_SLOTS.y | kinds.z * rough * MANIFOLD_SLOTS.z
+        | kinds.z * uint(v.mixed || v.material.coat_roughness >= MANIFOLD_ROUGH) * MANIFOLD_SLOTS.w;
+    if (!(walked && ((v.is_surface && slots != 0u) || (!v.is_surface && manifoldLive(v, c, BOUNCE_VOLUME)))))
+        return float3(0.0f);
+    if (is_distant) {
+        let lobe_0: uint = select(LOBE_REFLECT, LOBE_REFRACT, c.refracting[c.k - 1u]);
+        sky_rad = scene.env_map_sample(L_vec, seen_b + c.k,
+            lobe_0 | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)) * L_rad;
+        if (all(sky_rad == float3(0.0f))) return float3(0.0f);
+    }
+    var det_area: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN] = {};
+    if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, det_area, steps)
+        || !(det_area > 0.0f)) return float3(0.0f);
+    for (var i: uint = 0u; i < c.k; i++) {
+        if (scene.manifoldMaterial(c.hits[i]) != c.material[i]) return float3(0.0f);
+    }
+    var contrib: float3 = float3(0.0f); var counted: uint = 0u;
+    var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
     for (var t: uint = 0u; ; t++) {
-        let seed_hit: Hit = scene.sampleManifoldCaster(x, axis, float3(random(rng), random(rng), random(rng)));
-        if (t == 0u && seed_hit.instance_index == UINT_MAX) return float3(0.0f);
-        var trial: ManifoldChain = c; trial.hits[0] = seed_hit;
-        var walked: bool = (t == 0u || seed_hit.instance_index == c.hits[0].instance_index)
-            && manifoldContinue(scene, x, ref, L_hit, t == 0u, most, trial, rng);
-        if (t == 0u) {
-            c = trial;
-            let kinds: uint3 = uint3(uint(manifoldLive(v, c, BOUNCE_DIFFUSE)), uint(manifoldLive(v, c, BOUNCE_TRANSMISSION)),
-                uint(manifoldLive(v, c, BOUNCE_GLOSSY)));
-            // A mixed x's closures summed per slot: its slots by kind alone
-            let rough: uint = uint(v.mixed || v.material.roughness >= MANIFOLD_ROUGH);
-            slots = select(kinds.x, kinds.z, !v.mixed && diffuseLobe(v.material) == LOBE_METAL)
-                | kinds.x * MANIFOLD_SLOTS.x | kinds.y * rough * MANIFOLD_SLOTS.y | kinds.z * rough * MANIFOLD_SLOTS.z
-                | kinds.z * uint(v.mixed || v.material.coat_roughness >= MANIFOLD_ROUGH) * MANIFOLD_SLOTS.w;
-            if (!(walked && ((v.is_surface && slots != 0u) || (!v.is_surface && manifoldLive(v, c, BOUNCE_VOLUME)))))
-                return float3(0.0f);
-            if (is_distant) {
-                let lobe_0: uint = select(LOBE_REFLECT, LOBE_REFRACT, c.refracting[c.k - 1u]);
-                sky_rad = scene.env_map_sample(L_vec, seen_b + c.k,
-                    lobe_0 | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)) * L_rad;
-                if (all(sky_rad == float3(0.0f))) return float3(0.0f);
-            }
-        }
-        var det_area: float = 0.0f;
-        walked = walked && manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, ref, trial, det_area, steps);
         if (t > 0u) {
-            for (var i: uint = 0u; i < c.k && walked; i++) {
-                let diff: float3 = steps[i].p - star[i];
-                walked = dot(diff, diff) < dup_tol2[i];
-            }
-            if (walked) break;
+            if (manifoldFinds(scene, solve, c, star, dup_tol2, rng)) break;
             if (t > MANIFOLD_SURE_TRIALS) {
                 rng = hash(rng);
                 while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
@@ -2805,11 +2798,6 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
             counted = t;
             continue;
         }
-        if (!walked || !(det_area > 0.0f)) return float3(0.0f);
-        for (var i: uint = 0u; i < trial.k; i++) {
-            if (scene.manifoldMaterial(trial.hits[i]) != trial.material[i]) return float3(0.0f);
-        }
-        c = trial;
         // Random states apart from the trials': T correlated with N biases E[T N]
         var shading: uint = hash(rng ^ 0x68e31da4u);
         var passes: bool; var ext_1: float3; var fill_1: uint2;
@@ -2879,11 +2867,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
         contrib = pathColor(f * t2 * L_term, c.spectral_weight, c.wavelength);
         let mag: float = resamplingTarget(contrib);
         if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
-        for (var i: uint = 0u; i < c.k; i++) {
-            let dup_tol: float = max(MANIFOLD_SAME * steps[i].d1, MANIFOLD_ULPS * manifoldRadius(steps[i]));
-            star[i] = steps[i].p;
-            dup_tol2[i] = dup_tol * dup_tol;
-        }
+        manifoldStar(scene, c.k, steps, star, dup_tol2);
     }
     // sum_{s=1..n} w_s = min(n, M) + max(n (n^2 - 1) - M (M^2 - 1), 0) / (3 M (M - 1)), as sum_{s=1..n} s (s - 1) =
     // n (n^2 - 1) / 3
