@@ -82,6 +82,9 @@ static bool met_once = false;
 // Objects hidden from kinds of rays; within a hook's shadow ray, a kind's, or past all but those hidden from it
 static bool veils = false, veils_alone = false; static uint32_t shadow_kind = 30;
 bool fcptVeiledUsed() { return veils; }
+static float bumps = 0;  // The angle a normal map leans every normal by, to +x or away from it by chance
+static bool flattened = false;  // As before the groove: walk-cpu bumps before
+bool fcptReliefUsed() { return bumps != 0 && !flattened; }
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed,
     uint32_t kind = 30, float gone = 0) {
     if (met_once) return NO_HIT;
@@ -183,6 +186,11 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
     Surface surface = {smooth, n, 1e-4f, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
+    if (bumps) {
+        const float to = pcg(hash(state ^ 0x5bd1e995u)).value < 0.5f ? bumps : -bumps;
+        const V aside = V(1, 0, 0) - scaled(smooth, smooth.x);
+        surface.smooth_n = scaled(smooth, cosf(to)) + scaled(aside, sinf(to) / sqrtf(dotv(aside, aside))), surface.relief_n = smooth;
+    }
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     if (int(hit.instance_index) == kind_glowing)
         surface.material.emissive = scaled(ONE, lobe == 3 ? 1 : lobe == 0 ? 0.5f : 0);
@@ -1308,9 +1316,181 @@ static void longPaths(int& failed) {
     filming = regen_restir = false, regen_frame = 0;
 }
 
+// What a face of the material sends into all directions of a sun's light degrees over it, the share of what it receives:
+// drawn by the cosine, glass from both sides
+static double sendsOut(const Material& material, float degrees, double& error, int N) {
+    const float up = degrees / 57.29578f;
+    const V g(sinf(up), 0, cosf(up)), across(0, 1, 0), along(cosf(up), 0, -sinf(up));
+    scene = {{scaled(g, -1000), 1000, false, material, 1, false, Medium{ZERO, ZERO}}};
+    scene[0].axis = g, scene[0].cap = 0.999f;
+    double sum = 0, squares = 0;
+    const bool clear = material.transmission > 0;
+    for (int i = 0; i < N; i++) {
+        Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
+        const float s = sqrtf(1 - u.value), phi = 6.2831853f * v.value, side = clear && i % 2 ? -1 : 1;
+        const V to = scaled(g, side * sqrtf(u.value)) + scaled(along, s * cosf(phi)) + scaled(across, s * sinf(phi));
+        const V from = scaled(to, 2), dir = scaled(to, -1);
+        const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
+        Domain dom = {from, from + scaled(dir, hit.distance), hit};
+        Reservoir r = {};
+        r.seed = hash(3 * i + 2);
+        Selection sel = {};
+        sel.sums = true;
+        walk_hook(dom, r, false, 1, &sel);
+        const double y = sel.color[0] * 3.14159265 / sin(up) * (clear ? side < 0 && material.dispersion >= 0 ? 2 * 1.5 * 1.5 : 2 : 1);  // Within glass, no
+            // thin sheet, radiance is n^2 of what the walk tells
+        sum += y / N, squares += y * y / N;
+    }
+    error = sqrt(fmax(squares - sum * sum, 0) / N);
+    return sum;
+}
+
+// White bumps absorb nothing: what they send into all directions of a sun's light is what the face receives of it, and
+// under an even sky they are as bright as it is, whichever samples bring the light. Grey ones pay their albedo again for
+// what meets the other side: due what real V grooves of matte walls return, traced wall to wall by furnace's own rays
+static void bumped(int& failed) {
+    summing = true, seen = false, sky = 0, sun = true, bounces = 1;
+    for (const float slope : {0.14f, 0.3f, 1.0f}) for (const float degrees : {3.0f, 10.0f, 45.0f}) for (const float rough : {0.0f, 0.3f, 0.6f, -0.6f}) {
+        if (slope == 1 && rough == 0) continue;
+        const bool clear = rough < 0;
+        Material white = lambert(1, 0);
+        if (rough > 0) white.metallic = 1, white.roughness = rough;
+        if (clear) white = dielectric(1.5f), white.roughness = -rough;
+        double error;
+        bumps = atanf(slope); const double sum = sendsOut(white, degrees, error, clear ? 1 << 19 : rough > 0 ? 1 << 18 : 1 << 17);
+        const bool ok = fabs(sum - 1) < 4 * error + (rough != 0 ? 0.01 : 0.002);  // A flat metal's or glass' own share too
+        failed += !ok;
+        printf("white bumps of slope %.2f, %s %.1f, under a sun %g degrees high send out %.4f +- %.4f of 1%s\n", slope,
+            clear ? "clear glass of roughness" : rough > 0 ? "metal of roughness" : "matte", fabsf(rough), degrees, sum, error,
+            ok ? "" : "  FAILED");
+    }
+    sky = 1, sun = false, bounces = 64;
+    fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
+    closure_mats[0] = closure_mats[1] = lambert(1, 0), closure_weights[0] = 0.7f, closure_weights[1] = 0.3f;
+    // furnace sees the ball by the cone of its angle, 0.3 about the center: out to 62 degrees off the face
+    for (const auto& [slope, grey] : {std::pair{0.14f, 0.49757}, std::pair{0.3f, 0.48919}, std::pair{1.0f, 0.41315}})
+    for (const float albedo : {1.0f, 0.5f, 2.0f}) {
+        closure_count = albedo > 1 ? 2 : 0;  // White mixed with itself
+        const double due = albedo >= 1 ? 1 : grey;
+        for (int way = 0; way < 4; way++) {
+            resampled = way % 2, summing = !resampled, cdf = way < 2, bumps = atanf(slope);
+            scene = {{ZERO, 1, false, lambert(fminf(albedo, 1), 0), 1, false, Medium{ZERO, ZERO}}};
+            char name[96];
+            snprintf(name, sizeof name, "bumps of slope %.2f, albedo %g%s, sky %ssampled%s", slope, fminf(albedo, 1),
+                closure_count ? " mixed" : "", cdf ? "" : "un",
+                resampled ? ", resampled" : "");
+            furnace(name, V(0, 0, 3), ZERO, 0.3f, due, failed);
+        }
+    }
+    // Clear glass, whose rays cross the groove from either side, takes nothing of an even sky, rough and smooth,
+    // but what circles within the ball past a path's last vertex
+    closure_count = 0;
+    for (const float slope : {0.3f, 1.0f}) for (const float rough : {0.0f, 0.3f, 0.6f}) for (int way = 0; way < 4; way++) {
+        resampled = way % 2, summing = !resampled, cdf = way < 2, bumps = atanf(slope);
+        Material glass = dielectric(1.5f);
+        glass.roughness = rough;
+        scene = {{ZERO, 1, false, glass, 1, false, Medium{ZERO, ZERO}}};
+        char name[96];
+        snprintf(name, sizeof name, "bumps of slope %.2f, clear glass of roughness %.1f, sky %ssampled%s", slope, rough, cdf ? "" : "un",
+            resampled ? ", resampled" : "");
+        const double left = furnace(name, V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+        failed += !(fabs(left - 1) < 4 * furnace_se + 0.002);
+        if (!(fabs(left - 1) < 4 * furnace_se + 0.002)) printf("  not all of it  FAILED\n");
+    }
+    // So do a smooth metal mixed with a rough one, a mix of two glasses, a thin sheet of rough glass and a brushed metal
+    struct Mixed { const char* name; Material first, second; float share, slope; };  // first's share, 1 without a second
+    Material mirror = lambert(1, 0), gloss_metal = mirror, thin = dielectric(1.5f), brushed = mirror, fine = dielectric(1.5f), coarse = fine;
+    mirror.metallic = gloss_metal.metallic = brushed.metallic = 1, mirror.roughness = 0, gloss_metal.roughness = 0.5f;
+    thin.roughness = brushed.roughness = 0.4f, thin.dispersion = -1, brushed.anisotropy = 0.8f, brushed.tangent = V(0, 0, 1);
+    fine.roughness = 0.3f, coarse.roughness = 0.6f;
+    Material stretched = brushed;
+    stretched.roughness = 1, stretched.anisotropy = 0.9f;
+    const Mixed kinds[] = {{"mostly smooth metal mixed with rough", mirror, gloss_metal, 0.8f, 1.5f}, {"two glasses mixed", fine, coarse, 0.5f, 0.5f},
+        {"thin rough glass", thin, thin, 1, 0.5f}, {"brushed metal", brushed, brushed, 1, 0.5f}, {"wide brushed metal", stretched, stretched, 1, 1.2f},
+        {"white in grooves 30 times as deep as wide", lambert(1, 0), lambert(1, 0), 1, 30}};
+    for (const Mixed& kind : kinds) {
+        closure_mats[0] = kind.first, closure_mats[1] = kind.second, closure_weights[0] = kind.share, closure_weights[1] = 1 - kind.share;
+        closure_count = kind.share < 1 ? 2 : 0, bumps = atanf(kind.slope);
+        const auto holds = [&](double got, double error, const char* what) {
+            const bool ok = fabs(got - 1) < 4 * error + 0.01;
+            failed += !ok;
+            printf("bumped %s, %s: %.4f +- %.4f of 1%s\n", kind.name, what, got, error, ok ? "" : "  FAILED");
+        };
+        for (int way = 0; way < 4; way++) {
+            resampled = way % 2, summing = !resampled, cdf = way < 2;
+            scene = {{ZERO, 1, false, kind.first, 1, false, Medium{ZERO, ZERO}}};
+            const double mean = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+            holds(mean, furnace_se, way == 0 ? "an even sky sampled" : way == 1 ? "resampled" : way == 2 ? "unsampled" : "unsampled, resampled");
+        }
+        resampled = false, summing = cdf = true, sky = 0, sun = true, bounces = 1;
+        double error;
+        const double sent = sendsOut(kind.first, 10, error, 1 << 19);
+        if (kind.first.roughness > 0) holds(sent, error, "a sun 10 degrees high");  // A mirror meets no point sun
+        sky = 1, sun = false, bounces = 64;
+    }
+    // A lamp lights a bump of mostly rough metal mixed with a smooth one alike whether light samples pick it or rays alone
+    closure_mats[0] = gloss_metal, closure_mats[1] = mirror, closure_weights[0] = 0.9f, closure_weights[1] = 0.1f, closure_count = 2;
+    sky = 0, cdf = false, bounces = 2, lamp_radius = 0.8f, lamp_glow = 5, bumps = atanf(1.5f);
+    double lit[2], lit_se[2];
+    scene = {{ZERO, 1, false, gloss_metal, 1, false, Medium{ZERO, ZERO}}};
+    for (const bool drawn : {false, true}) lamp_sampled = drawn, lit[drawn] = furnace("  ", V(3, 3, 0), ZERO, 0.2f, NAN, failed), lit_se[drawn] = furnace_se;
+    const bool same = lit[0] > 0 && fabs(lit[0] - lit[1]) < 4 * hypot(lit_se[0], lit_se[1]);
+    failed += !same;
+    printf("bumped mostly rough metal mixed with smooth, before a lamp: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", lit[1], lit_se[1], lit[0],
+        lit_se[0], same ? "" : "  FAILED");
+    sky = 1, cdf = true, bounces = 64, lamp_radius = lamp_glow = 0, lamp_sampled = false;
+    closure_count = 0;
+    // A world by the ray's kind lights a bump alike through its sky samples and its escapes
+    lobe_world = true;
+    for (const Material& material : {gloss_metal, coarse, thin}) {
+        double by[2], error[2];
+        scene = {{ZERO, 1, false, material, 1, false, Medium{ZERO, ZERO}}};
+        for (const bool drawn : {false, true}) cdf = drawn, by[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed), error[drawn] = furnace_se;
+        const bool ok = fabs(by[0] - by[1]) < 4 * hypot(error[0], error[1]) + 0.001;
+        failed += !ok;
+        printf("bumped %s, a world by the ray's kind: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", material.metallic > 0 ? "metal"
+            : material.dispersion < 0 ? "thin glass" : "glass", by[1], error[1], by[0], error[0], ok ? "" : "  FAILED");
+    }
+    lobe_world = false, cdf = true;
+    // Bumps that lean behind the face, whose mesh's smooth normal leans from it already: rays leave by the face's own side
+    scene = {{ZERO, 1, false, gloss_metal, 1, false, Medium{ZERO, ZERO}}}, scene[0].tilt = bumps = 0.9f;
+    sides_checked = true, sides = side_misfits = 0;
+    furnace("bumps leaning behind the face", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    sides_checked = false, failed += sides == 0 || side_misfits > 0;
+    printf("bumps leaning behind the face: %d rays, %d from its other side%s\n", sides, side_misfits, sides == 0 || side_misfits > 0 ? "  FAILED" : "");
+    // A flat face seen from 60 degrees off its normal alone, across the bumps, which lean along x, and along them
+    closure_count = 0, resampled = false, summing = cdf = true;
+    scene = {{V(0, 0, -1000), 1000, false, lambert(0.5f, 0), 1, false, Medium{ZERO, ZERO}}};
+    for (const auto& [slope, across, along] : {std::tuple{0.3f, 0.48919, 0.48919}, std::tuple{1.0f, 0.42939, 0.41215}}) {
+        bumps = atanf(slope);
+        printf("bumps of slope %.2f, albedo 0.5, on a flat face\n", slope);
+        furnace("  from 60 degrees across", V(2.598076f, 0, 1.5f), ZERO, 1e-3f, across, failed);
+        furnace("  from 60 degrees along", V(0, 2.598076f, 1.5f), ZERO, 1e-3f, along, failed);
+    }
+    // A gloss's bumps send light on as glossy rays: a black shell hidden from those takes none of it, one that they alone
+    // meet takes all
+    closure_count = 0, veils = true, bumps = atanf(1);
+    Material gloss = lambert(0, 0);
+    gloss.roughness = 0.3f, gloss.ior = 10;
+    for (int way = 0; way < 4; way++) {
+        resampled = way % 2, summing = !resampled, cdf = way < 2;
+        printf("bumps of a gloss, the sky %ssampled%s\n", cdf ? "" : "un", resampled ? ", resampled" : "");
+        double bare = NAN;
+        for (const uint32_t veiled : {15u, 2u, 1u}) {
+            scene = {{ZERO, 1, false, gloss, 1, false, Medium{ZERO, ZERO}}, {ZERO, 5, false, lambert(0, 0), 1, false, Medium{ZERO, ZERO}}};
+            scene[1].veiled = veiled, scene[1].unshadowed = true;
+            const double mean = furnace(veiled == 15 ? "  bare" : veiled == 2 ? "  a shell hidden from glossy" : "  a shell hidden from diffuse",
+                V(0, 0, 3), ZERO, 0.3f, veiled == 1 ? 0 : bare, failed);
+            if (veiled == 15) bare = mean, failed += !(bare > 0.3);
+        }
+    }
+    bumps = 0, veils = resampled = summing = false, cdf = true, seen = false;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "counts")) return anyCount(failed), failed;
@@ -3614,5 +3794,6 @@ int main(int argc, char** argv) {
     clearFilm(failed);
     anyCount(failed);
     longPaths(failed);
+    bumped(failed);
     return failed;
 }
