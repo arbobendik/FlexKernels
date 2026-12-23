@@ -896,7 +896,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
     var counts: uint = 0u;
     var count: uint = 0u;
     for (var step: uint = 0u; step < BDPT_SURFACES; step++) {
-        let hit: Hit = scene.traverseInstanceBVH(ray, false, POW32, on_surface, left, false);
+        let hit: Hit = scene.traverseInstanceBVH(ray, true, POW32, on_surface, left, false);
         let state: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 1u + 2u * step);
         // Free flight to the hit, media being closed by surfaces
         var weight: float3 = float3(1.0f);
@@ -1599,7 +1599,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 continue;
             }
             counts = counted(counts, BOUNCE_TRANSPARENT);
-            hit = scene.traverseInstanceBVH(ray, false, POW32, false, hit, viewed);
+            hit = scene.traverseInstanceBVH(ray, true, POW32, false, hit, viewed);
             continue;
         }
         var surface: Surface = scene.surfaceAtPath(hit, from, address, 0.0f, b, lobe, in_dir,
