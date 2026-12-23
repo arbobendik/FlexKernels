@@ -782,6 +782,7 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
 #define SCENE_DECL_CUDA(T, N, P, C) public T N P;
 #define SCENE_LIST_1(X, XB) \
+    /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
     X(Hit, traverseInstanceBVH, \
         (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed, uint kind), \
         "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5, $6)") \
