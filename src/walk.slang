@@ -700,9 +700,10 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
 }
 
 // Distance along the ray to a light of half axes a, b, POW32 if missed: an area light's front within its rectangle,
-// (u, v) in [-1, 1]^2, or its ellipse, u^2 + v^2 <= 1; a soft lamp's (a 0, a.w > 0) its disk facing the ray's origin,
-// an ellipse; else its sphere
-[CudaDeviceExport] public func rayLight(light: Light, a_row: float4, b_row: float4, ray: Ray, max_len: float) -> float {
+// (u, v) in [-1, 1]^2, or its ellipse, u^2 + v^2 <= 1; a soft lamp's (a 0, a.w > 0) its disk facing the point gone
+// before the ray's origin, where it was last bent, an ellipse; else its sphere
+[CudaDeviceExport] public func rayLight(light: Light, a_row: float4, b_row: float4, ray: Ray, max_len: float,
+    gone: float = 0.0f) -> float {
     let a: float3 = a_row.xyz;
     let b: float3 = b_row.xyz;
     let to_light: float3 = light.position - ray.origin;
@@ -710,7 +711,7 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
     if (!(dot(a, a) > 0.0f) && !soft) {
         return raySphere(light.position, light.variance, ray, max_len);
     }
-    var n: float3 = to_light;
+    var n: float3 = to_light + gone * ray.unit_direction;
     if (!soft) n = cross(a, b);
     let facing: float = dot(ray.unit_direction, n);
     if (!(facing > 0.0f)) {
@@ -790,10 +791,11 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define WGSL_SPHERE "vec4<f32>(0.0)"
 #endif
 #define SCENE_LIST_1(X, XB) \
-    /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
+    /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice; */ \
+    /* gone, its way so far since it was last bent (rayLight) */ \
     X(Hit, traverseInstanceBVH, \
-        (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed, uint kind), \
-        "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5, $6)") \
+        (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed, uint kind, \
+        float gone), "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5, $6, $7)") \
     /* Whether some object is hidden from a kind of ray (bounceKind's), which traverseInstanceBVH then passes; what such */ \
     /* objects, their media too, let through of a vertex's shadow ray, of its lobe and depth, up to l; and a light */ \
     /* sample's ray to the sky for a lobe: past what is hidden from its kind, for a diffuse one from shadow rays */ \
@@ -2024,7 +2026,8 @@ func manifoldTracePast<S: IScene>(scene: S, origin: float3, dir: float3, max_d: 
     light: Hit, inout rng: uint, kind: uint) -> Hit {
     var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = own;
     for (var hop: uint = 0u; hop < 32u; hop++) { // Past all LAST_VERTEX lets a path cross
-        let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false, kind);
+        let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false, kind,
+            select(0.0f, distance(origin, pos), scene.lampsUsed()));
         if (h.instance_index == UINT_MAX || (h.is_point_light != 0u && light.is_point_light != 0u
             && h.instance_index == light.instance_index)) return noHit();
         if (h.is_point_light == 0u && light.is_point_light == 0u && h.instance_index == light.instance_index
@@ -2766,7 +2769,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             return true;
         }
         hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false,
-            select(BOUNCE_VOLUME, KIND_CAMERA, subsurface));
+            select(BOUNCE_VOLUME, KIND_CAMERA, subsurface), 0.0f);
     }
     g_in = g_around;
     return false;
@@ -3740,7 +3743,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // Past a lamp from no margin, as a wall may stand right behind it
         hit = scene.traverseInstanceBVH(ray, true, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
             !(hair || point_light_lighting), hit, nee_vertex.has(VERTEX_VIEWED),
-            select(nee_vertex.kind(), KIND_CAMERA, withinSubsurface(scene, g_in))
+            select(nee_vertex.kind(), KIND_CAMERA, withinSubsurface(scene, g_in)), select(0.0f, distance(nee_vertex.origin
+                + nee_vertex.offset * nee_vertex.smooth_n, ray.origin), scene.lampsUsed())
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
