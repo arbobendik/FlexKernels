@@ -810,7 +810,10 @@ func facingRay(inout surface: Surface, dir: float3) {
 // where s' > 1, else it goes on from there as from a next surface (reliefOn), so that white returns 1.
 // s' <= 1 <=> s (m.d) <= (m.d) - (G.d) <=> G.d <= (1 - s) (m.d) where m.d > 0, else m'.d < 0 <=> G.d < m.d (reliefStops)
 static const uint STREAM_RELIEF = 704u;
+// Past so many bounces in a groove roulette ends the ray by the share it still carries; so many a white one of slope 300 needs,
+// past which it leaves straight
 static const uint RELIEF_BOUNCES = 32u;
+static const uint RELIEF_MOST = 1024u;
 
 // Past glass the same groove from within: m, G and s to -m, -G and 1 - s (reliefPast).
 // Whether a surface faced is a groove to a ray along dir, glass from either side where clear, but for one that bends
@@ -1809,10 +1812,14 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
     if (glass && dot(m, G) < 0.0f) { m = -m; out_side = -1.0f; }
     var height: float = surfaceGroove(surface);
     var state: uint = stream(surface.random_state, STREAM_RELIEF + 1u);
-    for (var i: uint = 0u; i < RELIEF_BOUNCES; i++) {
+    for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
         if (glass && ray.refracted) { m = -m; G = -G; height = 1.0f - height; out_side = -out_side; crossed = !crossed; }
         let ahead: float = reliefAhead(m, G, height, ray.unit_direction);
-        if (!(ahead > 0.0f)) {
+        if (i == RELIEF_MOST && ahead > 0.0f) {
+            ray.unit_direction = normalize(G);
+            ray.pdf = 0.0f;  // No light sample competes with it
+        }
+        if (i == RELIEF_MOST || !(ahead > 0.0f)) {
             ray.pdf = - abs(ray.pdf);
             if (glass) {
                 ray.refracted = crossed;
@@ -1823,6 +1830,14 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
         height = ahead;
         m = G - m;
         state = pcg(state).state;
+        if (i >= RELIEF_BOUNCES) {
+            let stays: float = min(max(ray.throughput.x, max(ray.throughput.y, ray.throughput.z)), 1.0f);
+            if (!(pcg(stream(state, STREAM_RELIEF + 2u)).value < stays)) {
+                ray.throughput = float3(0.0f);
+                return ray;
+            }
+            ray.throughput /= stays;
+        }
         var material: Material = surface.material;
         var eta: float2 = wavelengthEta(surface.material, - out_side * dot(m, ray.unit_direction), wavelength);
         var facets: Facets;
@@ -1870,7 +1885,6 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
         ray.throughput *= throughput;
         if (all(ray.throughput == float3(0.0f))) return ray;
     }
-    ray.throughput = float3(0.0f);
     return ray;
 }
 

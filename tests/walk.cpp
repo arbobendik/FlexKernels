@@ -1519,7 +1519,8 @@ static void bumped(int& failed) {
     Material stretched = brushed;
     stretched.roughness = 1, stretched.anisotropy = 0.9f;
     const Mixed kinds[] = {{"mostly smooth metal mixed with rough", mirror, gloss_metal, 0.8f, 1.5f}, {"two glasses mixed", fine, coarse, 0.5f, 0.5f},
-        {"thin rough glass", thin, thin, 1, 0.5f}, {"brushed metal", brushed, brushed, 1, 0.5f}, {"wide brushed metal", stretched, stretched, 1, 1.2f}};
+        {"thin rough glass", thin, thin, 1, 0.5f}, {"brushed metal", brushed, brushed, 1, 0.5f}, {"wide brushed metal", stretched, stretched, 1, 1.2f},
+        {"white in grooves 30 times as deep as wide", lambert(1, 0), lambert(1, 0), 1, 30}};
     for (const Mixed& kind : kinds) {
         closure_mats[0] = kind.first, closure_mats[1] = kind.second, closure_weights[0] = kind.share, closure_weights[1] = 1 - kind.share;
         closure_count = kind.share < 1 ? 2 : 0, bumps = atanf(kind.slope);
