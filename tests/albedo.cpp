@@ -11,6 +11,7 @@ const double TAU = 6.283185307179586;
 const int DRAWS = 1 << 18, LATTICES = 32, POINTS = 1024;
 // Standard errors a row may lie off what is due: by chance once in 1.7 million means of draws, 50,000 of lattices
 const double LIMIT = 5;
+const double SHADOW_REST = 0.01;  // Between a rough coat's fit and its facets drawn
 const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
 // An open fault: a round metal's loss is a fit from below, which leaves white short of 1, most at roughness 0.27 at cosine
 // 0.06, and lets it over 1 by no more than METAL_OVER, at roughness 0.13 seen head on
@@ -858,6 +859,21 @@ int main() {
         failed |= !(n >= 1);
         printf("index 1.5 of dispersion 4.6 at 0.78 um: %.4f, at least 1%s\n", n, n >= 1 ? "" : "  FAILED");
     }
+    // A shadow ray through a clear face under a rough coat finds what a ray that goes on finds, by draws
+    for (const float r : {0.3f, 1.0f}) for (const float mu : {0.7f, 0.2f, 0.05f}) {
+        Material clear = {WHITE, BLACK, 0, 0, 1, 1, BLACK, WHITE, 1};
+        clear.coat = 1, clear.coat_roughness = r, clear.coat_ior = 1.5f, clear.coat_tint = WHITE;
+        const V d(-sqrtf(1 - mu * mu), 0, -mu);
+        double passed = 0;
+        for (unsigned i = 0; i < 1u << 18; i++) {
+            const SampleBSDF s = sampleBSDF(d, UP, clear, 1, 1, hash(i), Vector<float, 2>(0, 0));
+            passed += (s.unit_direction.z < 0) * s.throughput.x / (1 << 18);
+        }
+        const float x = occluderTransmittance(d, UP, clear, 1).x;
+        const bool bad = !(fabs(x - passed) < SHADOW_REST);
+        failed |= bad;
+        printf("shadow through a coat of roughness %g at cosine %g: %.4f, a ray %.4f%s\n", r, mu, x, passed, bad ? "  FAILED" : "");
+    }
     // Light from one side
     // Layers over a white diffuse, and pairs of them
     struct Layers { const char* name; float roughness, ior, coat, coat_roughness, sheen, sheen_roughness, velvet, anisotropy; double rest; };
@@ -865,7 +881,10 @@ int main() {
         {"plastic", 0.1f, 1.5f}, {"plastic", 0.3f, 1.5f}, {"plastic", 0.6f, 1.5f}, {"plastic", 1, 1.5f},
         {"plastic of index 1.05", 0.3f, 1.05f, 0, 0, 0, 0, 0, 0, FAINT_REST}, {"plastic of index 1.2", 0.3f, 1.2f},
         {"plastic of index 2", 0.3f, 2}, {"brushed plastic, along", 0.6f, 1.5f, 0, 0, 0, 0, 0, 1},
-        {"brushed plastic, across", 0.6f, 1.5f, 0, 0, 0, 0, 0, -1, ACROSS_REST}};
+        {"brushed plastic, across", 0.6f, 1.5f, 0, 0, 0, 0, 0, -1, ACROSS_REST}, {"coat", 1, 1, 1, 0.1f},
+        {"coat", 1, 1, 1, 0.3f}, {"coat", 1, 1, 1, 1}, {"half coat", 1, 1, 0.5f, 0.3f},
+        {"coat over plastic", 0.1f, 1.5f, 1, 0.1f, 0, 0, 0, 0, SHARP_REST}, {"coat over plastic", 0.3f, 1.5f, 1, 0.3f},
+        {"coat over plastic", 0.6f, 1.5f, 1, 0.6f}, {"half coat over plastic", 0.6f, 1.5f, 0.5f, 0.1f}};
     for (const float c : LIGHTS) for (const Layers& a : LAYERS) {
         Material m = {WHITE, BLACK, a.roughness, 0, 0, a.ior, BLACK, WHITE, 1, BLACK, a.sheen > 0 ? WHITE : BLACK, a.sheen_roughness,
             a.anisotropy, 0, V(1, 0, 0), a.velvet};
