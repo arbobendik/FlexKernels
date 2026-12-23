@@ -35,6 +35,14 @@ static V fog_glow = ZERO;
 static float handed_distance;
 static V segment_start;
 static bool checking = false;
+// Transparent passes told from bounces: the depth hooks then hand them in the bits from 16 on. A camera's rays past one
+// see half of what glows and of what a lamp lights and, where the world is not asked per lobe, what the sky's shadow rays
+// let through halved; asked at a camera ray's hit, the walk hands surfaceAtPath the camera as its origin
+static bool passes_seen = false, passes_halve = false,
+    lobes_alike = false;  // A world asked per lobe the same to each
+static int camera_hits = 0, camera_misfits = 0;
+static float halved(uint32_t depth) { return passes_halve && depth >> 16 ? 0.5f : 1.0f; }
+V HookScene_hitPosition_0(Hit hit);
 static int segments = 0, misfits = 0;
 // The mesh's geometry offset, and SMS's shadow rays that leave it, those not ending at the lamp's point apart
 static float mesh_lift = 0;
@@ -149,6 +157,11 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         if (hit.triangle_index == mesh_light) surface.material.emissive = scaled(ONE, 5);
         return surface;
     }
+    if (passes_seen) {
+        const V off = origin - segment_start;
+        if ((depth & 65535) == 0) camera_hits++, camera_misfits += dotv(off, off) > 1e-12f;
+    }
+    if (passes_seen || lobes_alike) origin = HookScene_hitPosition_0(hit);  // Alike in the row, whatever the walk hands
     last_shaded = hit, last_point = origin, last_ior = scene[hit.instance_index].material.ior;
     shaded_misfits += depth == 0 && camera_fog.extinction.x == 0
         && (dir.x != handed_direction.x || dir.y != handed_direction.y || dir.z != handed_direction.z);
@@ -165,6 +178,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     if (int(hit.instance_index) == kind_glowing)
         surface.material.emissive = scaled(ONE, lobe == 3 ? 1 : lobe == 0 ? 0.5f : 0);
+    if (passes_halve) surface.material.emissive = scaled(surface.material.emissive, halved(depth));
     if (hit.instance_index == 0) surface.closure_offset = 0, surface.closure_count = closure_count;
     return surface;
 }
@@ -260,10 +274,12 @@ static V shadowThrough(Ray ray, float l, bool surface, Hit left = NO_HIT) {
         along += hit.distance, ray.origin = ray.origin + scaled(ray.unit_direction, hit.distance);
     }
 }
+// A world reading the ray's kind: half as bright to rays leaving by any lobe but the diffuse one
+static bool lobe_world = false;
 // A sky drawn from cell (1, 0) of its 4 x 2 alone, its draws' directions held to that cell, z up
 static bool one_cell = false;
 static int cell_draws = 0, cell_misses = 0;
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2>, uint32_t, uint32_t, uint32_t,
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2>, uint32_t, uint32_t depth, uint32_t,
     bool surface, float length, float, Hit left, Hit) {
     const V from = ray.origin - segment_start;
     if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
@@ -276,7 +292,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint3
     // A ray toward the sky past every surface leaves its medium at once, as the walk's escapes do
     const float inside = first.instance_index == 0xFFFFFFFFu && !(l < 4294967296.0f)
         ? (left.instance_index == MESH_INST ? 100.0f : 0.0f) : fminf(first.distance, l);
-    const V through = shadowThrough(ray, l, surface, left);
+    const V through = scaled(shadowThrough(ray, l, surface, left), lobe_world && !(l < 4294967296.0f) ? 1 : halved(depth));
     return V(through.x * expf(-extinction.x * inside), through.y * expf(-extinction.y * inside),
         through.z * expf(-extinction.z * inside));
 }
@@ -286,10 +302,8 @@ static float sky = 1;
 static bool escapes_checked = false;
 static int escapes = 0, escape_misfits = 0;
 static V below(0, 0, 0);
-// A world reading the ray's kind: half as bright to rays leaving by any lobe but the diffuse one
-static bool lobe_world = false;
 bool fcptWorldReadsPath() { return lobe_world; }
-bool fcptPassesSeen() { return false; }
+bool fcptPassesSeen() { return passes_seen; }
 bool fcptFlagsEscapes() { return true; }
 static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
@@ -300,7 +314,8 @@ V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     }
     lobe &= ~8u;  // An escape's flag, bsdf.slang's LOBE_ESCAPE
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
-    return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 ? 0.5f : 1));
+    return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 && !lobes_alike ? 0.5f : 1)
+        * halved(depth + 2));
 }
 V HookScene_ambient_0() { return ONE; }
 Vector<uint32_t, 2> HookScene_environmentMapSize_0() { return sun_rad > 0 ? Vector<uint32_t, 2>(sun_w, sun_h) : Vector<uint32_t, 2>(4, 2); }
@@ -2666,6 +2681,94 @@ int main() {
         failed += !ended;
         printf("black ball in glowing fog, roulette at 0: glow %.4f%s\n", sel.glow.x, ended ? "" : "  FAILED");
         varying = false, camera_fog = none, fog_glow = ZERO;
+    }
+    {
+        // A white bowl under a sky and a sun, seen by one eye through a pane about it, clear or a cutout, and by another in a
+        // mirror, as many vertices off. The pane halves what glows to a ray past it, what the sun lights and either the sky
+        // or its shadow rays' light. Each path past the pane is the one of a scene that reads no passes at half its light,
+        // each by the mirror that very one; each shift made from the pane to the mirror is that scene's whole, back its
+        // half, and each path replayed where it was drawn itself. The resampled mean past the pane is the summed one, half
+        // that without it
+        const V eye(0, 0, 1), other(0.6f, 0, -0.3f), ball(-0.6f, 0, 0.2f);
+        Material silver = lambert(1, 0);
+        silver.metallic = 1, silver.roughness = 0;
+        const std::vector<Shape> open = {{ZERO, 1.5f, true, lambert(0.8f, 0), 1, false, none, false, false, 0, V(0, 0, -1), 0},
+            {V(0, 0, -1.2f), 0.2f, false, lambert(0.5f, 2), 1, false, none}, {ball, 0.3f, false, silver, 1, false, none}};
+        camera_fog = none, varying = seen = false, bounces = 4, sky = 1, cdf = sun = true, resampled = summing = false;
+        sun_pos = V(3000, 0, 8000), lamp_radius = lamp_glow = 0, lobes_alike = true;
+        const auto path = [&](bool mirrored, int i) {
+            const Random u = pcg(hash(5 * i + 1)), v = pcg(u.state);
+            const V from = mirrored ? other : eye, dir = mirrored ? normv(ball - other + V(0, 0.4f * u.value - 0.2f,
+                0.4f * v.value - 0.2f)) : normv(V(0.8f * (2 * u.value - 1), 0.8f * (2 * v.value - 1), -1));
+            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
+            return Domain{from, from + scaled(dir, hit.distance), hit};
+        };
+        const auto drawn = [&](const Domain& dom, int i, bool reads) {
+            passes_seen = passes_halve = reads, segment_start = dom.x0;
+            Reservoir r = {};
+            r.seed = hash(5 * i + 2);
+            Selection sel = {};
+            sel.random_state = hash(5 * i + 3);
+            walk_hook(dom, r, false, 1, &sel);
+            return finalize(sel, 1);
+        };
+        const auto shifted = [&](const Domain& dom, const Reservoir& r, bool reads) {
+            passes_seen = passes_halve = reads, segment_start = dom.x0;
+            Selection sel = {};
+            return walk_hook(dom, r, true, 1, &sel);
+        };
+        const auto alike = [](float a, float b) { return fabsf(a - b) <= 2e-4f * fabsf(b); };
+        for (const bool cutout : {false, true}) for (const bool world : {false, true}) {
+            std::vector<Shape> paned = open;
+            paned.push_back({eye, 0.001f, true, cutout ? lambert(0, 0) : dielectric(1), cutout ? 0.0f : 1.0f, false, none});
+            scene = paned, lobe_world = world, camera_hits = camera_misfits = 0;
+            int kept = 0, unlike = 0, own = 0, shifts[8] = {}, unshifted[8] = {}, wrong[8] = {};
+            for (int i = 0; i < 1 << 15; i++) {
+                const Domain behind = path(false, i), before = path(true, i);
+                const Reservoir r0 = drawn(behind, i, false), r1 = drawn(behind, i, true), q0 = drawn(before, i, false),
+                    q1 = drawn(before, i, true);
+                kept += r0.f[0] > 0;
+                unlike += r0.path != r1.path || !alike(r1.f[0], 0.5f * r0.f[0]) || q0.path != q1.path || q1.f[0] != q0.f[0];
+                for (const bool back : {false, true}) {  // From past the pane to by the mirror, and back
+                    const Reservoir &a = back ? q0 : r0, &b = back ? q1 : r1;
+                    if (!(a.f[0] > 0 && b.f[0] > 0)) continue;
+                    const Shift self = shifted(back ? before : behind, b, true);
+                    own += !alike(self.jac > 0 ? self.f[0] / self.jac : 0, b.f[0]);
+                    const Shift whole = shifted(back ? behind : before, a, false), read = shifted(back ? behind : before, b, true);
+                    const int type = b.path >> 12 & 7;
+                    if (!(whole.f[0] > 0)) continue;
+                    if (!(read.f[0] > 0)) { unshifted[type]++; continue; }
+                    shifts[type]++, wrong[type] += !alike(read.f[0], (back ? 0.5f : 1.0f) * whole.f[0]);
+                }
+            }
+            int made = 0, bad = unlike + own + camera_misfits;
+            printf("%s, %s halved past it: %d kept, %d unlike, %d misreplayed, %d of %d camera hits off;", cutout ? "cutout" : "clear pane",
+                world ? "the sky" : "its shadow rays", kept, unlike, own, camera_misfits, camera_hits);
+            for (int t = 0; t < 8; t++) if (shifts[t] + unshifted[t])
+                printf(" end %d: %d shifted, %d wrong, %d refused;", t, shifts[t], wrong[t], unshifted[t]), made += shifts[t], bad += wrong[t];
+            failed += bad > 0 || made == 0 || kept == 0 || camera_hits == 0;
+            printf("%s\n", bad > 0 || made == 0 || kept == 0 || camera_hits == 0 ? "  FAILED" : "");
+            // The means of what is resampled and of what is summed, by the reading scene, and of the bowl alone
+            double means[3], errors[3];
+            for (int k = 0; k < 3; k++) {
+                scene = k == 2 ? open : paned, passes_seen = passes_halve = true, summing = k > 0, resampled = k == 0;
+                seen = k == 2;  // Without the pane what glows is met by the camera's ray itself
+                means[k] = furnace(k == 0 ? "  resampled" : k == 1 ? "  summed" : "  without it", eye, ZERO, 0.5f, NAN, failed);
+                errors[k] = furnace_se;
+            }
+            const bool meet = fabs(means[0] - means[1]) < 4 * hypot(errors[0], errors[1])
+                && fabs(2 * means[1] - means[2]) < 4 * hypot(2 * errors[1], errors[2]) && errors[0] < ROW_ERROR * means[0];
+            failed += !meet, summing = resampled = seen = false;
+            printf("  resampled, summed and halved %s%s\n", meet ? "agree" : "differ", meet ? "" : "  FAILED");
+        }
+        // The length a shadow ray leaves the fog with, from the camera on past the pane, not from the pane
+        passes_halve = lobe_world = lobes_alike = false, sky = 0, checking = true, sun_pos = SUN;
+        bounces = 0, camera_fog = {scaled(ONE, 10), scaled(ONE, 10)}, segments = misfits = 0;
+        scene = {{ZERO, 1, false, dielectric(1), 1, true, camera_fog}, {ZERO, 0.05f, true, dielectric(1), 1, false, none}};
+        furnace("sun in fog past a pane", ZERO, V(0, 0, -1), 0, NAN, failed);
+        failed += segments == 0 || misfits > 0;
+        printf("  %d fog shadow rays, %d of another length%s\n", segments, misfits, segments == 0 || misfits > 0 ? "  FAILED" : "");
+        checking = sun = passes_seen = false, sky = 1, camera_fog = none;
     }
     return failed;
 }
