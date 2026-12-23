@@ -1355,15 +1355,17 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
 // Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
 // PDF = solidAngle(P(light))
 // Sphere: uniform in its cone, PDF = P(light) * sphereDensity
-// radiance = L * T / PDF; sided: light all around, origin lifted to the light's side of the face
-[noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
-    , HELD context: ShadowContext
-    ) -> TreeSample {
+// radiance = L / PDF; sided: light all around, origin lifted to the light's side of the face. False where none sends light
+[ForceInline] func pickLight<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float,
+    sided: bool, init_random_state: uint, inout sample: TreeSample, inout lift_n: float3, out shadow: float3, out emitter: Hit,
+    out emitter_point: float3, out own: Hit) -> bool {
+    shadow = float3(0.0f);
+    emitter = noHit();
+    own = noHit();
+    emitter_point = float3(0.0f);
     let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
     // The point's draws, a sphere's or a triangle's, past the descent
-    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
     let normal: float3 = select(smooth_n, float3(0.0f), sided);
-    var lift_n: float3 = smooth_n;
     var start: float3 = origin + geometry_offset * lift_n;
     var pick: float = random_pick.value;
     var probability: float = 1.0f;
@@ -1381,13 +1383,11 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         leaf = scene.lightNode(n);
     }
     if (probability == 0.0f || (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f))) {
-        return sample;
+        return false;
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-    var shadow: float3;
-    var emitter: Hit = noHit();
-    var emitter_point: float3 = float3(0.0f);
+    if (lamp) own = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);  // One without size has no hit
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
         // A sphere, which the face's plane may cut, drawn from the unlifted point and lifted to the side drawn
@@ -1424,13 +1424,13 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         let point: float3 = shapePoint(t, shape, random_uv, uv);
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
         if (lamp && !(dot(normal, point - origin) > 0.0f)) {
-            return sample;
+            return false;
         }
         if (sided) {
             lift_n = smooth_n * sign(dot(geometry_n, point - origin));
             start = origin + geometry_offset * lift_n;
         } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
-            return sample;
+            return false;
         }
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
         emitter_point = point;
@@ -1443,6 +1443,27 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
             size + length(point - start)) - start;
         else shadow = sample.dir * shadowLength(point - start);
     }
+    if (!lamp) own = emitter;
+    return true;
+}
+// What light, and how much of it past what lies between, a light sample brings: a light's, or, sky a direction, the share T of
+// the sky's there, whose shadow ray needs no place and so no memory of its own
+[noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
+    , HELD context: ShadowContext, sky: float3 = float3(0.0f)
+    ) -> TreeSample {
+    var sample: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
+    var lift_n: float3 = smooth_n;
+    var shadow: float3 = sky * POW32;
+    var emitter: Hit = noHit();
+    var own: Hit = noHit();
+    var emitter_point: float3 = float3(0.0f);
+    if (scene.fogSkyUsed() && any(sky != float3(0.0f))) {
+        sample.dir = sky;
+        sample.radiance = float3(1.0f);
+    } else if (!pickLight(scene, origin, smooth_n, geometry_n, geometry_offset, sided, init_random_state, sample, lift_n, shadow,
+        emitter, emitter_point, own)) {
+        return sample;
+    }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
         init_random_state, emitter);
     if (emitter.instance_index != UINT_MAX && (!scene.shadowFirst() || !all(transmitted == float3(0.0f)))) {
@@ -1454,8 +1475,6 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     // The kinds of rays the light is hidden from in its density's last four bits, a millionth of it, which lightVeils
     // takes out again
     if (scene.veiledUsed()) {
-        var own: Hit = emitter;
-        if (lamp) own = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);  // One without size has no hit
         sample.density = asfloat((asuint(sample.density) & ~15u) | scene.lightHidden(own));
     }
 #ifdef FK_BDPT
@@ -2741,40 +2760,43 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             width += spread * along;
             spread += PI;
         }
-        // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends
-        let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
-        var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
+        // Light sampled at a scattering vertex, then the sky by its CDF as at a surface, through what is clear to shadow rays;
+        // or replaying at the stop the one that ends the path. Both from one place, as OptiX keeps a call's memory for each
+        let skies: bool = scene.fogSkyUsed() && environmentMapped(scene);
         var f: float3 = float3(0.0f);
-        if (sampled) {
-            light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b)
+        for (var k: uint = 0u; k < select(1u, 2u, skies); k++) {
+            let sky: bool = scene.fogSkyUsed() && k == 1u;
+            let end_type: uint = select(END_NEE, END_SKY, sky);
+            if (replay && !(b == stop && extractBits(r.path, PATH_TYPE, 3u) == end_type)) continue;
+            var dir: float3 = float3(0.0f);
+            var scattered: float = 0.0f;
+            if (sky) {
+                dir = skyDirection(scene, noiseAddress(r.seed, b));
+                scattered = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b);
+                if (!(scattered > 0.0f)) continue;
+            }
+            var light: TreeSample = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b)
                 , ShadowContext(extinction_in, extinction_in, uint4(filling, filling), ray.unit_direction,
                     seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width,
-                noHit(), false)
+                noHit(), false), dir
                 );
             if (scene.veiledUsed() && ((lightVeils(light) >> (kind / 6u)) & 1u) != 0u) light.radiance = float3(0.0f);
-            // radiance = L * T / PDF_light
-            // f = throughput * p(mu) * radiance * w_light, w_light = powerHeuristic(PDF_light, p(mu))
-            // Delta lights and the last bounce: no competing phase sample, w_light = 1
-            let phase: float = phaseHG(g_in, dot(ray.unit_direction, light.dir));
-            let competing: float = select(0.0f, phase, b < last_b && light.density > 0.0f);
-            f = throughput * light.radiance * (phase * powerHeuristic(light.density, competing));
-        }
-        // The sky sampled too, or replaying a path that sample ends, by its CDF as at a surface, through what is clear
-        // to shadow rays: sky_f = throughput * T * L * p(mu) / (PDF_env + p(mu)), what escapeWeight leaves it
-        var sky_f: float3 = float3(0.0f);
-        if (scene.fogSkyUsed() && environmentMapped(scene)
-            && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
-            let address: uint = noiseAddress(r.seed, b);
-            let dir: float3 = skyDirection(scene, address);
-            let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b);
-            if (scattered > 0.0f) {
-                sky_f = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
-                    seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(),
-                    noHit());
-                if (any(sky_f != float3(0.0f))) sky_f = throughput * (scattered * sky_f
+            if (sky) {
+                // f = throughput * T * L * p(mu) / (PDF_env + p(mu)), what escapeWeight leaves it
+                f = float3(0.0f);
+                if (any(light.radiance != float3(0.0f))) f = throughput * (scattered * light.radiance
                     * scene.env_map_sample(dir, seenDepth(scene, b, spared, counts), LOBE_DIFFUSE));
+            } else {
+                // radiance = L * T / PDF_light
+                // f = throughput * p(mu) * radiance * w_light, w_light = powerHeuristic(PDF_light, p(mu))
+                // Delta lights and the last bounce: no competing phase sample, w_light = 1
+                let phase: float = phaseHG(g_in, dot(ray.unit_direction, light.dir));
+                let competing: float = select(0.0f, phase, b < last_b && light.density > 0.0f);
+                f = throughput * light.radiance * (phase * powerHeuristic(light.density, competing));
             }
-            if (replay) f = sky_f;
+            if (!replay && (!sky || any(f != float3(0.0f))))
+                offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, b,
+                    counts, chain_throughput, float3(0.0f), float3(0.0f), f, end_type, scale, density, spectral_weight, wavelength);
         }
         if (replay && b == stop) {
             f = pathColor(f, spectral_weight, wavelength);
@@ -2784,12 +2806,6 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         let manifolds: bool = !subsurface && b < last_b && withinLimits(taken(counts, BOUNCE_VOLUME), limits);
         if (scene.manifoldUsed()) manifold_state = select(0u, 1u, manifolds);
         if (!replay) {
-            offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, b, counts,
-                chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density, spectral_weight, wavelength);
-            if (scene.fogSkyUsed() && any(sky_f != float3(0.0f)))
-                offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
-                chain, chain, false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), sky_f, END_SKY, scale,
-                density, spectral_weight, wavelength);
             if (scene.manifoldUsed()) {
                 if (manifolds) {
                     var mv: ManifoldVertex = {};

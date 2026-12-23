@@ -41,7 +41,7 @@ int main() {
                         ShadowContext context = shadowContext_0(&faced, turned, carried, Vector<uint32_t, 2>(AIR, 0xFFFFFFFFu), in, 5, 2,
                             0.75f, 0.125f, &none, false);
                         lamp_at = light;
-                        sampleLightTree_0(ZERO, light, light, 0, false, 77, &context);
+                        sampleLightTree_0(ZERO, light, light, 0, false, 77, &context, ZERO);
                         V ext[2] = {carried, carried};
                         unsigned fill[2] = {AIR, AIR};
                         if (encloses) {
