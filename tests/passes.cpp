@@ -14,7 +14,8 @@ static bool inside(Vector<int32_t, 2> p) { return p.x >= 0 && p.y >= 0 && p.x < 
 Vector<uint32_t, 2> HookScene_renderSize_0() { return Vector<uint32_t, 2>(W, H); }
 static uint32_t frame_number = 3;
 uint32_t HookScene_frame_0() { return frame_number; }
-uint32_t HookScene_restirNeighbours_0() { return 3; }
+static uint32_t neighbours = 3;
+uint32_t HookScene_restirNeighbours_0() { return neighbours; }
 // A mutual pairing texture: each even column paired with the next, the sizes 254, 230 and 210 even
 Vector<int32_t, 4> HookScene_pairing_0(Vector<int32_t, 2> texel, uint32_t t) {
     return Vector<int32_t, 4>(texel.x % 2 == 0 ? 1 : -1, 0, 0, 0);
@@ -527,5 +528,13 @@ int main() {
     failed += !whole;
     printf("spatial reservoirs: %d own and %d neighbours' samples selected, %d not whole; %d stored by %d loads, %d by %d "
         "where nobody reads them%s\n", own, others, mixed, stores[1], loads[1], stores[0], loads[0], whole ? "" : "  FAILED");
+    // Asked for more neighbours than the 3 a pixel has, it takes these
+    shifted_f = 1, neighbours = 5;
+    for (auto& color : added) color = Vector<float, 4>(0);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) restir_spatial_hook(Vector<uint32_t, 3>(x, y, 0));
+    shifted_f = 0, neighbours = 3;
+    const bool three = !memcmp(colors[1].data(), added, sizeof(added));
+    failed += !three;
+    printf("spatial colour asked for 5 neighbours: %s\n", three ? "3's" : "another than 3's  FAILED");
     return failed;
 }
