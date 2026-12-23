@@ -1532,6 +1532,22 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
+// The leaf where the trail of a light's slot ends, w a lamp's shape: 0 ball, 1 rectangle, 2 ellipse, 3 soft; held where it is
+// the light's, as light sampling draws it
+func lightLeaf<S: IScene>(scene: S, slot: uint, out held: bool) -> uint4 {
+    let trail_texel: uint4 = scene.lightTrail(slot);
+    var trail: uint2 = trail_texel.xy;
+    var n: uint = 0u;
+    var leaf: uint4 = scene.lightNode(0u);
+    while (leaf.x == 0u) {
+        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
+        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
+        leaf = scene.lightNode(n);
+    }
+    held = scene.slotLeaf(n, slot, trail_texel);
+    return leaf;
+}
+
 // Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
 // 2 h before p, h = dot(p - center, dir), nearer than the vertex; a flat or soft lamp is met once
 func lampLeft<S: IScene>(scene: S, HELD hit: Hit, p: float3, dir: float3, from: float3) -> bool {
@@ -1542,15 +1558,8 @@ func lampLeft<S: IScene>(scene: S, HELD hit: Hit, p: float3, dir: float3, from: 
         return false;
     }
     if (!flatLampsFeature()) return true;
-    var trail: uint2 = scene.lightTrail(j).xy;
-    var n: uint = 0u;
-    var leaf: uint4 = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
-        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
-        leaf = scene.lightNode(n);
-    }
-    return leaf.w == 0u;
+    var held: bool;
+    return lightLeaf(scene, j, held).w == 0u;
 }
 
 // throughput * PDF_hair = f * cos, radiance = L / PDF_light
@@ -2357,6 +2366,23 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out passes: bool, out
     return f_x;
 }
 
+// Caster i of a chain met at hit from prev: its material's constants, λ ~ p(λ) where draws at an RGB path's dispersive one
+func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws: bool, inout c: ManifoldChain, inout rng: uint) {
+    c.material[i] = scene.manifoldMaterial(hit);
+    let surf: Surface = scene.manifoldSurfaceAt(hit, manifoldPoint(scene, hit), rng,
+        normalize(manifoldPoint(scene, hit) - prev), 0.0f);
+    if (draws && c.wavelength == 0.0f && scene.dispersionUsed() && dispersive(surf.material)) {
+        let drawn: float2 = sampleWavelength(random(rng));
+        c.wavelength = drawn.x; c.spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
+    }
+    c.refracting[i] = surf.material.transmission > 0.0f && surf.material.ior != 1.0f;
+    c.ior[i] = select(surf.material.ior, dispersedIor(surf.material.ior, surf.material.dispersion,
+        c.wavelength), c.wavelength > 0.0f);
+    c.alpha[i] = surf.material.roughness * surf.material.roughness;
+    let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
+    c.outward[i] = select(-1.0f, 1.0f, dot(surf.geometry_n, cross(tri[1] - tri[0], tri[2] - tri[0])) >= 0.0f);
+}
+
 // Seed: wo_i = refract(v_i, m_i), reflect(v_i, m_i) where not refracting, traced to p_i+1 while a caster, TIR => k = i + 1,
 // k <= most; first: m_i ~ D, ior_i(λ), alpha_i, lobe_i, λ ~ p(λ) at an RGB path's dispersive caster;
 // trial: same k, same instances and materials
@@ -2373,19 +2399,7 @@ func manifoldVertexWeight(v: ManifoldVertex, wi_x: float3, out passes: bool, out
         }
         if (!first && scene.manifoldMaterial(hit) != c.material[i]) return false;
         if (first) {
-            c.material[i] = scene.manifoldMaterial(hit);
-            let surf: Surface = scene.manifoldSurfaceAt(hit, manifoldPoint(scene, hit), rng,
-                normalize(manifoldPoint(scene, hit) - prev), 0.0f);
-            if (c.wavelength == 0.0f && scene.dispersionUsed() && dispersive(surf.material)) {
-                let drawn: float2 = sampleWavelength(random(rng));
-                c.wavelength = drawn.x; c.spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
-            }
-            c.refracting[i] = surf.material.transmission > 0.0f && surf.material.ior != 1.0f;
-            c.ior[i] = select(surf.material.ior, dispersedIor(surf.material.ior, surf.material.dispersion,
-                c.wavelength), c.wavelength > 0.0f);
-            c.alpha[i] = surf.material.roughness * surf.material.roughness;
-            let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
-            c.outward[i] = select(-1.0f, 1.0f, dot(surf.geometry_n, cross(tri[1] - tri[0], tri[2] - tri[0])) >= 0.0f);
+            manifoldCaster(scene, hit, i, prev, true, c, rng);
             c.m[i] = sampleManifoldFacet(c.alpha[i], float2(random(rng), random(rng)));
         }
         c.hits[i] = hit;
@@ -2948,6 +2962,17 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
 // What a clear path lets through, the mean of its colors, as Cycles' film
 [ForceInline] public func clearShare(through: float3) -> float { return (through.x + through.y + through.z) / 3.0f; }
 
+// The sky an escape along ray after vertex b brings, not yet weighed against its light sampling
+[ForceInline] func skyMet<S: IScene>(scene: S, r: Reservoir, b: uint, ray: Ray, throughput: float3, prev: Vertex, nee_vertex: NEEVertex,
+    counts: uint, spared: uint) -> float3 {
+    var met: float3 = throughput * environment(scene, ray.unit_direction
+        , seenDepth(scene, b, spared, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
+        );
+    if (scene.veiledUsed() && any(met != float3(0.0f)))
+        met *= veiled(scene, nee_vertex, ray.unit_direction, POW32, noHit(), true, noiseAddress(r.seed, b));
+    return met;
+}
+
 // An escape along ray, which ends the walk: its environment weighed against the sky's light sampling, returned
 // replaying, else offered into sel
 func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: bool, stop: uint, rc: uint, end: uint, end_type: uint,
@@ -2963,11 +2988,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     }
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
-    var met: float3 = throughput * environment(scene, ray.unit_direction
-        , seenDepth(scene, b, spared, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
-        );
-    if (scene.veiledUsed() && any(met != float3(0.0f)))
-        met *= veiled(scene, nee_vertex, ray.unit_direction, POW32, noHit(), true, noiseAddress(r.seed, b));
+    let met: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, counts, spared);
     let f: float3 = pathColor(met, spectral_weight, wavelength);
     if (replay) {
         if (b == stop && rc == RC_ENV) {
