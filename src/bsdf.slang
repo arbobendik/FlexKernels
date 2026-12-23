@@ -2,7 +2,6 @@ module pathtracer;
 __exported import noise;
 
 public static const float PI = 3.141592653589793;
-public static const float MAX_SAFE_INTEGER_FOR_F32 = 8388607.0;
 public static const float BIAS = 0.0000152587890625;
 public static const float INV_PI = 0.3183098861837907;
 public static const float LEAST_NORMAL = 1.17549435e-38f;
@@ -58,11 +57,6 @@ __extern_cpp public struct Material {
     __extern_cpp public float3 coat_tint = float3(1.0f);
     // Coat normal, the shading normal where 0
     __extern_cpp public float3 coat_normal = float3(0.0f);
-};
-
-__extern_cpp public struct RandomSphere {
-    __extern_cpp public uint state;
-    __extern_cpp public float3 value;
 };
 
 __extern_cpp public struct SampleBSDF {
@@ -468,22 +462,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 [CudaDeviceExport] public func rgb_to_greyscale(rgb: float3) -> float {
     return dot(rgb, float3(0.299, 0.587, 0.114));
-}
-
-[CudaDeviceExport] public func normal_distribution(state: uint) -> Random {
-    let r1: Random = pcg(state);
-    let r2: Random = pcg(r1.state);
-    // Sample normal distribution
-    let theta: float = 2.0f * PI * r1.value;
-    let rho: float = sqrt(-2.0f * clamp(log(r2.value), - MAX_SAFE_INTEGER_FOR_F32, 0.0f));
-    return Random(r2.state, rho * cos(theta));
-}
-
-[CudaDeviceExport] public func random_sphere(state: uint) -> RandomSphere {
-    let x: Random = normal_distribution(state);
-    let y: Random = normal_distribution(x.state);
-    let z: Random = normal_distribution(y.state);
-    return RandomSphere(z.state, normalize(float3(x.value, y.value, z.value)));
 }
 
 [CudaDeviceExport] public func trowbridgeReitz(alpha: float, n: float3, h: float3) -> float {
