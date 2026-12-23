@@ -762,6 +762,18 @@ int main() {
         printf("seen along the face: %d of 4000 draws no number; past a coat whose normal lies in it %.5f of 0.94976%s\n", bad, x, off ? "  FAILED" : "");
     }
     {
+        // The smallest glossy toons draw their direction with a density that is a number
+        int bad = 0;
+        for (const float size : {1e-3f, 1.5e-4f, 1e-5f}) for (unsigned i = 0; i < 1000; i++) {
+            Material toon = {WHITE, BLACK, 0, 0, 0, 1.5f, BLACK, WHITE, 1};
+            toon.toon = V(-1, -size, 0);
+            const SampleBSDF s = sampleBSDF(V(-0.7141428f, 0, -0.7f), UP, toon, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
+            bad += !(isfinite(s.pdf) && isfinite(s.throughput.x) && s.pdf > 0);
+        }
+        failed |= bad > 0;
+        printf("smallest glossy toons: %d of 3000 draws without a density%s\n", bad, bad > 0 ? "  FAILED" : "");
+    }
+    {
         // Half a brushed metal of albedo 0: what its facets return in front is the same whether the other half, black in
         // front, lets light through behind or not
         double front[2] = {};
