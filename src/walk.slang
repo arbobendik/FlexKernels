@@ -2530,6 +2530,11 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     return sum / q;
 }
 
+// Within a medium of subsurface scattering, whose rays meet its own face whatever kinds of rays its object is hidden from
+[ForceInline] func withinSubsurface<S: IScene>(scene: S, g: float) -> bool {
+    return scene.subsurfaceUsed() && g == PHASE_SUBSURFACE;
+}
+
 // Subsurface scattering's flights are drawn by each channel in proportion to what it carries, P(c) = T_c / sum T
 // => sum T stays constant over a step where white, which grew by up to 3 with equal shares
 // => shares = 3 * P(c) = 3 * T_c / sum T
@@ -2548,7 +2553,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
     inout spared: uint, out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
     let varying: bool = scene.varyingUsed() && any(filling != UINT_MAX);
-    let subsurface: bool = scene.subsurfaceUsed() && g_in == PHASE_SUBSURFACE;
+    let subsurface: bool = withinSubsurface(scene, g_in);
     var collides: bool = any(scatter_in > 0.0f) && filling.x == UINT_MAX;
     if (filling.x != UINT_MAX) collides = abs(scene.majorant(filling.x)) > 0.0f;
     if (varying && filling.y != UINT_MAX) collides = collides || abs(scene.majorant(filling.y)) > 0.0f;
@@ -2699,7 +2704,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             phase_pdf, ray.origin, float3(0.0f), 0.0f);
         if (scene.veiledUsed()) {
             nee_vertex.flags |= vertexTold(BOUNCE_VOLUME, arrivalLobe(b, prev.lobe), seenDepth(scene, b - spared, counts));
-            if (scene.insideVeiled(ray, BOUNCE_VOLUME)) {
+            if (!subsurface && scene.insideVeiled(ray, BOUNCE_VOLUME)) {
                 scatter_in = float3(0.0f);
                 extinction_in = float3(0.0f);
                 filling = uint2(UINT_MAX);
@@ -2711,7 +2716,8 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             || !skyLit(scene, ray.unit_direction, seenDepth(scene, b - spared, counts), prev.lobe))) {
             return true;
         }
-        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false, BOUNCE_VOLUME);
+        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false,
+            select(BOUNCE_VOLUME, KIND_CAMERA, subsurface));
     }
     g_in = g_around;
     return false;
@@ -2767,7 +2773,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             throughput *= weight;
         } else if (any(extinction_in > float3(0.0f))) {
             throughput *= flightWeight(scatter_in, extinction_in, hit.distance, false,
-                flightShares(scene.subsurfaceUsed() && g_in == PHASE_SUBSURFACE, throughput));
+                flightShares(withinSubsurface(scene, g_in), throughput));
         }
     } else if (absorptiveUsed()) {
         throughput *= exp(- extinction_in * hit.distance);
@@ -3106,7 +3112,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #endif
         let at_raster: float2 = raster; raster = float2(-1.0f);
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
-        if (replay && b == end && !(scene.subsurfaceUsed() && g_in == PHASE_SUBSURFACE)
+        if (replay && b == end && !withinSubsurface(scene, g_in)
             && end > lastVertex(scene, counts, RESAMPLE && !sel.sums) + spared
             + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT)) {
             return fail;
@@ -3136,7 +3142,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 turned = facingSign(surface.material.transmission, surface.geometry_n, ray.unit_direction) < 0.0f;
             }
             is_inside = surface.material.transmission > 0.0f && arrivesBehind(ray.unit_direction, surface.geometry_n);
-            inner = scene.subsurfaceUsed() && g_in == PHASE_SUBSURFACE && is_inside && surfaceEncloses(surface);
+            inner = withinSubsurface(scene, g_in) && is_inside && surfaceEncloses(surface);
             if (inner) spared++;
             facingRay(surface, ray.unit_direction);
             // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
@@ -3602,7 +3608,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     | vertexTold(bounceKind(lobe_index, through), told, seen_b);
                 // A body it lies in or just entered isn't there for a ray it is hidden from
                 if ((is_inside || any(extinction_in > float3(0.0f)) || any(filling != UINT_MAX))
-                    && scene.insideVeiled(ray, nee_vertex.kind())) {
+                    && !withinSubsurface(scene, g_in) && scene.insideVeiled(ray, nee_vertex.kind())) {
                     is_inside = false;
                     scatter_in = float3(0.0f);
                     extinction_in = float3(0.0f);
@@ -3658,7 +3664,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (!(straight || hair || point_light_lighting)) hit = noHit();
         // Past a lamp from no margin, as a wall may stand right behind it
         hit = scene.traverseInstanceBVH(ray, true, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
-            !(hair || point_light_lighting), hit, nee_vertex.has(VERTEX_VIEWED), nee_vertex.kind()
+            !(hair || point_light_lighting), hit, nee_vertex.has(VERTEX_VIEWED),
+            select(nee_vertex.kind(), KIND_CAMERA, withinSubsurface(scene, g_in))
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
