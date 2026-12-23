@@ -1648,7 +1648,8 @@ func bdptRank(index: uint, n: uint, seed: uint) -> uint {
             break;
         }
     }
-    return (i + seed) % n;
+    // The seed's remainder: their sum past 2^32 would turn over, two ranks meeting
+    return (i + seed % n) % n;
 }
 
 public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
