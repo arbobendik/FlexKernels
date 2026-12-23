@@ -783,6 +783,11 @@ SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
 SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
 #define SCENE_DECL_CUDA(T, N, P, C) public T N P;
+#ifdef FK_BDPT
+#define WGSL_SPHERE "uniforms_float.scene_sphere"
+#else
+#define WGSL_SPHERE "vec4<f32>(0.0)"
+#endif
 #define SCENE_LIST_1(X, XB) \
     /* The ray goes on past left, a triangle or a lamp, which it doesn't meet again: a lamp met twice shines twice */ \
     X(Hit, traverseInstanceBVH, \
@@ -880,6 +885,8 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
     X(uint4, lightTrail, (uint j), "access_light_tree(access_light_tree(0u).y + $0)", "fcptLightTrail($0)") \
     X(bool, slotLeaf, (uint n, uint j, uint4 trail_texel), "($2.z == $0)", "fcptSlotLeaf($0, $1)") \
     X(Light, light, (uint index), "lights[$0]", "fcptLight($0)") \
+    /* The sphere bounding the scene's surfaces, radius 0 where the host tells none */ \
+    X(float4, sceneSphere, (), WGSL_SPHERE, "fcptSceneSphere()") \
     X(uint, triangleOffset, (uint instance_index), "(instance_uint[$0 * INSTANCE_UINT_SIZE] / TRIANGLE_SIZE)", \
         "fcptTriangleOffset($0)") \
     X(float3, calculatePointLightContrib, (uint index, float3 dir, uint depth, uint lobe, float length), \
@@ -967,16 +974,14 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
         "fcptReservoirTemporal($0, $1)")
 #ifdef FK_BDPT
 // The bidirectional walk's camera and film: light tracing's splat, the camera seen from a point, its ray densities,
-// the sphere bounding the scene a light subpath from the sky or the sun starts on, and the starts' lights: the sun lamp
-// (UINT_MAX none), the shares of light subpaths starting from the sky and from the sun (asuint), whether the scene has
-// volumes (bit 0) and, past it, the light subpaths per sample asked (0: one per pixel); the light slot the rest
-// start from by u, by power past the sun and soft lamps, and its share of them; the bounces a lamp's light takes at
-// most, straight passes uncounted, UINT_MAX without a limit
+// and the starts' lights: the sun lamp (UINT_MAX none), the shares of light subpaths starting from the sky, past the
+// scene's sphere, and from the sun (asuint), whether the scene has volumes (bit 0) and, past it, the light subpaths per
+// sample asked (0: one per pixel); the light slot the rest start from by u, by power past the sun and soft lamps, and
+// its share of them; the bounces a lamp's light takes at most, straight passes uncounted, UINT_MAX without a limit
 #define SCENE_BDPT(X) \
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
     X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
-    X(float4, sceneSphere, (), "uniforms_float.scene_sphere", "fcptSceneSphere()") \
     X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
     X(uint, bdptPick, (float u), "bdptPick($0)", "fcptBdptPick($0)") \
     X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)") \
@@ -1254,6 +1259,11 @@ func largest(corners: float3x3) -> float {
 [ForceInline] func offFace(p: float3, n: float3, size: float) -> float3 {
     return p + FACE_ROUNDING * size * n;
 }
+// The largest coordinate a surface of the scene can have, 0 where the host doesn't tell
+func sceneSize<S: IScene>(scene: S) -> float {
+    let sphere: float4 = scene.sceneSphere();
+    return select(0.0f, largest(sphere.xyz) + sphere.w, sphere.w > 0.0f);
+}
 
 // Shadow test from origin lifted along lift_n over light_dir to its end, off any face there (light, the hit it ends on,
 // skipped): the light sample's, and bidirectional tracing's connections'
@@ -1387,10 +1397,12 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
         emitter_point = point;
         sample.dir = normalize(point - start);
         sample.density = solidAngle(probability, normal * areaOver(shape), point - start);
-        // A flat lamp may lie on a wall, whose hits err by its size, not known here: short of it by a margin
-        if (lamp) shadow = sample.dir * shadowLength(point - start);
-        else shadow = offFace(point, normalize(normal) * sign(dot(normal, start - point)),
-            largest(t) + length(point - start)) - start;
+        // A flat lamp may lie on a wall, whose hits err by its size, at most the scene's; where that isn't told, short of
+        // it by a margin
+        let size: float = select(largest(t), sceneSize(scene), lamp);
+        if (size > 0.0f) shadow = offFace(point, normalize(normal) * sign(dot(normal, start - point)),
+            size + length(point - start)) - start;
+        else shadow = sample.dir * shadowLength(point - start);
     }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
         init_random_state, emitter);
