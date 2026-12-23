@@ -2787,89 +2787,86 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
     for (var i: uint = 0u; i < c.k; i++) {
         if (scene.manifoldMaterial(c.hits[i]) != c.material[i]) return float3(0.0f);
     }
-    var contrib: float3 = float3(0.0f); var counted: uint = 0u;
+    // Random states apart from the trials': T correlated with N biases E[T N]
+    var shading: uint = hash(rng ^ 0x68e31da4u);
+    var passes: bool; var ext_1: float3; var fill_1: uint2;
+    let f_x: float3 = manifoldVertexWeight(v, -steps[0].v_p, passes, ext_1, fill_1, slots);
+    if (passes != behind || all(f_x == float3(0.0f)) || (scene.reliefUsed() && reliefStops(v.surface, -steps[0].v_p)))
+        return float3(0.0f);
+    let last: ManifoldStep = steps[c.k - 1u];
+    if (((L_hidden >> (manifoldKind(c, c.k, true) / 6u)) & 1u) != 0u) return float3(0.0f);
+    var L_term: float3 = sky_rad;
+    if (!is_distant) {
+        if (L_hit.instance_index == UINT_MAX) L_term = L_rad / (last.d2 * last.d2);
+        else {
+            let facing: float = dot(L_n, last.wo_p);
+            if (L_one_sided && !(facing > 0.0f || last.d2 < -2.0f * L_r * facing)) return float3(0.0f);
+            let surf_L: Surface = scene.lightSurfaceAt(L_hit, L_vec, hash(rng ^ 0x165667b1u), last.wo_p,
+                seen_b + c.k, last.d2);
+            let emit_L: float3 = select(emitted(scene, surf_L.material.emissive, last.wo_p, surf_L.smooth_n),
+                float3(0.0f), surf_L.skip);
+            L_term = emit_L * L_rad * (abs(facing) / (last.d2 * last.d2));
+        }
+        if (all(L_term == float3(0.0f))) return float3(0.0f);
+    }
+    var f: float3 = throughput * f_x * select(1.0f, 2.0f, sided);
+    var p_start: float3 = x; var left: Hit = noHit(); var lobe_p: uint = v.context.lobe;
+    var surface: bool = v.is_surface; var seg1_len: float = v.context.length;
+    for (var i: uint = 0u; i < c.k; i++) {
+        let hit_star: Hit = c.hits[i]; let st: ManifoldStep = steps[i];
+        shading = hash(shading);
+        let wi_x: float3 = -st.v_p;
+        let seg1: float3 = st.p - p_start;
+        let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, st.p, shading, wi_x, length(seg1));
+        if (surf_p.skip || !manifoldSameCaster(surf_p.material, c, i)) return float3(0.0f);
+        let mat_p: Material = surf_p.material;
+        let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i], shading) * surfaceCoverage(surf_p);
+        if (all(w_p == float3(0.0f))) return float3(0.0f);
+        let t1: float3 = scene.manifoldSegment(Ray(p_start, seg1 / max(length(seg1), LEAST_NORMAL)), shadowLength(seg1),
+            ext_1, fill_1, hash(shading ^ 0x5bd1e995u), seen_b + i, lobe_p, surface, seg1_len,
+            v.context.width, left, noHit());
+        if (all(t1 == float3(0.0f))) return float3(0.0f);
+        seg1_len = length(seg1);
+        if (mat_p.transmission > 0.0f && arrivesBehind(wi_x, st.n_g)) f *= beerLambert(seg1_len, mat_p.absorption);
+        let g_gen: float = abs(dot(st.n_g, st.v_p)) / (st.d1 * st.d1 * select(1.0f, det_area, i == 0u));
+        f *= t1 * w_p * g_gen;
+        let faced_n: float3 = select(st.n_g, -st.n_g, facingSign(mat_p.transmission, st.n_g, wi_x) < 0.0f);
+        let sides: MediumSides = mediumSides(scene, surf_p, faced_n, Medium(float3(0.0f), ext_1, 0.0f), fill_1, wi_x,
+            hit_star);
+        let front_p: bool = (dot(st.wo_p, st.n_g) > 0.0f) == (dot(st.n_g, faced_n) > 0.0f);
+        ext_1 = select(sides.behind.extinction, sides.front.extinction, front_p);
+        fill_1 = select(front_p, sides.fillings.zw, sides.fillings.xy);
+        // On the side of the face that wo_p leaves by, also where the shaded normal points through it
+        let along: bool = (dot(st.n_g, st.wo_p) > 0.0f) == (dot(st.n_g, st.n_s) > 0.0f);
+        p_start = st.p + abs(surf_p.geometry_offset) * select(-st.n_s, st.n_s, along);
+        left = hit_star; lobe_p = select(LOBE_REFLECT, LOBE_REFRACT, c.refracting[i]); surface = true;
+    }
+    let seg2_len: float = select(shadowLength(L_vec - p_start), POW32, is_distant);
+    var disk: float = POW32;
+    if (L_soft) disk = rayLight(scene.light(L_hit.instance_index), float4(0.0f, 0.0f, 0.0f, 1.0f), float4(0.0f),
+        Ray(p_start, last.wo_p), POW32);
+    if (L_soft && !(disk < POW32)) return float3(0.0f);
+    // Toward y from its lifted start: along wo_p it would meet the light's own face short of y
+    let aim: float3 = select(normalize(L_vec - p_start), last.wo_p, is_distant || L_soft);
+    // What a path's ray meets blocks it, an object hidden from shadow rays too
+    let t2: float3 = scene.manifoldSegment(Ray(p_start, aim), select(seg2_len, shadowLength(last.wo_p * disk),
+        L_soft), ext_1, fill_1, hash(shading ^ 0x27d4eb2fu),
+        seen_b + c.k, lobe_p, true, seg1_len, v.context.width, left, L_hit);
+    if (all(t2 == float3(0.0f))) return float3(0.0f);
+    let contrib: float3 = pathColor(f * t2 * L_term, c.spectral_weight, c.wavelength);
+    let mag: float = resamplingTarget(contrib);
+    if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
-    for (var t: uint = 0u; ; t++) {
-        if (t > 0u) {
-            if (manifoldFinds(scene, solve, c, star, dup_tol2, rng)) break;
-            if (t > MANIFOLD_SURE_TRIALS) {
-                rng = hash(rng);
-                while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
-                if (rng % t < 2u) break;
-            }
-            counted = t;
-            continue;
+    manifoldStar(scene, c.k, steps, star, dup_tol2);
+    var counted: uint = 0u;
+    for (var t: uint = 1u; ; t++) {
+        if (manifoldFinds(scene, solve, c, star, dup_tol2, rng)) break;
+        if (t > MANIFOLD_SURE_TRIALS) {
+            rng = hash(rng);
+            while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
+            if (rng % t < 2u) break;
         }
-        // Random states apart from the trials': T correlated with N biases E[T N]
-        var shading: uint = hash(rng ^ 0x68e31da4u);
-        var passes: bool; var ext_1: float3; var fill_1: uint2;
-        let f_x: float3 = manifoldVertexWeight(v, -steps[0].v_p, passes, ext_1, fill_1, slots);
-        if (passes != behind || all(f_x == float3(0.0f))
-            || (scene.reliefUsed() && reliefStops(v.surface, -steps[0].v_p))) return float3(0.0f);
-        let last: ManifoldStep = steps[c.k - 1u];
-        if (((L_hidden >> (manifoldKind(c, c.k, true) / 6u)) & 1u) != 0u) return float3(0.0f);
-        var L_term: float3 = sky_rad;
-        if (!is_distant) {
-            if (L_hit.instance_index == UINT_MAX) L_term = L_rad / (last.d2 * last.d2);
-            else {
-                let facing: float = dot(L_n, last.wo_p);
-                if (L_one_sided && !(facing > 0.0f || last.d2 < -2.0f * L_r * facing)) return float3(0.0f);
-                let surf_L: Surface = scene.lightSurfaceAt(L_hit, L_vec, hash(rng ^ 0x165667b1u), last.wo_p,
-                    seen_b + c.k, last.d2);
-                let emit_L: float3 = select(emitted(scene, surf_L.material.emissive, last.wo_p, surf_L.smooth_n),
-                    float3(0.0f), surf_L.skip);
-                L_term = emit_L * L_rad * (abs(facing) / (last.d2 * last.d2));
-            }
-            if (all(L_term == float3(0.0f))) return float3(0.0f);
-        }
-        var f: float3 = throughput * f_x * select(1.0f, 2.0f, sided);
-        var p_start: float3 = x; var left: Hit = noHit(); var lobe_p: uint = v.context.lobe;
-        var surface: bool = v.is_surface; var seg1_len: float = v.context.length;
-        for (var i: uint = 0u; i < c.k; i++) {
-            let hit_star: Hit = c.hits[i]; let st: ManifoldStep = steps[i];
-            shading = hash(shading);
-            let wi_x: float3 = -st.v_p;
-            let seg1: float3 = st.p - p_start;
-            let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, st.p, shading, wi_x, length(seg1));
-            if (surf_p.skip || !manifoldSameCaster(surf_p.material, c, i)) return float3(0.0f);
-            let mat_p: Material = surf_p.material;
-            let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i], shading) * surfaceCoverage(surf_p);
-            if (all(w_p == float3(0.0f))) return float3(0.0f);
-            let t1: float3 = scene.manifoldSegment(Ray(p_start, seg1 / max(length(seg1), LEAST_NORMAL)), shadowLength(seg1),
-                ext_1, fill_1, hash(shading ^ 0x5bd1e995u), seen_b + i, lobe_p, surface, seg1_len,
-                v.context.width, left, noHit());
-            if (all(t1 == float3(0.0f))) return float3(0.0f);
-            seg1_len = length(seg1);
-            if (mat_p.transmission > 0.0f && arrivesBehind(wi_x, st.n_g)) f *= beerLambert(seg1_len, mat_p.absorption);
-            let g_gen: float = abs(dot(st.n_g, st.v_p)) / (st.d1 * st.d1 * select(1.0f, det_area, i == 0u));
-            f *= t1 * w_p * g_gen;
-            let faced_n: float3 = select(st.n_g, -st.n_g, facingSign(mat_p.transmission, st.n_g, wi_x) < 0.0f);
-            let sides: MediumSides = mediumSides(scene, surf_p, faced_n, Medium(float3(0.0f), ext_1, 0.0f), fill_1, wi_x,
-                hit_star);
-            let front_p: bool = (dot(st.wo_p, st.n_g) > 0.0f) == (dot(st.n_g, faced_n) > 0.0f);
-            ext_1 = select(sides.behind.extinction, sides.front.extinction, front_p);
-            fill_1 = select(front_p, sides.fillings.zw, sides.fillings.xy);
-            // On the side of the face that wo_p leaves by, also where the shaded normal points through it
-            let along: bool = (dot(st.n_g, st.wo_p) > 0.0f) == (dot(st.n_g, st.n_s) > 0.0f);
-            p_start = st.p + abs(surf_p.geometry_offset) * select(-st.n_s, st.n_s, along);
-            left = hit_star; lobe_p = select(LOBE_REFLECT, LOBE_REFRACT, c.refracting[i]); surface = true;
-        }
-        let seg2_len: float = select(shadowLength(L_vec - p_start), POW32, is_distant);
-        var disk: float = POW32;
-        if (L_soft) disk = rayLight(scene.light(L_hit.instance_index), float4(0.0f, 0.0f, 0.0f, 1.0f), float4(0.0f),
-            Ray(p_start, last.wo_p), POW32);
-        if (L_soft && !(disk < POW32)) return float3(0.0f);
-        // Toward y from its lifted start: along wo_p it would meet the light's own face short of y
-        let aim: float3 = select(normalize(L_vec - p_start), last.wo_p, is_distant || L_soft);
-        // What a path's ray meets blocks it, an object hidden from shadow rays too
-        let t2: float3 = scene.manifoldSegment(Ray(p_start, aim), select(seg2_len, shadowLength(last.wo_p * disk),
-            L_soft), ext_1, fill_1, hash(shading ^ 0x27d4eb2fu),
-            seen_b + c.k, lobe_p, true, seg1_len, v.context.width, left, L_hit);
-        if (all(t2 == float3(0.0f))) return float3(0.0f);
-        contrib = pathColor(f * t2 * L_term, c.spectral_weight, c.wavelength);
-        let mag: float = resamplingTarget(contrib);
-        if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
-        manifoldStar(scene, c.k, steps, star, dup_tol2);
+        counted = t;
     }
     // sum_{s=1..n} w_s = min(n, M) + max(n (n^2 - 1) - M (M^2 - 1), 0) / (3 M (M - 1)), as sum_{s=1..n} s (s - 1) =
     // n (n^2 - 1) / 3
