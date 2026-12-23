@@ -559,19 +559,16 @@ static void buildScene(char id) {
             camera = Camera{scaled(n, -0.6f), scaled(a, -0.38f), scaled(b, 0.38f), scaled(n, -1)};
         }
         if (id == 'F') {
-            // Turned until its normal's square falls short of 1 by rounding, as a renderer's flat faces' may
-            environment_color = ONE, lift = -1, margin = 1e-5;
-            V n, a, b;
-            for (float turn = 0.3f; turn == 0.3f || !(dotv(tris[0].n, unit(tris[0].n)) < 1); turn += 0.01f) {
-                tris.clear(), offsets.clear();
-                n = unit(V(turn, 0.5f, 0.8f)), a = unit(crossv(n, V(0, 1, 0))), b = crossv(a, n);
-                for (const uint32_t i : {0u, 1u}) {
-                    const V c = scaled(n, i ? 1e-4f : 0), x = scaled(a, 0.5f), y = scaled(b, 0.5f);
-                    addQuad(i, c - x - y, c + x - y, c + x + y, c - x + y, i ? glass(1, scaled(ONE, 0.5f))
-                        : lambert(scaled(ONE, 0.8f)), n);
-                }
+            // Its normals short of 1 by some of their last bits, as a renderer's flat faces' may be
+            tris.clear(), offsets.clear(), environment_color = ONE, lift = -1, margin = 1e-5;
+            const V n = unit(V(0.3f, 0.5f, 0.8f)), a = unit(crossv(n, V(0, 1, 0))), b = crossv(a, n);
+            for (const uint32_t i : {0u, 1u}) {
+                const V c = scaled(n, i ? 1e-4f : 0), x = scaled(a, 0.5f), y = scaled(b, 0.5f);
+                addQuad(i, c - x - y, c + x - y, c + x + y, c - x + y, i ? glass(1, scaled(ONE, 0.5f))
+                    : lambert(scaled(ONE, 0.8f)), n);
             }
-            camera = Camera{n, scaled(a, 0.38f), scaled(b, 0.38f), scaled(n, -1)};
+            for (Tri& t : tris) t.n = t.na = t.nb = t.nc = scaled(t.n, 0.9999998f);
+            camera = Camera{n, scaled(a, 0.38f), scaled(b, -0.38f), scaled(n, -1)};
         }
         if (id == 'Z') {
             tris.clear(), offsets.clear();
@@ -1797,11 +1794,11 @@ int main(int argc, char** argv) {
                 failed += line("Y's shadow rays stopped", double(stopped), 0, NAN, stopped == 0);
             }
             if (scene == 'F') {
-                // Of a sky of 1 the pane passes half down to the sheet and half of its 0.8 back up
+                // Of a sky of 1 the pane passes sqrt(0.5) down to the sheet and as much of its 0.8 back up
                 for (const Image* image : {&pt, &bd}) if (image->frames) {
                     const double mean = image->whole[0].mean(), error = image->whole[0].se();
-                    failed += line(image == &pt ? "pt F of its light" : "bdpt F of its light", mean, error, 0.2,
-                        fabs(mean - 0.2) < 0.0005 + 3 * error);
+                    failed += line(image == &pt ? "pt F of its light" : "bdpt F of its light", mean, error, 0.4,
+                        fabs(mean - 0.4) < 0.0005 + 3 * error);
                 }
             }
             if (scene == 'P') {
