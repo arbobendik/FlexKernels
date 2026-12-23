@@ -836,6 +836,16 @@ static void hiddenKinds(int& failed) {
                 glass[hidden] = furnace(hidden ? "  dark glass, never inside" : "  dark glass", camera, ZERO, 0.3f, NAN, failed);
             }
             failed += !(glass[0] < 0.1 && glass[1] > 0.99);
+            // Skin keeps its light whatever kinds it is hidden from but the camera's: within it the light meets its face
+            subsurface = seen = true;
+            const double skin = simulated(0.1, 0.95, 1.4);
+            for (const uint32_t veiled : {0u, 2u, 4u, 8u}) {
+                scene = {{ZERO, 1, false, dielectric(1.4f), 1, true, {scaled(ONE, 9.5f), scaled(ONE, 10), 0x1p-11f}}};
+                scene[0].veiled = veiled;
+                furnace(veiled == 0 ? "  skin" : veiled == 2 ? "  skin, hidden from glossy" : veiled == 4
+                    ? "  skin, hidden from transmitted" : "  skin, hidden from scattered", camera, ZERO, 0.3f, skin, failed);
+            }
+            subsurface = seen = false;
             // A glowing shell is met by the kinds it isn't hidden from alone
             sky = 0;
             for (const uint32_t veiled : {1u, 2u}) {
