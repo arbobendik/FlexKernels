@@ -1,4 +1,11 @@
 module pathtracer;
+
+// walk.slang's HELD, as a macro stays in its file: a struct a function only reads, on CUDA by its address
+#ifdef FK_HELD
+#define HELD __constref
+#else
+#define HELD
+#endif
 __exported import noise;
 
 public static const float PI = 3.141592653589793;
@@ -1361,6 +1368,7 @@ static const float3 METAL_TURNS = float3(0.599f, 0.620f, 0.368f);  // e of each
 [CudaDeviceExport] public func lobeWeights(in_dir: float3, v: float3, n_i: float3, facets: Facets,
     ggx_n: float3, coat_n: float3, frame: AnisotropicFrame, sheen_profile: SheenProfile, coat_frame: CoatFrame,
     material: Material, eta_i: float, eta_o: float) -> Weights {
+    var layered_material: Material = material;  // For metalUnder, one copy for all its calls
     let h: float3 = facets.h;
     let coat_h: float3 = facets.coat_h;
     // r = glossR
@@ -1422,7 +1430,7 @@ static const float3 METAL_TURNS = float3(0.599f, 0.620f, 0.368f);  // e of each
     // What layers pass of a round metal toward l; a stretched one's is known only where its facets let the light go
     let under: bool = metalLayered(material, behind) && !brushedMetal(material);
     var lit: float3 = float3(1.0f);
-    if (under) lit = metalUnder(v, reflect(in_dir, h), n_i, facets.mean, material);
+    if (under) lit = metalUnder(v, reflect(in_dir, h), n_i, facets.mean, layered_material);
     let drawn: Weights = facetWeights(drawn_half, drawn_layer, layered, material, scale, sheen_component, toon_component,
         rebound, sheen, toon, lit);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
@@ -1430,7 +1438,7 @@ static const float3 METAL_TURNS = float3(0.599f, 0.620f, 0.368f);  // e of each
     var over: float3 = facets.over;
     if (any(ggx_n != h)) {
         if (layered && !behind) over = layersOver(reflect(in_dir, ggx_n), n_i, sheen_profile.row, material, coat_frame);
-        if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, material);
+        if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, layered_material);
         leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level,
             select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
     }
@@ -2045,6 +2053,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // sampleBSDF, and what it sends toward a light sample past the first bounce
 [ForceInline] func sampleToward(in_dir: float3, n: float3, material: Material, eta_i: float, eta_o: float, facets: Facets,
     random_init: uint, inout toward: Toward) -> SampleBSDF {
+    var layered_material: Material = material;  // For metalUnder, one copy for all its calls
     var random_state: uint = random_init;
     // Basic dot products
     let v: float3 = negate(in_dir);
@@ -2111,7 +2120,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
         if (!stopped) {
             if (!refracts && metalLayered(material, w.gloss < 0.0f))
                 sampled.throughput += w.brushed
-                    * ((metalUnder(v, sampled.unit_direction, n_i, w.mean, material) - 1.0f) / w.p_reflect);
+                    * ((metalUnder(v, sampled.unit_direction, n_i, w.mean, layered_material) - 1.0f) / w.p_reflect);
             return sampled;
         }
         let height: float = facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), refracts);
@@ -2120,8 +2129,8 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
             let before: float3 = toward.lit;
             sampled = bounceOn<true>(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
             if (metalLayered(material, w.gloss < 0.0f)) {
-                sampled.throughput *= metalUnder(v, sampled.unit_direction, n_i, w.mean, material);
-                if (toward.density > 0.0f) toward.lit = before + (toward.lit - before) * metalUnder(v, toward.l, n_i, w.mean, material);
+                sampled.throughput *= metalUnder(v, sampled.unit_direction, n_i, w.mean, layered_material);
+                if (toward.density > 0.0f) toward.lit = before + (toward.lit - before) * metalUnder(v, toward.l, n_i, w.mean, layered_material);
             }
             return sampled;
         }
