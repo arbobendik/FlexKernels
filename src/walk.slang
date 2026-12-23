@@ -72,6 +72,12 @@ static const uint SUBSURFACE_DOUBLING = 4096u;
 static const uint MANIFOLD_MAX_ITER = 20u;
 // Past M = MANIFOLD_SURE_TRIALS: P(R_t) = M (M - 1) / (t (t - 1)), at most 2 M trials expected
 static const uint MANIFOLD_SURE_TRIALS = 1024u;
+// Trials past the first of a solve whose light a path may meet: it finds the solution of chance p a trial again within
+// them, or a path does: sum_{t=0..T} p (1 - p)^t + (1 - p)^(T + 1) = 1 (manifoldAgain). Few, as one launch
+// waits for a whole path of solves; where solutions are rarer more would bring more noise than paths alone
+static const uint MANIFOLD_TRIALS = 8u;
+// |det dC/dA| down to which a solution counts, SMS's and a path's alike: at a fold its light has no bound
+static const float MANIFOLD_FOLD = 1e-20f;
 // Same solution: |p_i - p_i*| < max(MANIFOLD_SAME d_i, MANIFOLD_ULPS r_i), d_i = |p_i - p_i-1|,
 // r_i = |p_i| + |dp/du| + |dp/dv| >= |corners|; converged: sum |C_i|^2 < sum (MANIFOLD_EPS + MANIFOLD_ULPS r_i / d_i)^2
 static const float MANIFOLD_SAME = 1e-4f;
@@ -1784,6 +1790,13 @@ func lightLeaf<S: IScene>(scene: S, slot: uint, out held: bool) -> uint4 {
     return leaf;
 }
 
+// Whether SMS draws the light met: one the tree doesn't hold is the path tracer's
+func manifoldDraws<S: IScene>(scene: S, hit: Hit) -> bool {
+    let slot: uint = scene.lightSlot(hit); var held: bool = false;
+    if (slot != UINT_MAX && scene.lightBounds(0u).phi > 0.0f) lightLeaf(scene, slot, held);
+    return held;
+}
+
 // Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
 // 2 h before p, h = dot(p - center, dir), nearer than the vertex; a flat or soft lamp is met once
 func lampLeft<S: IScene>(scene: S, HELD hit: Hit, p: float3, dir: float3, from: float3) -> bool {
@@ -2796,6 +2809,16 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
         && material.roughness * material.roughness == c.alpha[i];
 }
 
+// Where a path's ray set out from x for casters, lifted off its face, and those it met; kind: is_surface, 4 k
+public struct ManifoldPoint { public float2 uv; public uint instance_index, triangle_index; }
+public struct ManifoldTrail {
+    public float3 x; public uint kind; public float wavelength; public ManifoldPoint at[MANIFOLD_CHAIN];
+}
+func manifoldTrail(x: float3, kind: uint) -> ManifoldTrail {
+    var trail: ManifoldTrail = {}; trail.x = x; trail.kind = kind;
+    return trail;
+}
+
 // What the trials of one solve share, x where its rays set out
 struct ManifoldAim { float3 x; bool is_surface; float3 axis, ref; float3 L_vec; bool is_distant; Hit L_hit; uint most; }
 func manifoldAim(x: float3, is_surface: bool, L_vec: float3, is_distant: bool, L_hit: Hit) -> ManifoldAim {
@@ -2965,6 +2988,49 @@ func manifoldStar<S: IScene>(scene: S, k: uint, steps: ManifoldStep[MANIFOLD_CHA
     // n (n^2 - 1) / 3
     let m: float = float(MANIFOLD_SURE_TRIALS); let n: float = float(counted);
     return contrib * (1.0f + min(n, m) + max(n * (n * n - 1.0f) - m * (m * m - 1.0f), 0.0f) / (3.0f * m * (m - 1.0f)));
+}
+
+// Whether SMS finds the light that a path met through casters again within MANIFOLD_TRIALS + 1 trials: P = 1 - (1 - p)^(T + 1),
+// the share of it manifoldSolve brings, so that a path not found again brings the rest. Its own points are the solution, of
+// the facets m_i = C_i about n_i it met, a smooth face's too, C_i 0 but for the lifts and rounding of its rays
+[noinline] public func manifoldAgain<S: IScene>(scene: S, trail: ManifoldTrail, light: float3, lit: Hit, seed: uint) -> bool {
+    var rng: uint = seed; var L_vec: float3 = light; var is_distant: bool = lit.instance_index == UINT_MAX;
+    let is_surface: bool = (trail.kind & 1u) != 0u;
+    var c: ManifoldChain = {}; c.wavelength = trail.wavelength;
+    var from: float3 = trail.x;
+    c.k = trail.kind >> 2u;
+    for (var i: uint = 0u; i < c.k; i++) {
+        let at: ManifoldPoint = trail.at[i];
+        c.hits[i] = Hit(at.uv, at.instance_index, at.triangle_index, 0u, 0.0f);
+        manifoldCaster(scene, c.hits[i], i, from, false, c, rng);
+        c.m[i] = float3(0.0f, 0.0f, 1.0f); from = manifoldPoint(scene, c.hits[i]);
+    }
+    // A soft lamp's disk is met, its sphere sampled: where the ray enters it, or from within
+    // leaves it; at the rim, missed by rounding, its nearest point
+    var held: bool;
+    if (flatLampsFeature() && scene.lampsUsed() && lit.is_point_light == 1u && !is_distant
+        && lightLeaf(scene, scene.lightSlot(lit), held).w == 3u) {
+        let lamp: Light = scene.light(lit.instance_index); let way: float3 = normalize(light - from);
+        let near: float3 = from + dot(lamp.position - from, way) * way - lamp.position; let d2: float = dot(near, near);
+        let r2: float = lamp.variance * lamp.variance; let within: bool = dot(from - lamp.position, from - lamp.position) < r2;
+        L_vec = lamp.position + select(near * (lamp.variance * rsqrt(max(d2, LEAST_NORMAL))),
+            near + select(-1.0f, 1.0f, within) * sqrt(max(r2 - d2, 0.0f)) * way, d2 < r2);
+    }
+    let solve: ManifoldAim = manifoldAim(trail.x, is_surface, L_vec, is_distant, lit);
+    var steps: ManifoldStep[MANIFOLD_CHAIN] = {}; var err2: float; var facing: bool;
+    var duv: float2[MANIFOLD_CHAIN]; var solvable: bool;
+    if (!manifoldChainEval(scene, solve.x, L_vec, is_distant, solve.ref, c, steps, err2, facing) || !facing
+        || !(manifoldChainStep(c.k, steps, duv, solvable) > MANIFOLD_FOLD)) return false;
+    for (var i: uint = 0u; i < c.k; i++) c.m[i] = float3(steps[i].C, sqrt(max(1.0f - dot(steps[i].C, steps[i].C), 0.0f)));
+    var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
+    manifoldStar(scene, c.k, steps, star, dup_tol2);
+    // MANIFOLD_TRIALS, as no chain is longer, but no constant: by one NVIDIA's compiler writes all nine out, whose
+    // frames OptiX keeps each, 40 KB of a thread's stack
+    let trials: uint = select(MANIFOLD_TRIALS, 0u, c.k > MANIFOLD_CHAIN);
+    for (var t: uint = 0u; t <= trials; t++) {
+        if (manifoldFinds(scene, solve, c, star, dup_tol2, rng)) return true;
+    }
+    return false;
 }
 
 // cos_theta_o = -1: no cone culling, casters bend light from any side
