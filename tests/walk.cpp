@@ -2451,5 +2451,23 @@ int main() {
         }
         sky = 1, summing = sun = false, bounces = 0, sun_pos = SUN;
     }
+    {
+        // An escape to the sky past no fog is no path of a pixel in fog that scatters
+        scene = {{center, 1, false, lambert(1, 0), 1, false, none}}, bounces = 4;
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        furnace("white sphere, kept", camera, center, 0.3f, 1, failed);
+        keeping = nullptr, camera_fog = {scaled(ONE, 0.2f), scaled(ONE, 0.2f)};
+        int connected = 0, shifted = 0;
+        for (const auto& [dom, r] : paths) {
+            if ((r.path >> 10 & 3) != 3) continue;
+            Selection sel = {};
+            connected++, shifted += walk_hook(dom, r, true, 1, &sel).f[0] > 0;
+        }
+        failed += connected < 100 || shifted > 0;
+        printf("escapes replayed in fog: %d of %d shifted%s\n", shifted, connected, connected < 100 || shifted ? "  FAILED"
+            : "");
+        camera_fog = none, bounces = 64;
+    }
     return failed;
 }
