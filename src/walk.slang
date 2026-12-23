@@ -1638,26 +1638,36 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     let front: bool = dot(context.side, dir) > 0.0f;
     // Out of subsurface scattering, by the switch of diffuse light (crossMedium)
     let skin: bool = is_inside && surfaceEncloses(surface) && withinSubsurface(scene, surfaceVolume(surface).g);
-    var passed: float3[3];
-    var asked: uint = 0u;
+    var passed: float3[4] = {float3(1.0f), float3(1.0f), float3(1.0f), float3(1.0f)};
+    var kinds: uint[6];
+    var lobes: uint[3];
+    var due: uint = 0u;
     for (var i: uint = 0u; i < 6u; i++) {
+        kinds[i] = 3u;
         if (pdfs[i] > 0.0f && any(terms[i] != float3(0.0f))) {
             // A metal's slot 0 is glossy
             let lobe: uint = select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !far);
             // A diffuse lobe reaches past the face by its translucent share alone
-            let kind: uint = select(bounceKind(lobe, i == 0u && far), BOUNCE_DIFFUSE, skin);
-            if (((asked >> (kind / 6u)) & 1u) == 0u) {
-                // A diffuse lobe's by the shadow rays' switch, what the vertex lies in too
-                let outside: bool = kind != BOUNCE_DIFFUSE && scene.insideVeiled(ray, kind);
-                passed[kind / 6u] = scene.lobeTransmittance(ray,
-                    select(select(context.extinction_behind, context.extinction_front, front), float3(0.0f), outside),
-                    select(select(context.fillings.xy, context.fillings.zw, front), uint2(UINT_MAX), outside), random_state, context.depth, context.lobe,
-                    lobeRead(lobe), kind, context.surface && !context.fiber, context.length, context.width);
-                asked |= 1u << (kind / 6u);
-            }
-            terms[i] *= passed[kind / 6u];
+            kinds[i] = select(bounceKind(lobe, i == 0u && far), BOUNCE_DIFFUSE, skin) / 6u;
+            if (((due >> kinds[i]) & 1u) == 0u) lobes[kinds[i]] = lobe;
+            due |= 1u << kinds[i];
         }
     }
+    // Over the kinds due alone, so that the rays stand once in the program: OptiX copies what traces into every call,
+    // and a loop of a fixed count is unrolled into as many
+    while (due != 0u) {
+        let which: uint = select(select(2u, 1u, (due & 2u) != 0u), 0u, (due & 1u) != 0u);
+        let kind: uint = which * 6u;
+        // A diffuse lobe's by the shadow rays' switch, what the vertex lies in too
+        let outside: bool = kind != BOUNCE_DIFFUSE && scene.insideVeiled(ray, kind);
+        passed[which] = scene.lobeTransmittance(ray,
+            select(select(context.extinction_behind, context.extinction_front, front), float3(0.0f), outside),
+            select(select(context.fillings.xy, context.fillings.zw, front), uint2(UINT_MAX), outside), random_state,
+            context.depth, context.lobe, lobeRead(lobes[which]), kind, context.surface && !context.fiber,
+            context.length, context.width);
+        due &= due - 1u;
+    }
+    for (var i: uint = 0u; i < 6u; i++) terms[i] *= passed[kinds[i]];
 }
 
 [noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3
