@@ -2510,12 +2510,20 @@ func manifoldLive(v: ManifoldVertex, c: ManifoldChain, kind: uint) -> bool {
     return v.b + c.k <= v.last_b && withinLimits(counts, v.limits);
 }
 
-// Solution vertex material == the seed's: lobe, ior(λ), alpha
+// Solution vertex material == the seed's: lobe, ior(λ), and rough where the seed's is
 func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
     let ior: float = select(material.ior, dispersedIor(material.ior, material.dispersion, c.wavelength),
         c.wavelength > 0.0f);
     return (material.transmission > 0.0f && material.ior != 1.0f) == c.refracting[i] && ior == c.ior[i]
-        && material.roughness * material.roughness == c.alpha[i];
+        && (material.roughness > 0.0f) == (c.alpha[i] > 0.0f);
+}
+// D_alpha(m) / D_seed(m) of m drawn by the seed's roughness where a solution's own is another, as painted:
+// D = alpha^2 / (PI * (alpha^2 * m.z^2 + m.x^2 + m.y^2)^2)
+func manifoldRoughnessShare(alpha: float, seed: float, m: float3) -> float {
+    if (alpha == seed) return 1.0f;
+    let sin2: float = dot(m.xy, m.xy); let z2: float = m.z * m.z;
+    let ratio: float = alpha * (seed * seed * z2 + sin2) / (seed * (alpha * alpha * z2 + sin2));
+    return ratio * ratio;
 }
 
 // Unbiased SMS solver connecting vertex v through a refractive/reflective caster, or a chain of them, to light L
@@ -2626,7 +2634,8 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
             let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, st.p, shading, wi_x, length(seg1));
             if (surf_p.skip || !manifoldSameCaster(surf_p.material, c, i)) return float3(0.0f);
             let mat_p: Material = surf_p.material;
-            let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i], shading) * surfaceCoverage(surf_p);
+            let w_p: float3 = manifoldBSDFWeight(st, mat_p, c.refracting[i], shading) * (surfaceCoverage(surf_p)
+                * manifoldRoughnessShare(mat_p.roughness * mat_p.roughness, c.alpha[i], c.m[i]));
             if (all(w_p == float3(0.0f))) return float3(0.0f);
             let t1: float3 = scene.manifoldSegment(Ray(p_start, seg1 / max(length(seg1), LEAST_NORMAL)), shadowLength(seg1),
                 ext_1, fill_1, hash(shading ^ 0x5bd1e995u), seen_b + i, lobe_p, surface, seg1_len,

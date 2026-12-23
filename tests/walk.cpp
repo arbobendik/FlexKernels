@@ -21,6 +21,7 @@ static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_ma
 static bool mesh_encloses = false, manifold_on = false, subsurface = false;
 static bool mesh_mirrored = false;  // The mesh's faces against its corners' order, as an object's mirrored by its transform
 static bool mesh_halved = false;  // The mesh of IOR 1.2 where its first corner lies at x < 0, a material of its own
+static bool mesh_painted = false;  // The mesh's roughness painted, 0.15 to 0.45
 static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
 static uint32_t mesh_light = 0xFFFFFFFFu;  // The mesh's triangle glowing by 5, the light tree's one light
 static int kind_glowing = -1;  // The sphere that glows by the ray meeting it: 1 a camera's, 0.5 a diffuse, else 0
@@ -185,6 +186,10 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const V ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z) : normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
         Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
         if (mesh_halved && tr.p[0].x < 0) surface.material.ior = 1.2f;
+        if (mesh_painted) {
+            const V on = tr.p[0] + scaled(tr.p[1] - tr.p[0], hit.uv.x) + scaled(tr.p[2] - tr.p[0], hit.uv.y);
+            surface.material.roughness = 0.3f + 0.15f * sinf(3 * on.x) * sinf(3 * on.y);
+        }
         if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
         if (hit.triangle_index == mesh_light) surface.material.emissive = scaled(ONE, 5);
         return surface;
@@ -2924,6 +2929,11 @@ int main(int argc, char** argv) {
                 check(clears ? "half clear veil in a pane" : "half covering veil in a pane", under, down, 1, 1 << 14, false, false,
                     0.5 * exact({1, 2}));
             }
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            // Its roughness painted, another at every solution than where its seed fell
+            mesh_painted = true;
+            check("pane of painted roughness", under, down, 1, 1 << 16);
+            mesh_painted = false;
             // The pane coloured by each ray's length to it and by its side, as glass reading Ray Length and Backfacing
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
             mesh_tinted = true;
