@@ -1074,7 +1074,8 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
             lamp_behind += start && dotv(dir, n) <= 0;
         } else {
             lamp_behind += start && dotv(scaled(dir, -1), l.axis) < l.cone - 1e-5f;
-            lamp_off += l.shape == 0 ? fabsf(lengthv(d) - l.r) > 1e-4f * l.r
+            // A ball's start lies within it by twice the rounding of its coordinates (offFace)
+            lamp_off += l.shape == 0 ? fabsf(lengthv(d) - l.r) > 1e-4f * l.r + 4e-6f * (lengthv(l.c) + l.r)
                 : lengthv(d) > l.r * (1 + 1e-5f) || start && fabsf(dotv(d, unit(dir))) > 1e-4f * l.r;
         }
         lamp_starts += start;
