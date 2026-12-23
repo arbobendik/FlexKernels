@@ -10,13 +10,14 @@
 // the box and the camera, q one of coloured extinction and g -0.5, each also run with Cycles' volume bounces limited
 // to 0 and 1 and with 3 transparent passes (fkBounceLimits); r f's glass dispersive; 1 and 2 c's block and the back
 // wall scattering and passing rays straight on, 1 a mix of Lambert, Transparent (0.27) and rough metal, 2 half
-// transmitting at IOR 1; 3 a ball of that and translucent about a lamp, its image known; 8 two sheets of
-// glowing glass so near that a ray leaving one starts on the other, meeting it no distance from there; 9 a's right
-// wall with normals painted into it; A a wall alone under a pane of clear glass and a sun of 0.01 degrees, its image
-// known; C two clear panes before a glowing wall, seen past a diffuse wall's edge and lighting that wall by a mirror
-// alone: black with 1 transparent pass, as each path to the light takes 2; K two hollow balls of glass as good as
-// smooth, of roughness 0.003 and 0.01; B under j's sky, below a slab of glass that passes shadow rays straight, tinted; D thin fog
-// and E a matte floor under a small bright sky, below a pane black to all but shadow rays, their light known.
+// transmitting at IOR 1; 3 a ball of that and translucent about a lamp, its image known; 8 two sheets of glowing glass
+// so near that a ray leaving one starts on the other, meeting it no distance from there; 9 a's right wall with normals
+// painted into it; A a wall alone under a pane of clear glass and a sun of 0.01 degrees, its image known; C two clear
+// panes before a glowing wall, seen past a diffuse wall's edge and lighting that wall by a mirror alone: black with 1
+// transparent pass, as each path to the light takes 2; K two hollow balls of glass as good as smooth, of roughness
+// 0.003 and 0.01; B under j's sky, below a slab of glass that passes shadow rays straight, tinted; D thin fog and E a
+// matte floor under a small bright sky, below a pane black to all but shadow rays, their light known; G p's fog over a
+// plate with a clear volume under it.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -228,7 +229,7 @@ static float lift = 1e-4f;  // Of a ray's start off its surface
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f;
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    volumes = id == 'p' || id == 'q', dispersion_on = id == 'r';
+    volumes = id == 'p' || id == 'q' || id == 'G', dispersion_on = id == 'r';
     backfacing_black = id == 't', apart = strchr("BDE", id);
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
@@ -281,7 +282,7 @@ static void buildScene(char id) {
     } else {
         const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
             green = wall(V(0.1f, 0.5f, 0.1f));
-        const bool open = id == 'j' || id == 'l' || id == 'B';
+        const bool open = strchr("jlB", id);
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
         if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
@@ -486,14 +487,22 @@ static void buildScene(char id) {
             addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
                 V(0, -1, 0));
         }
-        if (id == 'p' || id == 'q') {
+        if (id == 'G') {
+            // In p's fog a plate over the floor, under it a clear volume, whose face is the first the light's rays meet
+            addQuad(2, V(-0.9f, -0.5f, -0.9f), V(0.9f, -0.5f, -0.9f), V(0.9f, -0.5f, 0.9f), V(-0.9f, -0.5f, 0.9f),
+                white, V(0, 1, 0));
+            const uint32_t first = uint32_t(tris.size());
+            addBox(3, V(0, -0.75f, 0), V(0.8f, 0.1f, 0.8f), 0, glass(1.0f));
+            for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true;
+        }
+        if (id == 'p' || id == 'q' || id == 'G') {
             // A homogeneous medium filling the box and the camera: a closed volume of IOR 1 faces just inside the
             // walls, the light within it, reaching past the camera at z = 3.5; past its faces no medium
-            const V extinction = id == 'p' ? V(0.4f, 0.4f, 0.4f) : V(0.2f, 0.4f, 0.6f);
-            Medium medium = Medium{id == 'p' ? V(0.3f, 0.3f, 0.3f) : scaled(extinction, 0.5f), extinction};
-            medium.g = id == 'p' ? 0.3f : -0.5f;
+            const V extinction = id != 'q' ? V(0.4f, 0.4f, 0.4f) : V(0.2f, 0.4f, 0.6f);
+            Medium medium = Medium{id != 'q' ? V(0.3f, 0.3f, 0.3f) : scaled(extinction, 0.5f), extinction};
+            medium.g = id != 'q' ? 0.3f : -0.5f;
             const uint32_t first = uint32_t(tris.size());
-            addBox(2, V(0, 0, 1.501f), V(0.998f, 0.998f, 2.499f), 0, glass(1.0f));
+            addBox(uint32_t(offsets.size()), V(0, 0, 1.501f), V(0.998f, 0.998f, 2.499f), 0, glass(1.0f));
             for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = medium;
             camera_medium = medium;
         }
@@ -1305,7 +1314,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEK" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGK" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1329,7 +1338,7 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = ranks() + densities();
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEK", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGK", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
