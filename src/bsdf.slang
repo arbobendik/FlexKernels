@@ -50,7 +50,7 @@ __extern_cpp public struct Material {
     // (w, w * Size, w * Smooth) of a Toon BSDF taking weight |w|, glossy for w < 0
     __extern_cpp public float3 toon = float3(0.0f);
 #endif
-    // Scale over Abbe number of the spread of the IOR by wavelength, 0 for none
+    // Scale over Abbe number of the spread of the IOR by wavelength, 0 for none; below 0 a sheet of no thickness (isThin)
     __extern_cpp public float dispersion = 0.0f;
     // Coat weight, roughness, ior and tint
     __extern_cpp public float coat = 0.0f;
@@ -418,6 +418,7 @@ FEATURE(anisotropyUsed, ON_GLSL("(ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
 FEATURE(translucencyUsed, ON_GLSL("(TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
 FEATURE(coatUsed, ON_GLSL("(COAT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
+FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
 // Whether some surface is rough and clear or a metal of anisotropy: a walk's consumer without any leaves out what their
 // facets bounce on, so that a wrong no loses that light
 #ifdef FK_NOISE_LINKED
@@ -440,8 +441,14 @@ extern public bool fkRoughGlassUsed();
 #ifdef FK_TOON
 // Whether any surface's diffuse is rough; on CUDA the consumer's FK_ROUGH_DIFFUSE, true where it defines none, before the
 // PTX, in which a roughness that is 0 everywhere still leaves the term
+#ifdef FK_NOISE_LINKED
+extern public bool fkRoughDiffuseUsed();
+#endif
 [ForceInline] func roughDiffuseUsed() -> bool {
     __target_switch {
+#ifdef FK_NOISE_LINKED
+    case spirv: return fkRoughDiffuseUsed();
+#endif
     case cuda:
         __requirePrelude("#ifndef FK_ROUGH_DIFFUSE\n#define FK_ROUGH_DIFFUSE true\n#endif\n");
         __intrinsic_asm "(FK_ROUGH_DIFFUSE)";
@@ -449,6 +456,22 @@ extern public bool fkRoughGlassUsed();
     }
 }
 #endif
+// Whether some surface is a sheet of no thickness (isThin)
+#ifdef FK_NOISE_LINKED
+extern public bool fkThinUsed();
+#endif
+[ForceInline] public bool thinUsed() {
+    __target_switch {
+#ifdef FK_NOISE_LINKED
+    case spirv: return fkThinUsed();
+#endif
+#ifdef FK_RESTIR_PASSES
+    case cuda: __intrinsic_asm "fcptThinUsed()";
+#endif
+    case cpp: return true;
+    default: return false;
+    }
+}
 // Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
 [ForceInline] public bool absorptiveUsed() {
     __target_switch {
@@ -624,6 +647,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return mul(v, tbn);
 }
 
+// Tangent of the angle between a face's normal and a corner's of any length: 0 where they are alike, where an acos of
+// their cosine, 1 - 2^-24 by rounding, gives 3.5e-4
+[ForceInline] func tilt(geometry_n: float3, n: float3) -> float {
+    return length(cross(geometry_n, n)) / max(abs(dot(geometry_n, n)), LEAST_NORMAL);
+}
+
 // Offset along the smooth normal to prevent unnatural hard shadow / reflection borders due to the difference
 // between the smooth normal and geometry
 [CudaDeviceExport] public func geometryOffset(t0: float3, t1: float3, t2: float3, n0: float3, n1: float3, n2: float3, geometry_n: float3, uvw: float3, position: float3) -> float {
@@ -632,10 +661,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let edge3: float3 = t2 - t1;
     let min_edge_length: float = min(length(edge1), min(length(edge2), length(edge3)));
     let diffs: float3 = float3(distance(position, t0), distance(position, t1), distance(position, t2));
-    let angles: float3 = acos(min(abs(float3(dot(geometry_n, normalize(n0)), dot(geometry_n, normalize(n1)),
-        dot(geometry_n, normalize(n2)))), float3(1.0f)));
-    // Limit angles to 45 degrees
-    let angle_tan: float3 = clamp(tan(angles), float3(0.0f), float3(PI * 0.25f));
+    // At most that of 38 degrees
+    let angle_tan: float3 = min(float3(tilt(geometry_n, n0), tilt(geometry_n, n1), tilt(geometry_n, n2)),
+        float3(PI * 0.25f));
     // Keep geometry offset within reasonable range
     return clamp(dot(diffs * angle_tan, uvw), 0.0f, min_edge_length * 0.125f);
 }
@@ -686,7 +714,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // out_dir's half vector, facing n_i: refractive half-vector (eq. 16) refracted, else reflective half-vector
     var ggx_n: float3 = float3(0.0f);
     if (refracted) {
-        ggx_n = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
+        ggx_n = crossedHalf(v, out_dir, n_i, eta_i, eta_o, material);
     } else {
         ggx_n = reflectedHalf(in_dir, out_dir);
     }
@@ -705,6 +733,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         if (refracted) {
             // Refraction
             pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o);
+            if (isThin(material)) pdfs[1] = thinPDF(v, out_dir, n_i, alpha, frame, w);
             throughputs[1] = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), material, w);
         } else {
             // Reflection at out_dir's reflective half vector
@@ -865,6 +894,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var G1_l: float = 0.0f;
     if ((1.0f - material.transmission) * (1.0f - material.metallic) > 0.0f) {
         G1_l = maskingG1(reflect(in_dir, ggx_n), n_i, 1.0f, material.roughness * material.roughness, frame);
+    }
+    // A thin sheet's reflection is a closure of its own beside it
+    if (isThin(material)) {
+        return HalfTerms(v_dot_h, thinned(reflect(in_dir, ggx_n), n_i), float3(0.0f), G1_l);
     }
     return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l);
 }
@@ -1531,7 +1564,44 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // G = G1_v * G1_l
     // => throughput = refract_weight * G1_l * sqrt(albedo)
     // ior = 1 => G1_l = 1
-    return w.refract_weight * select(G1_l, 1.0f, material.ior == 1.0f) * sqrt(material.albedo) / w.p_refract;
+    // thin => the density of what leaves, all of it: throughput = refract_weight * sqrt(albedo)
+    var masking: float = select(G1_l, 1.0f, material.ior == 1.0f);
+    if (isThin(material)) masking = 1.0f;
+    return w.refract_weight * masking * sqrt(material.albedo) / w.p_refract;
+}
+
+// A sheet of no thickness (thin): its refraction is the GGX reflection mirrored through it, what the reflection sends
+// into the sheet left there, so that all of it leaves behind
+[ForceInline] public func isThin(material: Material) -> bool {
+    return thinUsed() && material.dispersion < 0.0f;
+}
+// The refraction's half vector of out_dir, a thin sheet's the reflection's toward out_dir mirrored
+[ForceInline] public func crossedHalf(v: float3, out_dir: float3, n_i: float3, eta_i: float, eta_o: float,
+    material: Material) -> float3 {
+    if (isThin(material)) {
+        return normalize(v + out_dir - 2.0f * dot(out_dir, n_i) * n_i);
+    }
+    return refractedHalf(v, out_dir, n_i, eta_i, eta_o);
+}
+// l behind n_i's sheet, on whichever side of it: l - (n_i_dot_l + |n_i_dot_l|) * n_i
+[ForceInline] func thinned(l: float3, n_i: float3) -> float3 {
+    return l - (dot(l, n_i) + abs(dot(l, n_i))) * n_i;
+}
+// PDF = p_refract * (PDF_REFLECT(l mirrored) + PDF_REFLECT(l)), the reflection's densities of both that leave as l
+[CudaDeviceExport] public func thinPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
+    w: Weights) -> float {
+    if (!(dot(l, n_i) < 0.0f)) {
+        return 0.0f;
+    }
+    return w.p_refract * (reflectedPDF(v, l - 2.0f * dot(l, n_i) * n_i, n_i, alpha, frame)
+        + reflectedPDF(v, l, n_i, alpha, frame));
+}
+// PDF_VNDF(h) / (4 * v_dot_h), h the half vector of v and l, 0 where it lies below n_i's plane
+[ForceInline] func reflectedPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame) -> float {
+    let h: float3 = normalize(v + l);
+    let v_dot_h: float = dot(v, h);
+    let pdf_h: float = vndfPDF(v, h, n_i, dot(n_i, v), alpha, frame, v_dot_h);
+    return select(0.0f, pdf_h / (4.0f * v_dot_h), pdf_h > 0.0f);
 }
 
 // Refractive case of sampleBSDF, through its half vector ggx_n
@@ -1674,7 +1744,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     // Refractive case
     if (u - toon_share < w.p_diffuse + w.p_refract) {
-        return refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+        var sampled: SampleBSDF = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+        if (isThin(material)) sampled.pdf = thinPDF(v, sampled.unit_direction, n_i, alpha, frame, w);
+        return sampled;
     }
     // Otherwise assume reflective case.
     return reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
@@ -1684,7 +1756,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 static const uint STREAM_FACETS = 640u;
 [CudaDeviceExport] public func bouncesOn(material: Material, eta_i: float, eta_o: float) -> bool {
     return roughGlassUsed() && ((material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f
-        && eta_i != eta_o) || brushedMetal(material));
+        && eta_i != eta_o && !isThin(material)) || brushedMetal(material));
 }
 // Whether anisotropicFrame stretches a metal's facets
 [ForceInline] func brushedMetal(material: Material) -> bool {
@@ -1957,26 +2029,6 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return dot(rgb, a + (b - a) * (x - float(i)));
 }
 
-// The material at λ: each colour its reflectance at λ, emission its radiance at λ, in all three channels
-[CudaDeviceExport] public func atWavelength(material: Material, wavelength: float) -> Material {
-    var at: Material = material;
-    at.albedo = float3(upsample(material.albedo, wavelength));
-    at.emissive = float3(upsample(material.emissive, wavelength));
-    at.absorption = float3(upsample(material.absorption, wavelength));
-    at.specular_tint = float3(upsample(material.specular_tint, wavelength));
-    at.translucent = float3(upsample(material.translucent, wavelength));
-    at.sheen = float3(upsample(material.sheen, wavelength));
-    at.coat_tint = float3(upsample(material.coat_tint, wavelength));
-    return at;
-}
-
-// The material's colours at the path's wavelength past its first dispersive hit, its own before (wavelength 0)
-[CudaDeviceExport] public func pathMaterial(material: Material, wavelength: float) -> Material {
-    var at: Material;
-    if (wavelength > 0.0f) at = atWavelength(material, wavelength); else at = material;
-    return at;
-}
-
 // Indices at the path's wavelength past its first dispersive hit, at the material's IOR before (wavelength 0)
 [CudaDeviceExport] public func wavelengthEta(material: Material, n_dot_v: float, wavelength: float) -> float2 {
     var refractive: Material = material;
@@ -1986,8 +2038,8 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return vertexEta(refractive, n_dot_v);
 }
 
-// Colour at accumulation: f_c = w_c(λ) / p(λ) * upsample(f, λ), f a spectral path's throughput times the radiance
-// it meets; RGB paths (wavelength 0) unchanged
+// Colour at accumulation: f_c = w_c(λ) / p(λ) * upsample(f, λ), f the light a path of λ's indices brings by the scene's
+// three colours: E_λ[f_c] = f_c, so that tints and media multiply as on any path; of wavelength 0 unchanged
 [CudaDeviceExport] public func pathColor(f: float3, weight: float3, wavelength: float) -> float3 {
     if (wavelength > 0.0f) {
         return weight * upsample(f, wavelength);
@@ -2260,9 +2312,8 @@ public func closureWeight(offset: uint, k: uint) -> float {
         return;
     }
     for (var k: uint = 0u; k < count; k++) {
-        let closure: Material = closureMaterial(offset, k);
-        let material: Material = pathMaterial(closure, wavelength);
-        let eta: float2 = wavelengthEta(closure, dot(n, negate(in_dir)), wavelength); // Its own IOR's
+        let material: Material = closureMaterial(offset, k);
+        let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
         float3 throughputs[6];
         float lp[6];
         BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state),
@@ -2299,9 +2350,8 @@ public func closureWeight(offset: uint, k: uint) -> float {
     var total: float = 0.0f;
     for (var k: uint = 0u; k < count; k++) total += closureWeight(offset, k);
     for (var k: uint = 0u; k < count; k++) {
-        let closure: Material = closureMaterial(offset, k);
-        let material: Material = pathMaterial(closure, wavelength);
-        let eta: float2 = wavelengthEta(closure, dot(n, negate(in_dir)), wavelength);
+        let material: Material = closureMaterial(offset, k);
+        let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength);
         let weight: float = closureWeight(offset, k);
         if (weight > 0.0f && bouncesOn(material, eta.x, eta.y)) f += select(weight, total, sky) * glassToward(in_dir,
             out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state), random_state,
@@ -2355,9 +2405,8 @@ struct ClosurePick {
 #ifdef FK_BDPT
     picked.index = pick;
 #endif
-    let closure: Material = closureMaterial(offset, pick);
-    picked.material = pathMaterial(closure, wavelength);
-    picked.eta = wavelengthEta(closure, dot(smooth_n, negate(in_dir)), wavelength);
+    picked.material = closureMaterial(offset, pick);
+    picked.eta = wavelengthEta(picked.material, dot(smooth_n, negate(in_dir)), wavelength);
     picked.facets = drawFacets(in_dir, smooth_n, picked.material, random_state);
     return picked;
 }
@@ -2369,7 +2418,7 @@ struct ClosurePick {
     for (var k: uint = 0u; k < count; k++) {
         let closure: Material = closureMaterial(offset, k);
         let eta: float2 = wavelengthEta(closure, n_dot_v, wavelength);
-        nee = nee || neeDecision(pathMaterial(closure, wavelength), n_dot_v, eta.x, eta.y);
+        nee = nee || neeDecision(closure, n_dot_v, eta.x, eta.y);
     }
     return nee;
 }
