@@ -59,6 +59,10 @@ __extern_cpp public struct Material {
     __extern_cpp public float3 coat_tint = float3(1.0f);
     // Coat normal, the shading normal where 0
     __extern_cpp public float3 coat_normal = float3(0.0f);
+#ifdef FK_TOON
+    // Blender's roughness of the diffuse, in [0, 1], Lambert's at 0
+    __extern_cpp public float diffuse_roughness = 0.0f;
+#endif
 };
 
 __extern_cpp public struct SampleBSDF {
@@ -450,6 +454,24 @@ extern public bool fkRoughGlassUsed();
     default: return true;
     }
 }
+#ifdef FK_TOON
+// Whether any surface's diffuse is rough; on CUDA the consumer's FK_ROUGH_DIFFUSE, true where it defines none, before the
+// PTX, in which a roughness that is 0 everywhere still leaves the term
+#ifdef FK_NOISE_LINKED
+extern public bool fkRoughDiffuseUsed();
+#endif
+[ForceInline] func roughDiffuseUsed() -> bool {
+    __target_switch {
+#ifdef FK_NOISE_LINKED
+    case spirv: return fkRoughDiffuseUsed();
+#endif
+    case cuda:
+        __requirePrelude("#ifndef FK_ROUGH_DIFFUSE\n#define FK_ROUGH_DIFFUSE true\n#endif\n");
+        __intrinsic_asm "(FK_ROUGH_DIFFUSE)";
+    default: return true;
+    }
+}
+#endif
 // Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
 [ForceInline] public bool absorptiveUsed() {
     __target_switch {
@@ -704,7 +726,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Diffuse
     if (diffuse_on && w.p_diffuse > 0.0f) {
         pdfs[0] = diffusePDF(n_i_dot_l, abs(n_dot_v), material, w);
-        throughputs[0] = diffuseBSDF(out_dir, n_i, material, w);
+        throughputs[0] = diffuseBSDF(out_dir, v, n_i, material, w);
     }
     // The VNDF's density of the half vector for the refraction and the reflection alone, where its lobe has a share
     if (select(w.p_reflect, w.p_refract, refracted) > 0.0f) {
@@ -1318,7 +1340,45 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
         alpha > 0.0f && v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
 }
 
-[CudaDeviceExport] public func diffuseBSDF(l: float3, n_i: float3, material: Material, w: Weights) -> float3 {
+#ifdef FK_TOON
+// (c - G(mu) / PI) / k of roughDiffuse, the light one bounce loses toward mu over its cosine mean
+// G(mu) = s * (acos(mu) - s * mu) + 2 / 3 * (s / mu * (1 - s^3) - s), s = sqrt(1 - mu^2), 1 - s^3 = mu^2 * (1 + s + s^2)
+//    / (1 + s)
+[ForceInline] func roughLoss(mu: float) -> float {
+    let s: float = sqrt(max(1.0f - mu * mu, 0.0f));
+    let g: float = s * (acos(min(mu, 1.0f)) - s * mu + 2.0f / 3.0f * (mu * (1.0f + s + s * s) / (1.0f + s) - 1.0f));
+    return (0.2877934f - g * INV_PI) / 0.2153052f;
+}
+
+// What a rough face's facets return of the light they send one another: of a leaf's what it passes too, as a share of a
+// white face is no darker colour
+[ForceInline] func roughColor(material: Material) -> float3 { return min(material.albedo + material.translucent, float3(1.0f)); }
+
+// lost of roughDiffuse
+[ForceInline] func roughLost(r: float) -> float { return 0.2153052f * r / (1.0f + 0.2877934f * r); }
+
+// A rough diffuse's BSDF over Lambert's: Fujii's Oren-Nayar and the bounces between its facets (Portsmouth, Kutz and
+// Hill 2024), as Blender's: white returns 1 toward every view, a color less than its albedo
+// t = v.l - n.v * n.l, over max(n.v, n.l) where > 0
+// single = A * (1 + r * t), A = 1 / (1 + r * c), c = 1 / 2 - 2 / (3 PI)
+// => its albedo E(mu) = A * (1 + r * G(mu) / PI), 1 - E(mu) = A * r * (c - G(mu) / PI)
+// => 1 - E's cosine mean = A * r * k = lost, k = c - 2 / 3 + 28 / (15 PI)
+// => f = single + albedo * (1 - lost) / (1 - albedo * lost) * (1 - E(n.v)) * (1 - E(n.l)) / lost
+// Under a gloss, a coat and a sheen it is their share that a smooth diffuse gets of the view, so white returns as much
+[ForceInline] func roughDiffuse(l: float3, v: float3, n_i: float3, albedo: float3, r: float) -> float3 {
+    let mu_l: float = max(dot(n_i, l), 0.0f);
+    let mu_v: float = max(dot(n_i, v), 0.0f);
+    let t: float = dot(v, l) - mu_v * mu_l;
+    let a: float = 1.0f / (1.0f + 0.2877934f * r);
+    let lost: float = roughLost(r);
+    let single: float = a * (1.0f + r * select(t, t / max(max(mu_v, mu_l), LEAST_NORMAL), t > 0.0f));
+    let loss: float2 = float2(roughLoss(mu_v), roughLoss(mu_l));
+    return single + albedo * ((1.0f - lost) * lost * loss.x * loss.y) / (1.0f - albedo * lost);
+}
+#endif
+
+[CudaDeviceExport] public func diffuseBSDF(l: float3, v: float3, n_i: float3, material: Material, w: Weights)
+    -> float3 {
     // BSDF = diffuse_weight * albedo / PI
     // => BSDF * n_dot_l = diffuse_weight * albedo * n_dot_l / PI
 
@@ -1338,6 +1398,12 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind)
         * (select(material.albedo, material.translucent, behind) / side);
     if (!behind) f *= layersLight(w.gloss, l, n_i, max(dot(n_i, l), 0.0f), material);
+#ifdef FK_TOON
+    // Rough: * its BSDF over Lambert's, in front
+    if (!through && roughDiffuseUsed() && material.diffuse_roughness > 0.0f) {
+        f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness);
+    }
+#endif
     // A round metal's rebounces in front: + rebound * loss(l) / mean
     if (!through && w.round.y > 0.0f) {
         f += w.rebound * (w.round.y * metalLoss(w.round.x, dot(n_i, l)) / side);
@@ -1360,8 +1426,8 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 }
 
 // Diffuse case of sampleBSDF, u its draw over the base lobes
-[CudaDeviceExport] public func diffuseSample(u: float, n_i: float3, n_i_dot_v: float, material: Material, w: Weights,
-    random_state: uint) -> SampleBSDF {
+[CudaDeviceExport] public func diffuseSample(u: float, v: float3, n_i: float3, n_i_dot_v: float, material: Material,
+    w: Weights, random_state: uint) -> SampleBSDF {
     let random_d: float2 = drawPair(random_state, NOISE_DIR_1);
     // Sample cosine weighted hemisphere
     let cosine_hemisphere: float3 = sampleCosWeightedHemisphere(random_d.x, random_d.y);
@@ -1369,7 +1435,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let through: bool = u < w.p_diffuse * w.translucent_share;
     let toward: float = select(cosine_hemisphere.y, - cosine_hemisphere.y, through);
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
-    return SampleBSDF(dir, diffuseBSDF(dir, n_i, material, w), random_state, through,
+    return SampleBSDF(dir, diffuseBSDF(dir, v, n_i, material, w), random_state, through,
         select(diffuseLobe(material), LOBE_DIFFUSE, through),
         diffusePDF(toward, n_i_dot_v, material, w));
 }
@@ -1587,7 +1653,17 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 }
 
 // What a diffuse under a coat returns of even light
-[ForceInline] func coatDiffuse(material: Material) -> float3 { return material.albedo; }
+[ForceInline] func coatDiffuse(material: Material) -> float3 {
+    var diffuse: float3 = material.albedo;
+#ifdef FK_TOON
+    // Rough: of even light albedo * (1 - lost) / (1 - albedo * lost), roughDiffuse's cosine mean
+    if (roughDiffuseUsed() && material.diffuse_roughness > 0.0f) {
+        let lost: float = roughLost(material.diffuse_roughness);
+        diffuse *= (1.0f - lost) / (1.0f - roughColor(material) * lost);
+    }
+#endif
+    return diffuse;
+}
 
 // A base's light between it and the coat, summed over its bounces: it crosses the coat in, is returned by base, R_i of that by
 // the coat's inner face, across the coat and back each time, and leaves across it
@@ -1754,7 +1830,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let u: float = random_p.value - w.p_sheen_velvet - w.p_coat;
     // Diffuse case
     if (u < w.p_diffuse) {
-        return diffuseSample(u, n_i, n_i_dot_v, material, w, random_state);
+        return diffuseSample(u, v, n_i, n_i_dot_v, material, w, random_state);
     }
 #ifdef FK_TOON
     // Toon case
