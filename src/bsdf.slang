@@ -1839,16 +1839,18 @@ struct Toward {
 }
 
 // The reflection's and the sheen's half vector of out_dir
+// A half vector of the sum of its two directions, 0 where they cancel, to which no lobe has a density
+[ForceInline] func halfOf(sum: float3) -> float3 { return sum * rsqrt(max(dot(sum, sum), LEAST_NORMAL)); }
 [CudaDeviceExport] public func reflectedHalf(in_dir: float3, out_dir: float3) -> float3 {
     // Reflective half-vector
-    return normalize(negate(in_dir) + out_dir);
+    return halfOf(negate(in_dir) + out_dir);
 }
 
 // The refraction's half vector of out_dir, facing n_i
 [CudaDeviceExport] public func refractedHalf(v: float3, out_dir: float3, n_i: float3, eta_i: float, eta_o: float)
     -> float3 {
     // Refractive half-vector (eq. 16)
-    return facing(normalize(negate(eta_i * v + eta_o * out_dir)), n_i);
+    return facing(halfOf(negate(eta_i * v + eta_o * out_dir)), n_i);
 }
 
 // I = L * PI * radius^2, the sphere's projected area
