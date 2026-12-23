@@ -3920,7 +3920,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // light may reach the surface or a groove's other side
                 if (!arrived) {
                     if (around || (grooves && dot(surfaceRelief(surface), dir) > 0.0f)
-                        || (dot(surface.smooth_n, dir) > 0.0f && !wrongSide(is_inside, false, dir, surface.geometry_n)))
+                        || (dot(facing(surface.smooth_n, negate(ray.unit_direction)), dir) > 0.0f
+                            && !wrongSide(is_inside, false, dir, surface.geometry_n)))
                         radiance = skyRadiance(scene, ray.origin, surface, is_inside, dir, context, noiseAddress(r.seed, b));
                     else radiance = float3(0.0f);
                     if (all(radiance == float3(0.0f))) continue;
