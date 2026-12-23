@@ -190,8 +190,9 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
     var pdfs: float[6];
     if ((fullTarget() && surfaceClosureCount(faced) >= 2u)) {
         var density: float;
+        var rough: bool;
         closuresLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
-            wavelength, refracted, faced.random_state, terms, pdfs, density);
+            wavelength, refracted, faced.random_state, terms, pdfs, density, rough);
     } else {
         let material: Material = faced.material;
         BSDF(in_dir, out_dir, faced.smooth_n, material, eta.x, eta.y, refracted,
