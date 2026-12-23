@@ -86,6 +86,9 @@ struct TestScene : IScene {
     float3 manifoldCallable(ManifoldVertex v, uint seed, float3 throughput, float3 spectral_weight) {
         return manifoldSample(this, v, seed, throughput, spectral_weight);
     }
+    bool manifoldRefound(ManifoldTrail trail, float3 light, Hit lit, uint seed) {
+        return manifoldAgain(this, trail, light, lit, seed);
+    }
     float3 manifoldSegment(Ray ray, float l, inout float3 extinction, inout uint2 filling, uint random_state,
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light) {
         return shadowTransmittanceIn(ray, l, extinction, filling, random_state, depth, lobe, surface, length, width,
