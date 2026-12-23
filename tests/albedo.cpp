@@ -709,6 +709,21 @@ int main() {
         failed |= bad;
         printf("metal of albedo 1e-6 returns %.3g%s\n", x, bad ? "  FAILED" : "");
     }
+    {
+        // Seen along the face itself every draw is a number; and a clear face passes a light at 45 degrees under a smooth coat
+        // of index 1.5 whose normal lies in the face, both of the light's crossings at 45 degrees to it: 1 - F = 0.94976
+        int bad = 0;
+        for (const float metal : {0.0f, 1.0f}) for (const float clear : {0.0f, 1.0f}) for (unsigned i = 0; i < 1000; i++) {
+            const SampleBSDF s = sampleBSDF(V(-1, 0, 0), UP, {WHITE, BLACK, 0.5f, metal, clear, 1.5f, BLACK, WHITE, 1}, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
+            bad += !(isfinite(s.throughput.x) && isfinite(s.pdf) && isfinite(s.unit_direction.x));
+        }
+        Material clear = {WHITE, BLACK, 0, 0, 1, 1, BLACK, WHITE, 1};
+        clear.coat = 1, clear.coat_roughness = 0, clear.coat_ior = 1.5f, clear.coat_tint = WHITE, clear.coat_normal = V(1, 0, 0);
+        const float x = occluderTransmittance(V(0.7071068f, 0, 0.7071068f), UP, clear, 1).x;
+        const bool off = bad > 0 || !(fabsf(x - 0.94976f) < 1e-3f);
+        failed |= off;
+        printf("seen along the face: %d of 4000 draws no number; past a coat whose normal lies in it %.5f of 0.94976%s\n", bad, x, off ? "  FAILED" : "");
+    }
     // Light from one side
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
