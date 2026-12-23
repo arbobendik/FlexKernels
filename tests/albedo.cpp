@@ -13,9 +13,9 @@ const int DRAWS = 1 << 18, LATTICES = 32, POINTS = 1024;
 const double LIMIT = 5;
 const double SHADOW_REST = 0.01;  // Between a rough coat's fit and its facets drawn
 const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
-// An open fault: a round metal's loss is a fit from below, which leaves white short of 1, most at roughness 0.27 at cosine
-// 0.06, and lets it over 1 by no more than METAL_OVER, at roughness 0.13 seen head on
-const double METAL_REST = 0.0172, METAL_OVER = 0.0002;
+// A round metal's loss toward a light leaves white in [0.9957, 1 + 2^-22], and its ball loss at most 0.0024
+const double METAL_REST = 0.0043, METAL_OVER = 1.0 / (1 << 22);
+const double METAL_WHOLE_REST = 0.0043, METAL_BALL_REST = 0.0024;  // Toward a view and over a ball
 // How far a white metal under a coat or a sheen, or under a velvet, may lie off 1 of one light, by metalUnder's fits
 const double UNDER_REST = 0.051, VELVET_REST = 0.056;
 const double SKY_REST = 0.011, BRUSHED_SKY_REST = 0.017;  // And of an even sky, as a mean over views
@@ -131,6 +131,23 @@ static bool evenRow(const char* name, const Material& m) {
     printf("%s, roughness %g, anisotropy %g, sends back into 64 bins of a sky of 1: off 1 by %.4f at most, +- %.4f%s\n", name,
         m.roughness, m.anisotropy, off, error, off > LIMIT * error ? "  FAILED" : "");
     return off > LIMIT * error;
+}
+// A round white metal returns 1 toward a view at every bounce, or a deep groove, which bounces light on some 30 times, goes
+// dark: each draw of a facet weighs 1, but for the wide lobe's by its mean, within 0.0025; none is lost under the face
+static bool wholeRow(float roughness, float cosine) {
+    const Material white = {WHITE, BLACK, roughness, 1, 0, 1.5f, BLACK, WHITE, 1};
+    Mean mean;
+    int lost = 0;
+    for (int i = 0; i < 1 << 20; i++) {
+        const float y = sampleBSDF(-V(sqrtf(1 - cosine * cosine), 0, cosine), UP, white, 1, 1.5f, hash(i), Vector<float, 2>(0, 0))
+            .throughput.x;
+        mean.add(y), lost += y == 0;
+    }
+    const bool bad = mean.value() < 1 - METAL_WHOLE_REST - LIMIT * mean.error()
+        || mean.value() > 1 + METAL_OVER + LIMIT * mean.error() || lost > 0;
+    printf("white metal of roughness %g returns toward a view at cosine %g: %.5f +- %.5f of 1, %d draws of nothing%s\n",
+        roughness, cosine, mean.value(), mean.error(), lost, bad ? "  FAILED" : "");
+    return bad;
 }
 // White under layers returns to a sky of 1 toward a view at each azimuth, in eight sectors from the x axis to the y axis, the
 // mean over views by their cosine: at most rest off 1
@@ -1054,6 +1071,7 @@ int main() {
         const float r = a.coat > 0 && (a.ior == 1 || a.coat_roughness < a.roughness) ? a.coat_roughness : a.roughness;
         failed |= lightRow(a.name, m, r, c, 0, true, false, false, a.rest > 0 ? a.rest : FIT_REST);
     }
+    for (const float r : {0.1f, 0.2f, 0.35f, 0.5f, 0.75f, 1.0f}) for (const float c : {1.0f, 0.3f, 0.1f, 0.03f}) failed |= wholeRow(r, c);
     // Over a white metal, even and stretched
     const Layers METALS_UNDER[] = {{"coat over metal", 0.1f, 1.5f, 1, 0.1f}, {"coat over metal", 0.3f, 1.5f, 1, 0.1f},
         {"coat over metal", 0.6f, 1.5f, 1, 0.3f}, {"coat over metal", 1, 1.5f, 1, 0.3f}, {"half coat over metal", 1, 1.5f, 0.5f, 0.3f},
@@ -1093,7 +1111,7 @@ int main() {
             toon.toon = V(mark, mark * size, mark * size);
             failed |= lightRow(mark > 0 ? "toon diffuse" : "toon glossy", toon, size, c, 0, false);
         }
-        for (const float r : WIDTHS)
+        for (const float r : {0.1f, 0.2f, 0.3f, 0.45f, 0.6f, 1.0f})
             failed |= lightRow("white metal", {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1}, r, c, 0, true, false, false, METAL_REST);
         for (const bool inside : {false, true}) for (const float r : {0.0f, 0.1f, 0.3f, 0.6f, 1.0f})
             failed |= clearRow({WHITE, BLACK, r, 0, 1, r > 0 ? 1 : 1.5f, BLACK, WHITE, 1}, c, inside);
