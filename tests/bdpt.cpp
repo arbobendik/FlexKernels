@@ -26,7 +26,8 @@
 // them and one about all and the camera, before a mirror; S a floor below a tinted pane that parts light a little, below
 // one of another tint, below a ball lamp; W a ball lamp of a limit of bounces of its
 // own, none, 0, 1 and 3, beside a rectangle of none, X j's sky limited so, a clear pane in both, no bounce;
-// Q a plate in fog thinning toward its lamp, past a clear body, its image known.
+// Q a plate in fog thinning toward its lamp, past a clear body, its image known; F a flat matte sheet of 1 along no axis,
+// 1e-4 below a tinted pane under an even sky, lifted by its corners.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -249,7 +250,7 @@ static Camera camera = BOX_CAMERA;
 // rounding put just behind it as well
 static double margin = 1e-4;
 static bool single = false;  // Whether rays meet triangles in single precision, as a graphics card's
-static float lift = 1e-4f;  // Of a ray's start off its surface
+static float lift = 1e-4f;  // Of a ray's start off its surface, below 0 the kernels' by its corners (geometryOffset)
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f, single = strchr("LMP", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
@@ -535,6 +536,18 @@ static void buildScene(char id) {
             addBox(2, V(0, 1.2f, 0), V(3, 0.1f, 3), 0, m);
             lamps.push_back({V(0, 2.2f, 0), ZERO, ZERO, 0.5f, 0, V(3, 5, 6)});
             camera = Camera{V(0, 0.55f, 0), V(1.2f, 0, 0), V(0, 0, -1.2f), V(0, -1, 0)};
+        }
+        if (id == 'F') {
+            // Its normals short of 1 by some of their last bits, as a renderer's flat faces' may be
+            tris.clear(), offsets.clear(), environment_color = ONE, lift = -1, margin = 1e-5;
+            const V n = unit(V(0.3f, 0.5f, 0.8f)), a = unit(crossv(n, V(0, 1, 0))), b = crossv(a, n);
+            for (const uint32_t i : {0u, 1u}) {
+                const V c = scaled(n, i ? 1e-4f : 0), x = scaled(a, 0.5f), y = scaled(b, 0.5f);
+                addQuad(i, c - x - y, c + x - y, c + x + y, c - x + y, i ? glass(1, scaled(ONE, 0.5f))
+                    : lambert(scaled(ONE, 0.8f)), n);
+            }
+            for (Tri& t : tris) t.n = t.na = t.nb = t.nc = scaled(t.n, 0.9999998f);
+            camera = Camera{n, scaled(a, 0.38f), scaled(b, -0.38f), scaled(n, -1)};
         }
         if (id == 'O' || id == 'V') {
             tris.clear(), offsets.clear();
@@ -900,7 +913,10 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const Tri& t = tris[hit.triangle_index];
     const float u = hit.uv.x, v = hit.uv.y;
     const V smooth = unit(scaled(t.na, 1 - u - v) + scaled(t.nb, u) + scaled(t.nc, v));
-    Surface s = Surface{smooth, t.n, lift, t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
+    float up = lift;
+    if (lift < 0) up = geometryOffset(t.a, t.b, t.c, t.na, t.nb, t.nc, t.n, V(1 - u - v, u, v),
+        HookScene_hitPosition_0(hit));
+    Surface s = Surface{smooth, t.n, up, t.m, false, state, 1, false, Medium{ZERO, ZERO}, NONE};
     // Scene t's light, Blender's Mix Shader by Backfacing: its back no closure, black and not emitting. Seen along
     // dir as FCPT's surfaceAtPath, else (sceneSurfaceAt, no dir) from origin; where neither tells, as at the hit
     // itself, its view the ray just traced
@@ -1487,7 +1503,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEGHIKLMNOPQSTVWX" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEFGHIKLMNOPQSTVWX" : value;
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
@@ -1512,7 +1528,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEGHIKLMNOPQSTVWX", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEFGHIKLMNOPQSTVWX", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1687,6 +1703,14 @@ int main(int argc, char** argv) {
                         failed += line(kernel ? "bdpt S of panes alike" : "pt S of panes alike", mean, image.whole[c].se(),
                             due, fabs(mean - due) < 0.05 * due);
                     }
+                }
+            }
+            if (scene == 'F') {
+                // Of a sky of 1 the pane passes sqrt(0.5) down to the sheet and as much of its 0.8 back up
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = image->whole[0].se();
+                    failed += line(image == &pt ? "pt F of its light" : "bdpt F of its light", mean, error, 0.4,
+                        fabs(mean - 0.4) < 0.0005 + 3 * error);
                 }
             }
             if (scene == 'P') {
