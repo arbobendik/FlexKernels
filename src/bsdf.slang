@@ -427,6 +427,7 @@ FEATURE(translucencyUsed, ON_GLSL("(TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
 FEATURE(coatUsed, ON_GLSL("(COAT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
+FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
 // Whether some surface is rough and clear or a metal of anisotropy: a walk's consumer without any leaves out what their
 // facets bounce on, so that a wrong no loses that light
 #ifdef FK_NOISE_LINKED
