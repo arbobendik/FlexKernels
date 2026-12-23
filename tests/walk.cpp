@@ -919,6 +919,20 @@ int main() {
         furnace("sun in fog 0.2, volume limit 0", center, V(0, 0, -1), 0, 0.0123111280712487, failed);
         fkBounceLimits = 0x1F05F7DFu;
         furnace("sun in fog 0.2, volume limit 1", center, V(0, 0, -1), 0, 0.014264, failed);
+        // White fog under an even sky, which its vertices sample too: 1, and those samples replayed on their own domains
+        sun = false, sky = 1, bounces = 16, fkBounceLimits = 0x1F7DF7DFu;
+        std::vector<std::pair<Domain, Reservoir>> foggy;
+        keeping = &foggy;
+        furnace("white fog under the sky", center, V(0, 0, -1), 0, 1, failed);
+        keeping = nullptr;
+        int again = 0, off = 0;
+        for (const auto& [dom, r] : foggy) {
+            if ((r.path >> 12 & 7) != 4 || !(r.f[0] > 0)) continue;  // Its type END_SKY
+            Selection sel = {};
+            again++, off += !(fabsf(walk_hook(dom, r, true, 1, &sel).f[0] - r.f[0]) <= 1e-4f * r.f[0]);
+        }
+        failed += again == 0 || off > 0;
+        printf("sky sampled in fog, replayed: %d, %d differ%s\n", again, off, again == 0 || off > 0 ? "  FAILED" : "");
         // Kinds as Cycles counts them, by lobe and passing through: diffuse, glossy, transmission
         const uint32_t table[][3] = {{0, 0, 0}, {0, 1, 12}, {1, 0, 12}, {2, 0, 6}, {4, 0, 0}, {5, 0, 6}, {6, 0, 0}};
         int wrong = 0;
