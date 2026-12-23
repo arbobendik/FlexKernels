@@ -1785,14 +1785,38 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
 
 // What a groove's further bounces send toward a light sample, over its density, as facetsToward of rough glass: by the
 // numbers the ray leaves with
-[noinline] func reliefToward(in_dir: float3, l: float3, surface: Surface, wavelength: float, eta: float2, facets: Facets,
+func reliefToward(in_dir: float3, l: float3, HELD surface: Surface, wavelength: float, eta: float2, HELD facets: Facets,
     density: float, competing: bool, sky: bool, hidden: uint = 0u) -> float3 {
     if (!(surfaceGroove(surface) > 0.0f) || !(dot(surfaceRelief(surface), l) > 0.0f)) return float3(0.0f);
     var toward: Toward = Toward(l, density, competing, sky, float3(0.0f));
-    var first: SampleBSDF = reliefFirst(in_dir, surface, wavelength, eta, facets);
-    if (any(first.throughput != float3(0.0f)) && reliefStops(surface, first.unit_direction))
-        reliefOn(surface, first, wavelength, toward, hidden);
+    var ray: SampleBSDF = {};
+    reliefRun(surface, facets, in_dir, wavelength, eta, ray, toward, hidden);
     return toward.lit;
+}
+// The ray itself, bounced on
+func reliefBounced(in_dir: float3, HELD surface: Surface, wavelength: float, eta: float2, HELD facets: Facets,
+    first: SampleBSDF) -> SampleBSDF {
+    var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
+    var ray: SampleBSDF = first;
+    reliefRun(surface, facets, in_dir, wavelength, eta, ray, none, 0u);
+    return ray;
+}
+// Both by one copy of the code, on CUDA by the host's callable, as OptiX keeps its locals in the walk's frame at each call:
+// toward a light sample of some density from the ray off the side the view meets, else the ray given bounced on
+func reliefRun(HELD surface: Surface, HELD facets: Facets, in_dir: float3, wavelength: float, eta: float2,
+    inout ray: SampleBSDF, inout toward: Toward, hidden: uint) {
+    __target_switch {
+    case cuda: __intrinsic_asm "fcptReliefCallable($0, $1, $2, $3, $4, $5, $6, $7)";
+    default: relief_hook(surface, facets, in_dir, wavelength, eta, ray, toward, hidden);
+    }
+}
+[CudaDeviceExport] public func relief_hook(HELD surface: Surface, HELD facets: Facets, in_dir: float3, wavelength: float,
+    eta: float2, inout ray: SampleBSDF, inout toward: Toward, hidden: uint) {
+    if (toward.density > 0.0f) {
+        ray = reliefFirst(in_dir, surface, wavelength, eta, facets);
+        if (all(ray.throughput == float3(0.0f)) || !reliefStops(surface, ray.unit_direction)) return;
+    }
+    ray = reliefOn(surface, ray, wavelength, toward, hidden);
 }
 
 // The ray off the side of a groove the view meets
@@ -3875,8 +3899,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (scene.reliefUsed() && surfaceGroove(surface) > 0.0f && reliefStops(surface, bsdf_sampled.unit_direction)) {
                     bsdf_sampled.throughput *= closure_total;
                     closure_total = float(closure_total > 0.0f);  // Within its throughput already
-                    var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
-                    bsdf_sampled = reliefOn(surface, bsdf_sampled, wavelength, none);
+                    bsdf_sampled = reliefBounced(ray.unit_direction, surface, wavelength, eta, facets, bsdf_sampled);
                 }
                 // No closure of any weight, or a hair sample of no density: the path ends
                 if (!(select(closure_total, bsdf_sampled.pdf, hair) > 0.0f)) {
