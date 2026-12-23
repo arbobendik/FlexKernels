@@ -436,9 +436,14 @@ static long caster_draws = 0, caster_draws_max = 0, sms_lit = 0;
 static float seed_thinning = 1;
 static bool seeds_once = false;
 static int path_draws = 0;
+static bool seeds_spread = false;  // Or anywhere on the mesh, which a cone would hardly meet
 Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
     caster_draws++, path_draws++;
     if (mesh.empty() || fmodf(4096 * u.z, 1) * seed_thinning >= 1 || (seeds_once && path_draws > 1)) return NO_HIT;
+    if (seeds_spread) {
+        const float r = sqrtf(u.y);
+        return Hit{Vector<float, 2>(r * (1 - u.z), r * u.z), MESH_INST, std::min(uint32_t(u.x * mesh.size()), uint32_t(mesh.size() - 1)), 0, 1};
+    }
     const V up = fabsf(axis.z) < 0.999f ? V(0, 0, 1) : V(1, 0, 0);
     const V t1 = normv(crossv(up, axis)), t2 = crossv(axis, t1);
     const float cos_max = u.x < 0.5f ? 0.94f : u.x < 0.85f ? 0.57f : -1.0f;
@@ -459,11 +464,13 @@ Hit HookScene_sampleManifoldCaster_0(V origin, V axis, V u) {
     return NO_HIT;
 }
 static Medium world = {ZERO, ZERO};
+static double sms_sum = 0, sms_sum2 = 0;  // Of its light
 // SMS at a vertex: FK's own, as the host's direct callable runs it on CUDA
 V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, V spectral_weight) {
     chained = true;
     const V lit = manifold_hook(v, seed, throughput, spectral_weight);
     chained = false;
+    sms_sum += lit.x, sms_sum2 += double(lit.x) * lit.x;
     return lit;
 }
 // The last, to the light or the sky, as a shadow ray's, but blocked by what shadow rays alone pass
@@ -2958,7 +2965,27 @@ int main(int argc, char** argv) {
         check("mapped normal waving along x", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
         map_amp = 1e-6f, map_len = 2, sun_row = 1;
         check("mapped normal tilted by the length arriving", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
-        map_amp = 0, map_len = 0, sun_row = 0, bounces = kept_bounces;
+        // A map so fine that its solutions lie under 1e-4 of their distance apart: all the light of a sheet of 8 waves
+        const float half = 6e-4f, wave = 1.5e-4f;
+        buildSheet(1, 1, -half, half, -half, half, [](float, float) { return 1.0f; },
+            [](float, float) { return Vector<float, 2>(0.0f, 0.0f); });
+        map_amp = 0.15f, map_len = 0, map_freq = 6.2831853f / wave, sun_row = 0, seeds_spread = true;
+        {
+            double fine = 0, mean[3], se[3], sd[3];
+            for (int i = 0; i < 4000; i++) {
+                const V raw = mappedRaw(V(half * ((i + 0.5f) / 2000 - 1), 0, 1), 1), n = scaled(raw, 1 / sqrtf(dotv(raw, raw)));
+                const double c = n.z, o = sqrt(1 - 2.25 * (1 - c * c)), rs = (1.5 * c - o) / (1.5 * c + o), rp = (c - 1.5 * o) / (c + 1.5 * o);
+                fine += (1 - 0.5 * (rs * rs + rp * rp)) * HookScene_env_map_sample_0(V(0, 0, 1.5f) + scaled(n, o - 1.5 * c), 0, 0).x / 4000;
+            }
+            fine *= 0.8 / 3.141592653589793 * 4 * half * half;  // Of its solid angle, 1 off and faced
+            sms_sum = sms_sum2 = 0;  // The solver's alone, apart from the sun beside the sheet
+            manifold_on = true, runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, mean, se, sd);
+            const double lit = sms_sum / (1 << 14), error = sqrt(fmax(sms_sum2 / (1 << 14) - lit * lit, 0) / (1 << 14));
+            const bool ok = fabs(lit - fine) <= 3 * error;
+            failed += !ok;
+            printf("manifold mapped normal finer than 1e-4 of the distance: SMS %.4e +- %.1e of %.4e%s\n", lit, error, fine, ok ? "" : "  FAILED");
+        }
+        map_amp = 0, map_len = 0, sun_row = 0, bounces = kept_bounces, seeds_spread = false;
         // 5c. Delta arming: a floor of a smooth specular lobe (IOR 1.5, roughness 0), then of a smooth clear coat, over
         // its diffuse one under the lens and the sun, seen obliquely so its mirror path refracts by the lens toward
         // the sun pixel
