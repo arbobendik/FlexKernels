@@ -49,6 +49,8 @@ struct TestScene : IScene {
     bool worldReadsPath() { return false; }
     bool passesSeen() { return false; }
     float4 sceneSphere() { return float4(0.0f, 0.0f, 0.0f, 10.0f); }
+    bool veiledUsed() { return true; }
+    uint lightHidden(Hit light) { return light.instance_index & 7u; }
     bool shadowsApart() { return false; }
     bool flagsEscapes() { return true; }
     bool manifoldUsed() { return false; }
