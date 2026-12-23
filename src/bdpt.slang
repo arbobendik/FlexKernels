@@ -1476,6 +1476,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     // The vertex the ray left, for the light tree's density of the emission met, delta lobes none
     var prev: BdptNee = BdptNee(camera.origin, float3(0.0f), float3(0.0f), 0.0f, true);
     var prev_delta: bool = true;
+    // The t of the last lamp gone past
+    var lamps_t: uint = 0u;
     // Whether the vertex left is hair, which no light subpath joins
     var haired: bool = false;
     var prev_lobe: uint = LOBE_NONE;
@@ -1586,7 +1588,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (scene.lampsUsed() && hit.is_point_light == 1u) {
             // A lamp met, emitting and passed through as the path tracer's
             let emission: float3 = scene.calculatePointLightContrib(hit.instance_index, in_dir, b, lobe, hit.distance);
-            if (any(emission > float3(0.0f))) {
+            let left: bool = lamps_t == t && lampLeft(scene, hit, ray.origin, in_dir, prev.p);
+            lamps_t = t;
+            if (!left && any(emission > float3(0.0f))) {
                 if (t == 1u) {
                     glow += bdptColor(beta * emission, wavelength, spectral_weight);
                 } else if (t <= last && lit) {
