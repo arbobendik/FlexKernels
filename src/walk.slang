@@ -2189,7 +2189,7 @@ func manifoldBSDFWeight(st: ManifoldStep, mat: Material, refracting: bool, rando
     if (refracting && st.eta.x * st.eta.x * (1.0f - v_dot_h * v_dot_h) >= st.eta.y * st.eta.y) return float3(0.0f);
     let alpha: float = mat.roughness * mat.roughness; let frame: AnisotropicFrame = anisotropicFrame(mat, st.n_i);
     let coat_frame: CoatFrame = coatFrame(mat, st.n_i); let coat_h: float3 = select(float3(0.0f), coat_frame.normal, coatUsed() && mat.coat > 0.0f);
-    let w: Weights = lobeWeights(-st.v_p, st.v_p, st.n_i, st.h, coat_h, st.h, coat_h, frame,
+    let w: Weights = lobeWeights(-st.v_p, st.v_p, st.n_i, facetsAt(-st.v_p, st.n_i, st.h, coat_h, mat, coat_frame), st.h, coat_h, frame,
         sheenProfile(st.v_p, st.n_i, mat), coat_frame, mat, st.eta.x, st.eta.y);
     let g1_v: float = maskingG1(st.v_p, st.n_i, 1.0f, alpha, frame);
     var g1_l: float = maskingG1(st.wo_p, st.n_i, select(1.0f, -1.0f, refracting), alpha, frame);
@@ -3233,7 +3233,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let passing: bool = !live && b < LAST_VERTEX + spared
             && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u)
             && (!scatter || (!hair && (mixed || (material.transmission > 0.0f && material.ior == 1.0f))));
-        var facets: Facets = Facets(float3(0.0f), float3(0.0f));
+        var facets: Facets = Facets(float3(0.0f), float3(0.0f), float3(0.0f), float3(0.0f));
         if (!hair && !mixed && scatter && (live || passing)) facets = drawFacets(ray.unit_direction, surface.smooth_n,
             material, surface.random_state);
         var nee: bool = scatter && live;
