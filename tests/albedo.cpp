@@ -570,7 +570,8 @@ int main() {
     failed |= !(hair_miss < 0.01f);
     failed |= !(fabsf(asinf(hairDirection(Vector<float, 3>(-1, 0, 0), Vector<float, 3>(0, 0, 1), 0, 128, 170, 0.05f, 0.035f, 256, 512).z) + 0.0704f) < 0.001f);
     failed |= hairRow(oblique, FIBERS[2], FIBERS[1], 5, 0.3f, 0.035f, 256) != hairRow(oblique, FIBERS[2], FIBERS[1], 1, 0.3f, 0.035f, 256);
-    // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1 at every sample; over black its
+    // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1 in the mean of 2^24 samples,
+    // each of which carries what the coat passes in its own direction; over black its
     // albedo E_c is the quadrature of F * G1 over the coat's VNDF, and BSDF() over the hemisphere returns it
     const float COAT_R[3] = {0, 0.3f, 1};
     const double E_C[3][3] = {{0.0400, 0.0892, 0.3388}, {0.0397, 0.0867, 0.2476}, {0.0127, 0.0209, 0.0328}};
@@ -582,9 +583,12 @@ int main() {
     for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) {
         const Vector<float, 3> in_dir(-sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
         const Material white = coated(ONE, COAT_R[j]), black = coated(ZERO, COAT_R[j]);
-        double w = 0, b = 0, e = 0, e2 = 0;
+        Mean all;
+        for (unsigned i = 0; i < 1u << 24; i++)
+            all.add(sampleBSDF(in_dir, n, white, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
+        const double w = all.value();
+        double b = 0, e = 0, e2 = 0;
         for (unsigned i = 0; i < 1u << 18; i++) {
-            w += sampleBSDF(in_dir, n, white, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
             b += sampleBSDF(in_dir, n, black, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
             const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
             const float s = sqrtf(fmaxf(0, 1 - u.value * u.value));
@@ -593,11 +597,11 @@ int main() {
             e += f / (1 << 18), e2 += f * f / (1 << 18);
         }
         const double se = sqrt(fmax(e2 - e * e, 0) / (1 << 18));
-        const bool ok = fabs(w - 1) < 1e-4 && fabs(b - E_C[j][k]) < 0.002
+        const bool ok = fabs(w - 1) < 1e-4 + LIMIT * all.error() && fabs(b - E_C[j][k]) < 0.002
             && (j == 0 || fabs(e - E_C[j][k]) < fmax(4 * se, 0.002));
         failed |= !ok;
-        printf("coat r %g at cosine %g: white %.4f, E_c %.4f of %.4f, BSDF() %.4f%s\n", COAT_R[j], COSINES[k], w, b,
-            E_C[j][k], e, ok ? "" : "  FAILED");
+        printf("coat r %g at cosine %g: white %.6f +- %.6f, E_c %.4f of %.4f, BSDF() %.4f%s\n", COAT_R[j], COSINES[k], w,
+            all.error(), b, E_C[j][k], e, ok ? "" : "  FAILED");
     }
     // Coats over a white base, a share of it translucent: 1 at every view, sampled and by BSDF() over both hemispheres
     for (const float share : {0.0f, 0.4f, 1.0f}) for (const float ior : {1.2f, 1.5f, 2.0f}) {
@@ -721,6 +725,33 @@ int main() {
         printf("rough glass %g %s at cosine %.2f, kind %d: back %.4f of %.4f, on %.4f, light samples off by %.1f errors%s\n",
             g.roughness, g.inside ? "from inside" : "from air", g.cosine, k, drawn[0], g.back, drawn[3], worst,
             ok ? "" : "  FAILED");
+    }
+    {
+        // White under a coat whose normal leans returns an even sky whole, as under one that doesn't
+        double worst = 0;
+        for (const float lean : {15.0f, 40.0f, 70.0f}) for (const float rough : {0.1f, 0.3f, 0.6f}) for (const float mu : {1.0f, 0.5f, 0.2f}) {
+            Material m = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1};
+            m.coat = 1, m.coat_roughness = rough, m.coat_ior = 1.5f, m.coat_tint = WHITE;
+            m.coat_normal = V(sinf(lean * TAU / 360), 0, cosf(lean * TAU / 360));
+            double all = 0;
+            for (unsigned i = 0; i < 1u << 18; i++)
+                all += sampleBSDF(V(-sqrtf(1 - mu * mu), 0, -mu), UP, m, 1, 1, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
+            printf("white under a coat of roughness %g leaning by %g degrees, seen at cosine %g: %.4f of 1%s\n", rough, lean, mu,
+                all, all > 1 + FIT_REST ? "  FAILED" : "");
+            worst = fmax(worst, all);
+        }
+        failed |= worst > 1 + FIT_REST;
+    }
+    // White glass, matte in part, under a rough coat, an even sky from either side: from inside the matte has no light side
+    for (const float clear : {0.1f, 0.5f, 1.0f}) for (const float rough : {0.3f, 0.6f, 1.0f}) for (const bool inside : {false, true}) {
+        Material m = {WHITE, BLACK, 0.5f, 0, clear, 1.5f, BLACK, WHITE, 1};
+        m.coat = 1, m.coat_roughness = rough, m.coat_ior = 1.5f, m.coat_tint = WHITE;
+        double all = 0;
+        for (unsigned i = 0; i < 1u << 17; i++)
+            all += sampleBSDF(V(-0.6f, 0, inside ? 0.8f : -0.8f), UP, m, inside ? 1.5f : 1, inside ? 1 : 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 17);
+        const bool bad = !(fabs(all - 1) < FIT_REST);
+        failed |= bad;
+        printf("white, %g of it rough glass, under a coat of roughness %g from %s: %.4f of 1%s\n", clear, rough, inside ? "inside" : "outside", all, bad ? "  FAILED" : "");
     }
     {
         // Coat normal tilted 20 degrees, the view at cosine 0.5 to it: E_c as about the shading normal; coated glass
@@ -884,7 +915,14 @@ int main() {
         {"brushed plastic, across", 0.6f, 1.5f, 0, 0, 0, 0, 0, -1, ACROSS_REST}, {"coat", 1, 1, 1, 0.1f},
         {"coat", 1, 1, 1, 0.3f}, {"coat", 1, 1, 1, 1}, {"half coat", 1, 1, 0.5f, 0.3f},
         {"coat over plastic", 0.1f, 1.5f, 1, 0.1f, 0, 0, 0, 0, SHARP_REST}, {"coat over plastic", 0.3f, 1.5f, 1, 0.3f},
-        {"coat over plastic", 0.6f, 1.5f, 1, 0.6f}, {"half coat over plastic", 0.6f, 1.5f, 0.5f, 0.1f}};
+        {"coat over plastic", 0.6f, 1.5f, 1, 0.6f}, {"half coat over plastic", 0.6f, 1.5f, 0.5f, 0.1f},
+        {"sheen", 1, 1, 0, 0, 1, 0.05f}, {"sheen", 1, 1, 0, 0, 1, 0.3f}, {"sheen", 1, 1, 0, 0, 1, 1},
+        {"velvet", 1, 1, 0, 0, 1, 0.05f, 1}, {"velvet", 1, 1, 0, 0, 1, 0.3f, 1}, {"velvet", 1, 1, 0, 0, 1, 1, 1},
+        {"sheen over plastic", 0.3f, 1.5f, 0, 0, 1, 0.3f},
+        {"velvet over plastic", 0.1f, 1.5f, 0, 0, 1, 0.1f, 1, 0, SHARP_REST},
+        {"velvet over plastic", 0.3f, 1.5f, 0, 0, 1, 0.3f, 1}, {"sheen over a coat", 1, 1, 1, 0.3f, 1, 0.3f},
+        {"velvet over a coat", 1, 1, 1, 0.3f, 1, 0.3f, 1}, {"sheen, coat and plastic", 0.3f, 1.5f, 1, 0.3f, 1, 0.3f},
+        {"velvet, coat and plastic", 0.3f, 1.5f, 1, 0.3f, 1, 0.3f, 1}};
     for (const float c : LIGHTS) for (const Layers& a : LAYERS) {
         Material m = {WHITE, BLACK, a.roughness, 0, 0, a.ior, BLACK, WHITE, 1, BLACK, a.sheen > 0 ? WHITE : BLACK, a.sheen_roughness,
             a.anisotropy, 0, V(1, 0, 0), a.velvet};
