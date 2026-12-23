@@ -440,21 +440,19 @@ float HookScene_majorantCell_0(uint32_t, uint32_t cell) { return 1.25f * 0.3f * 
 
 // The stratum of sample i's wavelength in its path, as beginPath sets it, without which all would draw in the first
 static uint32_t stratumOf(uint32_t i) { return (i * 79u % 128) << 25; }
-// Past dispersive glass sample i's path at a wavelength less the one at its flat index, as nextPart joins them, once the path
-// of its three colours ended as end tells: added to what that one brought, its glow apart
+// Past dispersive glass what nextPart adds to the light of sample i's path of three colours, sel's, once that ended as end
+// tells: n times its path of one wavelength less the first one's light at that wavelength, the glow apart
 struct Parts { V color = ZERO, glow = ZERO; };
-static Parts partsPast(const Domain& dom, Reservoir path, float end, int i) {
-    Parts parts;
-    if (!(end == 2 || (end == 1 && i / 128 % 4 == 0))) return parts;
-    for (const uint32_t bits : {2u, 3u}) {
-        path.path = bits << 23 | stratumOf(i);
-        Selection at = {};
-        at.sums = true;
-        walk_hook(dom, path, false, 1, &at);
-        const float n = (bits == 2 ? 1 : -1) * (end == 2 ? 1 : 4);
-        parts.color = parts.color + scaled(at.color, n), parts.glow = parts.glow + scaled(at.glow, n);
-    }
-    return parts;
+static Parts partsPast(const Domain& dom, Reservoir path, float end, int i, const Selection& sel) {
+    if (!(end == 2 || (end == 1 && i / 128 % 4 == 0))) return {};
+    path.path = 2u << 23 | stratumOf(i);
+    Selection at = {};
+    at.sums = true;
+    walk_hook(dom, path, false, 1, &at);
+    const Vector<float, 2> drawn = pathWavelength_0(&path);
+    const V weight = scaled(wavelengthWeights(drawn.x), 1 / drawn.y);
+    const float n = end == 2 ? 1 : 4;
+    return {scaled(at.color - pathColor(sel.color, weight, drawn.x), n), scaled(at.glow - pathColor(sel.glow, weight, drawn.x), n)};
 }
 
 static bool summing = false, seen = false;
@@ -511,7 +509,7 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         const float end = walk_hook(dom, path, false, 1, &sel).jac;
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
             || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;
-        const Parts parts = partsPast(dom, path, end, i);
+        const Parts parts = partsPast(dom, path, end, i, sel);
         const Reservoir kept = finalize(sel, 1);
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
@@ -754,8 +752,10 @@ static void widelyScattered(int& failed) {
     const float before[] = {sky, sun_intensity};
     const V sun_before = sun_pos;
     bounces = 12, fkBounceLimits = 0x1F7DF7DFu, sky = 0.05f, sun = true, sun_pos = V(0, 5, 0), sun_intensity = 2, cdf = true;
-    const double dues[2][3] = {{0.15301, 0.11045, 0.08705}, {0.17189, 0.12569, 0.09258}},
-        errors[2][3] = {{0.00042, 0.00023, 0.00021}, {0.00037, 0.00022, 0.00016}};
+    // The mean of 2^26 and 2^23 paths by 79fbc8db, whose every path past such glass has its parts. The kernels before it
+    // multiplied the parts' tints at one wavelength, not in three colours as plain glass does, which brought less red here
+    const double dues[2][3] = {{0.15208, 0.11030, 0.08689}, {0.17189, 0.12569, 0.09258}},
+        errors[2][3] = {{0.00015, 0.00008, 0.00007}, {0.00037, 0.00022, 0.00016}};
     Domain dom;
     for (const int past_wall : {0, 1}) {
         camera_fog = past_wall ? none : fog;
@@ -1788,12 +1788,15 @@ int main(int argc, char** argv) {
                     color = sel.color + sel.glow;
                     return int(end);
                 };
-                V plain, at, flat = ZERO;
+                V plain, at;
                 const int end = part(0, plain);
                 part(2, at);
                 kinds[end]++;
                 const float n = end == 2 ? 1 : end == 1 && i / 128 % 4 == 0 ? 4 : 0;
-                if (n > 0) part(3, flat);
+                Reservoir r = {};
+                r.seed = hash(2 * i + 1), r.path = stratumOf(i);
+                const Vector<float, 2> drawn = pathWavelength_0(&r);
+                const V flat = pathColor(plain, scaled(wavelengthWeights(drawn.x), 1 / drawn.y), drawn.x);
                 for (int c = 0; c < 3; c++) {
                     const double y = plain[c] + n * (at[c] - flat[c]);
                     sums[0][c] += y, sums[1][c] += at[c], squares[c] += (y - at[c]) * (y - at[c]);
@@ -2069,7 +2072,7 @@ int main(int argc, char** argv) {
                 Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101)), path.path = stratumOf(i);
                 Selection sel = {}; sel.random_state = hash(uint32_t(3 * i + 103)); sel.sums = true;
                 const float end = walk_hook(dom, path, false, 1, &sel).jac;
-                const double y = sel.color.x + partsPast(dom, path, end, i).color.x;
+                const double y = sel.color.x + partsPast(dom, path, end, i, sel).color.x;
                 sum += y; sum2 += y * y;
             }
             const double mean = sum / N, var = fmax(sum2 / N - mean * mean, 0.0);
@@ -2223,7 +2226,7 @@ int main(int argc, char** argv) {
                     const Shift shift = walk_hook(dom, kept, true, 1, &again);
                     ++*replayed, *differ += !(fabsf(shift.f[0] - kept.f[0]) <= 1e-3f * kept.f[0]);
                 }
-                const Parts parts = partsPast(dom, path, end, i);
+                const Parts parts = partsPast(dom, path, end, i, sel);
                 for (int c = 0; c < 3; c++) {
                     const double y = parts.color[c] + (mode == 0 ? sel.color[c]
                         : (mode == 1 ? double(kept.f[c]) * kept.w : double(sel.color[c])) + sel.glow[c] + parts.glow[c]);
