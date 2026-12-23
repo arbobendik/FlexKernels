@@ -757,6 +757,18 @@ int main() {
         failed |= off;
         printf("seen along the face: %d of 4000 draws no number; past a coat whose normal lies in it %.5f of 0.94976%s\n", bad, x, off ? "  FAILED" : "");
     }
+    {
+        // The smallest glossy toons draw their direction with a density that is a number
+        int bad = 0;
+        for (const float size : {1e-3f, 1.5e-4f, 1e-5f}) for (unsigned i = 0; i < 1000; i++) {
+            Material toon = {WHITE, BLACK, 0, 0, 0, 1.5f, BLACK, WHITE, 1};
+            toon.toon = V(-1, -size, 0);
+            const SampleBSDF s = sampleBSDF(V(-0.7141428f, 0, -0.7f), UP, toon, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
+            bad += !(isfinite(s.pdf) && isfinite(s.throughput.x) && s.pdf > 0);
+        }
+        failed |= bad > 0;
+        printf("smallest glossy toons: %d of 3000 draws without a density%s\n", bad, bad > 0 ? "  FAILED" : "");
+    }
     // Light from one side
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
