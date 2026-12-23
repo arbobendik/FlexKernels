@@ -62,8 +62,8 @@ static const float MANIFOLD_SAME = 1e-4f;
 static const float MANIFOLD_ULPS = 9.5367432e-7f;
 // Pivot stepped while |det| > MANIFOLD_CONDITION |col_1| |col_2|
 static const float MANIFOLD_CONDITION = 1e-6f;
-// BSDF slot masks: diffuse {0, 3, 4}, transmission {1}, reflection {2}, coat {5}
-static const uint4 MANIFOLD_SLOTS = uint4(25u, 2u, 4u, 32u);
+// BSDF slot masks: diffuse {3, 4} beside 0, which is a metal's glossy, transmission {1}, reflection {2}, coat {5}
+static const uint4 MANIFOLD_SLOTS = uint4(24u, 2u, 4u, 32u);
 // SMS at an unmixed x: its diffuse slots, else roughness >= MANIFOLD_ROUGH
 static const float MANIFOLD_ROUGH = 0.1f;
 // Least probability SMS runs at a vertex, the rest of it by the path's throughput
@@ -359,9 +359,11 @@ EMPTY(public, Reservoir, emptyReservoir, "Reservoir{}")
     }
 }
 
+// A ray's lobe as a renderer reads it: LOBE_METAL a reflection
+[ForceInline] func lobeRead(lobe: uint) -> uint { return select(lobe, LOBE_REFLECT, lobe == LOBE_METAL); }
 // Lobe the ray arriving at vertex b left by, LOBE_NONE for camera rays
 func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
-    return select(LOBE_NONE, prev_lobe, b > 0u);
+    return select(LOBE_NONE, lobeRead(prev_lobe), b > 0u);
 }
 
 // A volume alone's face: the second slot alone, leaving into the volume alone around it
@@ -1549,6 +1551,7 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface,
     }
     // Where the world reads Light Path, the world as each lobe's ray sees it, before the shadow ray
     if (scene.worldReadsPath() && !all(f == float3(0.0f))) {
+        metalGlossy(surface.material, terms, pdfs);
         return skyColor(scene, dir, terms, pdfs, depth);
     }
     return f;
@@ -2142,7 +2145,8 @@ func manifoldSameCaster(material: Material, c: ManifoldChain, i: uint) -> bool {
                 uint(manifoldLive(v, c, BOUNCE_GLOSSY)));
             // A mixed x's closures summed per slot: its slots by kind alone
             let rough: uint = uint(v.mixed || v.material.roughness >= MANIFOLD_ROUGH);
-            slots = kinds.x * MANIFOLD_SLOTS.x | kinds.y * rough * MANIFOLD_SLOTS.y | kinds.z * rough * MANIFOLD_SLOTS.z
+            slots = select(kinds.x, kinds.z, !v.mixed && diffuseLobe(v.material) == LOBE_METAL)
+                | kinds.x * MANIFOLD_SLOTS.x | kinds.y * rough * MANIFOLD_SLOTS.y | kinds.z * rough * MANIFOLD_SLOTS.z
                 | kinds.z * uint(v.mixed || v.material.coat_roughness >= MANIFOLD_ROUGH) * MANIFOLD_SLOTS.w;
             if (!(walked && ((v.is_surface && slots != 0u) || (!v.is_surface && manifoldLive(v, c, BOUNCE_VOLUME)))))
                 return float3(0.0f);
@@ -2368,7 +2372,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             var tracking: uint = stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA, b == UINT_MAX));
             var medium: Medium = Medium(scatter_in, extinction_in, g_around);
             along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
-                glowed, MediumRay(prev.lobe == LOBE_NONE, prev.lobe,
+                glowed, MediumRay(prev.lobe == LOBE_NONE, lobeRead(prev.lobe),
                 select(b, 0u, b == UINT_MAX), hit.distance, 0.0f), false, false, wavelength);
             scatter_in = medium.scatter, extinction_in = medium.extinction, g_in = medium.g;
         } else if (collides) {
@@ -2549,7 +2553,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
     let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
-        , b, prev.lobe | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
+        , b, lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
         ), spectral_weight, wavelength);
     if (replay) {
         if (b == stop && rc == RC_ENV) {
@@ -3166,6 +3170,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             // Connections evaluate the given direction
             if (connect || arrived) {
+                if (!hair && (lobe_index == LOBE_DIFFUSE || lobe_index == LOBE_METAL))
+                    lobe_index = select(diffuseLobe(material), LOBE_DIFFUSE, refracted);
                 if (hair) {
                     lobe = scene.connectHair(surfaceHair(surface), material.albedo, material.specular_tint, ray.unit_direction,
                         dir);
@@ -3178,7 +3184,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     BSDF(ray.unit_direction, dir, surface.smooth_n, material, eta.x, eta.y, crossing, facets,
                         surface.random_state, throughputs, pdfs);
                     let slot: uint = lobe_index - select(0u, 1u, lobe_index == LOBE_SHEEN_VELVET)
-                        - select(0u, 2u, lobe_index == LOBE_TOON);
+                        - select(0u, 2u, lobe_index == LOBE_TOON) - select(0u, 7u, lobe_index == LOBE_METAL);
                     // Directions the lobe can't sample carry no throughput
                     if (pdfs[slot] > 0.0f) {
                         lobe = SampleBSDF(dir, throughputs[slot] * closure_total, surface.random_state,
@@ -3189,7 +3195,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // Delta lobes have no competing light sample, straight transmission keeps the preceding vertex's weights
             // Diffuse, sheen and toon lobes are never delta
             let spread_out: bool = lobe_index == LOBE_DIFFUSE || lobe_index == LOBE_SHEEN_VELVET
-                || lobe_index == LOBE_TOON;
+                || lobe_index == LOBE_TOON || lobe_index == LOBE_METAL;
             let roughness: float = select(material.roughness, material.coat_roughness, lobe_index == LOBE_COAT);
             let delta: bool = !hair && !spread_out && (roughness == 0.0f
                 || (lobe_index == LOBE_REFRACT && eta.x == eta.y));
@@ -3339,7 +3345,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // a vertex or medium collision ends it; one whose light sample takes no sky traces it where the sky is lit
         var last: bool = (live && b >= last_b && (nee || !scatter)) || (!live && !passing);
         if (live && last && scatter && (hair || !environmentMapped(scene))) {
-            last = !skyLit(scene, ray.unit_direction, b, prev.lobe);
+            last = !skyLit(scene, ray.unit_direction, b, lobeRead(prev.lobe));
         }
         if (replay && last) {
             return fail;

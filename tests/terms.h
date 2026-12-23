@@ -1,5 +1,5 @@
 // sampleBSDF's lobe toward a given out_dir by its half vector's weights and its BSDF and PDF functions, as the walk's
-// replay takes it: diffuse 0, refract 1, reflect 2, sheen 4, coat 5, toon 6, directions it can't sample carrying
+// replay takes it: diffuse 0, a metal's 7, refract 1, reflect 2, sheen 4, coat 5, toon 6, directions it can't sample carrying
 // nothing
 #ifdef __CUDACC__
 #define TERMS __device__ static
@@ -39,7 +39,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
         coat_series, m, eta_i, eta_o);
     float pdf;
     TermsV throughput;
-    if (lobe == 0) {
+    if (lobe == 0 || lobe == 7) {
         pdf = diffusePDF(n_i_dot_l, n_i_dot_v, m, w);
         throughput = diffuseBSDF(out_dir, n_i, m, w);
     } else if (lobe == 1) {
