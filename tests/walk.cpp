@@ -836,9 +836,9 @@ static void hiddenKinds(int& failed) {
             failed += !(glass[0] < 0.1 && glass[1] > 0.99);
             // Skin keeps its light whatever kinds it is hidden from but the camera's: within it the light meets its face
             subsurface = seen = true;
-            const double skin = simulated(0.1, 0.95, 1.4);
-            for (const uint32_t veiled : {0u, 2u, 4u, 8u}) {
-                scene = {{ZERO, 1, false, dielectric(1.4f), 1, true, {scaled(ONE, 9.5f), scaled(ONE, 10), 0x1p-11f}}};
+            for (const float ior : {1.4f, 1.0f}) for (const uint32_t veiled : {0u, 2u, 4u, 8u}) {
+                const double skin = simulated(0.1, 0.95, ior);
+                scene = {{ZERO, 1, false, dielectric(ior), 1, true, {scaled(ONE, 9.5f), scaled(ONE, 10), 0x1p-11f}}};
                 scene[0].veiled = veiled;
                 furnace(veiled == 0 ? "  skin" : veiled == 2 ? "  skin, hidden from glossy" : veiled == 4
                     ? "  skin, hidden from transmitted" : "  skin, hidden from scattered", camera, ZERO, 0.3f, skin, failed);
@@ -3032,17 +3032,30 @@ int main(int argc, char** argv) {
             }
             furnace_channel = 0;
         }
-        // However many steps the light took, the sky past the wax is told of 1 vertex before it, the face it came in by
-        scene[0].material = dielectric(1), resampled = false, summing = true, sky_deepest = 0;
-        furnace("skin the sky's depth is read past", camera, center, 0.3f, NAN, failed);
-        failed += sky_deepest != 1;
-        printf("  the sky at depth %u at most, of 1%s\n", sky_deepest, sky_deepest != 1 ? "  FAILED" : "");
-        // and from within it, before any vertex but its own, of none
-        camera_fog = scene[0].volume, sky_deepest = 0;
-        furnace("skin the sky's depth is read in", center, camera, 0.3f, NAN, failed);
-        failed += sky_deepest != 0;
-        printf("  the sky at depth %u at most, of 0%s\n", sky_deepest, sky_deepest != 0 ? "  FAILED" : "");
-        camera_fog = {ZERO, ZERO};
+        // However many steps the light took, the sky past skin is told of as many bounces as past a diffuse ball in its
+        // place, and with the camera in the skin of none
+        const Shape skin = {center, 1, false, dielectric(1), 1, true, scene[0].volume};
+        resampled = false, summing = true;
+        uint32_t deepest[3];
+        for (int k = 0; k < 3; k++) {
+            scene = {k == 0 ? Shape{center, 1, false, lambert(1, 0), 1, false, none} : skin}, sky_deepest = 0;
+            camera_fog = k == 2 ? skin.volume : none;
+            furnace(k == 0 ? "sky past a diffuse ball" : k == 1 ? "sky past skin" : "sky from within skin", k == 2 ? center : camera,
+                k == 2 ? camera : center, 0.3f, k == 0 ? 1 : NAN, failed);
+            deepest[k] = sky_deepest;
+        }
+        const bool told = deepest[1] == deepest[0] && deepest[2] == 0;
+        failed += !told, camera_fog = none;
+        printf("  the sky at depth %u past skin, of %u, and %u from within, of 0%s\n", deepest[1], deepest[0], deepest[2],
+            told ? "" : "  FAILED");
+        // and behind a rough face, whose facets' bounces hold what it stops
+        Material frosted = dielectric(1.4f);
+        frosted.roughness = 0.5f;
+        scene = {{center, 1, false, frosted, 1, true, {scaled(ONE, 10), scaled(ONE, 10), 0x1p-11f}}};
+        for (const bool kept : {false, true}) {
+            resampled = kept, summing = !kept;
+            furnace(kept ? "white wax, rough, kept" : "white wax, rough", camera, center, 0.3f, 1, failed);
+        }
         // and one 333 mean free paths wide, whose steps double past 4096: 0.99453 with their albedo kept as it is
         const float dense = 0.99997f / 0.003f;
         scene[0] = {center, 1, false, dielectric(1), 1, true, {scaled(ONE, dense), scaled(ONE, 1 / 0.003f), 0x1p-11f}};
