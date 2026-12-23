@@ -2892,6 +2892,10 @@ int main(int argc, char** argv) {
         mesh_mat.albedo = V(0.8f, 0.4f, 0.1f);
         check("tinted dispersive prism by channel", prism_cam, prism_dir, 3, 1 << 16);
         mesh_mat.albedo = ONE;
+        // Its coloured light part by solves, part by the paths that meet it, under a wide sun
+        seed_thinning = 40, sun_w = sun_h = 4, sun_col = 1;
+        check("dispersive prism of rare seeds", prism_cam, prism_dir, 3, 1 << 17);
+        seed_thinning = 1, sun_w = 16, sun_h = 8, sun_col = 4;
         mesh_mat.dispersion = 0;
         check("prism, dispersion off", prism_cam, prism_dir, 3);
         // 5b. A seed's success p small: a sheet waving as cos(60 x) over 12 periods, a solution or two in each period
@@ -2994,19 +2998,22 @@ int main(int argc, char** argv) {
         check("mapped normal waving along x", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
         map_amp = 1e-6f, map_len = 2, sun_row = 1;
         check("mapped normal tilted by the length arriving", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
-        // A map so fine that its solutions lie under 1e-4 of their distance apart: all the light of a sheet of 8 waves
-        const float half = 6e-4f, wave = 1.5e-4f;
-        buildSheet(1, 1, -half, half, -half, half, [](float, float) { return 1.0f; },
+        // A map so fine that its solutions lie under 1e-4 of their distance apart: all the light of a sheet of 8 waves, off
+        // to the side where they turn it to the sun
+        const float half = 6e-4f, wave = 1.5e-4f, aside = 0.2f;
+        buildSheet(1, 1, -half, half, aside - half, aside + half, [](float, float) { return 1.0f; },
             [](float, float) { return Vector<float, 2>(0.0f, 0.0f); });
         map_amp = 0.15f, map_len = 0, map_freq = 6.2831853f / wave, sun_row = 0, seeds_spread = true;
         {
+            const double away = 1 + aside * aside, z = 1 / sqrt(away);
+            const V d(0, aside * z, z);
             double fine = 0, mean[3], se[3], sd[3];
             for (int i = 0; i < 4000; i++) {
-                const V raw = mappedRaw(V(half * ((i + 0.5f) / 2000 - 1), 0, 1), 1), n = scaled(raw, 1 / sqrtf(dotv(raw, raw)));
-                const double c = n.z, o = sqrt(1 - 2.25 * (1 - c * c)), rs = (1.5 * c - o) / (1.5 * c + o), rp = (c - 1.5 * o) / (c + 1.5 * o);
-                fine += (1 - 0.5 * (rs * rs + rp * rp)) * HookScene_env_map_sample_0(V(0, 0, 1.5f) + scaled(n, o - 1.5 * c), 0, 0).x / 4000;
+                const V raw = mappedRaw(V(half * ((i + 0.5f) / 2000 - 1), aside, 1), 1 / z), n = scaled(raw, 1 / sqrtf(dotv(raw, raw)));
+                const double c = dotv(d, n), o = sqrt(1 - 2.25 * (1 - c * c)), rs = (1.5 * c - o) / (1.5 * c + o), rp = (c - 1.5 * o) / (c + 1.5 * o);
+                fine += (1 - 0.5 * (rs * rs + rp * rp)) * HookScene_env_map_sample_0(scaled(d, 1.5f) + scaled(n, o - 1.5 * c), 0, 0).x / 4000;
             }
-            fine *= 0.8 / 3.141592653589793 * 4 * half * half;  // Of its solid angle, 1 off and faced
+            fine *= 0.8 / 3.141592653589793 * 4 * half * half * z * z / away;  // By the sheet's solid angle and the cosine
             sms_sum = sms_sum2 = 0;  // The solver's alone, apart from the sun beside the sheet
             manifold_on = true, runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, mean, se, sd);
             const double lit = sms_sum / (1 << 14), error = sqrt(fmax(sms_sum2 / (1 << 14) - lit * lit, 0) / (1 << 14));
@@ -3015,6 +3022,112 @@ int main(int argc, char** argv) {
             printf("manifold mapped normal finer than 1e-4 of the distance: SMS %.4e +- %.1e of %.4e%s\n", lit, error, fine, ok ? "" : "  FAILED");
         }
         map_amp = 0, map_len = 0, sun_row = 0, bounces = kept_bounces, seeds_spread = false;
+        // 5b3. A solve stops T trials past its first and leaves (1 - p)^(T + 1) of a solution of chance p to the paths that
+        // meet its light: all of it together at every p. T + 1 seeds by solves whose solution no seed finds again
+        {
+            buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            double m[3], se[3], sd[3], pm[3], pse[3], psd[3];
+            solve_cap = 1L << 40, solve_draws_max = 0, seeds_once = true, manifold_on = true;
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 10, m, se, sd, 1u << 20);
+            seeds_once = false, solve_cap = solve_draws_max;
+            const auto capped = [&](const char* name, double truth, int paths, V cam = V(0, 0, 0.5f), V dir = V(0, 0, -1), double keeps = 1) {
+                const clock_t t0 = clock();
+                manifold_on = false, runRay3(cam, dir, 1 << 20, pm, pse, psd);
+                solve_draws_max = check_draws_max = checks = checks_kept = solve_trials = solve_finds = 0, sms_sum = sms_sum2 = 0;
+                manifold_on = true, runRay3(cam, dir, paths, m, se, sd, 1u << 21);
+                const double z = zOf(m[0], se[0], pm[0], pse[0]), p = double(solve_finds) / fmax(solve_trials, 1);
+                const bool ok = pm[0] > 0 && z <= 4 && (truth == 0 || fabs(m[0] - truth) <= 4 * se[0])
+                    && solve_draws_max <= solve_cap && check_draws_max <= solve_cap
+                    && checks_kept <= keeps * checks;
+                failed += !ok;
+                printf("manifold capped, %s: p %.4f, PT %.5f +- %.5f (sd %.3f), SMS %.5f +- %.5f (sd %.3f, z=%.2f)", name, p,
+                    pm[0], pse[0], psd[0], m[0], se[0], sd[0], z);
+                if (truth > 0) printf(" of %.5f", truth);
+                printf(", %ld of %ld paths' light kept, at most %ld seeds a solve, %ld a check, of %ld [%.1f s]%s\n", checks_kept, checks,
+                    solve_draws_max, check_draws_max, solve_cap, double(clock() - t0) / CLOCKS_PER_SEC, ok ? "" : "  FAILED");
+                return p;
+            };
+            struct Wave { const char* name; float slope, turns, thinning; };
+            for (const Wave& w : {Wave{"calm sheet", 0.07f, 4, 1}, Wave{"waving sheet", 0.5f, 30, 2}, Wave{"choppy sheet", 0.96f, 60, 5}}) {
+                buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [&](float x, float) { return 1 + w.slope / w.turns * cosf(w.turns * x); },
+                    [&](float x, float) { return Vector<float, 2>(-w.slope * sinf(w.turns * x), 0); });
+                seed_thinning = w.thinning;
+                capped(w.name, 0, 1 << 16);
+            }
+            // The two shares apart: a flat sheet's one solution, of one p
+            buildSheet(96, 1, -0.6f, 0.6f, -1.0f, 1.0f, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            seed_thinning = 40, bounces = 1;
+            const double whole = bent(2000), p = capped("flat sheet of rare seeds", whole, 1 << 18);
+            const double solved = sms_sum / (1 << 18) / whole, solved_se = sqrt(sms_sum2 / (1 << 18) - pow(sms_sum / (1 << 18), 2)) / 512 / whole,
+                due = 1 - pow(1 - p, solve_cap);
+            const bool ok = fabs(solved - due) <= 4 * solved_se + 0.01 && due > 0.1 && due < 0.9;
+            failed += !ok;
+            printf("manifold capped, the solver's share %.4f +- %.4f of %.4f%s\n", solved, solved_se, due, ok ? "" : "  FAILED");
+            // Under a wide sun, each at a p by which solves bring most, where a check that misses would count light twice,
+            // then at one by which paths do, where one that finds too much would lose it
+            sun_w = sun_h = 4, sun_col = 1;
+            const std::vector<Shape> floor = scene;
+            const auto waves = [&](float slope, float turns, float z = 1, float x = 0, int faces = 96) {
+                buildSheet(faces, 1, x - 0.6f, x + 0.6f, -1.0f, 1.0f, [=](float a, float) { return z + slope / turns * cosf(turns * (a - x)); },
+                    [=](float a, float) { return Vector<float, 2>(-slope * sinf(turns * (a - x)), 0); });
+            };
+            for (const float thinning : {1.0f, 24.0f}) {
+                seed_thinning = thinning, bounces = kept_bounces;
+                // Folds, where the wave focuses on the floor
+                waves(0.25f, 8), capped("sheet focused on the floor", 0, 1 << 17);
+                waves(0.6f, 8), capped("folded light of a steep sheet", 0, 1 << 17);
+                // The sheet beyond a thin receiver, translucent, then of rough glass, that the camera sees from below
+                for (const bool glassy : {false, true}) {
+                    Material thin = lambert(0, 0);
+                    if (glassy) thin = dielectric(1.5f), thin.roughness = 0.6f; else thin.translucent = scaled(ONE, 0.8f);
+                    scene = {{V(0, 0, -100), 100, false, thin, 1, false, none}};
+                    scene[0].axis = V(0, 0, 1), scene[0].cap = 0.9998f;
+                    waves(0.25f, 8), capped(glassy ? "through a rough glass receiver" : "through a translucent receiver", 0, 1 << 17,
+                        V(0, 0, -0.5f), V(0, 0, 1), thinning > 1 ? 1 : 0.001);  // Solves bring nearly all: checks miss none
+                    // Of faces so small that a step off a solution crosses their edges
+                    if (!glassy && thinning == 1) waves(0.25f, 8, 1, 0, 384), capped("through a translucent receiver, fine faces", 0, 1 << 16,
+                        V(0, 0, -0.5f), V(0, 0, 1), 0.001);
+                }
+                // A sheet half diffuse and half clear between the floor and the wave, passed straight on the way to it
+                {
+                    Material veil = lambert(0.8f, 0);
+                    veil.transmission = 0.5f, veil.ior = 1;
+                    scene = {{V(0, 0, 100.5f), 100, false, veil, 1, false, none}, {V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+                    scene[0].axis = V(0, 0, -1), scene[0].cap = 0.9998f, refracted_share = true;
+                    closure_mats[0] = lambert(0.8f, 0), closure_mats[1] = dielectric(1), closure_weights[0] = closure_weights[1] = 0.5f;
+                    closure_count = 2;
+                    waves(0.25f, 8), capped("past a half clear sheet", 0, 1 << 17, V(0, 0, 0.3f));
+                    seeds_stopped = true, capped("past a half clear sheet no seed passes", 0, 1 << 17, V(0, 0, 0.3f));
+                    seeds_stopped = false;
+                    closure_count = 0, refracted_share = false;
+                }
+                // A curved receiver whose rays start well off it, under a steep fine wave, smooth and rough
+                scene = {{V(0, 0, -1), 1, false, lambert(0.8f, 0), 1, false, none}};
+                shape_lift = 0.02f;
+                for (const float rough : {0.0f, 0.1f}) {
+                    mesh_mat.roughness = rough;
+                    const V from = normv(V(0.3f, 0.1f, 0.6f));
+                    waves(0.5f, 40), capped(rough > 0 ? "lifted ball under a rough wave" : "lifted ball under a fine wave", 0, 1 << 17,
+                        from, normv(V(0.1f, 0, 0) - from), thinning > 1 ? 1 : 0.01);
+                }
+                // Solved from the ball itself, not from where its rays set out, a tenth nearer the wave, it is dark
+                mesh_mat.roughness = 0, shape_lift = 0.1f;
+                waves(0.25f, 8), capped("ball its rays leave by a tenth", 0, 1 << 17, normv(V(0.3f, 0.1f, 0.6f)), normv(V(0.1f, 0, 0) - normv(V(0.3f, 0.1f, 0.6f))));
+                shape_lift = 1e-4f;
+                // A soft lamp, small and near, by its rim
+                scene = {{V(3, 0, -101), 100, false, lambert(0.8f, 0), 1, false, none}};
+                const float rad = sun_rad;
+                sun_rad = 0, cdf = false, lamp_radius = 0.3f, lamp_glow = 5, lamp_sampled = lamp_soft = true;
+                for (const float slope : {0.1f, 0.4f})
+                    waves(slope, 12, -0.5f, 3), capped(slope < 0.2f ? "near soft lamp" : "near soft lamp past a steep wave", 0, 1 << 17,
+                        V(3, 0, -0.8f), V(0, 0, -1));
+                // The wave within the lamp's own sphere
+                waves(0.1f, 12, -0.05f, 3), capped("wave within a soft lamp", 0, 1 << 17, V(3, 0, -0.8f), V(0, 0, -1));
+                lamp_radius = lamp_glow = 0, lamp_sampled = lamp_soft = false, sun_rad = rad, cdf = true, scene = floor;
+            }
+            sun_w = 16, sun_h = 8, sun_col = 4;
+            seed_thinning = 1, bounces = kept_bounces;
+        }
         // 5c. Delta arming: a floor of a smooth specular lobe (IOR 1.5, roughness 0), then of a smooth clear coat, over
         // its diffuse one under the lens and the sun, seen obliquely so its mirror path refracts by the lens toward
         // the sun pixel
@@ -3219,6 +3332,11 @@ int main(int argc, char** argv) {
                 check(clears ? "half clear veil in a pane" : "half covering veil in a pane", under, down, 1, 1 << 14, false, false,
                     0.5 * exact({1, 2}));
             }
+            // The light in no leaf of the tree, which no solve draws: its paths' alone
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            tree_empty = true;
+            check("light no tree holds past a pane", under, down, 1, 1 << 17, false, false, exact({1, 2}));
+            tree_empty = false;
             // The pane coloured by each ray's length to it and by its side, as glass reading Ray Length and Backfacing
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
             mesh_tinted = true;
