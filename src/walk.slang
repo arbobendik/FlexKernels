@@ -500,6 +500,8 @@ func arrivesBehind(dir: float3, n: float3) -> bool {
 }
 
 [CudaDeviceExport] public func resamplingTarget(f: float3) -> float { return rgb_to_greyscale(abs(f)); }
+// Light added unresampled, none where it is no finite number, as offer turns it away
+func finite(f: float3) -> float3 { return select(float3(0.0f), f, resamplingTarget(f) < 3.0e38f); }
 
 // Weighted reservoir sampling (Sec. 6.3): w_sum += w, candidate kept with probability w / w_sum
 [CudaDeviceExport] public func offer(inout sel: Selection, candidate: Reservoir, weight: float3) {
@@ -2658,7 +2660,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         }
         scene.scattered(scatter_in, extinction_in);
         if (varying && !replay && b + 1u <= last_b) {
-            sel.glow += pathColor(throughput * glowed, spectral_weight, wavelength) / density;
+            sel.glow += finite(pathColor(throughput * glowed, spectral_weight, wavelength) / density);
         }
         glowed = float3(0.0f);
         b++;
@@ -2742,7 +2744,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
                         spectral_weight);
                     if (any(mf != float3(0.0f))) {
-                        if (RESAMPLE && !sel.sums) sel.glow += mf / density;
+                        if (RESAMPLE && !sel.sums) sel.glow += finite(mf / density);
                         else offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain,
                             false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale,
                             density);
@@ -2832,7 +2834,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         // Medium transmittance to the hit, and a varying medium's emission
         if (scene.varyingUsed() && any(filling != UINT_MAX)) {
             if (!replay) {
-                sel.glow += pathColor(throughput * glowed, spectral_weight, wavelength) / density;
+                sel.glow += finite(pathColor(throughput * glowed, spectral_weight, wavelength) / density);
             }
             throughput *= weight;
         } else if (any(extinction_in > float3(0.0f))) {
@@ -3432,7 +3434,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 offerEnd<S, RESAMPLE>(scene, sel, here, END_EMIT, b, f, scale, density);
             }
             else if (b == 0u) {
-                sel.glow += pathColor(throughput * emission, spectral_weight, wavelength);
+                sel.glow += finite(pathColor(throughput * emission, spectral_weight, wavelength));
             }
             if (nee && any(lit != float3(0.0f))) {
                 offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput, light.dir,
@@ -3455,7 +3457,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
                     spectral_weight);
                 if (any(mf != float3(0.0f))) {
-                    if (RESAMPLE && !sel.sums) sel.glow += mf / density;
+                    if (RESAMPLE && !sel.sums) sel.glow += finite(mf / density);
                     else offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts,
                         chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale, density);
                 }
