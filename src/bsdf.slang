@@ -2087,8 +2087,10 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
 #endif
         let coat_frame: CoatFrame = coatFrame(material, n);
         if (coat_frame.ior > 0.0f) {
-            let F_c: float = fresnel(abs(dot(coat_frame.normal, toward)), 1.0f, coat_frame.ior);
-            through *= mix(float3(1.0f), (1.0f - F_c) * material.coat_tint, material.coat);
+            // As coatLayer's through, over the coat's facets
+            let coat: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, abs(dot(coat_frame.normal, toward)));
+            through *= mix(float3(1.0f), (1.0f - coat.x) * material.coat_tint, material.coat);
+            if (sheenUsed()) through *= layerAgain(float3(material.coat * coat.x), sheenPass(coat.y, n, material));
         }
     }
     return through * coverage + (1.0f - coverage);
