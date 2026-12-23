@@ -3,6 +3,7 @@ import pathtracer;
 // The test's tensor binding: none, white, at the tests' default side
 export public uint fkBlueNoise(uint x, uint y, uint t) { return NOISE_UNBOUND; }
 export public uint fkBlueNoiseSize() { return 512u; }
+export public bool fkRoughGlassUsed() { return true; }
 // Nor any closures: no surface of the test's has two or more
 export public Material fkClosureMaterial(uint offset, uint k) { Material material = {}; return material; }
 export public float fkClosureWeight(uint offset, uint k) { return 0.0f; }
@@ -42,7 +43,6 @@ struct TestScene : IScene {
     bool lampsUsed() { return true; }
     bool cameraMediaUsed() { return true; }
     bool mediaUsed() { return true; }
-    bool roughGlassUsed() { return true; }
     bool dispersionUsed() { return true; }
     bool shadowFirst() { return true; }
     bool worldReadsPath() { return false; }
@@ -214,7 +214,7 @@ void main(uint3 id: SV_DispatchThreadID, uint local: SV_GroupIndex, uint3 group:
     float3 throughputs[6];
     float pdfs[6];
     BSDF(r.dir, sampled.unit_direction, n, material, 1.0f, 1.5f,
-        dot(n, -r.dir) * dot(n, sampled.unit_direction) <= 0.0f, facets, throughputs, pdfs);
+        dot(n, -r.dir) * dot(n, sampled.unit_direction) <= 0.0f, facets, stream(r.seed, id.x), throughputs, pdfs);
     var connected: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {

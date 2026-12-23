@@ -178,7 +178,7 @@ func bdptTerms(surface: Surface, in_dir: float3, out_dir: float3, wavelength: fl
     } else {
         let material: Material = pathMaterial(faced.material, wavelength);
         BSDF(in_dir, out_dir, faced.smooth_n, material, eta.x, eta.y, refracted,
-            drawFacets(in_dir, faced.smooth_n, material, faced.random_state), terms, pdfs);
+            drawFacets(in_dir, faced.smooth_n, material, faced.random_state), faced.random_state, terms, pdfs);
         for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
     }
     var f: float3x3 = float3x3(0.0f);
@@ -197,14 +197,25 @@ func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Mate
         refracted);
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted),
         dot(coatFrame(material, n_i).normal, in_dir) < 0.0f);
+    // Rough glass's facets stand by one number at every vertex, alike for all strategies
     var throughputs: float3[6];
     var pdfs: float[6];
-    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), throughputs, pdfs);
+    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, Facets(h, coat_h), 0u, throughputs, pdfs);
     var density: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) density[bdptSlotKind(i, refracted)] += pdfs[i];
     }
     return density;
+}
+
+// What rough glass's facets bounce on toward out_dir, which bdptTerms leaves out as no strategy but the camera's ray and a
+// light sample none competes with holds it
+func bdptOnward(surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3 {
+    var eta: float2;
+    let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
+    let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
+    return facetsToward(in_dir, out_dir, faced, wavelength, eta, refracted,
+        drawFacets(in_dir, faced.smooth_n, pathMaterial(faced.material, wavelength), faced.random_state), 1.0f, false, false);
 }
 
 // The MIS densities of sampling out_dir from v = -in_dir by the kind of bounce, closures by their weights' shares, a
@@ -795,7 +806,7 @@ func bdptFactor(surface: Surface, y: BdptVertex, o: float3, sampled: SampleBSDF,
     var pdfs: float[6];
     BSDF(- o, y.l, camera.smooth_n, material, eta.x, eta.y,
         dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l) <= 0.0f,
-        drawFacets(- o, camera.smooth_n, material, camera.random_state), throughputs, pdfs);
+        drawFacets(- o, camera.smooth_n, material, camera.random_state), camera.random_state, throughputs, pdfs);
     let slot: uint = sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
         - select(0u, 2u, sampled.lobe == LOBE_TOON);
     return select(float3(0.0f), throughputs[slot] * pdfs[slot], pdfs[slot] > 0.0f) * total * reweigh / sampled.pdf
@@ -1125,7 +1136,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, last: uint, scale: float, sh
         if (count == 1u) start.crossing = bdptCrossing(surface);
         lights[count - 1u] = vertex;
         let out_dir: float3 = sampled.unit_direction;
-        if (count >= most || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
+        // A ray that rough glass's facets bounced on is the camera subpath's alone, of no density
+        if (count >= most || (roughGlassUsed() && sampled.pdf < 0.0f) || wrongSide(is_inside, sampled.refracted, out_dir, faced.geometry_n)) {
             break;
         }
         delta_eta = select(float2(1.0f), eta, sampled.lobe == LOBE_REFRACT);
@@ -1251,6 +1263,8 @@ func bdptLightSample<S: IScene>(scene: S, surface: Surface, medium: bool, g: flo
             // A point light of no radius, no other strategy reaching it
             color += bdptColor(beta * (f[0] + f[1] + f[2]) * light.radiance, wavelength, spectral_weight)
                 * bdptStrategy(1.0f, 2u);
+            if (roughGlassUsed() && !medium) color += bdptColor(beta * bdptOnward(surface, in_dir, light.dir, wavelength)
+                * light.radiance, wavelength, spectral_weight) * bdptStrategy(1.0f, 2u);
         } else {
             let l: float3 = normalize(light.emitter_point - p);
             let direct: float = bdptNeePdf(scene, nee, scene.lightSlot(light.emitter), light.emitter_point);
@@ -1722,8 +1736,12 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         // Continue: the path tracer's BSDF sample. What it turns back from the wrong side of the face no density nor
         // evaluation reaches: the camera subpath's alone, of no density and with no strategy up to here to share it
         if (wrongSide(is_inside, sampled.refracted, sampled.unit_direction, faced.geometry_n)) {
-            turnToSide(sampled, in_dir, faced.smooth_n, faced.geometry_n, material, eta, facets,
-                scene.roughGlassUsed());
+            sampled.unit_direction -= 2.0f * dot(sampled.unit_direction, faced.geometry_n) * faced.geometry_n;
+            sampled.pdf = 0.0f;
+            dvc = 0.0f;
+        }
+        // Nor what rough glass's facets bounced on
+        if (roughGlassUsed() && sampled.pdf < 0.0f) {
             sampled.pdf = 0.0f;
             dvc = 0.0f;
         }
