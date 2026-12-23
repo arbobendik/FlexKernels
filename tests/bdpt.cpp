@@ -105,6 +105,7 @@ static Medium camera_medium = Medium{ZERO, ZERO};  // The medium the camera is i
 static float at = 0;                // The scene's triangles and its camera moved by this along each axis
 static bool deepening = false;      // Whether fog of key 0 fills the scene, absorbing deepened(z) (Q)
 static float deepened(float z) { return 0.1f * (4 - z); }
+static V deepened_scatter = ZERO, deepened_extinction = ONE;  // Of 1 each by channel (U's scatters, coloured)
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scenes r's, R's and S's
 static bool apart = false;          // Whether a shadow ray passes what a path's ray doesn't (scenes B, D, E)
@@ -255,8 +256,9 @@ static float lift = 1e-4f;  // Of a ray's start off its surface, below 0 the ker
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f, single = strchr("LMPY", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    deepening = id == 'Q', volumes = strchr("pqGQ", id), dispersion_on = strchr("rRS", id);
-    backfacing_black = id == 't', apart = strchr("BDEN", id), by_path = strchr("HN", id), limited = strchr("WX", id), hairy = id == 'I', skipped = id == 'T';
+    deepening = id == 'Q' || id == 'U', volumes = strchr("pqGQU", id), dispersion_on = strchr("rRSJU", id);
+    deepened_scatter = id == 'U' ? V(0.2f, 0.7f, 2) : ZERO, deepened_extinction = id == 'U' ? deepened_scatter : ONE;
+    backfacing_black = id == 't', apart = strchr("BDENJ", id), by_path = strchr("HN", id), limited = strchr("WX", id), hairy = id == 'I', skipped = id == 'T';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -308,7 +310,7 @@ static void buildScene(char id) {
     } else {
         const Material white = wall(V(0.7f, 0.7f, 0.7f)), red = wall(V(0.6f, 0.06f, 0.06f)),
             green = wall(V(0.1f, 0.5f, 0.1f));
-        const bool open = strchr("jlBHIX", id);
+        const bool open = strchr("jlBHIXJ", id);
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, -1, 1), V(-1, -1, 1), white, V(0, 1, 0));  // Floor
         if (!open) addQuad(0, V(-1, 1, -1), V(1, 1, -1), V(1, 1, 1), V(-1, 1, 1), white, V(0, -1, 0));  // Ceiling
         addQuad(0, V(-1, -1, -1), V(1, -1, -1), V(1, 1, -1), V(-1, 1, -1), white, V(0, 0, 1));  // Back
@@ -358,6 +360,16 @@ static void buildScene(char id) {
         if (id == 'e') addBall(2, V(0.1f, -0.55f, 0.1f), 0.45f, 2, glass(1.5f));
         // B: under j's sky, a slab of glass that lets shadow rays pass tinted, as a Mix Shader by Is Shadow Ray does
         if (id == 'B') addBox(3, V(0, 0.8f, 0), V(0.99f, 0.05f, 0.99f), 0, glass(1.333f));
+        // J: B's of glass that parts light, a ball of it below, whose own shadow rays pass otherwise than its paths
+        // U: a ball that parts light in fog that deepens away and scatters blue ten times as much as red
+        if (id == 'J' || id == 'U') {
+            Material m = glass(id == 'J' ? 1.333f : 1.5f);
+            m.dispersion = 0.1f;
+            if (id == 'J') addBox(3, V(0, 0.8f, 0), V(0.99f, 0.05f, 0.99f), 0, m);
+            m.roughness = 0.3f, m.albedo = V(0.9f, 0.6f, 0.3f);
+            addBall(2, V(0.1f, -0.45f, 0.1f), 0.45f, 2, m);
+        }
+        if (id == 'U') camera_medium = Medium{scaled(deepened_scatter, deepened(3.5f)), scaled(deepened_extinction, deepened(3.5f))};
         // Two hollow balls of glass: a light path through one meets four faces, each multiplying the last one's error
         if (id == 'K') for (int i = 0; i < 4; i++) {
             Material m = glass(1.185f);
@@ -368,7 +380,7 @@ static void buildScene(char id) {
         }
         if (id == 'H') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, metal(V(0.9f, 0.9f, 0.9f), 0.4f));
         if (id == 'I') addBox(2, V(0.3f, -0.6f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.5f, lambert(V(0.9f, 0.7f, 0.5f)));
-        if (id == 'j' || id == 'B' || id == 'H' || id == 'I' || id == 'X') {
+        if (id == 'j' || id == 'B' || id == 'J' || id == 'H' || id == 'I' || id == 'X') {
             // The sky alone, bright about +y above the open ceiling
             setSky(16, 8, V(0.25f, 0.3f, 0.45f));
             sky_texels[3 * 16 + 4] = V(40, 34, 26), sky_texels[3 * 16 + 3] = V(10, 9, 8),
@@ -915,7 +927,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2 filling, 
     double before = 0;
     // The deepening fog's mean over a segment is that at its middle
     const auto fog = [&](double end) {
-        if (filling.x == 0) extinction = scaled(ONE, deepened(float(o[2] + d[2] * (before + end) / 2)));
+        if (filling.x == 0) extinction = scaled(deepened_extinction, deepened(float(o[2] + d[2] * (before + end) / 2)));
     };
     for (const auto& [at, i] : crossed) {
         fog(at);
@@ -992,13 +1004,14 @@ Medium HookScene_cameraMedium_0(V, float, U2* filling) {
     return camera_medium;
 }
 bool fcptVaryingUsed() { return deepening; }
-float HookScene_majorant_0(uint32_t) { return deepened(-2); }
+float HookScene_majorant_0(uint32_t) { return deepened(-2) * std::max({deepened_extinction.x, deepened_extinction.y, deepened_extinction.z}); }
 Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay, V* glow) {
-    return *glow = ZERO, Medium{ZERO, scaled(ONE, deepened(p.z))};
+    return *glow = ZERO, Medium{scaled(deepened_scatter, deepened(p.z)), scaled(deepened_extinction, deepened(p.z))};
 }
 uint32_t HookScene_outsideFills_0(Hit) { return deepening ? 0 : NONE; }
 Medium HookScene_outsideMedium_0(Hit hit) {
-    return Medium{ZERO, deepening ? scaled(ONE, deepened(HookScene_hitPosition_0(hit).z)) : ZERO};
+    const float density = deepening ? deepened(HookScene_hitPosition_0(hit).z) : 0;
+    return Medium{scaled(deepened_scatter, density), scaled(deepened_extinction, density)};
 }
 V HookScene_hitPosition_0(Hit hit) {
     const Tri& t = tris[hit.triangle_index];
@@ -1547,7 +1560,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEFGHIKLMNOPQRSTVWXYZ" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz123489ABCDEFGHIJKLMNOPQRSTUVWXYZ" : value;
         else if (key == "apart") parts_apart = atoi(value.c_str());
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
@@ -1573,7 +1586,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEFGHIKLMNOPQRSTVWXYZ", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("123489ABCDEFGHIJKLMNOPQRSTUVWXYZ", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
