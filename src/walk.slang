@@ -84,6 +84,8 @@ static const uint MANIFOLD_CHAIN = 4u;
 
 // No lobe: camera rays
 public static const uint LOBE_NONE = 3u;
+// The kind of a ray no bounce sent off, the camera's, beside bounceKind's
+public static const uint KIND_CAMERA = 30u;
 
 // Dispersion apart: a path keeps its three colors, F_rgb, through glass of its d line's index, and the light's parting is
 // added on the same random numbers s, P_l the path at wavelength l's indices and P_d the one at the d line's:
@@ -299,6 +301,11 @@ public static const uint VERTEX_SKY = 8u;
 public static const uint VERTEX_VIEWED = 16u;
 // The ray went past a lamp since
 public static const uint VERTEX_LAMPS = 32u;
+// Where objects are hidden from kinds of rays (veiledUsed): the kind of the ray that left the vertex, past this bit, and
+// the lobe and the depth of the vertex's shadow rays, past these; origin and offset kept past a delta lobe too
+static const uint VERTEX_KIND = 8u;
+static const uint VERTEX_LOBE = 13u;
+static const uint VERTEX_DEPTH = 17u;
 __extern_cpp public struct NEEVertex {
     __extern_cpp public uint flags;
     __extern_cpp public float pdf;
@@ -307,6 +314,7 @@ __extern_cpp public struct NEEVertex {
     // Its shadow rays start at origin + offset * smooth_n, offset negative through a translucent face
     __extern_cpp public float offset;
     public func has(flag: uint) -> bool { return (flags & flag) != 0u; }
+    public func kind() -> uint { return select(extractBits(flags, VERTEX_KIND, 5u), KIND_CAMERA, has(VERTEX_VIEWED)); }
 }
 
 __extern_cpp public struct SkySample {
@@ -776,8 +784,17 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define SCENE_DECL_CUDA(T, N, P, C) public T N P;
 #define SCENE_LIST_1(X, XB) \
     X(Hit, traverseInstanceBVH, \
-        (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed), \
-        "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5)") \
+        (Ray ray, bool consider_point_lights, float max_len, bool surface, Hit left, bool viewed, uint kind), \
+        "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5, $6)") \
+    /* Whether some object is hidden from a kind of ray (bounceKind's), which traverseInstanceBVH then passes; what such */ \
+    /* objects, their media too, let through of a vertex's shadow ray, of its lobe and depth, up to l; and a light */ \
+    /* sample's ray to the sky for a lobe: past what is hidden from its kind, for a diffuse one from shadow rays */ \
+    XB(bool, veiledUsed, (), false, "fcptVeiledUsed()") \
+    X(float3, veilTransmittance, (Ray ray, float l, uint kind, uint lobe, uint depth, Hit light, uint random_state), \
+        "vec3<f32>(1.0)", "fcptVeilTransmittance($0, $1, $2, $3, $4, $5, $6)") \
+    X(float3, lobeTransmittance, (Ray ray, float3 extinction, uint2 filling, uint random_state, uint depth, uint lobe, \
+        uint sampled, uint kind, bool surface, float length, float width), "vec3<f32>(1.0)", \
+        "fcptLobeTransmittance($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)") \
     /* Shadow ray transmittance through media and occluders */ \
     X(float3, shadowTransmittanceIn, (Ray ray, float l, float3 extinction, uint2 filling, uint random_state, \
         uint depth, uint lobe, bool surface, float length, float width, Hit left, Hit light), \
@@ -1557,16 +1574,49 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     return low;
 }
 
+// What of the sky's light toward dir reaches each lobe, by the switch its rays obey: a diffuse one's by the shadow
+// rays', a glossy or transmitted one's by its own, as the ray it would send there
+[noinline] func skyPassed<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3,
+    context: ShadowContext, random_state: uint, inout terms: float3[6], pdfs: float[6]) {
+    let far: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
+    let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, is_inside != far),
+        dir);
+    let front: bool = dot(context.side, dir) > 0.0f;
+    var passed: float3[3];
+    var asked: uint = 0u;
+    for (var i: uint = 0u; i < 6u; i++) {
+        if (pdfs[i] > 0.0f && any(terms[i] != float3(0.0f))) {
+            // A metal's slot 0 is glossy
+            let lobe: uint = select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !far);
+            // A diffuse lobe reaches past the face by its translucent share alone
+            let kind: uint = bounceKind(lobe, i == 0u && far);
+            if (((asked >> (kind / 6u)) & 1u) == 0u) {
+                // A diffuse lobe's by the shadow rays' switch, what the vertex lies in too
+                let outside: bool = kind != BOUNCE_DIFFUSE && scene.insideVeiled(ray, kind);
+                passed[kind / 6u] = scene.lobeTransmittance(ray,
+                    select(select(context.extinction_behind, context.extinction_front, front), float3(0.0f), outside),
+                    select(select(context.fillings.xy, context.fillings.zw, front), uint2(UINT_MAX), outside), random_state, context.depth, context.lobe,
+                    lobeRead(lobe), kind, context.surface && !context.fiber, context.length, context.width);
+                asked |= 1u << (kind / 6u);
+            }
+            terms[i] *= passed[kind / 6u];
+        }
+    }
+}
+
 [noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3
     , context: ShadowContext, random_state: uint
     ) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(surface.smooth_n, - surface.smooth_n, inside), dir);
     let front: bool = dot(context.side, dir) > 0.0f;
-    let transmitted: float3 = scene.shadowTransmittanceIn(ray, POW32,
-        select(context.extinction_behind, context.extinction_front, front),
-        select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe,
-        context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
+    var transmitted: float3 = float3(1.0f);  // Within each lobe's term where kinds of rays differ (skyPassed)
+    if (!scene.veiledUsed()) {
+        transmitted = scene.shadowTransmittanceIn(ray, POW32,
+            select(context.extinction_behind, context.extinction_front, front),
+            select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe,
+            context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
+    }
     // The world shaded only where its light gets through
     if (scene.worldReadsPath() || all(transmitted == float3(0.0f))) {
         return transmitted;
@@ -1580,6 +1630,20 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 // competes (the last vertex, whose BSDF ray is not traced)
 func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
     is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint) -> float3 {
+    return skyLobes(scene, false, float3(0.0f), in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
+        depth, skip_slot, ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false, 0.0f, 0.0f,
+        noHit(), false), 0u);
+}
+// Its sum, of what reaches each lobe where the scene hides objects from kinds of rays (veiledUsed)
+func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float3, surface: Surface, wavelength: float,
+    eta: float2, is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint,
+    context: ShadowContext, random_state: uint) -> float3 {
+    return skyLobes(scene, true, origin, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth,
+        skip_slot, context, random_state);
+}
+[ForceInline] func skyLobes<S: IScene>(scene: S, past: bool, origin: float3, in_dir: float3, dir: float3, surface: Surface,
+    wavelength: float, eta: float2, is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint,
+    skip_slot: uint, context: ShadowContext, random_state: uint) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
     var mis: float[6];
@@ -1601,6 +1665,11 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, surface: Surface,
         pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
         f += more;
     }
+    if (past) { // Last, of all a lobe brings
+        skyPassed(scene, origin, surface, is_inside, dir, context, random_state, terms, pdfs);
+        f = float3(0.0f);
+        for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) f += terms[i];
+    }
     // Where the world reads Light Path, the world as each lobe's ray sees it, before the shadow ray
     if (scene.worldReadsPath() && !all(f == float3(0.0f))) {
         metalGlossy(surface.material, terms, pdfs);
@@ -1617,8 +1686,13 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     let pdf: float = environmentPdf(scene, dir);
     var seen: float3 = float3(0.0f);
     if (pdf > 0.0f) {
-        seen = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
-            context.depth, skip_slot);
+        if (scene.veiledUsed()) {
+            seen = skySeenPast(scene, ray.origin, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf,
+                competing, context.depth, skip_slot, context, init_random_state);
+        } else {
+            seen = skySeen(scene, ray.unit_direction, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
+                context.depth, skip_slot);
+        }
     }
     if (all(seen == float3(0.0f))) {
         return SkySample(dir, float3(0.0f), float3(0.0f));
@@ -1640,14 +1714,18 @@ func sampleSky<S: IScene>(scene: S, ray: Ray, surface: Surface, wavelength: floa
     return skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
 }
 
+// The lobe of a BSDF slot
+[ForceInline] func slotLobe(i: uint) -> uint {
+    return select(select(select(i, LOBE_COAT, i == 5u), LOBE_TOON, i == 4u), LOBE_SHEEN_VELVET, i == 3u);
+}
+
 // skySeen's sum with the world toward dir as the ray leaving by each lobe at depth sees it; a call of its own on every
 // target, so the sky sample's own code stays main's
 [noinline] func skyColor<S: IScene>(scene: S, dir: float3, terms: float3[6], pdfs: float[6], depth: uint) -> float3 {
     var color: float3 = float3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f && any(terms[i] != float3(0.0f))) {
-            color += terms[i] * scene.env_map_sample(dir, depth,
-                select(select(select(i, LOBE_COAT, i == 5u), LOBE_TOON, i == 4u), LOBE_SHEEN_VELVET, i == 3u));
+            color += terms[i] * scene.env_map_sample(dir, depth, slotLobe(i));
         }
     }
     return color;
@@ -1666,6 +1744,24 @@ func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
         return 1.0f;
     }
     return pdf / (pdf + environmentPdf(scene, dir));
+}
+
+// What a ray brings of a light behind objects hidden from its kind, as far as the light samples of the vertex it left
+// would: T, what those objects let through of a shadow ray, of a lamp or a glowing face; of the sky, light noHit(), for
+// diffuse rays and a medium's, a glossy or transmitted one's going by its own switch. So neither a lamp's size nor a
+// roughness, which share a light out between samples and rays, changes how much of it comes
+func veiled<S: IScene>(scene: S, vertex: NEEVertex, dir: float3, length: float, light: Hit, sky: bool, random_state: uint)
+    -> float3 {
+    let kind: uint = vertex.kind();
+    if (kind == KIND_CAMERA || (sky && (kind == BOUNCE_GLOSSY || kind == BOUNCE_TRANSMISSION))) return float3(1.0f);
+    return scene.veilTransmittance(Ray(vertex.origin + vertex.offset * vertex.smooth_n, dir), length, kind,
+        extractBits(vertex.flags, VERTEX_LOBE, 4u), extractBits(vertex.flags, VERTEX_DEPTH, 5u)
+            | ((vertex.flags >> (VERTEX_DEPTH + 5u)) << 16u), light, random_state);
+}
+// A vertex's kind, lobe and depth as its flags hold them, of the depth its bounces and its passes (seenDepth) 5 bits each
+[ForceInline] func vertexTold(kind: uint, lobe: uint, depth: uint) -> uint {
+    return (kind << VERTEX_KIND) | (lobe << VERTEX_LOBE) | ((depth & 31u) << VERTEX_DEPTH)
+        | ((depth >> 16u) << (VERTEX_DEPTH + 5u));
 }
 
 [noinline] func environment<S: IScene>(scene: S, dir: float3
@@ -1865,7 +1961,7 @@ func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d
     inout rng: uint) -> Hit {
     var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = own;
     for (var hop: uint = 0u; hop < 32u; hop++) { // Past all LAST_VERTEX lets a path cross
-        let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false);
+        let h: Hit = scene.traverseInstanceBVH(Ray(pos, dir), true, rem, surf, left, false, KIND_CAMERA);
         if (h.instance_index == UINT_MAX || (h.is_point_light != 0u && light.is_point_light != 0u
             && h.instance_index == light.instance_index)) return noHit();
         if (h.is_point_light == 0u && light.is_point_light == 0u && h.instance_index == light.instance_index
@@ -2584,13 +2680,17 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         }
         nee_vertex = NEEVertex(VERTEX_LIT | VERTEX_AROUND | VERTEX_SKY | select(0u, VERTEX_LAST, b >= last_b),
             phase_pdf, ray.origin, float3(0.0f), 0.0f);
+        if (scene.veiledUsed()) {
+            nee_vertex.flags |= vertexTold(BOUNCE_VOLUME, arrivalLobe(b, prev.lobe), seenDepth(scene, b, spared, counts));
+        }
         // Scattering vertex: never reconnected, its sky weighed by nee_vertex alone
         prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         if (b >= last_b && (environmentMapped(scene)
             || !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), prev.lobe))) {
             return true;
         }
-        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false);
+        hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false,
+            select(BOUNCE_VOLUME, KIND_CAMERA, subsurface));
     }
     g_in = g_around;
     return false;
@@ -2665,9 +2765,11 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool,
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     // BSDF sampled escapes share the environment with its next event estimation
     let weight: float = escapeWeight(scene, select(0.0f, nee_vertex.pdf, nee_vertex.has(VERTEX_SKY)), ray.unit_direction);
-    let f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
+    var f: float3 = pathColor(throughput * environment(scene, ray.unit_direction
         , seenDepth(scene, b, spared, counts), lobeRead(prev.lobe) | select(0u, LOBE_ESCAPE, scene.flagsEscapes())
         ), spectral_weight, wavelength);
+    if (scene.veiledUsed() && any(f != float3(0.0f)))
+        f *= veiled(scene, nee_vertex, ray.unit_direction, POW32, noHit(), true, noiseAddress(r.seed, b));
     if (replay) {
         if (b == stop && rc == RC_ENV) {
             return Shift(f * weight / r.jac, density / r.jac);
@@ -3102,6 +3204,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 nee_vertex.origin + nee_vertex.offset * nee_vertex.smooth_n, scene.lightSlot(hit), ray.origin)), 0.0f,
                 nee_vertex.has(VERTEX_LAST) || nee_vertex.pdf == 0.0f);
         }
+        if (scene.veiledUsed() && used && rgb_to_greyscale(emission) > 0.0f) {
+            emission *= veiled(scene, nee_vertex, ray.unit_direction, length(ray.origin - nee_vertex.origin
+                - nee_vertex.offset * nee_vertex.smooth_n), hit, false, noiseAddress(r.seed, b));
+        }
         // Replaying the suffix after the reconnection vertex up to the emission it ends at
         if (replay && rc == RC_SURFACE && b > k && b == end && (end_type == END_EMIT || end_type == END_POINT)) {
             if (point_light_lighting != (end_type == END_POINT)) {
@@ -3166,8 +3272,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     return fail;
                 }
                 if (hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
-                let sky_f: float3 = skySeen(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
-                    facets, environmentPdf(scene, r.dir), b < last_b, seen_b, sky_skip);
+                var sky_f: float3;
+                if (scene.veiledUsed()) {
+                    sky_f = skySeenPast(scene, ray.origin, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
+                        facets, environmentPdf(scene, r.dir), b < last_b, seen_b, sky_skip, context, noiseAddress(r.seed, b));
+                } else {
+                    sky_f = skySeen(scene, ray.unit_direction, r.dir, surface, wavelength, eta, is_inside,
+                        facets, environmentPdf(scene, r.dir), b < last_b, seen_b, sky_skip);
+                }
                 return Shift(pathColor(throughput * (sky_f * r.radiance), spectral_weight, wavelength) / r.jac,
                     density / r.jac);
             }
@@ -3370,7 +3482,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     | select(VERTEX_SKY, 0u, hair), mis_pdf, ray.origin,
                     surface.smooth_n, select(surface.geometry_offset, - surface.geometry_offset, behind));
             } else if (wrong_side || !unbent) {
-                nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent);
+                nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent) | select(0u, ~((1u << VERTEX_KIND) - 1u), scene.veiledUsed());
                 if (!straight) nee_vertex.origin = ray.origin;
             }
             if (arrived) {
@@ -3413,6 +3525,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 chain_throughput = throughput;
                 chain.bounces = counts & ~BOUNCE_GUARDS;
             }
+            let told: uint = arrivalLobe(b, prev.lobe);
             // Past a straight pass the ray stays of the kind it arrived as
             prev = Vertex(select(lobe_index, prev.lobe, straight), select(0.0f, lobe.pdf, rough), abs(dot(surface.geometry_n, dir)), is_inside);
             // P_d's parting past this facet, none past a lobe wide enough to reconnect at; where it leaves the glass too wide,
@@ -3460,6 +3573,22 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             ray.unit_direction = dir;
             ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(surface.smooth_n, - surface.smooth_n, is_inside != through);
+            if (scene.veiledUsed() && !straight && !unbent) {
+                if (!nee_vertex.has(VERTEX_LIT)) { // No light sample's vertex, its rays start as the path's
+                    nee_vertex.smooth_n = surface.smooth_n;
+                    nee_vertex.offset = select(surface.geometry_offset, - surface.geometry_offset, is_inside != through);
+                }
+                nee_vertex.flags = (nee_vertex.flags & ((1u << VERTEX_KIND) - 1u) & ~VERTEX_VIEWED)
+                    | vertexTold(bounceKind(lobe_index, through), told, seen_b);
+                // A body it lies in or just entered isn't there for a ray it is hidden from
+                if ((is_inside || any(extinction_in > float3(0.0f)) || any(filling != UINT_MAX))
+                    && !withinSubsurface(scene, g_in) && scene.insideVeiled(ray, nee_vertex.kind())) {
+                    is_inside = false;
+                    scatter_in = float3(0.0f);
+                    extinction_in = float3(0.0f);
+                    filling = uint2(UINT_MAX);
+                }
+            }
             if (scene.manifoldUsed() && !straight) {
                 // A ray redrawn past the face, x's or a caster's, which no SMS solution takes, leaves its light the path tracer's
                 if (manifold_from_x) manifold_state = select(0u, manifold_state + 1u, !wrong_side && lobe_index == select(LOBE_REFLECT, LOBE_REFRACT, caster_refracting));
@@ -3509,7 +3638,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (!(straight || hair || point_light_lighting)) hit = noHit();
         // Past a lamp from no margin, as a wall may stand right behind it
         hit = scene.traverseInstanceBVH(ray, true, select(POW32, distance(reconnection, ray.origin) * 1.001f, replay && b == stop && rc == RC_SURFACE),
-            !(hair || point_light_lighting), hit, nee_vertex.has(VERTEX_VIEWED)
+            !(hair || point_light_lighting), hit, nee_vertex.has(VERTEX_VIEWED),
+            select(nee_vertex.kind(), KIND_CAMERA, withinSubsurface(scene, g_in))
             );
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
