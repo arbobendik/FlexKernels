@@ -72,12 +72,6 @@ __device__ Result evaluate(const Case& c) {
     r.vndf = sampleGGXVNDF(vec(ve), alpha, albedo.x, albedo.z);
     const float divisor[] = {c.in[15], c.in[17], c.in[16]};
     r.safe_divide = safeDivide(albedo, vec(divisor));
-    const Random normal = normal_distribution(c.random_state);
-    const RandomSphere sphere = random_sphere(c.random_state);
-    r.normal_state = normal.state;
-    r.normal_value = normal.value;
-    r.sphere_state = sphere.state;
-    r.sphere = sphere.value;
     r.g1 = smithG1(alpha, fabsf(n_dot_in));
     const float uv[][2] = {{c.in[12], c.in[13]}, {c.in[12] + 0.5f, c.in[13] + 0.1f * c.in[14]},
         {c.in[12] + 0.2f * c.in[12], c.in[13] + 0.6f}};
@@ -91,7 +85,7 @@ __device__ Result evaluate(const Case& c) {
     const Vec v = vec(minus_in);
     const AnisotropicFrame frame = anisotropicFrame(material, vec(n_i));
     r.lobes = lobeWeights(in_dir, v, vec(n_i), vec(ggx_n), vec(zero), vec(ggx_n), vec(zero), frame,
-        sheenProfile(v, vec(n_i), material), CoatFrame{}, vec(zero), material, c.in[18], c.in[19]);
+        sheenProfile(v, vec(n_i), material), CoatFrame{}, material, c.in[18], c.in[19]);
     r.n_dot_h = dot3(vec(n_i), vec(ggx_n));
     r.grey_F = rgb_to_greyscale(r.lobes.F);
     const float p_lobe[] = {r.lobes.p_diffuse, r.lobes.p_refract, r.lobes.p_reflect};

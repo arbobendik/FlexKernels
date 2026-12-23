@@ -79,7 +79,7 @@ fn parity_toward(in_dir: vec3<f32>, out_dir: vec3<f32>, n: vec3<f32>, material: 
         l_dot_h = dot(out_dir, ggx_n);
     }
     let lobes = lobeWeights(in_dir, v, n_i, drawFacets(in_dir, n, material, random_state).h, vec3<f32>(0.0), ggx_n,
-        vec3<f32>(0.0), frame, sheenProfile(v, n_i, material), CoatFrame(vec3<f32>(0.0), 0.0, 0.0), vec3<f32>(0.0),
+        vec3<f32>(0.0), frame, sheenProfile(v, n_i, material), CoatFrame(vec3<f32>(0.0), 0.0, 0.0, 0.0),
         material, eta_i, eta_o);
     let pdf = parity_density(dot(n_i, out_dir), l_dot_h, abs(n_dot_v), alpha, lobes, eta_i, eta_o, lobe, v, ggx_n, n_i,
         material);
@@ -171,12 +171,6 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     parity_put(&r, 18u, worldToTangent(out_dir, n));
     parity_put(&r, 21u, sampleGGXVNDF(vec3<f32>(out_dir.xy, abs(out_dir.z)), alpha, albedo.x, albedo.z));
     parity_put(&r, 24u, safeDivide(albedo, vec3<f32>(v[15], v[17], v[16])));
-    let normal = normal_distribution(random_state);
-    let sphere = random_sphere(random_state);
-    r[27] = normal.state;
-    r[28] = bitcast<u32>(normal.value);
-    r[29] = sphere.state;
-    parity_put(&r, 30u, sphere.value);
     r[37] = bitcast<u32>(smithG1(alpha, abs(dot(n, in_dir))));
     let uv = albedo.xy;
     parity_put(&r, 38u, tangentToWorldNormalMap(out_dir, normalMapTBN(in_dir, out_dir, vec3<f32>(v[9], v[10], v[11]), uv,
@@ -187,7 +181,7 @@ fn parity(@builtin(global_invocation_id) id: vec3<u32>) {
     let lobes = ${FLEXLIGHT
         ? "bsdfLobes(in_dir, - in_dir, n_i, ggx_n, material, v[18], v[19], anisotropicFrame(material, n_i))"
         : `lobeWeights(in_dir, - in_dir, n_i, ggx_n, vec3<f32>(0.0), ggx_n, vec3<f32>(0.0), anisotropicFrame(material, n_i),
-            sheenProfile(- in_dir, n_i, material), CoatFrame(vec3<f32>(0.0), 0.0, 0.0), vec3<f32>(0.0),
+            sheenProfile(- in_dir, n_i, material), CoatFrame(vec3<f32>(0.0), 0.0, 0.0, 0.0),
             material, v[18], v[19])`};
     r[41] = bitcast<u32>(lobes.v_dot_h);
     r[42] = bitcast<u32>(${FLEXLIGHT ? "lobes.n_dot_h" : "dot(n_i, ggx_n)"});
