@@ -1394,16 +1394,18 @@ static void bumped(int& failed) {
         if (!(fabs(left - 1) < 4 * furnace_se + 0.002)) printf("  not all of it  FAILED\n");
     }
     // So do a smooth metal mixed with a rough one, a mix of two glasses, a thin sheet of rough glass and a brushed metal
-    struct Mixed { const char* name; Material first, second; bool mix; };
+    struct Mixed { const char* name; Material first, second; float share, slope; };  // first's share, 1 without a second
     Material mirror = lambert(1, 0), gloss_metal = mirror, thin = dielectric(1.5f), brushed = mirror, fine = dielectric(1.5f), coarse = fine;
     mirror.metallic = gloss_metal.metallic = brushed.metallic = 1, mirror.roughness = 0, gloss_metal.roughness = 0.5f;
     thin.roughness = brushed.roughness = 0.4f, thin.dispersion = -1, brushed.anisotropy = 0.8f, brushed.tangent = V(0, 0, 1);
     fine.roughness = 0.3f, coarse.roughness = 0.6f;
-    const Mixed kinds[] = {{"smooth and rough metal mixed", mirror, gloss_metal, true}, {"two glasses mixed", fine, coarse, true},
-        {"thin rough glass", thin, thin, false}, {"brushed metal", brushed, brushed, false}};
+    Material stretched = brushed;
+    stretched.roughness = 1, stretched.anisotropy = 0.9f;
+    const Mixed kinds[] = {{"mostly smooth metal mixed with rough", mirror, gloss_metal, 0.8f, 1.5f}, {"two glasses mixed", fine, coarse, 0.5f, 0.5f},
+        {"thin rough glass", thin, thin, 1, 0.5f}, {"brushed metal", brushed, brushed, 1, 0.5f}, {"wide brushed metal", stretched, stretched, 1, 1.2f}};
     for (const Mixed& kind : kinds) {
-        closure_mats[0] = kind.first, closure_mats[1] = kind.second, closure_weights[0] = closure_weights[1] = 0.5f;
-        closure_count = kind.mix ? 2 : 0, bumps = atanf(0.5f);
+        closure_mats[0] = kind.first, closure_mats[1] = kind.second, closure_weights[0] = kind.share, closure_weights[1] = 1 - kind.share;
+        closure_count = kind.share < 1 ? 2 : 0, bumps = atanf(kind.slope);
         const auto holds = [&](double got, double error, const char* what) {
             const bool ok = fabs(got - 1) < 4 * error + 0.01;
             failed += !ok;
@@ -1421,6 +1423,17 @@ static void bumped(int& failed) {
         if (kind.first.roughness > 0) holds(sent, error, "a sun 10 degrees high");  // A mirror meets no point sun
         sky = 1, sun = false, bounces = 64;
     }
+    // A lamp lights a bump of mostly rough metal mixed with a smooth one alike whether light samples pick it or rays alone
+    closure_mats[0] = gloss_metal, closure_mats[1] = mirror, closure_weights[0] = 0.9f, closure_weights[1] = 0.1f, closure_count = 2;
+    sky = 0, cdf = false, bounces = 2, lamp_radius = 0.8f, lamp_glow = 5, bumps = atanf(1.5f);
+    double lit[2], lit_se[2];
+    scene = {{ZERO, 1, false, gloss_metal, 1, false, Medium{ZERO, ZERO}}};
+    for (const bool drawn : {false, true}) lamp_sampled = drawn, lit[drawn] = furnace("  ", V(3, 3, 0), ZERO, 0.2f, NAN, failed), lit_se[drawn] = furnace_se;
+    const bool same = lit[0] > 0 && fabs(lit[0] - lit[1]) < 4 * hypot(lit_se[0], lit_se[1]);
+    failed += !same;
+    printf("bumped mostly rough metal mixed with smooth, before a lamp: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", lit[1], lit_se[1], lit[0],
+        lit_se[0], same ? "" : "  FAILED");
+    sky = 1, cdf = true, bounces = 64, lamp_radius = lamp_glow = 0, lamp_sampled = false;
     closure_count = 0;
     // A world by the ray's kind lights a bump alike through its sky samples and its escapes
     lobe_world = true;
