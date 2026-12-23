@@ -57,8 +57,8 @@ __extern_cpp public struct Random {
     __target_switch {
     case wgsl:
     case glsl:
-    // PCG random number generator
-    return Random(state * 747796405u + 2891336453u, float(hash(state)) / float(UINT_MAX));
+    // PCG random number generator, in [0, 1): the hash's upper 24 bits, which a float holds exactly
+    return Random(state * 747796405u + 2891336453u, float(hash(state) >> 8u) * 0x1p-24f);
     default:
         const float value = ((state = hash(state)) >> 8) * 0x1p-24f;
         return Random(state, value);
