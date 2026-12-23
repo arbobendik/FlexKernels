@@ -1952,25 +1952,6 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
     first.throughput *= picked.total;
     return first;
 }
-// Whether the groove may stop it, before the light samples, which its further bounces concern only then: the vertex's own
-// numbers give each lobe one direction, a cosine's, a sheen's, a gloss's and a coat's, and none stopped, neither is the
-// ray, whichever it draws; a toon's is left open, a mix's drawn. The ray itself is drawn once, past the lights
-[noinline] func reliefMay(in_dir: float3, HELD surface: Surface, wavelength: float, eta: float2, HELD facets: Facets) -> bool {
-    if (fullTarget() && surfaceClosureCount(surface) >= 2u)
-        return reliefStops(surface, reliefFirst(in_dir, surface, wavelength, eta, facets).unit_direction);
-    if (surface.material.transmission > 0.0f || bouncesOn(surface.material, eta.x, eta.y)) return true;
-    let n: float3 = surface.smooth_n;
-    let u: float2 = drawPair(surface.random_state, NOISE_DIR_1);
-    if (reliefStops(surface, tangentToWorld(sampleCosWeightedHemisphere(u.x, u.y), n))
-        || reliefStops(surface, normalize(reflect(in_dir, facets.h)))) return true;
-    if (sheenUsed() && rgb_to_greyscale(surface.material.sheen) > 0.0f && reliefStops(surface, sheenDirection(u, n))) return true;
-    if (coatUsed() && surface.material.coat > 0.0f
-        && reliefStops(surface, normalize(reflect(in_dir, facets.coat_h)))) return true;
-#ifdef FK_TOON
-    if (isToon(surface.material)) return true;
-#endif
-    return false;
-}
 
 // A light sample by the surface's lobes, those that don't reach it left out, each weighed against its density where
 // competing, not for a delta light's
@@ -3860,15 +3841,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u)
             && (!scatter || (!hair && (mixed || (material.transmission > 0.0f && material.ior == 1.0f))));
         var facets: Facets = Facets(float3(0.0f), float3(0.0f), float3(0.0f), float3(0.0f));
-        if (!hair && !mixed && scatter && (live || passing)) facets = drawFacets(ray.unit_direction, surface.smooth_n,
-            material, surface.random_state);
-        if (scene.reliefUsed() && live && surfaceGroove(surface) > 0.0f
-            && !reliefMay(ray.unit_direction, surface, wavelength, eta, facets)) {
-            __target_switch {
-            case wgsl: break;
-            default: surface.groove = - surface.groove;
-            }
-        }
         var nee: bool = scatter && live;
         if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
             n_dot_v);
@@ -3967,50 +3939,106 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let skies: bool = nee && select(scatter && !hair && environmentMapped(scene), end_type == END_SKY && select(b == stop && !hair
             && rc == RC_LIGHT && !footprint, k == end && footprint, arrived), replay);
         var sky: SkySample = SkySample(float3(0.0f), float3(0.0f), float3(0.0f));
-        for (var place: uint = 0u; place < 2u; place++) {
-            let upward: bool = place == 1u;
-            if (!select(samples_light, skies, upward)) continue;
-            var dir: float3;
-            var pdf: float;
-            var hidden: uint = 0u;
-            if (upward) {
-                dir = r.dir;
-                if (!arrived) dir = skyDirection(scene, noiseAddress(r.seed, b));
-                pdf = environmentPdf(scene, dir);
-                if (!arrived && !(pdf > 0.0f)) continue;
-                if (replay && hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
-                if (scene.shadowlessUsed() && b < last_b) hidden = skyPast(scene, ray.origin, surface, is_inside, dir) << 4u;
-            } else {
-                light = sampleLightTree(scene, ray.origin, select(lit_n, float3(0.0f), hair), surface.geometry_n,
-                    surface.geometry_offset, sided, noiseAddress(r.seed, b), context);
-                if (scene.veiledUsed()) hidden = lightVeils(scene, light);
-                if (inner) hidden = (hidden & 17u) * 15u;
-                if (all(light.radiance == float3(0.0f))) continue;
-                if (hair) {
-                    lit = hairLight(scene, surface, ray.unit_direction, light, b < last_b && metAlso(hidden >> 4u, BOUNCE_GLOSSY));
-                    if ((hidden & 2u) != 0u) lit = float3(0.0f);
-                    continue;
-                }
-                dir = light.dir;
-                pdf = light.density;
+        let grooves: bool = scene.reliefUsed() && !hair && scatter && (live || passing)
+            && surfaceGroove(surface) > 0.0f;
+        let kinds: bool = scene.veiledUsed() || scene.worldReadsPath();
+        var lamp_on: bool = false;
+        var lamp_hidden: uint = 0u;
+        var sky_on: bool = false;
+        var sky_pdf: float = 0.0f;
+        var sky_hidden: uint = 0u;
+        if (samples_light) {
+            light = sampleLightTree(scene, ray.origin, select(lit_n, float3(0.0f), hair), surface.geometry_n,
+                surface.geometry_offset, sided, noiseAddress(r.seed, b), context);
+            if (scene.veiledUsed()) lamp_hidden = lightVeils(scene, light);
+            if (inner) lamp_hidden = (lamp_hidden & 17u) * 15u;
+            lamp_on = any(light.radiance != float3(0.0f));
+            if (hair && lamp_on) {
+                lit = hairLight(scene, surface, ray.unit_direction, light, b < last_b && metAlso(lamp_hidden >> 4u, BOUNCE_GLOSSY));
+                if ((lamp_hidden & 2u) != 0u) lit = float3(0.0f);
+                lamp_on = false;
             }
-            var terms: float3[6];
-            var pdfs: float[6];
-            let seen: float3 = towardLobes(upward, scene.reliefUsed(), scene.reliefUsed(),
-                upward && (scene.veiledUsed() || scene.worldReadsPath()),
-                ray.unit_direction, dir, surface, wavelength, eta, select(lightBehind(ray.unit_direction, dir, surface),
-                    wrongSide(is_inside, false, dir, surface.geometry_n), upward), facets, pdf, b < last_b,
-                select(skip_slot, sky_skip, upward), hidden, terms, pdfs);
-            if (!upward) {
-                lit = seen * light.radiance;
-                continue;
-            }
-            sky = SkySample(dir, r.radiance, skyShared(scene, scene.veiledUsed(), ray.origin, seen, dir, surface, is_inside, seen_b,
-                context, noiseAddress(r.seed, b), terms, pdfs));
-            if (!arrived && any(sky.color != float3(0.0f)))
-                sky.radiance = skyRadiance(scene, ray.origin, surface, is_inside, dir, context, noiseAddress(r.seed, b));
-            sky.color *= sky.radiance;
         }
+        if (skies) {
+            sky.radiance = r.radiance;
+            sky.dir = r.dir;
+            if (!arrived) sky.dir = skyDirection(scene, noiseAddress(r.seed, b));
+            sky_pdf = environmentPdf(scene, sky.dir);
+            sky_on = arrived || sky_pdf > 0.0f;
+            if (sky_on && scene.shadowlessUsed() && b < last_b) sky_hidden = skyPast(scene, ray.origin, surface, is_inside, sky.dir) << 4u;
+        }
+        // The facets' draw, the lobes toward both samples and the ray that leaves, each from one place for flat faces and
+        // grooves. A ray the groove's other side stops comes again as from a next surface, of the side m = smooth_n, met at
+        // the height at.groove, until it leaves (reliefStops); its pdf as bounceOn's, 0 of a last lobe without spread
+        let draws: bool = !hair && scatter && (live || passing);
+        let leaves: bool = draws && !(arrived || (replay && b == stop));
+        var left: SampleBSDF = SampleBSDF();
+        var grooved: bool = false;  // Whether a groove's sides sent it on
+        var at: Surface = surface;
+        var in_dir: float3 = ray.unit_direction;
+        var at_eta: float2 = eta;
+        var carried: float3 = float3(1.0f);
+        var out_side: float = 1.0f;  // Which side of the face m is on, glass' indices by it; crossed: the ray's not the view's
+        var crossed: bool = false;
+        for (var turn: uint = 0u; turn <= RELIEF_MOST; turn++) {
+            var at_facets: Facets = facets;
+            if (mixed && turn > 0u) {
+                let picked: ClosurePick = closuresPick(in_dir, at.smooth_n, surfaceClosureOffset(surface),
+                    surfaceClosureCount(surface), wavelength, at.random_state);
+                at.material = picked.material;
+                at.closure_count = 0u;
+                at_facets = picked.facets;
+                at_eta = wavelengthEta(at.material, - out_side * dot(at.smooth_n, in_dir), wavelength);
+                carried *= picked.total;
+            } else if ((draws && !mixed) || (replay && hair && sky_on)) {
+                at_facets = drawFacets(in_dir, at.smooth_n, at.material, at.random_state);
+            }
+            if (turn == 0u) facets = at_facets;
+            for (var place: uint = 0u; place < 2u; place++) {
+                let upward: bool = place == 1u;
+                if (!select(lamp_on, sky_on, upward)) continue;
+                let dir: float3 = select(light.dir, sky.dir, upward);
+                let further: bool = scene.reliefUsed() && turn > 0u;
+                var refracted: bool = select(lightBehind(in_dir, dir, surface), wrongSide(is_inside, false, dir,
+                    surface.geometry_n), upward);
+                if (further) refracted = at.material.transmission > 0.0f && dot(at.smooth_n, dir) < 0.0f;
+                var terms: float3[6];
+                var pdfs: float[6];
+                let seen: float3 = towardLobes(upward, scene.reliefUsed(), !further && upward && kinds, upward && kinds,
+                    in_dir, dir, at, wavelength, at_eta, refracted, at_facets, select(light.density, sky_pdf, upward), b < last_b,
+                    select(select(skip_slot, sky_skip, upward), 6u, further), select(lamp_hidden, sky_hidden, upward), terms, pdfs,
+                    further, crossed != refracted);
+                if (further) {
+                    if (upward) sky.color += carried * seen;
+                    else lit += carried * seen;
+                } else if (upward) sky.color = skyShared(scene, scene.veiledUsed(), ray.origin, seen, dir, surface, is_inside,
+                    seen_b, context, noiseAddress(r.seed, b), terms, pdfs);
+                else lit = seen;
+            }
+            if (!leaves && !(grooves && (lamp_on || sky_on))) break;
+            left = reliefFirst(in_dir, at, wavelength, at_eta, at_facets);
+            if (scene.reliefUsed() && turn > 0u) left.throughput *= carried;
+            if (!scene.reliefUsed() || !grooves || all(left.throughput == float3(0.0f))) break;
+            if (turn == 0u) {
+                if (!reliefStops(surface, left.unit_direction)) break;
+                grooved = true;
+                // The world as each lobe's ray sees it takes the sky's further bounces by their kinds, all at once
+                if (kinds) sky_on = false;
+                at.random_state = stream(surface.random_state, STREAM_RELIEF + 1u);
+                if (at.material.transmission > 0.0f && dot(at.smooth_n, at.relief_n) < 0.0f) {
+                    at.smooth_n = - at.smooth_n;
+                    out_side = -1.0f;
+                }
+            }
+            if (!reliefNext(at, left, out_side, crossed, turn)) break;
+            in_dir = left.unit_direction;
+            carried = left.throughput;
+            at_eta = wavelengthEta(at.material, - out_side * dot(at.smooth_n, in_dir), wavelength);
+        }
+        if (!hair) lit *= light.radiance;
+        if (skies && !arrived && any(sky.color != float3(0.0f)))
+            sky.radiance = skyRadiance(scene, ray.origin, surface, is_inside, sky.dir, context, noiseAddress(r.seed, b));
+        sky.color *= sky.radiance;
         // A replayed path that ends by the sky's sample
         var skyward: bool = false;
         if (arrived) {
@@ -4115,7 +4143,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var wrong_side: bool = false;
             // The last bounce's pdf of a ray that rough glass's facets bounced on
             var bounced: float = 0.0f;
-            var grooved: bool = false;  // Whether a groove's sides sent it on
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
             var closure_total: float = 1.0f;
@@ -4149,16 +4176,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 var bsdf_sampled: SampleBSDF;
                 if (hair) bsdf_sampled = scene.sampleHair(surfaceHair(surface), material.albedo,
                     material.specular_tint, ray.unit_direction, surface.random_state);
-                else bsdf_sampled = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
-                    surface.random_state, float2(0.0f));
-                if (scene.reliefUsed() && surfaceGroove(surface) > 0.0f && reliefStops(surface, bsdf_sampled.unit_direction)) {
-                    bsdf_sampled.throughput *= closure_total;
-                    closure_total = float(closure_total > 0.0f);  // Within its throughput already
-                    var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
-                    var other: Toward = none;
-                    bsdf_sampled = reliefOn(surface, bsdf_sampled, wavelength, none, 0u, other, 0u);
-                    grooved = true;
-                }
+                else bsdf_sampled = left;
                 // No closure of any weight, or a hair sample of no density: the path ends
                 if (!(select(closure_total, bsdf_sampled.pdf, hair) > 0.0f)) {
                     END_PATH(fail);
@@ -4166,9 +4184,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // Rays sampled to the wrong side of a leaning face are mirrored
                 wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
                 if (wrong_side) bsdf_sampled.unit_direction -= 2.0f * dot(bsdf_sampled.unit_direction, surface.geometry_n) * surface.geometry_n;
-                if (mixed && !hair) {
-                    bsdf_sampled.throughput *= closure_total;
-                }
                 lobe_index = bsdf_sampled.lobe;
                 dir = bsdf_sampled.unit_direction;
                 refracted = bsdf_sampled.refracted;
