@@ -18,6 +18,8 @@ public static const uint LOBE_TOON = 6u;  // The toon lobe, which Light Path rea
 public static const uint LOBE_METAL = 7u;
 // Flagging the lobe an escape leaves by where the scene asks, for a renderer's denoising guides, which take its sky
 public static const uint LOBE_ESCAPE = 8u;
+// Flagging the lobe shadowTransmittanceIn is asked with for light passing surfaces as a path's ray, not as a shadow ray
+public static const uint LOBE_PASSING = 32u;
 
 // On CUDA the consumer's BSDFMaterial, whose fields a native build folds to constants where its scene lacks their
 // features
