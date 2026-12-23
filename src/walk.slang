@@ -338,6 +338,9 @@ static const uint VERTEX_PASSED = 64u;
 // which the light sample then brings the light alone, or a glowing face of the light's own object, past which paths alone do
 static const uint MET_KINDS = 15u;
 static const uint MET_GLOW = 16u;
+// Asked with the lobe of a light sample's shadow ray (shadowTransmittanceIn): below 0 what passes where it met no such
+// surface either, so that metBy traces no ray of its own; above, one may stand there. Of a scene of some alone
+public static const uint LOBE_ASKS_MET = 0x40000000u;
 // Where objects are hidden from kinds of rays (veiledUsed): the kind of the ray that left the vertex, past this bit, and
 // the lobe and the depth of the vertex's shadow rays, past these; origin and offset kept past a delta lobe too
 static const uint VERTEX_KIND = 8u;
@@ -1441,7 +1444,7 @@ func sceneSize<S: IScene>(scene: S) -> float {
 // Shadow test from origin lifted along lift_n over light_dir to its end, off any face there (light, the hit it ends on,
 // skipped): the light sample's, and bidirectional tracing's connections'
 [ForceInline] func lightTransmittance<S: IScene>(scene: S, origin: float3, lift_n: float3, geometry_offset: float,
-    light_dir: float3, context: ShadowContext, random_state: uint, light: Hit) -> float3 {
+    light_dir: float3, context: ShadowContext, random_state: uint, light: Hit, asks: uint = 0u) -> float3 {
     let unit_light_dir: float3 = normalize(light_dir);
     var transmitted: float3 = float3(0.0f);
     // Compute quick exit criterion to potentially skip expensive shadow test
@@ -1455,7 +1458,7 @@ func sceneSize<S: IScene>(scene: S) -> float {
         if (context.fiber) left = context.own; else left = noHit();
         transmitted = scene.shadowTransmittanceIn(light_ray, length(light_dir),
             select(context.extinction_behind, context.extinction_front, front),
-            select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe,
+            select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe | asks,
             context.surface && !context.fiber, context.length, context.width, left, light);
     }
     return transmitted;
@@ -1613,8 +1616,11 @@ func skyPast<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: b
             size + length(point - start)) - start;
         else shadow = sample.dir * shadowLength(point - start);
     }
-    let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
-        init_random_state, emitter);
+    let asks: bool = scene.shadowlessUsed() && alone && !context.fiber;
+    let passed: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
+        init_random_state, emitter, select(0u, LOBE_ASKS_MET, asks));
+    let clear: bool = asks && any(passed < float3(0.0f));
+    let transmitted: float3 = select(passed, abs(passed), asks);
     if (emitter.instance_index != UINT_MAX && (!scene.shadowFirst() || !all(transmitted == float3(0.0f)))) {
         let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
             context.depth, length(emitter_point - origin));
@@ -1622,7 +1628,7 @@ func skyPast<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: b
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     var met: uint = 0u;
-    if (scene.shadowlessUsed() && alone && sample.density > 0.0f && any(sample.radiance != float3(0.0f))) {
+    if (scene.shadowlessUsed() && alone && !clear && sample.density > 0.0f && any(sample.radiance != float3(0.0f))) {
         var from: Hit = noHit();
         if (context.fiber) from = context.own;
         met = metBy(scene, Ray(origin + geometry_offset * lift_n, normalize(shadow)), shadowLength(shadow),
