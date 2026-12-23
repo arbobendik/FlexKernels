@@ -3787,8 +3787,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (!hair && !mixed && scatter && (live || passing)) facets = drawFacets(ray.unit_direction, surface.smooth_n,
             material, surface.random_state);
         var nee: bool = scatter && live;
+        var around: bool = takesAround(material);
         if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
-            n_dot_v);
+            n_dot_v, around);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         let at_caster: bool = scene.manifoldUsed() && !point_light_lighting && scatter && scene.isManifoldCaster(hit);
         // manifold_state s > 0: chain left x s - 1 casters back; casters s <= MANIFOLD_CHAIN and lights past: SMS only
@@ -3906,11 +3907,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 pdf = environmentPdf(scene, dir);
                 if (!arrived && !(pdf > 0.0f)) continue;
                 if (replay && hair) facets = drawFacets(ray.unit_direction, surface.smooth_n, material, surface.random_state);
-                // Whether it is seen before what shadow rays pass on the way, which most rays of a room never get to; of an opaque
-                // side only above it, but for a coat's own normal and a groove's other side
+                // Whether it is seen before what shadow rays pass on the way, which most rays of a room never get to; where its
+                // light may reach the surface or a groove's other side
                 if (!arrived) {
-                    if (sided || mixed || material.coat > 0.0f || dot(surface.smooth_n, dir) > 0.0f
-                        || (grooves && dot(surfaceRelief(surface), dir) > 0.0f))
+                    if (around || (grooves && dot(surfaceRelief(surface), dir) > 0.0f)
+                        || (dot(surface.smooth_n, dir) > 0.0f && !wrongSide(is_inside, false, dir, surface.geometry_n)))
                         radiance = skyRadiance(scene, ray.origin, surface, is_inside, dir, context, noiseAddress(r.seed, b));
                     else radiance = float3(0.0f);
                     if (all(radiance == float3(0.0f))) continue;

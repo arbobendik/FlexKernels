@@ -2792,14 +2792,21 @@ struct ClosurePick {
     return picked;
 }
 
+// Whether light from below the shading normal may reach a material: what passes light, or a coat of its own normal
+func takesAround(material: Material) -> bool {
+    return isTranslucent(material) || material.transmission > 0.0f
+        || (coatUsed() && material.coat > 0.0f && dot(material.coat_normal, material.coat_normal) > 0.0f);
+}
 // Light sampling where any closure takes it: a rough closure's lobe is too wide for BSDF sampling alone to find small
-// lights, whatever the others
-[CudaDeviceExport] public func closuresNEE(offset: uint, count: uint, wavelength: float, n_dot_v: float) -> bool {
+// lights, whatever the others. around: also where any takes light from below its shading normal (takesAround)
+[CudaDeviceExport] public func closuresNEE(offset: uint, count: uint, wavelength: float, n_dot_v: float, inout around: bool)
+    -> bool {
     var nee: bool = false;
     for (var k: uint = 0u; k < count; k++) {
         let closure: Material = closureMaterial(offset, k);
         let eta: float2 = wavelengthEta(closure, n_dot_v, wavelength);
         nee = nee || neeDecision(closure, n_dot_v, eta.x, eta.y);
+        around = around || takesAround(closure);
     }
     return nee;
 }
