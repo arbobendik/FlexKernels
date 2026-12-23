@@ -205,6 +205,7 @@ $(ACTIONLINT):
 lint: $(ACTIONLINT)
 	$(ACTIONLINT)
 
+# After npm ci: the WGSL test and the build of the Vulkan one import package.json's webgpu
 test: test-cpu test-wgsl test-vulkan $(CUDA_TEST)
 
 test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/coverage-cpu build/noise-cpu \
