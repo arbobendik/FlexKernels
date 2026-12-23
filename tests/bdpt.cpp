@@ -361,7 +361,7 @@ static void buildScene(char id) {
         // B: under j's sky, a slab of glass that lets shadow rays pass tinted, as a Mix Shader by Is Shadow Ray does
         if (id == 'B') addBox(3, V(0, 0.8f, 0), V(0.99f, 0.05f, 0.99f), 0, glass(1.333f));
         // J: B's of glass that parts light, a ball of it below, whose own shadow rays pass otherwise than its paths
-        // U: a ball that parts light in fog that deepens away and scatters blue ten times as much as red
+        // U: a ball that parts light in a box of fog that deepens away and scatters blue ten times as much as red
         if (id == 'J' || id == 'U') {
             Material m = glass(id == 'J' ? 1.333f : 1.5f);
             m.dispersion = 0.1f;
@@ -369,7 +369,10 @@ static void buildScene(char id) {
             m.roughness = 0.3f, m.albedo = V(0.9f, 0.6f, 0.3f);
             addBall(2, V(0.1f, -0.45f, 0.1f), 0.45f, 2, m);
         }
-        if (id == 'U') camera_medium = Medium{scaled(deepened_scatter, deepened(3.5f)), scaled(deepened_extinction, deepened(3.5f))};
+        if (id == 'U') {  // The fog in a box of its own, as light subpaths start in none else
+            addBox(4, ZERO, V(0.97f, 0.97f, 0.97f), 0, glass(1.0f));
+            for (Tri& t : tris) if (t.instance == 4) t.encloses = true, t.fills = 0;
+        }
         // Two hollow balls of glass: a light path through one meets four faces, each multiplying the last one's error
         if (id == 'K') for (int i = 0; i < 4; i++) {
             Material m = glass(1.185f);
@@ -937,7 +940,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2 filling, 
         if (tris[i].encloses) {
             const bool leaving = dotv(tris[i].n, ray.unit_direction) > 0;
             extinction = leaving ? ZERO : tris[i].volume.extinction;
-            filling.x = leaving ? (deepening ? 0 : NONE) : tris[i].fills;
+            filling.x = leaving ? (deepening && !lengthv(deepened_scatter) ? 0 : NONE) : tris[i].fills;
         }
         before = at;
     }
@@ -1000,7 +1003,7 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
     return sceneSurfaceAt(hit, point - dir, state);
 }
 Medium HookScene_cameraMedium_0(V, float, U2* filling) {
-    *filling = U2(deepening ? 0 : NONE, NONE);
+    *filling = U2(deepening && !lengthv(deepened_scatter) ? 0 : NONE, NONE);
     return camera_medium;
 }
 bool fcptVaryingUsed() { return deepening; }
@@ -1008,9 +1011,9 @@ float HookScene_majorant_0(uint32_t) { return deepened(-2) * std::max({deepened_
 Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay, V* glow) {
     return *glow = ZERO, Medium{scaled(deepened_scatter, deepened(p.z)), scaled(deepened_extinction, deepened(p.z))};
 }
-uint32_t HookScene_outsideFills_0(Hit) { return deepening ? 0 : NONE; }
+uint32_t HookScene_outsideFills_0(Hit) { return deepening && !lengthv(deepened_scatter) ? 0 : NONE; }
 Medium HookScene_outsideMedium_0(Hit hit) {
-    const float density = deepening ? deepened(HookScene_hitPosition_0(hit).z) : 0;
+    const float density = deepening && !lengthv(deepened_scatter) ? deepened(HookScene_hitPosition_0(hit).z) : 0;
     return Medium{scaled(deepened_scatter, density), scaled(deepened_extinction, density)};
 }
 V HookScene_hitPosition_0(Hit hit) {
