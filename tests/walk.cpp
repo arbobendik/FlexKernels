@@ -349,6 +349,10 @@ bool fcptFlagsEscapes() { return true; }
 // The emission the camera's own rays met, as a renderer's Emission pass is handed it, summed over the paths
 static double light_seen[3] = {};  // In doubles: a float's sum of so many rounds them off
 bool fcptPassUsed() { return true; }
+// Whether the sky behind what a camera's ray passes straight is clear, and the share of the paths told it is
+static bool film = false;
+static double film_share = 0;
+bool fcptClears(float share) { film_share += film ? share : 0; return film; }
 void HookScene_viewedLight_0(uint32_t, V light) { for (int c = 0; c < 3; c++) light_seen[c] += light[c]; }
 static V sun_tint = ONE; static float sun_rad = 0; static uint32_t sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 1;
 static uint32_t sky_deepest = 0;  // The most bounces the sky was told of
@@ -1112,12 +1116,50 @@ static void widelyScattered(int& failed) {
     sky = before[0], sun = false, sun_pos = sun_before, sun_intensity = before[1];
 }
 
+// A clear film behind a shell of glass that parts light, half covering or half a clear closure's: a quarter of the paths pass
+// both its sides straight, each told once, not again by its part of one wavelength
+static void clearFilm(int& failed) {
+    const V camera(0, 0, 3);
+    Material glass = dielectric(1.5f);
+    glass.dispersion = 0.1f;
+    fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
+    closure_mats[0] = dielectric(1), closure_mats[1] = glass, closure_weights[0] = closure_weights[1] = 0.5f;
+    film = true;
+    for (const bool mixed : {false, true}) {
+        scene = {{ZERO, 1, false, glass, mixed ? 1 : 0.5f, false, {ZERO, ZERO}}};
+        closure_count = mixed ? 2 : 0, film_share = 0;
+        const int N = 1 << 16;
+        double again = 0;
+        int parts = 0;
+        for (int i = 0; i < N; i++) {
+            const V dir = normv(V(0.05f, 0.1f, -3));
+            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
+            const Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
+            Reservoir path = {};
+            path.seed = hash(3 * i + 1), path.path = stratumOf(i);
+            Selection sel = {};
+            sel.sums = true;
+            const float end = walk_hook(dom, path, false, 1, &sel).jac;
+            const double before = film_share;
+            partsPast(dom, path, end, i, sel);
+            again += film_share - before, parts += end > 0;
+        }
+        const double share = film_share / N;
+        const bool wrong = !(fabs(share - 0.25) < 4 * sqrt(0.25 * 0.75 / N)) || again != 0 || parts == 0;
+        failed += wrong;
+        printf("clear film past a shell that parts light, half %s: %.4f of 0.25, %.4f of it by parts, %d of %d with parts%s\n",
+            mixed ? "clear by a mix" : "covering", share, again / N, parts, N, wrong ? "  FAILED" : "");
+    }
+    film = false, closure_count = 0;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "past")) return widelyScattered(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "film")) return clearFilm(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
     scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
@@ -3405,5 +3447,6 @@ int main(int argc, char** argv) {
     behindParting(failed);
     hiddenKinds(failed);
     widelyScattered(failed);
+    clearFilm(failed);
     return failed;
 }
