@@ -1839,8 +1839,7 @@ int main(int argc, char** argv) {
     // Rough glass under smooth normals tilted 30 deg: rays sampled to the wrong side of the face leave it on the side
     // they head to
     sides_checked = true;
-    scene = {{center, 1, false, Material{ONE, ZERO, 0.3f, 0, 1, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO}, 1,
-        false, none}};
+    scene = {{center, 1, false, Material{ONE, ZERO, 0.3f, 0, 1, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO}}};
     scene[0].tilt = 0.5235988f;
     furnace("rough glass, smooth normals tilted 30 deg", camera, center, 0.3f, NAN, failed);
     sides_checked = false;
@@ -1857,7 +1856,7 @@ int main(int argc, char** argv) {
         double d = 0, d2 = 0;
         size_t n = 0;
         for (const float tilt : {0.5235988f, 1.0f, 1.2566371f}) {
-            scene = {{center, 1, false, sheened, 1, false, none}};
+            scene = {{center, 1, false, sheened}};
             scene[0].tilt = tilt;
             std::vector<double> escaped, sampled;
             furnace_ys = &escaped, cdf = false;
@@ -1875,7 +1874,7 @@ int main(int argc, char** argv) {
         failed += failedIf(!alike, "sheen over clear IOR 1, tilted: sampled - unsampled %.5f +- %.5f", d, se);
     }
     bounces = 64, sky = 1, sun = false, camera_fog = none, seen = false, own_skips = 0, hair_connects = 0, cdf = false;
-    scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
+    scene = {{center, 1, false, lambert(1)}};
     scene[0].hair = true;
     furnace("white hair", camera, center, 0.3f, 1, failed);
     summing = true;
@@ -1891,7 +1890,7 @@ int main(int argc, char** argv) {
     bounces = 0, sky = 0, sun = true;
     for (const float tilt : {0.0f, -2.0f}) {
         const V p(0.70710678f, 0, 0.70710678f);
-        scene = {{ZERO, 1, false, lambert(1, 0), 1, false, none}};
+        scene = {{ZERO, 1, false, lambert(1)}};
         scene[0].hair = true, scene[0].tilt = tilt;
         furnace(tilt == 0 ? "hair under the sun, its normal toward it" : "hair under the sun, its normal away",
             scaled(p, 5), p, 0.001f, 0.25 / 3.14159265, failed);
@@ -1900,7 +1899,7 @@ int main(int argc, char** argv) {
     {
         Material glass = dielectric(1.5f);
         glass.roughness = 0.6f;
-        scene = {{ZERO, 1, false, glass, 1, false, none}};
+        scene = {{ZERO, 1, false, glass}};
         scene[0].axis = V(-1, 0, 0), scene[0].cap = 0.95f;
         const V through(1, 0, 0), face(-1, 0, 0);
         const Vector<float, 2> eta = vertexEta(glass, 1);
@@ -1913,8 +1912,7 @@ int main(int argc, char** argv) {
     }
     bounces = 64, sun = false;
     sky = 0;
-    scene = {{center, 1, false, lambert(1, 0), 1, false, none}, {V(0, 0, -2.5f), 1, false, lambert(0, 1), 1,
-        false, none}};
+    scene = {{center, 1, false, lambert(1)}, {V(0, 0, -2.5f), 1, false, lambert(0, 1)}};
     scene[0].hair = true;
     twins("hidden emitter past hair", camera, center, 0.1f, 1);
     sky = 1, cdf = true;
@@ -1938,19 +1936,18 @@ int main(int argc, char** argv) {
         const Medium absorber = {ZERO, scaled(ONE, sigma)};
         char name[64];
         camera_fog = absorber;
-        scene = {{center, 1, false, lambert(1, 0), 1, false, none},
-            {center, 3, false, dielectric(1), 1, true, absorber}};
+        scene = {{center, 1, false, lambert(1)}, {center, 3, false, dielectric(1), 1, true, absorber}};
         snprintf(name, sizeof name, "sky in fog %.1f", sigma);
         sky_twins(name, V(0, 0, 2), center);
         camera_fog = none;
-        Material translucent = lambert(0.5f, 0);
+        Material translucent = lambert(0.5f);
         translucent.translucent = scaled(ONE, 0.5f);
         scene = {{center, 1, false, translucent, 0.5f, true, absorber}};
         snprintf(name, sizeof name, "sky into a translucent absorber %.1f", sigma);
         sky_twins(name, camera, center);
     }
     // White sphere under a sky of 1 drawn from one cell
-    scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
+    scene = {{center, 1, false, lambert(1)}};
     one_cell = true;
     furnace("white sphere, sky of one cell", camera, center, 0.3f, 1, failed);
     one_cell = false;
@@ -1974,23 +1971,19 @@ int main(int argc, char** argv) {
     failed += regenerated(center, none, " with the camera in tracked fog");
     varying = false, camera_fog = none;
     const Material metal = {scaled(ONE, 0.9f), ZERO, 0.3f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
-    const std::vector<Shape> mixed = {{center, 1, false, metal, 0.6f, false, none},
-        {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f, 0), 1, false, none},
-        {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none},
-        {center, 2, false, dielectric(1), 1, false, none}};
+    const std::vector<Shape> mixed = {{center, 1, false, metal, 0.6f}, {V(0, -0.2f, -1.5f), 1.2f, false,
+        lambert(0.7f)}, {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2)}, {center, 2, false, dielectric(1)}};
     failed += waved(center, none, " of metal, a glass shell and partial coverage", &mixed);
     // and in thin fog, the camera's segment and the walk's scattering vertices suspended between surfaces and resumed
     const Medium thin = {scaled(ONE, 0.1f), scaled(ONE, 0.1f)};
-    const std::vector<Shape> thinned = {{center, 1, false, metal, 0.6f, false, thin},
-        {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f, 0), 1, false, thin},
-        {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, thin}};
+    const std::vector<Shape> thinned = {{center, 1, false, metal, 0.6f, false, thin}, {V(0, -0.2f, -1.5f), 1.2f, false,
+        lambert(0.7f), 1, false, thin}, {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, thin}};
     camera_fog = thin;
     failed += waved(center, thin, " in thin fog", &thinned);
     camera_fog = none;
     // and a fog ball the camera sees, a floor under it: paths suspended within and past its medium, resumed there
-    const std::vector<Shape> fog_ball = {{center, 1, false, dielectric(1), 1, true, fog},
-        {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f, 0), 1, false, none},
-        {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
+    const std::vector<Shape> fog_ball = {{center, 1, false, dielectric(1), 1, true, fog}, {V(0, -0.2f, -1.5f), 1.2f,
+        false, lambert(0.7f)}, {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2)}};
     failed += waved(center, none, " of a fog ball", &fog_ball);
     // and the same ball of white wax, within which a path crosses any number of loop heads, regenerated too
     std::vector<Shape> waxed = fog_ball;
@@ -2004,10 +1997,8 @@ int main(int argc, char** argv) {
     // Regenerated paths under Cycles' light paths: a rough metal sphere of partial coverage, its transparent passes
     // pushing the bounces back, inside a clear shell, before a white wall, under bounce limits by kind,
     // each item bit for bit its own launch's, each path's state begun anew where it regenerates
-    const std::vector<Shape> lit = {{center, 1, false, metal, 0.6f, false, none},
-        {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f, 0), 1, false, none},
-        {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none},
-        {center, 2, false, dielectric(1), 1, false, none}};
+    const std::vector<Shape> lit = {{center, 1, false, metal, 0.6f}, {V(0, -0.2f, -1.5f), 1.2f, false, lambert(0.7f)},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2)}, {center, 2, false, dielectric(1)}};
     fkBounceLimits = (0x1F7DF7DFu & ~0xFFFu) | 2u | 3u << 6;
     failed += regenerated(center, none, " under light paths", &lit);
     // and suspended at every loop head and resumed, the bounces counted by kind carried across each suspension
@@ -2025,9 +2016,9 @@ int main(int argc, char** argv) {
     // rough sphere whose wall the colours leave side by side, before a solid one they part in
     Material wall = dielectric(1.2f), prism = dielectric(1.5f);
     wall.dispersion = prism.dispersion = 0.1f, wall.roughness = prism.roughness = 0.1f;
-    const std::vector<Shape> parted = {{center, 1, false, wall, 1, false, none}, {center, 0.95f, true, wall, 1, false, none},
-        {V(0, -0.2f, -2.5f), 1.2f, false, prism, 1, false, none}, {V(0, 0, -6), 2.5f, false, lambert(0.7f, 0), 1, false, none},
-        {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
+    const std::vector<Shape> parted = {{center, 1, false, wall}, {center, 0.95f, true, wall},
+        {V(0, -0.2f, -2.5f), 1.2f, false, prism}, {V(0, 0, -6), 2.5f, false, lambert(0.7f)},
+        {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2)}};
     failed += regenerated(center, none, " past dispersive glass", &parted);
     failed += waved(center, none, " past dispersive glass", &parted);
     regen_restir = true;
@@ -2104,8 +2095,8 @@ int main(int argc, char** argv) {
     {
         // A ray passed straight stays of its kind: through a clear shell a camera's meets the wall as one, and a white
         // sphere's in the shell as diffuse
-        const std::vector<Shape> veiled = {{center, 2, false, lambert(0, 0), 0, false, none},
-            {center, 4, true, lambert(0, 0), 1, false, none}, {center, 1, false, lambert(1, 0), 1, false, none}};
+        const std::vector<Shape> veiled = {{center, 2, false, lambert(0), 0},
+            {center, 4, true, lambert(0)}, {center, 1, false, lambert(1)}};
         kind_glowing = 1;
         scene = {veiled[0], veiled[1]};
         furnace("wall past a clear shell", camera, center, 0.3f, 1, failed);
@@ -2341,7 +2332,7 @@ int main(int argc, char** argv) {
         // 1a. Smooth flat refractive sheet + finite delta point light: exact analytical check
         bounces = 2, sky = 0, cdf = false, sun = true, sun_pos = V(0, 0, 2.0f), sun_intensity = 10.0f, sun_rad = 0;
         camera_fog = none, world = none, mesh_encloses = false, mesh_vol = none;
-        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}}; mesh_mat = dielectric(1.5f);
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f)}}; mesh_mat = dielectric(1.5f);
         buildSheet(3, 3, -1, 1, -1, 1, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
         const double pt_truth = (0.8 / 3.141592653589793) * 0.96 * 10.0 / (2.5 * 2.5);
         double s_se = 0, s_sd = 0, p_se = 0, p_sd = 0;
@@ -2381,7 +2372,7 @@ int main(int argc, char** argv) {
                 tag, v_pt, p_se, p_sd, v_pt_lo, v_sms, s_se, s_sd, v_z, v_sms_lo);
             return v_sms;
         };
-        mesh_encloses = true, mesh_vol = seawater; scene = {{V(0, 4, 0), 1, false, lambert(0, 0), 1, false, none}};
+        mesh_encloses = true, mesh_vol = seawater; scene = {{V(0, 4, 0), 1, false, lambert(0)}};
         const double unmirrored = runVol("rough water vol");
         // The same water of corners in the other order reads the same, sample for sample but for rounding
         mesh_mirrored = true;
@@ -2391,11 +2382,11 @@ int main(int argc, char** argv) {
         for (Tri& tr : mesh) std::swap(tr.p[1], tr.p[2]), std::swap(tr.n[1], tr.n[2]);
         mesh_mirrored = false;
         mesh_encloses = false, mesh_vol = none;
-        scene = {{V(0, 4, 0), 1, false, lambert(0, 0), 1, false, none}, {V(0, 2, -10), 10.85f, false, dielectric(1.0f), 1, true, seawater}};
+        scene = {{V(0, 4, 0), 1, false, lambert(0)}, {V(0, 2, -10), 10.85f, false, dielectric(1.0f), 1, true, seawater}};
         runVol("separate vol boundary");
         // 3. Multi-solution wavy refractive surface: Bernoulli-trial multiplicity correction
         camera_fog = none, world = none, mesh_encloses = false, mesh_vol = none; mesh_mat = dielectric(1.5f); sun_row = 0;
-        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f)}};
         buildSheet(32, 4, -1.5f, 1.5f, -1.0f, 1.0f, [](float x, float) { return 1.0f + 0.10f * cosf(8.0f * x); },
             [](float x, float) { return Vector<float, 2>(-0.80f * sinf(8.0f * x), 0.0f); });
         manifold_on = false; const double w_pt = runRay(V(0, 0, 0.5f), V(0, 0, -1), 1 << 19, p_se, p_sd);
@@ -2603,12 +2594,12 @@ int main(int argc, char** argv) {
         buildSheet(10, 10, -1.5f, 1.5f, -1.5f, 1.5f, [](float x, float y) { return 1.0f - 0.12f * (x * x + y * y); },
             [](float x, float y) { return Vector<float, 2>(-0.24f * x, -0.24f * y); });
         const V glint_dir = normv(V(0.022f, 0.126f, -0.99f)), glint_cam = scaled(glint_dir, 0.5f / glint_dir.z);
-        Material glinting = lambert(0.8f, 0);
+        Material glinting = lambert(0.8f);
         glinting.ior = 1.5f, glinting.roughness = 0;
         scene[0].material = glinting;
         check("delta arming, smooth specular floor", glint_cam, glint_dir);
         // Its coat IOR and tint set: the C++ Material has none of Slang's defaults, lambert's leaving them 0
-        Material coated = lambert(0.8f, 0);
+        Material coated = lambert(0.8f);
         coated.coat = 1, coated.coat_roughness = 0, coated.coat_ior = 1.5f, coated.coat_tint = ONE;
         scene[0].material = coated;
         check("delta arming, smooth coat floor", glint_cam, glint_dir);
@@ -2619,10 +2610,10 @@ int main(int argc, char** argv) {
         // A mixed x: closures, a 0.05 rough (then a smooth) glossy, a metal of albedo 0.9, and a diffuse 0.8, half each,
         // the surface's material their average; SMS takes every closure's lobes but delta ones and the path tracer arms
         // on any non-delta lobe
-        closure_mats[1] = lambert(0.8f, 0), closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+        closure_mats[1] = lambert(0.8f), closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
         for (const float rough : {0.05f, 0.0f}) {
             closure_mats[0] = Material{scaled(ONE, 0.9f), ZERO, rough, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
-            Material averaged = lambert(0.85f, 0);
+            Material averaged = lambert(0.85f);
             averaged.metallic = 0.5f, averaged.roughness = 0.5f * (rough + 1);
             scene[0].material = averaged;
             char name[80];
@@ -2633,7 +2624,7 @@ int main(int argc, char** argv) {
         // kinds' slots of the closures. Glossy 0 leaves PT the diffuse caustic alone, heavy-tailed: PT 2^21, SMS 2^16
         for (const uint32_t limit : {0x1F7DF01Fu, 0x1F7DF7C0u}) {
             closure_mats[0] = Material{scaled(ONE, 0.9f), ZERO, 0.05f, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
-            Material averaged = lambert(0.85f, 0);
+            Material averaged = lambert(0.85f);
             averaged.metallic = 0.5f, averaged.roughness = 0.525f;
             scene[0].material = averaged;
             fkBounceLimits = limit;
@@ -2652,7 +2643,7 @@ int main(int argc, char** argv) {
         }
         fkBounceLimits = 0x1F7DF7DFu;
         closure_count = 0;
-        scene[0].material = lambert(0.8f, 0);
+        scene[0].material = lambert(0.8f);
         // An axis-aligned box of flat faces, wound outward, each face split along its (lo, lo) - (hi, hi) diagonal
         auto buildBox = [](V lo, V hi) {
             mesh.clear(); mesh_lo = lo - V(1e-4f, 1e-4f, 1e-4f); mesh_hi = hi + V(1e-4f, 1e-4f, 1e-4f);
@@ -2671,7 +2662,7 @@ int main(int argc, char** argv) {
         // sun toward -x (row 1, column 0), lit by way of a mirror slab at x = 1.5 alone
         buildBox(V(1.5f, -1, 0.2f), V(1.55f, 1, 3.2f));
         mesh_mat = Material{ONE, ZERO, 0, 1, 0, 1.5f, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
-        scene = {{ZERO, 0.5f, false, lambert(0.8f, 0), 1, false, none}};
+        scene = {{ZERO, 0.5f, false, lambert(0.8f)}};
         sun_row = 1, sun_col = 0;
         check("light facing away past a mirror", V(1.2f, 0, 0), V(-1, 0, 0));
         // The mirror rough (glossy metal, roughness 0.1, gold-tinted): glossy SMS of a reflecting caster, by channel
@@ -2682,7 +2673,7 @@ int main(int argc, char** argv) {
         // which SMS cannot sample and the path tracer keeps
         mesh_mat = dielectric(1.5f);
         buildBall(V(0, 0, 1), 0.5f, 12, 24);
-        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f)}};
         sun_rad = 0, cdf = false, sky = 0.5f, sun_row = 0, sun_col = 4;
         check("unmapped sky past a glass ball", ball_cam, ball_dir);
         sun_rad = 50, cdf = true, sky = 0;
@@ -2743,14 +2734,14 @@ int main(int argc, char** argv) {
         {
             const Medium haze = {scaled(ONE, 0.08f), scaled(ONE, 0.1f), 0};
             buildBall(V(0, 0, 1), 0.5f, 12, 24);
-            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none},
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f)},
                 {V(0, 0, 1), 4, false, dielectric(1.0f), 1, true, haze}};
             camera_fog = haze;
             own_faces = 0;
             check("glass ball in fog", ball_cam, ball_dir);
             failed += failedIf(own_faces > 0, "  %ld of its chains' rays met the face they leave again", own_faces);
             camera_fog = none;
-            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f)}};
         }
         // 5h3. Against the exact light a floor point gets from the glowing triangle past flat glass faces, by quadrature over
         // its cosine weighted directions, the bounces for that one chain: a block whose top glows, the chain ending on a
@@ -2791,21 +2782,21 @@ int main(int argc, char** argv) {
             mesh_light = mesh.size(), mesh_hi.z = 3.001f;
             mesh.push_back({{V(-0.6f, -0.5f, 3), V(0.7f, -0.4f, 3), V(0.1f, 0.8f, 3)}, {up, up, up}});
             bounces = 2;
-            Material veil = lambert(1, 0);
+            Material veil = lambert(1);
             for (const bool clears : {true, false}) {
                 veil.transmission = clears ? 0.5f : 0, refracted_share = clears;
-                scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none},
+                scene = {{V(0, 0, -100), 100, false, lambert(0.8f)},
                     {V(0, 0, 101.5f), 100, false, veil, clears ? 1 : 0.5f, false, none}};
                 check(clears ? "half clear veil in a pane" : "half covering veil in a pane", under, down, 1, 1 << 14, false, false,
                     0.5 * exact({1, 2}));
             }
             // The pane coloured by each ray's length to it and by its side, as glass reading Ray Length and Backfacing
-            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f)}};
             mesh_tinted = true;
             check("pane coloured by the ray's length and side", under, down, 1, 1 << 14, false, false, exact({1, 2}, true));
             mesh_tinted = false;
             // 20 clear layers between the pane's faces
-            for (int k = 0; k < 20; k++) scene.push_back({V(0, 0, 101.1f + 0.04f * k), 100, false, dielectric(1), 1, false, none});
+            for (int k = 0; k < 20; k++) scene.push_back({V(0, 0, 101.1f + 0.04f * k), 100, false, dielectric(1)});
             {
                 double m[3], se[3], sd[3];
                 manifold_on = true, runRay3(under, down, 1 << 14, m, se, sd, 1u << 20);
@@ -2816,12 +2807,12 @@ int main(int argc, char** argv) {
             }
             scene.resize(1);
             // A black card shadow rays pass between the pane and the light, which a path's ray meets: no light
-            scene.push_back({V(0, 0, 102.5f), 100, false, lambert(0, 0), 1, false, none});
+            scene.push_back({V(0, 0, 102.5f), 100, false, lambert(0)});
             scene[1].unshadowed = true;
             check("card hidden from shadow rays past a pane", under, down, 1, 1 << 14, true);
             scene.resize(1);
             // A layer between the pane's faces, clear to rays longer than 0.1, as every one that comes to it
-            scene.push_back({V(0, 0, 101.5f), 100, false, lambert(0, 0), 1, false, none});
+            scene.push_back({V(0, 0, 101.5f), 100, false, lambert(0)});
             scene[1].opens = 0.1f;
             check("layer clear by the ray's length in a pane", under, down, 1, 1 << 14, false, false, exact({1, 2}));
             scene.resize(1);
@@ -2837,12 +2828,12 @@ int main(int argc, char** argv) {
             // A clear pane through a sphere lamp of radius 0.4 above its middle: the lamp's light from within, sent out
             // through the pane, beside what its lower cap sends straight down
             buildSheet(4, 2, -1, 7, -4, 4, [](float, float) { return 0.1f; }, [](float, float) { return Vector<float, 2>(0, 0); });
-            mesh_light = 0xFFFFFFFFu, mesh_mat = dielectric(1.5f), scene = {{V(3, 0, -101), 100, false, lambert(0.8f, 0), 1, false, none}};
+            mesh_light = 0xFFFFFFFFu, mesh_mat = dielectric(1.5f), scene = {{V(3, 0, -101), 100, false, lambert(0.8f)}};
             sun_rad = 0, cdf = false, lamp_radius = 0.4f, lamp_glow = 1, lamp_sampled = true, bounces = 4;
             check("pane through a sphere lamp", V(3, 0, -0.5f), V(0, 0, -1), 1, 1 << 16);
             lamp_radius = lamp_glow = 0, lamp_sampled = false;
             refracted_share = false, mesh_light = 0xFFFFFFFFu, sun_rad = 50, cdf = true, bounces = 8;
-            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f)}};
         }
         // 5i. Contact caustics: x 1e-3 below a flat glass sheet at the origin, 1e-2 and 0.5 below it at (1000, 1000, 0)
         // (|p| ~ 1.4e3, a float's ulp 6e-5 to 1.2e-4 there: a 1e-3 gap is 8-16 ulps, its directions quantized by ~10%
@@ -2855,7 +2846,7 @@ int main(int argc, char** argv) {
         auto contact = [&](const char* name, V at, float gap, bool measured = false) {
             buildSheet(4, 4, at.x - 1, at.x + 1, at.y - 1, at.y + 1, [gap](float, float) { return gap; },
                 [](float, float) { return Vector<float, 2>(0, 0); });
-            scene = {{V(at.x, at.y, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            scene = {{V(at.x, at.y, -100), 100, false, lambert(0.8f)}};
             caster_draws = caster_draws_max = sms_lit = 0;
             check(name, V(at.x, at.y, 0.5f * fminf(gap, 1e-3f)), V(0, 0, -1), 1, 1 << 14, false, measured);
             seeds();
@@ -2867,7 +2858,7 @@ int main(int argc, char** argv) {
         // of the same sheet of one index
         mesh_mat.albedo = V(0.9f, 0.6f, 0.3f), sun_tint = V(0.4f, 1, 2), occluder_rule = manifold_on = true;
         buildSheet(4, 4, -4, 4, -4, 4, [](float, float) { return 0.5f; }, [](float, float) { return Vector<float, 2>(0, 0); });
-        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}, {ZERO, 3, false, dielectric(1), 1, false, none}};
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f)}, {ZERO, 3, false, dielectric(1)}};
         scene[1].material.albedo = V(0.9f, 0.5f, 0.2f);
         {
             double one[3], one_se[3], many[3], many_se[3], sd[3];
@@ -2907,7 +2898,7 @@ int main(int argc, char** argv) {
         // 5j. A chain of 2 with d2 >> d1: x 1e-3 below a glass slab 1 thick (its faces' diagonals clear of x's
         // solutions), the sun overhead
         buildBox(V(-1.7f, -2, 1e-3f), V(2.3f, 2, 1.001f));
-        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f)}};
         caster_draws = caster_draws_max = sms_lit = 0;
         check("chain of 2, d1 1e-3 under a slab 1 thick", V(0, 0, 5e-4f), V(0, 0, -1));
         seeds();
@@ -2915,7 +2906,7 @@ int main(int argc, char** argv) {
         // alone: SMS on renders it as off does, path for path
         {
             buildBox(V(-1.7f, -2, 0.5f), V(2.3f, 2, 1.5f));
-            scene = {{V(0, 0, -100), 100, false, lambert(1, 0), 1, false, none}};
+            scene = {{V(0, 0, -100), 100, false, lambert(1)}};
             double e_se, e_sd, o_se, o_sd;
             manifold_on = false; const double e_off = runRay(V(0, 0, 0.25f), V(0, 0, -1), 1 << 14, e_se, e_sd);
             manifold_on = true; const double e_on = runRay(V(0, 0, 0.25f), V(0, 0, -1), 1 << 14, o_se, o_sd);
@@ -2933,8 +2924,8 @@ int main(int argc, char** argv) {
         // fog of 1, constant or varying by its key, under a lamp, a sky and an emitting ball, each kept path, whatever it
         // ends at, replays onto its own pixel to its own f, and each pixel's mean stays the same with the other's paths
         // moved in by restir_spatial's pairwise weights, their confidences 1, both of the same seeds for less noise
-        const auto view = [&](int k) { scene = {{V(0, 0, -3), k ? 1.6f : 2.0f, false, lambert(0.8f, 0), 1, false, none},
-            {V(1, 0, 0), 0.5f, false, lambert(0, 2), 1, false, none}}; };
+        const auto view = [&](int k) { scene = {{V(0, 0, -3), k ? 1.6f : 2.0f, false, lambert(0.8f)},
+            {V(1, 0, 0), 0.5f, false, lambert(0, 2)}}; };
         bounces = 2, sky = 0.02f, sun = true, sun_pos = V(-3, 0, 0), sun_intensity = 20, seen = summing = false;
         camera_fog = {ONE, ONE};
         for (const bool varies : {false, true}) {
@@ -2981,12 +2972,12 @@ int main(int argc, char** argv) {
         // alone past the last bounce. The lamp fills a cone of cosine cos_max about its centre:
         // L = 0.5 / PI * glow * integral |n.l| dl
         // Alike with a clear ball about the lamp, whose faces its rays pass straight
-        Material leaf = lambert(0.5f, 0);
+        Material leaf = lambert(0.5f);
         leaf.translucent = scaled(ONE, 0.5f);
         lamp_radius = 0.5f, lamp_glow = 10;
         for (const bool past : {false, true}) for (const bool soft : {false, true}) {
-            scene = {{V(2, 0, -1000.1f), 1000, false, leaf, 1, false, none}};
-            if (past) scene.push_back({LAMP, 0.6f, false, clear, 1, false, none});
+            scene = {{V(2, 0, -1000.1f), 1000, false, leaf}};
+            if (past) scene.push_back({LAMP, 0.6f, false, clear});
             const double d2 = 1.01, cos_max = soft ? sqrt(d2 / (d2 + 0.25)) : sqrt(1 - 0.25 / d2);
             double due = 0;
             for (int i = 0; i < 1000; i++) for (int j = 0; j < 1000; j++) {
@@ -3007,7 +2998,7 @@ int main(int argc, char** argv) {
         // lit alike all over, 0.5 scatters, of it 0.5 back and 0.25 through, T = 0.5 * sqrt(0.5) crosses. Its inside
         // is lit by 1 from the lamp and none crossing, or by T of the sky's
         leaf.transmission = 0.5f, leaf.ior = 1, leaf.translucent = scaled(ONE, 0.25f);
-        scene = {{LAMP, 1, false, leaf, 1, false, none}};
+        scene = {{LAMP, 1, false, leaf}};
         const double T = 0.5 * sqrt(0.5), lamp_inside = 0.25 / 0.75, sky_inside = (T + 0.125) / 0.75;
         lamp_soft = false, occluder_rule = true, bounces = 60;
         for (const bool sampled : {false, true}) {
@@ -3030,7 +3021,7 @@ int main(int argc, char** argv) {
         const V g(0, 0, 1);
         camera_fog = none, varying = seen = false, bounces = 1, sky = 0, cdf = lamp_soft = lamp_sampled = resampled = false;
         lamp_radius = lamp_glow = 0, sun = summing = true, sun_intensity = 1e8f;
-        scene = {{scaled(g, -1), 1, false, lambert(1, 0), 1, false, none}};
+        scene = {{scaled(g, -1), 1, false, lambert(1)}};
         struct Painted { const char* name; float tilt; V view, sun; double cosine; } rows[] = {
             {"normal into its face, from the view", 120, V(-3, 0, 4), V(-8000, 0, 6000), 0.8 * 0.8660254 + 0.6 * 0.5},
             {"  the sun behind the face", 120, V(-3, 0, 4), V(-8000, 0, -6000), 0},
@@ -3043,7 +3034,7 @@ int main(int argc, char** argv) {
     }
     {
         // An escape to the sky past no fog is no path of a pixel in fog that scatters
-        scene = {{center, 1, false, lambert(1, 0), 1, false, none}}, bounces = 4;
+        scene = {{center, 1, false, lambert(1)}}, bounces = 4;
         std::vector<std::pair<Domain, Reservoir>> paths;
         keeping = &paths;
         furnace("white sphere, kept", camera, center, 0.3f, 1, failed);
@@ -3075,7 +3066,7 @@ int main(int argc, char** argv) {
         // Dark fog of its own extinction per channel about a dispersive ball: tracked, it dims each wavelength inside the
         // ball as the same fog told as constant does, by exp(-extinction(λ) d)
         camera_fog = {ZERO, V(3, 0, 0)}, summing = true;
-        scene = {{center, 1, false, dispersive, 1, false, none}};
+        scene = {{center, 1, false, dispersive}};
         for (furnace_channel = 0; furnace_channel < 3; furnace_channel++) {
             varying = false;
             const double due = furnace("constant fog, dispersive ball", camera, center, 0.3f, NAN, failed), se = furnace_se;
@@ -3089,7 +3080,7 @@ int main(int argc, char** argv) {
     {
         // A black ball in a glowing fog in a black shell, the number of its roulette 0, as one white number in 2^24 is:
         // it reflects nothing, so its path ends there and gathers the fog's glow before it alone
-        scene = {{center, 1, false, lambert(0, 0), 1, false, none}, {center, 4, true, lambert(0, 0), 1, false, none}};
+        scene = {{center, 1, false, lambert(0)}, {center, 4, true, lambert(0)}};
         varying = true, camera_fog = {ZERO, scaled(ONE, 0.2f)}, fog_glow = ONE;
         uint32_t seed = 1;
         while (draw(noiseAddress(seed, 0), 8).value > 0) seed++;
@@ -3124,10 +3115,10 @@ int main(int argc, char** argv) {
         // half, and each path replayed where it was drawn itself. The resampled mean past the pane is the summed one, half
         // that without it
         const V eye(0, 0, 1), other(0.6f, 0, -0.3f), ball(-0.6f, 0, 0.2f);
-        Material silver = lambert(1, 0);
+        Material silver = lambert(1);
         silver.metallic = 1, silver.roughness = 0;
-        const std::vector<Shape> open = {{ZERO, 1.5f, true, lambert(0.8f, 0), 1, false, none, false, false, 0, V(0, 0, -1), 0},
-            {V(0, 0, -1.2f), 0.2f, false, lambert(0.5f, 2), 1, false, none}, {ball, 0.3f, false, silver, 1, false, none}};
+        const std::vector<Shape> open = {{ZERO, 1.5f, true, lambert(0.8f), 1, false, none, false, false, 0, V(0, 0, -1), 0},
+            {V(0, 0, -1.2f), 0.2f, false, lambert(0.5f, 2)}, {ball, 0.3f, false, silver}};
         camera_fog = none, varying = seen = false, bounces = 4, sky = 1, cdf = sun = true, resampled = summing = false;
         sun_pos = V(3000, 0, 8000), lamp_radius = lamp_glow = 0, lobes_alike = true;
         const auto path = [&](bool mirrored, int i) {
@@ -3154,7 +3145,7 @@ int main(int argc, char** argv) {
         const auto alike = [](float a, float b) { return fabsf(a - b) <= 2e-4f * fabsf(b); };
         for (const bool cutout : {false, true}) for (const bool world : {false, true}) {
             std::vector<Shape> paned = open;
-            paned.push_back({eye, 0.001f, true, cutout ? lambert(0, 0) : dielectric(1), cutout ? 0.0f : 1.0f, false, none});
+            paned.push_back({eye, 0.001f, true, cutout ? lambert(0) : dielectric(1), cutout ? 0.0f : 1.0f, false, none});
             scene = paned, lobe_world = world, camera_hits = camera_misfits = 0;
             int kept = 0, unlike = 0, own = 0, shifts[8] = {}, unshifted[8] = {}, wrong[8] = {};
             for (int i = 0; i < 1 << 15; i++) {
@@ -3198,7 +3189,7 @@ int main(int argc, char** argv) {
         // The length a shadow ray leaves the fog with, from the camera on past the pane, not from the pane
         passes_halve = lobe_world = lobes_alike = false, sky = 0, checking = true, sun_pos = SUN;
         bounces = 0, camera_fog = {scaled(ONE, 10), scaled(ONE, 10)}, segments = misfits = 0;
-        scene = {{ZERO, 1, false, dielectric(1), 1, true, camera_fog}, {ZERO, 0.05f, true, dielectric(1), 1, false, none}};
+        scene = {{ZERO, 1, false, dielectric(1), 1, true, camera_fog}, {ZERO, 0.05f, true, dielectric(1)}};
         furnace("sun in fog past a pane", ZERO, V(0, 0, -1), 0, NAN, failed);
         failed += failedIf(segments == 0 || misfits > 0, "  %d fog shadow rays, %d of another length", segments,
             misfits);
@@ -3212,10 +3203,10 @@ int main(int argc, char** argv) {
         camera_fog = {ZERO, scaled(ONE, 0.31f)}, lamp_radius = lamp_glow = 0;
         for (const bool body : {false, true}) {
             const double passed = exp(body ? -0.75 : -0.9);
-            scene = {{V(0, 0, -4), 1, false, lambert(0, 1), 1, false, none}};
-            if (body) scene.push_back({ZERO, 0.5f, false, dielectric(1), 1, true, none});
+            scene = {{V(0, 0, -4), 1, false, lambert(0, 1)}};
+            if (body) scene.push_back({ZERO, 0.5f, false, dielectric(1), 1, true});
             furnace(body ? "deepening fog past a body" : "deepening fog", camera, center, 0, passed, failed);
-            scene[0].material = lambert(0.5f, 0), sun = true, sun_pos = V(8000, 0, 6000);
+            scene[0].material = lambert(0.5f), sun = true, sun_pos = V(8000, 0, 6000);
             furnace("  lit by a sun", camera, center, 0, 0.5 / M_PI * 0.6 * exp(-1.5) * passed, failed);
             sun = false;
         }
@@ -3249,7 +3240,7 @@ int main(int argc, char** argv) {
         resampled = false, summing = true;
         uint32_t deepest[3];
         for (int k = 0; k < 3; k++) {
-            scene = {k == 0 ? Shape{center, 1, false, lambert(1, 0), 1, false, none} : skin}, sky_deepest = 0;
+            scene = {k == 0 ? Shape{center, 1, false, lambert(1)} : skin}, sky_deepest = 0;
             camera_fog = k == 2 ? skin.volume : none;
             furnace(k == 0 ? "sky past a diffuse ball" : k == 1 ? "sky past skin" : "sky from within skin", k == 2 ? center : camera,
                 k == 2 ? camera : center, 0.3f, k == 0 ? 1 : NAN, failed);
@@ -3276,7 +3267,7 @@ int main(int argc, char** argv) {
         // bounces, a path adds sum_{k=0..2} 0.5^k = 1.75, past the ball as without it. The last vertex samples light in
         // place of k = 3, and no light tree holds the shell
         fkBounceLimits = limits, bounces = 2, sky = 0, cdf = false;
-        scene = {{center, 4, true, lambert(0.5f, 1), 1, false, none}};
+        scene = {{center, 4, true, lambert(0.5f, 1)}};
         furnace("glowing shell, 2 bounces", camera, center, 0.3f, 1.75, failed);
         scene.push_back({center, 1, false, dielectric(1), 1, true, {scaled(ONE, 2), scaled(ONE, 2), 0x1p-11f}});
         furnace("  past a ball of white wax", camera, center, 0.3f, 1.75, failed);
