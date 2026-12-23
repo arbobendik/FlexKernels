@@ -1261,7 +1261,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     }
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let alpha: float = material.roughness * material.roughness;
-    if (!layered && !(frame.alphas.x > 0.0f)) return float3(glossLight(r, alpha, mu));
+    if (!layered && !(frame.alphas.x > 0.0f)) return float3(1.0f);
     var toward: float = alpha;
     if (frame.alphas.x > 0.0f) {
         // Stretched: its alpha toward l
