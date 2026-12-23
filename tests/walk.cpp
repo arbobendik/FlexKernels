@@ -1181,6 +1181,30 @@ int main() {
         && fmax(summed_se, furnace_se) <= ROW_ERROR * summed;
     failed += !agree;
     printf("dispersive glass on red: resampled %.5f, summed %.5f%s\n", chosen, summed, agree ? "" : "  FAILED");
+    {
+        // A white ball before a wall and dispersive glass turned red before its paths replay: light the glass parted past
+        // their reconnection changes by the red's share at its wavelength, f' / f = upsample(red, λ) alike in all channels
+        scene = {{center, 1, false, lambert(1, 0), 1, false, none}, {V(0, 0, 1008), 1000, false, lambert(1, 0), 1, false,
+            none}, {V(2.5f, 0, 3), 1.2f, false, dispersive, 1, false, none}};
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        furnace("white by dispersive glass", camera, center, 0.3f, NAN, failed);
+        keeping = nullptr, scene[0].material = red;
+        int parted = 0, uneven = 0;
+        for (const auto& [dom, r] : paths) {
+            if ((r.path >> 10 & 3) != 1 || r.path >> 23 & 1 || fabsf(r.f[0] - r.f[1]) < 0.01f * fabsf(r.f[0])
+                || fmin(fabsf(r.f[0]), fmin(fabsf(r.f[1]), fabsf(r.f[2]))) < 1e-3f) continue;
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            if (shift.f[0] == 0) continue;
+            const float first = shift.f[0] / r.f[0];
+            parted++, uneven += !(fabsf(shift.f[1] / r.f[1] - first) < 1e-3f * fabsf(first)
+                && fabsf(shift.f[2] / r.f[2] - first) < 1e-3f * fabsf(first));
+        }
+        failed += parted < 100 || uneven > 0;
+        printf("parted past the reconnection: %d replayed, %d by no single share%s\n", parted, uneven,
+            parted < 100 || uneven > 0 ? "  FAILED" : "");
+    }
     scene = {{center, 1, false, dielectric(1), 1, true, fog}};
     scatters_checked = true;
     furnace("medium of albedo 1", camera, center, 0.3f, 1, failed);

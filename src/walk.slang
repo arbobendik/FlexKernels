@@ -42,6 +42,8 @@ public static const uint BOUNCE_TRANSMISSION = 12u;
 public static const uint BOUNCE_VOLUME = 18u;
 public static const uint BOUNCE_TRANSPARENT = 24u;
 public static const uint BOUNCE_GUARDS = 0x20820820u;
+// Of a stored suffix's bounces: whether its three colors parted by wavelength past the reconnection
+public static const uint BOUNCE_PARTED = 0x80000000u;
 public static const uint NO_BOUNCE_LIMITS = 0x1F7DF7DFu;
 
 public static const uint STREAM_SELECT = 193u;
@@ -1669,7 +1671,7 @@ uint extractBits(uint e, uint offset, uint count) {
 }
 
 [CudaDeviceExport] public func suffixWithin(counts: uint, suffix: uint, limits: uint) -> bool {
-    let kinds: uint = insertBits(suffix, 0u, BOUNCE_TRANSPARENT, 5u);
+    let kinds: uint = insertBits(suffix, 0u, BOUNCE_TRANSPARENT, 8u);
     let left: uint = (limits | BOUNCE_GUARDS) - (counts & ~BOUNCE_GUARDS) - kinds;
     return extractBits(counts, BOUNCE_TRANSPARENT, 5u) == extractBits(suffix, BOUNCE_TRANSPARENT, 5u)
         && (left & BOUNCE_GUARDS) == BOUNCE_GUARDS;
@@ -2654,6 +2656,13 @@ func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false
 #endif
 }
 
+// λ and its density, from the path's seed and stratum
+func pathWavelength(r: Reservoir) -> float2 {
+    let jitter: float = pcg(stream(r.seed, STREAM_WAVELENGTH)).value;
+    return sampleWavelength(select(jitter, (float(extractBits(r.path, PATH_STRATUM, 7u)) + jitter) / 128.0f,
+        extractBits(r.path, PATH_STRATIFIED, 1u) == 1u));
+}
+
 func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY: bool = RESAMPLE>(scene: S,
     first: Domain, first_r: Reservoir, replay: bool, scale: float, inout sel: Selection
 #ifdef FK_WAVE
@@ -2872,15 +2881,15 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ)
         // u = (stratum + jitter) / 128, jitter uniform: u is uniform, its strata spread over the pixel's samples
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && dispersive(surface.material)) {
-            let jitter: float = pcg(stream(r.seed, STREAM_WAVELENGTH)).value;
-            let u: float = select(jitter, (float(extractBits(r.path, PATH_STRATUM, 7u)) + jitter) / 128.0f,
-                extractBits(r.path, PATH_STRATIFIED, 1u) == 1u);
-            let drawn: float2 = sampleWavelength(u);
+            let drawn: float2 = pathWavelength(r);
             wavelength = drawn.x;
             spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
             throughput = float3(upsample(throughput, wavelength));
             scatter_in = float3(upsample(scatter_in, wavelength));
             extinction_in = float3(upsample(extinction_in, wavelength));
+            // radiance = f / T(λ), T the chain's throughput
+            chain_throughput = float3(upsample(chain_throughput, wavelength));
+            chain.bounces |= BOUNCE_PARTED;
         }
         var material: Material = pathMaterial(surface.material, wavelength);
         let hair: bool = scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
@@ -3214,7 +3223,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     if (k < end && !suffixWithin(counts, r.bounces, limits)) {
                         return fail;
                     }
-                    return Shift(throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight / r.jac, density * lobe.pdf / r.jac);
+                    var arriving: float3 = throughput * (lobe.throughput * lobe.pdf);
+                    if (scene.dispersionUsed() && (r.bounces & BOUNCE_PARTED) != 0u) {
+                        arriving = float3(upsample(arriving, pathWavelength(r).x));
+                    }
+                    return Shift(arriving * r.radiance * weight / r.jac, density * lobe.pdf / r.jac);
                 }
                 // The weight of emission depends on the reconnected BSDF, the suffix replays instead of its radiance
                 throughput *= lobe.pdf;
