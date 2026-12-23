@@ -3514,6 +3514,38 @@ int main(int argc, char** argv) {
             printf("manifold sky past a clear slab onto a white floor: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)%s\n",
                 e_off, e_sd, e_on, o_sd, ok ? "" : "  FAILED");
         }
+        // A clear ball of 320 faces with the round ball's normals gives each ray that meets it, by its outline too, all of
+        // an even sky, but for what circles within past a path's last vertex
+        {
+            const float kept = sun_rad;
+            buildBall(ZERO, 1, 11, 16);
+            scene = {}, sun_rad = 0, sky = 1, cdf = false, manifold_on = false, bounces = 64;
+            for (const float rough : {0.0f, 0.3f}) for (const bool rim : {false, true}) {
+                mesh_mat = dielectric(1.5f), mesh_mat.roughness = rough;
+                double sum = 0, squares = 0;
+                int met = 0;
+                for (int i = 0; i < 1 << 18; i++) {
+                    const Random u = pcg(hash(5 * i + 1)), v = pcg(u.state), w = pcg(v.state), q = pcg(w.state);
+                    const float z = 1 - 2 * u.value, r = sqrtf(1 - z * z), phi = 6.2831853f * v.value, far = rim ? 0.96f + 0.04f * w.value : sqrtf(w.value);
+                    const V out(r * cosf(phi), r * sinf(phi), z), t = normv(crossv(fabsf(z) < 0.9f ? V(0, 0, 1) : V(1, 0, 0), out)), b = crossv(out, t);
+                    const V from = scaled(out, 3) + scaled(t, far * cosf(6.2831853f * q.value)) + scaled(b, far * sinf(6.2831853f * q.value)), dir = scaled(out, -1);
+                    const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
+                    if (hit.instance_index == 0xFFFFFFFFu) continue;
+                    Reservoir path = {};
+                    path.seed = hash(5 * i + 2);
+                    Selection sel = {};
+                    sel.sums = true;
+                    walk_hook(Domain{from, from + scaled(dir, hit.distance), hit}, path, false, 1, &sel);
+                    met++, sum += sel.color[0], squares += double(sel.color[0]) * sel.color[0];
+                }
+                const double mean = sum / met, error = sqrt(fmax(squares / met - mean * mean, 0) / met);
+                const bool ok = met > 10000 && fabs(mean - 1) < 4 * error + 0.002;
+                failed += !ok;
+                printf("clear ball of 320 smoothed faces, roughness %.1f, %s: %.5f +- %.5f of 1, %d rays%s\n", rough, rim ? "its outline" : "all of it", mean,
+                    error, met, ok ? "" : "  FAILED");
+            }
+            sun_rad = kept, cdf = true;
+        }
         mesh_mat.dispersion = 0;
         bounces = 2;
         mesh.clear(); manifold_on = false; sun_rad = 0; sun_pos = SUN; sun_intensity = 1e8f;
