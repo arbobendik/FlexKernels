@@ -466,8 +466,14 @@ extern public bool fkRoughGlassUsed();
 #ifdef FK_TOON
 // Whether any surface's diffuse is rough; on CUDA the consumer's FK_ROUGH_DIFFUSE, true where it defines none, before the
 // PTX, in which a roughness that is 0 everywhere still leaves the term
+#ifdef FK_NOISE_LINKED
+extern public bool fkRoughDiffuseUsed();
+#endif
 [ForceInline] func roughDiffuseUsed() -> bool {
     __target_switch {
+#ifdef FK_NOISE_LINKED
+    case spirv: return fkRoughDiffuseUsed();
+#endif
     case cuda:
         __requirePrelude("#ifndef FK_ROUGH_DIFFUSE\n#define FK_ROUGH_DIFFUSE true\n#endif\n");
         __intrinsic_asm "(FK_ROUGH_DIFFUSE)";
