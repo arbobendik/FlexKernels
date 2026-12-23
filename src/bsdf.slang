@@ -1673,12 +1673,16 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 [CudaDeviceExport] public func sheenVelvetSample(v: float3, n_i: float3, n_i_dot_v: float, material: Material,
     w: Weights, random_state: uint) -> SampleBSDF {
     let random_s: float2 = drawPair(random_state, NOISE_DIR_1);
-    // Sample uniform hemisphere
-    let across: float = sqrt(max(0.0f, 1.0f - random_s.x * random_s.x));
-    let phi: float = 2.0f * PI * random_s.y;
-    let dir: float3 = tangentToWorld(float3(across * cos(phi), random_s.x, across * sin(phi)), n_i);
+    let dir: float3 = sheenDirection(random_s, n_i);
     return SampleBSDF(dir, sheenVelvetBSDF(dir, v, normalize(dir + v), n_i, material, w), random_state, false,
         LOBE_SHEEN_VELVET, sheenVelvetPDF(random_s.x, n_i_dot_v, w));
+}
+
+// Uniform over n_i's hemisphere
+[ForceInline] public func sheenDirection(u: float2, n_i: float3) -> float3 {
+    let across: float = sqrt(max(0.0f, 1.0f - u.x * u.x));
+    let phi: float = 2.0f * PI * u.y;
+    return tangentToWorld(float3(across * cos(phi), u.x, across * sin(phi)), n_i);
 }
 
 [CudaDeviceExport] public func sheenVelvetPDF(n_i_dot_l: float, n_i_dot_v: float, w: Weights) -> float {
