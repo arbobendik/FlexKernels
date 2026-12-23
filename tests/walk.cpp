@@ -1226,6 +1226,28 @@ int main() {
         && fmax(summed_se, furnace_se) <= ROW_ERROR * summed;
     failed += !agree;
     printf("dispersive glass on red: resampled %.5f, summed %.5f%s\n", chosen, summed, agree ? "" : "  FAILED");
+    {
+        // A ball that returns no blue before a white wall, turned white before its paths replay: their light then white
+        scene = {{center, 1, false, lambert(1, 0), 1, false, none}, {V(0, 0, 1008), 1000, false, lambert(1, 0), 1, false,
+            none}};
+        scene[0].material.albedo = V(0.8f, 0.2f, 0);
+        std::vector<std::pair<Domain, Reservoir>> paths;
+        keeping = &paths;
+        furnace("ball of no blue by a wall", camera, center, 0.3f, NAN, failed);
+        keeping = nullptr, scene[0].material.albedo = ONE;
+        int replayed = 0, tinted = 0;
+        for (const auto& [dom, r] : paths) {
+            // RC_SURFACE, ending there: past it none meets the ball again, whose colour was another
+            if ((r.path >> 10 & 3) != 1 || (r.path & 31) != (r.path >> 5 & 31)) continue;
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            if (shift.f[0] == 0) continue;
+            replayed++, tinted += !(fabsf(shift.f[2] - shift.f[0]) < 1e-3f * shift.f[0]);
+        }
+        failed += replayed < 100 || tinted > 0;
+        printf("no blue replayed on white: %d replayed, %d tinted%s\n", replayed, tinted,
+            replayed < 100 || tinted > 0 ? "  FAILED" : "");
+    }
     scene = {{center, 1, false, dielectric(1), 1, true, fog}};
     scatters_checked = true;
     furnace("medium of albedo 1", camera, center, 0.3f, 1, failed);
