@@ -1114,9 +1114,10 @@ static void behindParting(int& failed) {
     fkBounceLimits = limits, cdf = subsurface = seen = summing = false;
 }
 
-// Two saturated balls of glass that parts light in line before a lamp, met past fog or a diffuse wall: by one path of one
-// wavelength from there, without parts, what the three colours and their parts bring, summed and by
-// the resampled sample; parting next to none, what plain glass brings, path by path. Then kept paths moved to a pixel that
+// Two saturated balls of glass that parts light in line before a lamp, met past fog or a diffuse wall: the three colours of
+// a path from there on and their parts bring what every path's parts bring, summed and by the resampled sample, whose light
+// past its reconnection is of one wavelength; parting next to none, what plain glass brings, path by path, but for as little
+// as the parting itself. Then kept paths moved to a pixel that
 // sees another colour first, a wall's or thin glass's: they bring there what its own path of the same seed does, whether
 // it meets the glass before its reconnection, at it or past it
 static void widelyScattered(int& failed) {
@@ -1139,6 +1140,8 @@ static void widelyScattered(int& failed) {
         const float end = walk_hook(dom, r, false, 1, &sel).jac;
         kept = finalize(sel, 1);
         color = sel.glow + (chosen ? kept.w > 0 ? scaled(kept.f, kept.w) : ZERO : sel.color);
+        const Parts parts = partsPast(dom, r, end, i, sel);
+        color = color + parts.color + parts.glow;
         return end;
     };
     const float before[] = {sky, sun_intensity};
@@ -1167,12 +1170,13 @@ static void widelyScattered(int& failed) {
                 for (int c = 0; c < 3; c++) sums[c] += double(y[c] - plain[c]) / N,
                     squares[c] += double(y[c] - plain[c]) * (y[c] - plain[c]) / N;
             }
-            bool wrong = with_parts > 0;
+            bool wrong = !with_parts;
             printf("glass past %s, %s:", past_wall ? "a wall" : "fog", way);
             for (int c = 0; c < 3; c++) {
                 const double se = sqrt((squares[c] - sums[c] * sums[c]) / N), due = least ? 0 : dues[past_wall][c];
-                wrong |= !(fabs(sums[c] - due) < 4 * hypot(se, least ? 0 : errors[past_wall][c]) && se < 0.02 * dues[past_wall][c]);
-                printf(" %.5f +- %.5f of %.5f,", sums[c], se, due);
+                wrong |= !(fabs(sums[c] - due) < 4 * hypot(se, least ? 1e-5 * dues[past_wall][c] : errors[past_wall][c])
+                    && se < 0.02 * dues[past_wall][c]);
+                printf(least ? " %.1e +- %.1e of %.0f," : " %.5f +- %.5f of %.5f,", sums[c], se, due);
             }
             failed += wrong;
             printf(" %d with parts%s\n", with_parts, wrong ? "  FAILED" : "");
@@ -1201,9 +1205,9 @@ static void widelyScattered(int& failed) {
             differ[x.path >> 23 & 3] += moved.jac > 0 && !(off <= 2e-3f * (fabsf(y.f[0]) + fabsf(y.f[1]) + fabsf(y.f[2])));
         }
     }
-    // But few that meet the first ball again, whose colour was another
-    bool wrong = lost > 0;
-    for (int k = 0; k < 4; k++) wrong |= alike[k] < 1000 || differ[k] > 2e-4 * alike[k];
+    // But few that meet the first ball again, whose colour was another; none of one wavelength before its reconnection
+    bool wrong = lost > 0 || alike[1];
+    for (const int k : {0, 2, 3}) wrong |= alike[k] < 1000 || differ[k] > 2e-4 * alike[k];
     failed += wrong;
     printf("moved to another first colour: %ld by no parting glass, %ld of one wavelength, %ld of none past such glass, %ld with it "
         "past the reconnection; %ld not moved, %ld %ld %ld %ld differ%s\n", alike[0], alike[1], alike[2], alike[3], lost,
