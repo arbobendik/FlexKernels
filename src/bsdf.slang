@@ -2190,6 +2190,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 
 // Rough glass and stretched metals: a bounce that another facet stops bounces on there, not lost: Smith's microsurface
 static const uint STREAM_FACETS = 640u;
+static const uint STREAM_ASKED = 648u; // One for each of a mix's closures
 [CudaDeviceExport] public func bouncesOn(material: Material, eta_i: float, eta_o: float) -> bool {
     return roughGlassUsed() && ((material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f
         && eta_i != eta_o && !isThin(material)) || brushedMetal(material));
@@ -2197,6 +2198,17 @@ static const uint STREAM_FACETS = 640u;
 // Whether anisotropicFrame stretches a metal's facets
 [ForceInline] func brushedMetal(material: Material) -> bool {
     return anisotropyUsed() && material.metallic > 0.0f && material.anisotropy != 0.0f && material.roughness > 0.0f;
+}
+
+// The chance by which a light sample asks for rough glass's further bounces. Of a ray leaving at cosine mu a share of about
+// Lambda = alpha^2 tan^2 / 4 is stopped by another facet: 64 times that of the mirrored and of the refracted way, 1 once they
+// are frequent, so that one asked for weighs at most 1 / 64 of the light more in the variance. Of a stretched metal always
+[CudaDeviceExport] public func bouncesAsked(material: Material, eta_i: float, eta_o: float, mu: float) -> float {
+    if (brushedMetal(material) || (anisotropyUsed() && material.anisotropy != 0.0f)) return 1.0f;
+    let alpha: float = material.roughness * material.roughness;
+    let sine: float = max(1.0f - mu * mu, 0.0f);
+    let bent: float = eta_i * eta_i / (eta_o * eta_o) * sine;
+    return min(16.0f * alpha * alpha * (1.0f + sine / max(mu * mu, LEAST_NORMAL) + bent / max(abs(1.0f - bent), LEAST_NORMAL)), 1.0f);
 }
 
 // Smith's facets stand at heights C, uniform from 0 at the bottom to 1 on top (Heitz et al. 2016), and turn toward w the
