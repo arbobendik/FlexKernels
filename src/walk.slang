@@ -1145,7 +1145,8 @@ RELIEF_FIELD(float, groove, surfaceGroove, 0.0f)
 // starts on, and the starts' lights: the sun lamp (UINT_MAX none), the shares of light subpaths starting from the sky
 // and from the sun (asuint), whether the scene has volumes (bit 0) and, past it, the light subpaths per sample asked
 // (0: one per pixel); the light slot the rest start from by u, by power past the sun and soft lamps, and its share of
-// them; the bounces a lamp's light takes at most, straight passes uncounted, UINT_MAX without a limit
+// them; the bounces a lamp's light takes at most, straight passes uncounted, UINT_MAX without a limit; the most bounces
+// a light subpath makes
 #define SCENE_BDPT(X) \
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
     /* Into the host's second sum, light's parting (partsApart) */ \
@@ -1156,7 +1157,8 @@ RELIEF_FIELD(float, groove, surfaceGroove, 0.0f)
     X(uint4, bdptLights, (), "uniforms_uint.bdpt_lights", "fcptBdptLights()") \
     X(uint, bdptPick, (float u), "bdptPick($0)", "fcptBdptPick($0)") \
     X(float, bdptShare, (uint j), "bdptShare($0)", "fcptBdptShare($0)") \
-    X(uint, lampLimit, (uint index), "lampLimit($0)", "fcptLampLimit($0)")
+    X(uint, lampLimit, (uint index), "lampLimit($0)", "fcptLampLimit($0)") \
+    X(uint, lightBounces, (), "uniforms_uint.light_bounces", "fcptLightBounces()")
 #endif
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
