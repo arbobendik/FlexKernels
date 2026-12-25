@@ -2143,17 +2143,22 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 }
 
 [noinline] func skyRadiance<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_inside: bool, dir: float3
-    , HELD context: ShadowContext, random_state: uint
+    , HELD context: ShadowContext, random_state: uint, out clear: bool
     ) -> float3 {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(liftNormal(scene, surface), - liftNormal(scene, surface), inside), dir);
     let front: bool = dot(context.side, dir) > 0.0f;
+    let asks: bool = scene.shadowlessUsed() && !scene.veiledUsed();
+    clear = false;
     var transmitted: float3 = float3(1.0f);  // Within each lobe's term where kinds of rays differ (skyPassed)
     if (!scene.veiledUsed()) {
-        transmitted = scene.shadowTransmittanceIn(ray, POW32,
+        let passed: float3 = scene.shadowTransmittanceIn(ray, POW32,
             select(context.extinction_behind, context.extinction_front, front),
-            select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth, context.lobe,
+            select(context.fillings.xy, context.fillings.zw, front), random_state, context.depth,
+            context.lobe | select(0u, LOBE_ASKS_MET, asks),
             context.surface && !context.fiber, context.length, context.width, noHit(), noHit());
+        clear = asks && any(passed < float3(0.0f));
+        transmitted = select(passed, abs(passed), asks);
     }
     // The world shaded only where its light gets through
     if (scene.worldReadsPath() || all(transmitted == float3(0.0f))) {
@@ -3248,13 +3253,16 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
             let address: uint = noiseAddress(r.seed, b);
             let dir: float3 = skyDirection(scene, address);
-            let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b && !(scene.shadowlessUsed()
-                && !metAlso(metBy(scene, Ray(ray.origin, dir), POW32, false, noHit(), noHit()), kind)));
-            if (scattered > 0.0f) {
-                sky_f = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
-                    seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(),
-                    noHit());
-                if (any(sky_f != float3(0.0f))) sky_f = throughput * (scattered * sky_f
+            let asks: bool = scene.shadowlessUsed() && b < last_b;
+            let passed: float3 = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
+                seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe) | select(0u, LOBE_ASKS_MET, asks), false,
+                seen_length, width, noHit(), noHit());
+            let clear: bool = asks && any(passed < float3(0.0f));
+            let transmitted: float3 = select(passed, abs(passed), asks);
+            if (any(transmitted != float3(0.0f))) {
+                let scattered: float = skyPhase(scene, g_in, ray.unit_direction, dir, b < last_b && !(scene.shadowlessUsed()
+                    && !clear && !metAlso(metBy(scene, Ray(ray.origin, dir), POW32, false, noHit(), noHit()), kind)));
+                if (scattered > 0.0f) sky_f = throughput * (scattered * transmitted
                     * scene.env_map_sample(dir, seenDepth(scene, b, spared, counts), LOBE_DIFFUSE));
             }
             if (replay) f = sky_f;
@@ -3996,15 +4004,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             sky_on = arrived || sky_pdf > 0.0f;
             // Whether it is seen before what shadow rays pass on the way, which most rays of a room never get to; where its
             // light may reach the surface: of a groove what lies over the mesh alone, as all else a side stops
+            var sky_clear: bool = false;
             if (!arrived && sky_on) {
                 sky_on = around || (dot(facing(lit_n, negate(ray.unit_direction)), sky.dir) > 0.0f
                     && ((scene.reliefUsed() && surfaceGroove(surface) != 0.0f)
                         || !wrongSide(is_inside, false, sky.dir, surface.geometry_n)));
                 if (sky_on) sky.radiance = skyRadiance(scene, ray.origin, surface, is_inside, sky.dir, context,
-                    noiseAddress(r.seed, b));
+                    noiseAddress(r.seed, b), sky_clear);
                 sky_on = sky_on && any(sky.radiance != float3(0.0f));
             }
-            if (sky_on && scene.shadowlessUsed() && b < last_b) sky_hidden = skyPast(scene, ray.origin, surface, is_inside, sky.dir) << 4u;
+            if (sky_on && scene.shadowlessUsed() && !sky_clear && b < last_b) sky_hidden = skyPast(scene, ray.origin, surface, is_inside, sky.dir) << 4u;
         }
         if (scene.reliefUsed() && any(surfaceRelief(surface) != surface.smooth_n)) reliefMet(surface, ray.unit_direction,
             !(scene.manifoldUsed() && scene.isManifoldCaster(hit)));
