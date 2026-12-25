@@ -946,9 +946,10 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool with_lamps, float max_len, boo
         outside |= fabsf(at[k]) > half[k] + 1e-3f * r;
         on &= over <= 1e-4f * r, entered |= fabsf(over) <= 1e-4f * r && q * to[k] < 0;
     }
+    const bool on_eye = fabsf(dotv(o, d) + r) <= 1e-3f * r;
     if (outside && dotv(o, d) < 0 && lengthv(ray.origin - start_camera) > 1e-3f * r) {
         far_starts++;
-        far_off += !on || !entered;
+        far_off += !(on && entered) && !on_eye;
         const auto [first, fresh] = bundle_dirs.emplace(bundle_key, d);
         far_unparallel += !fresh && !(first->second.x == d.x && first->second.y == d.y && first->second.z == d.z);
     }
