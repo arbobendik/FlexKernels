@@ -912,13 +912,14 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
             at = light.position - start.omega * light.variance;
             span = distance(at, center);
         }
-        // Half uniform on a face of the scene's box seen along omega, half about the camera (bdptEye); both use the
-        // bundle's 8 x 8 parallel grid over a patch BDPT_PATCH wide
+        // Half uniform on a face of the scene's box seen along omega (a patch BDPT_PATCH wide), half about the camera
+        // (bdptEye, 32 rays per bundle stratified over radius and azimuth); all 64 rays parallel across the bundle
         let sel: float = draw(shared, NOISE_SELECT).value;
-        let patch: float2 = bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y, random_uv, BDPT_PATCH);
-        if (sel < 0.5f) {
+        let eye_half: bool = (sel < 0.5f) != ((bundle.y & 1u) != 0u);
+        if (!eye_half) {
+            let patch: float2 = bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y, random_uv, BDPT_PATCH);
             let faces: float3 = bdptFaces(scene, start.omega);
-            let u: float = 2.0f * sel * dot(faces, float3(1.0f));
+            let u: float = frac(2.0f * sel) * dot(faces, float3(1.0f));
             let uv: float2 = 2.0f * patch - 1.0f;
             let side: float3 = sign(start.omega);
             let on_z: float3 = float3(uv, side.z);
@@ -927,6 +928,9 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
             let q: float3 = select(select(on_z, on_y, u < faces.x + faces.y), on_x, u < faces.x);
             start.p = center + extent * q + length(extent) * start.omega;
         } else {
+            let k: uint = bundle.y >> 1u;
+            let patch: float2 = frac(drawPair(shared, NOISE_CAMERA_X)
+                + float2((float(k) + random_uv.x) / 32.0f, (float((k * 7u) & 31u) + random_uv.y) / 32.0f));
             let eye: float4 = bdptEye(scene, sphere);
             let grown: float = exp(patch.x * log(1.0f + bdptEyeMost(sphere, eye)));
             let r: float = eye.w * sqrt(max(grown - 1.0f, 0.0f));

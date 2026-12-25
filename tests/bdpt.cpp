@@ -1086,7 +1086,10 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
         const V e1 = t.b - t.a, e2 = t.c - t.a, d = point - t.a;
         const float d11 = dotv(e1, e1), d12 = dotv(e1, e2), d22 = dotv(e2, e2), det = d11 * d22 - d12 * d12;
         const float u = (d22 * dotv(d, e1) - d12 * dotv(d, e2)) / det, v = (d11 * dotv(d, e2) - d12 * dotv(d, e1)) / det;
-        tri_off += fabsf(dotv(d, t.n)) > 1e-5f || u < -1e-5f || v < -1e-5f || u + v > 1 + 1e-5f;
+        // At coordinates far from the origin (at=4000), float32 rounding of point scales with length(t.a)
+        const float tol = 1e-5f + 4e-6f * lengthv(t.a);
+        const float uv_tol = 1e-5f + tol / fmaxf(fminf(lengthv(e1), lengthv(e2)), 1e-5f);
+        tri_off += fabsf(dotv(d, t.n)) > tol || u < -uv_tol || v < -uv_tol || u + v > 1 + uv_tol;
         tri_starts += startsLight(state, depth, length);
     }
     if (hit.is_point_light) {

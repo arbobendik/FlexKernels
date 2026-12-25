@@ -256,7 +256,8 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/bdpt-cpu scene=pq mode=bdpt rows=default at=4000 spp=256 out=
 	build/bdpt-s1-cpu scene=aL spp=256 out=
 	build/bdpt-s3-cpu scene=a12 spp=256 out=
-	build/bdpt-s3-cpu scene=jl wide=100 spp=512 out=
+	# Wide scenes with 3 bundles (b3) get ~1 splat/pixel at 512 spp under t = 1 alone; 2048 converges both j b3 and l b3
+	build/bdpt-s3-cpu scene=jl wide=100 spp=2048 out=
 	node tests/compare.mjs tests/golden-cuda.txt build/cpu.txt
 	node tests/compare.mjs tests/golden-wgsl.txt build/cpu.txt 58
 
