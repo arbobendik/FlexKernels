@@ -1283,13 +1283,15 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 #endif
     let r: float = max(w.gloss, 0.0f);
     let layered: bool = (sheenUsed() || coatUsed()) && w.mean.x > 0.0f;
-    if (!(r > 0.0f)) {
+    if (layered && !(r > 0.0f)) {
         // A matte under a coat or a sheen alone
         if (!(w.gloss < 0.0f) && (!coatUsed() || !(material.coat > 0.0f) || !(rgb_to_greyscale(material.sheen) > 0.0f)))
             return w.over / w.mean;
     }
-    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     let alpha: float = material.roughness * material.roughness;
+    if (!layered && (!anisotropyUsed() || material.anisotropy == 0.0f || !(alpha > 0.0f)))
+        return float3(glossLight(r, alpha, mu));
+    let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     if (!layered && !(frame.alphas.x > 0.0f)) return float3(glossLight(r, alpha, mu));
     var toward: float = alpha;
     if (frame.alphas.x > 0.0f) {
@@ -1624,14 +1626,15 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     let behind: bool = through && share > 0.0f;
     var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind)
         * (select(material.albedo, material.translucent, behind) / side);
-    if (!behind && material.metallic < 1.0f && (w.gloss > 0.0f || w.mean.x > 0.0f)) f *= layersLight(w, l, n_i, max(dot(n_i, l), 0.0f), material);
+    let layered_mean: bool = (sheenUsed() || coatUsed()) && w.mean.x > 0.0f;
+    if (!behind && material.metallic < 1.0f && (w.gloss > 0.0f || layered_mean)) f *= layersLight(w, l, n_i, max(dot(n_i, l), 0.0f), material);
 #ifdef FK_TOON
     // Rough: * its BSDF over Lambert's, in front
     if (!through && roughDiffuseUsed() && material.diffuse_roughness > 0.0f) {
         var uneven: float3 = float3(0.0f);
-        if (w.gloss > 0.0f || w.mean.x > 0.0f) {
+        if (w.gloss > 0.0f || layered_mean) {
             var straight: Weights = w;
-            if (w.mean.x > 0.0f) straight.over = layersOver(n_i, n_i, sheenRow(material), material, coatFace(material, n_i));
+            if (layered_mean) straight.over = layersOver(n_i, n_i, sheenRow(material), material, coatFace(material, n_i));
             uneven = layersLight(straight, n_i, n_i, 1.0f, material) - 1.0f;
         }
         f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
