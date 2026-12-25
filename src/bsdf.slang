@@ -1068,7 +1068,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Add fresnel term for improved sampling performance
     let reflect_component: float = max(reflect_weight * F_greyscale * select(1.0f, half.G1_l, round), 0.0f);
     var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
-    var share: float = translucentShare(material);
+    var share: float = select(0.0f, translucentShare(material), translucencyUsed());
     if (share > 0.0f) {
         translucent_weight = received * layer.down;
         // Its two sides' weights by translucentShare, a round metal's rebounces in front alone
@@ -1271,15 +1271,24 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let lit: float = 2.0f * more.x * more.y * all;
     return (lit - (less.x * more.y + less.y * more.x) * open) * whole / (lit * (whole - kept));
 }
-#ifdef FK_NOISE_LINKED
 [ForceInline] func layersLight(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
+    let r: float = max(w.gloss, 0.0f);
+    let layered: bool = (sheenUsed() || coatUsed()) && w.mean.x > 0.0f;
+    let alpha: float = material.roughness * material.roughness;
+    if (!layered && (!anisotropyUsed() || material.anisotropy == 0.0f || !(alpha > 0.0f)))
+        return float3(glossLight(r, alpha, mu));
+#ifdef FK_NOISE_LINKED
     lend(material);
     return layersLightLent(w, l, n_i, mu);
+#else
+    return layersLightSlow(w, l, n_i, mu, material);
+#endif
 }
+#ifdef FK_NOISE_LINKED
 [noinline] func layersLightLent(w: Weights, l: float3, n_i: float3, mu: float) -> float3 {
     let material: Material = lent();
 #else
-[noinline] func layersLight(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
+[noinline] func layersLightSlow(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
 #endif
     let r: float = max(w.gloss, 0.0f);
     let layered: bool = (sheenUsed() || coatUsed()) && w.mean.x > 0.0f;
@@ -1289,8 +1298,6 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
             return w.over / w.mean;
     }
     let alpha: float = material.roughness * material.roughness;
-    if (!layered && (!anisotropyUsed() || material.anisotropy == 0.0f || !(alpha > 0.0f)))
-        return float3(glossLight(r, alpha, mu));
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     if (!layered && !(frame.alphas.x > 0.0f)) return float3(glossLight(r, alpha, mu));
     var toward: float = alpha;
@@ -1480,7 +1487,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
             select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
     }
     var coated: Weights = drawn;
-    if (any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
+    if (coatUsed() && coat_frame.ior > 0.0f && any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
         coated = facetWeights(drawn_half, coatLayer(in_dir, v, n_i, coat_n, coat_frame, sheen_profile.row, material, eta_i,
             eta_o), layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
     }
@@ -1675,7 +1682,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
     // w toward dir, not toward its half vector's reflection
     var toward_dir: Weights = w;
-    if (w.mean.x > 0.0f && !through) toward_dir.over = layersOver(dir, n_i, sheenRow(material), material, coatFace(material, n_i));
+    if ((sheenUsed() || coatUsed()) && w.mean.x > 0.0f && !through) toward_dir.over = layersOver(dir, n_i, sheenRow(material), material, coatFace(material, n_i));
     return SampleBSDF(dir, diffuseBSDF(dir, v, n_i, material, toward_dir), random_state, through,
         select(diffuseLobe(material), LOBE_DIFFUSE, through),
         diffusePDF(toward, n_i_dot_v, material, w));
