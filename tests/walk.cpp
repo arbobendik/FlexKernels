@@ -743,6 +743,8 @@ void HookScene_addParting_0(Vector<int32_t, 2> p, Vector<float, 4> parting) {
     sum = Vector<float, 4>(sum.x + parting.x, sum.y + parting.y, sum.z + parting.z, sum.w + parting.w);
 }
 void HookScene_storeParting_0(uint32_t item, Vector<float, 4> parting) { item_partings[item] = parting; }
+bool fcptForesees(uint32_t) { return false; }
+void HookScene_foretell_0(uint32_t, bool) {}
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
     if (filming) { film_light = film_light + V(color.x, color.y, color.z); return; }
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
