@@ -163,20 +163,26 @@ extern public bool fkReliefUsed();
     }
 }
 
+// Face a surface in place for a ray arriving along in_dir, meet its groove, other whether on its other side, and return
+// its eta
+[ForceInline] func bdptFace(inout surface: Surface, in_dir: float3, wavelength: float, out other: bool) -> float2 {
+    facingRay(surface, in_dir);
+    let n: float3 = surface.smooth_n;
+    if (bdptRelief()) reliefMet(surface, in_dir, true);
+    other = any(surface.smooth_n != n); // Only the draw changes it; a side of its very bits is as good as the bump's own
+    return wavelengthEta(surface.material, dot(surface.smooth_n, - in_dir), wavelength);
+}
+[ForceInline] func bdptFace(inout surface: Surface, in_dir: float3, wavelength: float) -> float2 {
+    var other: bool;
+    return bdptFace(surface, in_dir, wavelength, other);
+}
+
 // The surface faced as the ray arriving along in_dir faces it, a bump by the side of its groove that ray meets (reliefMet),
 // and its eta
-func bdptFaced(HELD surface: Surface, in_dir: float3, wavelength: float, out eta: float2, out other: bool) -> Surface {
-    var faced: Surface = surface;
-    facingRay(faced, in_dir);
-    let n: float3 = faced.smooth_n;
-    if (bdptRelief()) reliefMet(faced, in_dir, true);
-    other = any(faced.smooth_n != n); // Only the draw changes it; a side of its very bits is as good as the bump's own
-    eta = wavelengthEta(faced.material, dot(faced.smooth_n, - in_dir), wavelength);
-    return faced;
-}
 func bdptFaced(HELD surface: Surface, in_dir: float3, wavelength: float, out eta: float2) -> Surface {
-    var other: bool;
-    return bdptFaced(surface, in_dir, wavelength, eta, other);
+    var faced: Surface = surface;
+    eta = bdptFace(faced, in_dir, wavelength);
+    return faced;
 }
 
 // Light sampled all around the surface
@@ -203,14 +209,13 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     if ((fullTarget() && surfaceClosureCount(faced) >= 2u)) {
         var density: float;
         var rough: bool;
-        closuresLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
+        mixLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
             wavelength, refracted, faced.random_state, terms, pdfs, density, rough);
     } else {
-        let material: Material = faced.material;
-        BSDF(in_dir, out_dir, faced.smooth_n, material, eta.x, eta.y, refracted,
-            drawFacets(in_dir, faced.smooth_n, material, faced.random_state), faced.random_state, terms, pdfs);
+        BSDF(in_dir, out_dir, faced.smooth_n, faced.material, eta.x, eta.y, refracted,
+            drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state), faced.random_state, terms, pdfs);
         for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
-        metalGlossy(material, terms, pdfs);
+        metalGlossy(faced.material, terms, pdfs);
     }
     var f: float3x3 = float3x3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
@@ -886,7 +891,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
 
 // bdptEmit but for its emitter's shading: the light's point at and the length span its shading takes, 0 for the sky's,
 // whose radiance is given; false where none starts
-func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start: BdptStart, out dir: float3,
+[noinline] func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start: BdptStart, out dir: float3,
     out pdf_area: float, out pdf_dir: float, out radiance: float3, out emitter: Hit, out at: float3, out span: float)
     -> bool {
     at = float3(0.0f);
@@ -1078,13 +1083,13 @@ func bdptEmitStart<S: IScene>(scene: S, address: uint, bundle: uint2, out start:
 // the light side's weights reweighed, w_k(camera) / w_k(light) * W(light) f_k / PDF_k; a delta lobe's weight, the
 // same from either side but for the shading normal's cosines and, through a refraction, the projected solid angle:
 // eta_camera^2 dsigma_camera = eta_light^2 dsigma_light
-func bdptFactor(HELD surface: Surface, HELD y: BdptVertex, o: float3, sampled: SampleBSDF, picked: uint, picked_weight: float,
+[noinline] func bdptFactor(HELD surface: Surface, HELD y: BdptVertex, o: float3, sampled: SampleBSDF, picked: uint, picked_weight: float,
     total: float, delta_eta: float2, other: bool, wavelength: float) -> float3 {
     let cos_out: float = abs(dot(surface.geometry_n, o));
     let cos_l: float = abs(dot(surface.geometry_n, y.l));
-    var eta: float2;
+    var camera: Surface = surface;
     var camera_other: bool;
-    let camera: Surface = bdptFaced(surface, - o, wavelength, eta, camera_other);
+    var eta: float2 = bdptFace(camera, - o, wavelength, camera_other);
     var material: Material = camera.material;
     var reweigh: float = 1.0f;
     if ((fullTarget() && surfaceClosureCount(camera) >= 2u)) {
@@ -1510,7 +1515,7 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
 
 // The light tree's sample at a camera vertex by the path tracer's own weight, and the sky's sample's BSDF over its
 // density alike
-func bdptWalked<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, in_dir: float3, HELD light: TreeSample,
+[noinline] func bdptWalked<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, in_dir: float3, HELD light: TreeSample,
     wavelength: float, competing: bool) -> float3 {
     if (medium) {
         let phase: float = phaseHG(g, dot(in_dir, light.dir));
@@ -1521,13 +1526,13 @@ func bdptWalked<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: flo
     var eta: float2;
     let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
     let facets: Facets = drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state);
-    let light_seen: float3 = lightSeen(in_dir, light, faced, wavelength, eta, competing, facets, 6u);
-    if (!bdptRelief()) return light_seen;
-    return select(light_seen, float3(0.0f), reliefStops(faced, light.dir)) + light.radiance * reliefToward(in_dir, light.dir,
-        faced, wavelength, eta, facets, select(1.0f, light.density, light.density > 0.0f),
-        competing && light.density > 0.0f, false);
+    var terms: float3[6];
+    var pdfs: float[6];
+    return towardLobes(false, bdptRelief(), bdptRelief(), false, in_dir, light.dir, faced, wavelength, eta,
+        dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, light.dir) <= 0.0f, facets, light.density,
+        competing, 6u, 0u, terms, pdfs) * light.radiance;
 }
-func bdptWalkedSky<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: float3, pdf: float, wavelength: float,
+[noinline] func bdptWalkedSky<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: float3, pdf: float, wavelength: float,
     is_inside: bool, competing: bool, depth: uint) -> float3 {
     var eta: float2;
     let faced: Surface = bdptFaced(surface, in_dir, wavelength, eta);
