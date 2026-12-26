@@ -1271,6 +1271,8 @@ void HookScene_addParting_0(I2 p, Vector<float, 4> parting) {
 }
 void HookScene_splatParting_0(V2 raster, V value) { HookScene_splat_0(raster, turned(value)); }
 void HookScene_storeParting_0(uint32_t, Vector<float, 4>) {}
+bool fcptForesees(uint32_t) { return false; }
+void HookScene_foretell_0(uint32_t, bool) {}
 static uint32_t asuint(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 // w: whether the scene has volumes, where light subpaths may start in a medium; past it the light subpaths per sample
 // (lightpaths=N, 0 for one per pixel), traced in bundles of 64, one per 8 x 8 tile of pixels
