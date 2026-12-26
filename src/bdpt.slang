@@ -1734,7 +1734,6 @@ func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     var medium: Medium = w.medium;
     var filling: uint2 = w.filling;
     var dvcm: float = w.dvcm;
-    var dvc: float[BDPT_VERTICES] = w.dvc;
     var beta: float3 = w.beta;
     var parting: float3 = w.parting;
     var prev: BdptNee = w.prev;
@@ -1757,7 +1756,7 @@ func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     pending = false;
     if (shift_pending) {  // Past the vertex now connected
         shift_pending = false;
-        bdptShift(dvc, reach, shift_first, shift_scale);
+        bdptShift(w.dvc, reach, shift_first, shift_scale);
     }
     for (; b <= BDPT_SURFACES; b++) {
         if (pending || finished || b == BDPT_SURFACES) {
@@ -1821,7 +1820,7 @@ func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             // A camera ray's, on a transparent film: its share told once a sample, by its part of three colours (hero 0)
             if (t <= last && lit && !(prev_lobe == LOBE_NONE && scene.clears(select(0.0f,
                 clearShare(beta) / float(scene.samples()), hero == 0.0f)))) {
-                var w_camera: float = bdptMis(bdptSkyEmission(scene, prev.p, in_dir) * share * bdptParts(dvc, int(reach)));
+                var w_camera: float = bdptMis(bdptSkyEmission(scene, prev.p, in_dir) * share * bdptParts(w.dvc, int(reach)));
                 if (!prev_delta && environmentMapped(scene)) {
                     w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
                 }
@@ -1844,7 +1843,7 @@ func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             let left: bool = lamps_t == t && lampLeft(scene, hit, ray.origin, in_dir, prev.p);
             lamps_t = t;
             if (!left && any(emission > float3(0.0f))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta,
-                t, last, lit, dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, color);
+                t, last, lit, dvcm, bdptParts(w.dvc, int(reach)), prev, prev_delta, share, hero, color);
             if (bdptPassed(prev_delta, counts, limits)) {
                 finished = true;
                 continue;
@@ -1871,7 +1870,7 @@ func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         // Emission met: s = 0
         let emission: float3 = emitted(scene, joining.surface.material.emissive, in_dir, joining.surface.smooth_n);
         if (any(emission > float3(0.0f))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta, t, last, lit,
-            dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, color);
+            dvcm, bdptParts(w.dvc, int(reach)), prev, prev_delta, share, hero, color);
         if (joining.surface.skip) {
             // No surface to its shader: a transparent pass, as the path tracer's
             if (bdptPassed(prev_delta, counts, limits)) {
@@ -1890,7 +1889,7 @@ func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             }
             viewed = false;
             dvcm = 0.0f;
-            for (var i: uint = 0u; i < reach; i++) dvc[i] = 0.0f;
+            for (var i: uint = 0u; i < reach; i++) w.dvc[i] = 0.0f;
             let p: float3 = ray.origin;
             let nee: BdptNee = BdptNee(p, joining.surface.smooth_n, raw_gn, joining.surface.geometry_offset, true);
             if (t + 1u <= last) {
@@ -1967,7 +1966,7 @@ func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let p: float3 = ray.origin;
         dvcm *= select(dot(p - prev.p, p - prev.p) / cos_in, 0.0f, apart);
         apart = false;
-        for (var i: uint = 0u; i < reach; i++) dvc[i] /= cos_in;
+        for (var i: uint = 0u; i < reach; i++) w.dvc[i] /= cos_in;
         let nee: BdptNee = BdptNee(p, bdptLift(joining.surface), joining.surface.geometry_n,
             joining.surface.geometry_offset, bdptSided(joining.surface));
         if (t + 1u <= last) {
@@ -2071,7 +2070,6 @@ func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     w.medium = medium;
     w.filling = filling;
     w.dvcm = dvcm;
-    w.dvc = dvc;
     w.beta = beta;
     w.parting = parting;
     w.prev = prev;
