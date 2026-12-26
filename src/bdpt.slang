@@ -211,18 +211,8 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
 // A material's MIS densities toward out_dir by the kind of bounce: its lobes' with the pair's own half vector as the
 // facets, the coat's the reflective one, 0 for delta lobes
 // One function in SPIR-V, as passWalk: copied into 92 calls it made most of the program
-#ifdef FK_NOISE_LINKED
-[ForceInline] func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, material: Material, eta: float2,
-    refracted: bool) -> float3 {
-    lend(material); // As bsdf.slang's
-    return bdptLobesDensityLent(in_dir, out_dir, n, eta, refracted);
-}
-[noinline] func bdptLobesDensityLent(in_dir: float3, out_dir: float3, n: float3, eta: float2, refracted: bool) -> float3 {
-    let material: Material = lent();
-#else
 [noinline] func bdptLobesDensity(in_dir: float3, out_dir: float3, n: float3, HELD material: Material, eta: float2, refracted: bool)
     -> float3 {
-#endif
     let n_i: float3 = select(n, - n, dot(n, in_dir) > 0.0f);
     let h: float3 = select(reflectedHalf(in_dir, out_dir), crossedHalf(- in_dir, out_dir, n_i, eta.x, eta.y, material),
         refracted);
