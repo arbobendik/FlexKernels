@@ -720,7 +720,7 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
                 probe.unit_direction, float2(-1.0f));
             if (surfaceEncloses(surface)) {
                 let kind: uint = uint(surface.alone);
-                if (!arrivesBehind(probe.unit_direction, surface.geometry_n)) {
+                if (!(dot(probe.unit_direction, surface.geometry_n) > 0.0f)) {
                     entered[kind]++;
                 } else if (entered[kind] > 0u) {
                     entered[kind]--;
@@ -1363,7 +1363,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         // The light's side samples the next direction, which also tells a straight pass from a vertex
         let in_dir: float3 = ray.unit_direction;
         if (scene.dispersionUsed() && surfaceDispersive(surface)) parts = max(parts, 1u);
-        let is_inside: bool = surface.material.transmission > 0.0f && arrivesBehind(in_dir, surface.geometry_n);
+        let is_inside: bool = surface.material.transmission > 0.0f && dot(in_dir, surface.geometry_n) > 0.0f;
         // The way through coloured glass, as the path tracer's
         if (is_inside) beta *= beerLambert(hit.distance, surface.material.absorption);
         var eta: float2;
@@ -1984,7 +1984,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             continue;
         }
         if (scene.dispersionUsed() && !surface.skip && surfaceDispersive(surface)) parts = max(parts, 1u);
-        let is_inside: bool = surface.material.transmission > 0.0f && arrivesBehind(in_dir, surface.geometry_n);
+        let is_inside: bool = surface.material.transmission > 0.0f && dot(in_dir, surface.geometry_n) > 0.0f;
         // The way through coloured glass, as the path tracer's
         if (is_inside) beta *= beerLambert(hit.distance, surface.material.absorption);
         // Emission met: s = 0
