@@ -292,15 +292,9 @@ __extern_cpp public struct Surface {
     __extern_cpp public float groove = 0.0f;
 }
 
-[ForceInline] func nonWgsl<T>(value: T, none: T) -> T {
-    __target_switch { case wgsl: return none; default: return value; }
-}
-[ForceInline] func reliefVal3(value: float3) -> float3 {
-    __target_switch { case wgsl: return select(float3(0.0f), value, reliefFeature()); default: return value; }
-}
-[ForceInline] func reliefVal1(value: float) -> float {
-    __target_switch { case wgsl: return select(0.0f, value, reliefFeature()); default: return value; }
-}
+[ForceInline] func nonWgsl<T>(value: T, none: T) -> T { __target_switch { case wgsl: return none; default: return value; } }
+[ForceInline] func reliefVal3(value: float3) -> float3 { __target_switch { case wgsl: return select(float3(0.0f), value, reliefFeature()); default: return value; } }
+[ForceInline] func reliefVal1(value: float) -> float { __target_switch { case wgsl: return select(0.0f, value, reliefFeature()); default: return value; } }
 #define SURFACE_FIELD(T, field, F, none) [ForceInline] func F(HELD surface: Surface) -> T { return nonWgsl(surface.field, none); }
 SURFACE_FIELD(float, coverage, surfaceCoverage, 1.0f)
 SURFACE_FIELD(bool, encloses, surfaceEncloses, false)
@@ -1777,13 +1771,6 @@ func lightLeaf<S: IScene>(scene: S, slot: uint, out held: bool) -> uint4 {
     return leaf;
 }
 
-// Whether SMS draws the light met: one the tree doesn't hold is the path tracer's
-func manifoldDraws<S: IScene>(scene: S, hit: Hit) -> bool {
-    let slot: uint = scene.lightSlot(hit); var held: bool = false;
-    if (slot != UINT_MAX && scene.lightBounds(0u).phi > 0.0f) lightLeaf(scene, slot, held);
-    return held;
-}
-
 // Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
 // 2 h before p, h = dot(p - center, dir), nearer than the vertex; a flat or soft lamp is met once
 func lampLeft<S: IScene>(scene: S, HELD hit: Hit, p: float3, dir: float3, from: float3) -> bool {
@@ -2003,10 +1990,6 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
 // competing, not for a delta light's
 // radiance = L / PDF_light
 // Per lobe: w_power = PDF_light^2 / (PDF_light^2 + PDF_lobe^2) = 1 / (1 + (PDF_lobe / PDF_light)^2)
-[ForceInline] func lightBehindAt(in_dir: float3, dir: float3, geometry_n: float3) -> bool {
-    return dot(geometry_n, - in_dir) * dot(geometry_n, dir) <= 0.0f;
-}
-#define lightBehind(in_dir, dir, s) lightBehindAt(in_dir, dir, (s).geometry_n)
 #ifdef FK_CPU // Kept for the closures' test, as the walk asks towardLobes
 [CudaDeviceExport] public
 #endif
@@ -2015,8 +1998,8 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
     var terms: float3[6];
     var pdfs: float[6];
     return towardLobes(false, false, false, false, in_dir, light.dir, surface, wavelength, eta,
-        lightBehind(in_dir, light.dir, surface), facets, light.density, competing, skip_slot, 0u, terms, pdfs)
-        * light.radiance;
+        dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, light.dir) <= 0.0f, facets, light.density,
+        competing, skip_slot, 0u, terms, pdfs) * light.radiance;
 }
 // The kinds of rays a sampled light is hidden from, where the scene hides any (veiledUsed), and from bit 4 on metBy's, out
 // of its density
@@ -2043,8 +2026,9 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
             // A groove's further bounce by the kind it leaves by: through glass where it ends past the face, glossy where glass
-            // lets it back out
-            var kind: uint = slotKind(i, surface.material, refracted);
+            // lets it back out; a metal's slot 0 is glossy
+            var kind: uint = bounceKind(select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !refracted),
+                i == 0u && refracted);
             if (further && (past || i == 1u)) kind = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
             let rival: bool = competing && metAlso(hidden >> 4u, kind);
             let ratio: float = select(0.0f, mis[i] / density, rival && density != 0.0f);
@@ -2220,10 +2204,6 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD_SURF surface
     return skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
 }
 
-// The kind of rays of a BSDF slot's, refracted those of the far side
-[ForceInline] func slotKind(i: uint, HELD material: Material, refracted: bool) -> uint {
-    return bounceKind(select(slotLobe(i), diffuseLobe(material), i == 0u && !refracted), i == 0u && refracted);  // A metal's glossy
-}
 // The lobe of a BSDF slot
 [ForceInline] func slotLobe(i: uint) -> uint {
     return select(select(select(i, LOBE_COAT, i == 5u), LOBE_TOON, i == 4u), LOBE_SHEEN_VELVET, i == 3u);
@@ -2360,27 +2340,11 @@ struct ManifoldStep {
     bool ok;
 }
 
-// Continuous reference vector for the manifold tangent frame, fixed across a walk and its Bernoulli trials
-// per triangle: ref or ref.yxz (manifoldFrameRef)
-func manifoldRef(axis: float3) -> float3 {
-    return select(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), abs(axis.x) > 0.7f);
-}
-
 // ref_t in {ref, ref.yxz}: min max_j |ref_t . n_j| over the triangle's vertex normals, constant per triangle
 func manifoldFrameRef(ref: float3, vn: float3x3) -> float3 {
     let a: float3 = abs(float3(dot(ref, normalize(vn[0])), dot(ref, normalize(vn[1])), dot(ref, normalize(vn[2]))));
     let b: float3 = abs(float3(dot(ref.yxz, normalize(vn[0])), dot(ref.yxz, normalize(vn[1])), dot(ref.yxz, normalize(vn[2]))));
     return select(ref, ref.yxz, max(a.x, max(a.y, a.z)) > max(b.x, max(b.y, b.z)));
-}
-
-// Local microfacet normal offset m from isotropic GGX NDF D(m) * m.z (delta (0, 0, 1) when smooth)
-func sampleManifoldFacet(alpha: float, u: float2) -> float3 {
-    if (!(alpha > 0.0f)) return float3(0.0f, 0.0f, 1.0f);
-    let tan2: float = alpha * alpha * u.x / max(1.0f - u.x, 1e-7f);
-    let cos_t: float = rsqrt(1.0f + tan2);
-    let sin_t: float = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
-    let phi: float = 2.0f * PI * u.y;
-    return float3(sin_t * cos(phi), sin_t * sin(phi), cos_t);
 }
 
 // Derivative of a normalized vector u = raw * inv_l with respect to a surface parameter
@@ -2753,7 +2717,15 @@ func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws:
         if (!first && scene.manifoldMaterial(hit) != c.material[i]) return false;
         if (first) {
             manifoldCaster(scene, hit, i, prev, true, c, rng);
-            c.m[i] = sampleManifoldFacet(c.alpha[i], float2(random(rng), random(rng)));
+            // Local microfacet normal offset m from isotropic GGX NDF D(m) * m.z (delta (0, 0, 1) when smooth)
+            var m_loc: float3 = float3(0.0f, 0.0f, 1.0f);
+            let u1: float = random(rng); let u2: float = random(rng);
+            if (c.alpha[i] > 0.0f) {
+                let cos_t: float = rsqrt(1.0f + c.alpha[i] * c.alpha[i] * u1 / max(1.0f - u1, 1e-7f));
+                let sin_t: float = sqrt(max(1.0f - cos_t * cos_t, 0.0f));
+                m_loc = float3(sin_t * cos(2.0f * PI * u2), sin_t * sin(2.0f * PI * u2), cos_t);
+            }
+            c.m[i] = m_loc;
         }
         c.hits[i] = hit;
         // wo by the offset normal m in manifoldEval's frame at p: h(v, wo) = m
@@ -2792,14 +2764,6 @@ func manifoldLive(HELD v: ManifoldVertex, HELD c: ManifoldChain, kind: uint) -> 
     return v.b + c.k <= v.last_b && withinLimits(counts, v.limits);
 }
 
-// Solution vertex material == the seed's: lobe, ior(λ), alpha
-func manifoldSameCaster(HELD material: Material, HELD c: ManifoldChain, i: uint) -> bool {
-    let ior: float = select(material.ior, dispersedIor(material.ior, material.dispersion, c.wavelength),
-        c.wavelength > 0.0f);
-    return (material.transmission > 0.0f && material.ior != 1.0f) == c.refracting[i] && ior == c.ior[i]
-        && material.roughness * material.roughness == c.alpha[i];
-}
-
 // Where a path's ray set out from x for casters, lifted off its face, and those it met; kind: is_surface, 4 k
 public struct ManifoldPoint { public float2 uv; public uint instance_index, triangle_index; }
 public struct ManifoldTrail {
@@ -2810,8 +2774,9 @@ public struct ManifoldTrail {
 struct ManifoldAim { float3 x; bool is_surface; float3 axis, ref; float3 L_vec; bool is_distant; Hit L_hit; uint most; }
 func manifoldAim(x: float3, is_surface: bool, L_vec: float3, is_distant: bool, L_hit: Hit) -> ManifoldAim {
     let axis: float3 = select(normalize(L_vec - x), L_vec, is_distant);
+    let ref: float3 = select(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), abs(axis.x) > 0.7f);
     // Sky past two or more casters: the path tracer's; distant sun lamps solve full chains
-    return ManifoldAim(x, is_surface, axis, manifoldRef(axis), L_vec, is_distant, L_hit,
+    return ManifoldAim(x, is_surface, axis, ref, L_vec, is_distant, L_hit,
         select(MANIFOLD_CHAIN, 1u, is_distant && L_hit.instance_index == UINT_MAX));
 }
 func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint) -> Hit {
@@ -2943,7 +2908,10 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         let wi_x: float3 = -steps[i].v_p;
         let seg1: float3 = steps[i].p - p_start;
         let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, steps[i].p, shading, wi_x, length(seg1));
-        if (surf_p.skip || !manifoldSameCaster(surf_p.material, c, i)) return float3(0.0f);
+        let ior_p: float = select(surf_p.material.ior, dispersedIor(surf_p.material.ior, surf_p.material.dispersion,
+            c.wavelength), c.wavelength > 0.0f);
+        if (surf_p.skip || (surf_p.material.transmission > 0.0f && surf_p.material.ior != 1.0f) != c.refracting[i]
+            || ior_p != c.ior[i] || surf_p.material.roughness * surf_p.material.roughness != c.alpha[i]) return float3(0.0f);
         let w_p: float3 = manifoldBSDFWeight(steps[i], surf_p.material, c.refracting[i], shading) * surfaceCoverage(surf_p);
         if (all(w_p == float3(0.0f))) return float3(0.0f);
         let t1: float3 = scene.manifoldSegment(Ray(p_start, seg1 / max(length(seg1), LEAST_NORMAL)), shadowLength(seg1),
@@ -3906,12 +3874,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         // Its light past casters: SMS's where a trial finds it again, else this path's at full weight, unresampled
         var unfound: bool = false;
-        if (scene.manifoldUsed() && m_count >= 2u && manifoldDraws(scene, hit)) {
-            if (!replay && rgb_to_greyscale(emission) > 0.0f) {
-                trail.kind = (trail.kind & 3u) | ((m_count - 1u) << 2u); trail.wavelength = wavelength;
-                unfound = !scene.manifoldRefound(trail, ray.origin, hit, hash(stream(r.seed, b + STREAM_MANIFOLD)));
+        if (scene.manifoldUsed() && m_count >= 2u) {
+            let slot: uint = scene.lightSlot(hit); var held: bool = false;
+            if (slot != UINT_MAX && scene.lightBounds(0u).phi > 0.0f) lightLeaf(scene, slot, held);
+            if (held) {
+                if (!replay && rgb_to_greyscale(emission) > 0.0f) {
+                    trail.kind = (trail.kind & 3u) | ((m_count - 1u) << 2u); trail.wavelength = wavelength;
+                    unfound = !scene.manifoldRefound(trail, ray.origin, hit, hash(stream(r.seed, b + STREAM_MANIFOLD)));
+                }
+                if (!unfound) emission = float3(0.0f);
             }
-            if (!unfound) emission = float3(0.0f);
         }
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
@@ -4046,8 +4018,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (!select(lamp_on, sky_on, upward)) continue;
                 let dir: float3 = select(light.dir, sky.dir, upward);
                 let further: bool = scene.reliefUsed() && turn > 0u;
-                var refracted: bool = select(lightBehind(in_dir, dir, surface), wrongSide(is_inside, false, dir,
-                    surface.geometry_n), upward);
+                var refracted: bool = select(dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, dir) <= 0.0f,
+                    wrongSide(is_inside, false, dir, surface.geometry_n), upward);
                 if (further) refracted = surface.material.transmission > 0.0f && dot(surface.smooth_n, dir) < 0.0f;
                 var terms: float3[6];
                 var pdfs: float[6];
