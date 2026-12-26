@@ -24,10 +24,8 @@ static V closuresBSDF(V in_dir, V out_dir, V n, uint32_t offset, uint32_t count,
     uint32_t state, float* density) {
     FixedArray<V, 6> terms;
     FixedArray<float, 6> pdfs;
-    Surface surface{};
-    surface.smooth_n = n, surface.closure_offset = offset, surface.closure_count = count, surface.random_state = state;
     bool rough;
-    mixLobes_0(in_dir, out_dir, &surface, wavelength, refracted, &terms, &pdfs, density, &rough);
+    mixLobes_0(in_dir, out_dir, n, offset, count, wavelength, refracted, state, &terms, &pdfs, density, &rough);
     V f = ZERO;
     for (int i = 0; i < 6; i++) f = f + terms[i];
     return f;
