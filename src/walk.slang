@@ -573,11 +573,6 @@ func samplePhase(g: float, dir: float3, random_state: uint, out pdf: float) -> f
     pdf = phaseHG(g, mu);
     return normalize(tangentToWorld(float3(r * cos(angle), mu, r * sin(angle)), dir));
 }
-
-// Inside a transmitting surface when arriving behind its face
-func arrivesBehind(dir: float3, n: float3) -> bool {
-    return dot(dir, n) > 0.0f;
-}
 #endif
 
 [CudaDeviceExport] public func safeDivide(a: float3, b: float3) -> float3 {
@@ -1695,7 +1690,7 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
     if (scene.veiledUsed()) {
         var own: Hit = emitter;
         if (lamp) own = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);  // One without size has no hit
-        sample.density = asfloat((asuint(sample.density) & ~veilBits(scene)) | scene.lightHidden(own)
+        sample.density = asfloat((asuint(sample.density) & ~select(MET_KINDS, 255u, scene.shadowlessUsed())) | scene.lightHidden(own)
             | ((met & MET_KINDS) << 4u));
     }
 #ifdef FK_BDPT
@@ -2008,37 +2003,28 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
 // competing, not for a delta light's
 // radiance = L / PDF_light
 // Per lobe: w_power = PDF_light^2 / (PDF_light^2 + PDF_lobe^2) = 1 / (1 + (PDF_lobe / PDF_light)^2)
+[ForceInline] func lightBehindAt(in_dir: float3, dir: float3, geometry_n: float3) -> bool {
+    return dot(geometry_n, - in_dir) * dot(geometry_n, dir) <= 0.0f;
+}
+#define lightBehind(in_dir, dir, s) lightBehindAt(in_dir, dir, (s).geometry_n)
 #ifdef FK_CPU // Kept for the closures' test, as the walk asks towardLobes
 [CudaDeviceExport] public
 #endif
 func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surface, wavelength: float, eta: float2, competing: bool,
     HELD facets: Facets, skip_slot: uint) -> float3 {
-    return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, 0u);
-}
-[ForceInline] func veilBits<S: IScene>(scene: S) -> uint { return select(MET_KINDS, 255u, scene.shadowlessUsed()); }
-// The kinds of rays a sampled light is hidden from, where the scene hides any (veiledUsed), and from bit 4 on metBy's, out
-// of its density
-[ForceInline] func lightVeils<S: IScene>(scene: S, inout light: TreeSample) -> uint {
-    let hidden: uint = asuint(light.density) & veilBits(scene);
-    light.density = asfloat(asuint(light.density) & ~veilBits(scene));
-    return hidden;
-}
-// And of a light hidden from kinds of rays, to the lobes whose rays would meet it
-func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surface, wavelength: float, eta: float2, competing: bool,
-    HELD facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
-    return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, hidden);
-}
-[ForceInline] func lightBehindAt(in_dir: float3, dir: float3, geometry_n: float3) -> bool {
-    return dot(geometry_n, - in_dir) * dot(geometry_n, dir) <= 0.0f;
-}
-#define lightBehind(in_dir, dir, s) lightBehindAt(in_dir, dir, (s).geometry_n)
-[ForceInline] func lightLobes(in_dir: float3, light: TreeSample, HELD_SURF surface: Surface, wavelength: float, eta: float2,
-    competing: bool, HELD facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
     return towardLobes(false, false, false, false, in_dir, light.dir, surface, wavelength, eta,
-        lightBehind(in_dir, light.dir, surface), facets, light.density, competing, skip_slot, hidden, terms, pdfs)
+        lightBehind(in_dir, light.dir, surface), facets, light.density, competing, skip_slot, 0u, terms, pdfs)
         * light.radiance;
+}
+// The kinds of rays a sampled light is hidden from, where the scene hides any (veiledUsed), and from bit 4 on metBy's, out
+// of its density
+[ForceInline] func lightVeils<S: IScene>(scene: S, inout light: TreeSample) -> uint {
+    let mask: uint = select(MET_KINDS, 255u, scene.shadowlessUsed());
+    let hidden: uint = asuint(light.density) & mask;
+    light.density = asfloat(asuint(light.density) & ~mask);
+    return hidden;
 }
 // The surface's lobes toward dir, a light sample's of PDF density as lightSeen weighs them or, sky, the sky's as skySeen does;
 // one place for both, as OptiX keeps the memory of the lobes for each. relief: a bump's groove may stop it; bounces: with its
@@ -2198,26 +2184,13 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 // competes (the last vertex, whose BSDF ray is not traced)
 func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavelength: float, eta: float2,
     is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint, met: uint = 0u) -> float3 {
-    return skyLobes(scene, false, float3(0.0f), in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
-        depth, skip_slot, met, ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false, 0.0f, 0.0f,
-        noHit(), false), 0u);
-}
-// Its sum, of what reaches each lobe where the scene hides objects from kinds of rays (veiledUsed)
-func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavelength: float,
-    eta: float2, is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint,
-    HELD context: ShadowContext, random_state: uint, met: uint) -> float3 {
-    return skyLobes(scene, true, origin, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth,
-        skip_slot, met, context, random_state);
-}
-[ForceInline] func skyLobes<S: IScene>(scene: S, past: bool, origin: float3, in_dir: float3, dir: float3, HELD_SURF surface: Surface,
-    wavelength: float, eta: float2, is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint,
-    skip_slot: uint, met: uint, HELD context: ShadowContext, random_state: uint) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
-    let f: float3 = towardLobes(true, scene.reliefUsed(), scene.reliefUsed(), past || scene.worldReadsPath(), in_dir, dir,
+    let f: float3 = towardLobes(true, scene.reliefUsed(), scene.reliefUsed(), scene.worldReadsPath(), in_dir, dir,
         surface, wavelength, eta, wrongSide(is_inside, false, dir, surface.geometry_n), facets, pdf, competing, skip_slot,
         met << 4u, terms, pdfs);
-    return skyShared(scene, past, origin, f, dir, surface, is_inside, depth, context, random_state, terms, pdfs);
+    return skyShared(scene, false, float3(0.0f), f, dir, surface, is_inside, depth, ShadowContext(float3(0.0f),
+        float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false, 0.0f, 0.0f, noHit(), false), 0u, terms, pdfs);
 }
 // What of them reaches the sky, f their sum
 [ForceInline] func skyShared<S: IScene>(scene: S, past: bool, origin: float3, sum: float3, dir: float3, HELD_SURF surface: Surface, is_inside: bool,
@@ -2507,16 +2480,7 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
 // Trace past every surface a path may cross straight to reach a manifold caster
 // own: the caster it leaves from, never met again, else noHit(); lamp hit: passed, light (the sampled one): noHit();
 // a face of light's mesh that glows: noHit() with chance 1 / 2, else on, as a chain may end on it and, where it is
-// glass or covers partly, pass it
-func manifoldTraceCaster<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit, light: Hit,
-    inout rng: uint) -> Hit {
-    return manifoldTrace(scene, origin, dir, max_d, surface, own, light, rng, KIND_CAMERA);
-}
-// And past what is hidden from the kind of ray it is
-func manifoldTracePast<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit, light: Hit,
-    inout rng: uint, kind: uint) -> Hit {
-    return manifoldTrace(scene, origin, dir, max_d, surface, own, light, rng, kind);
-}
+// glass or covers partly, pass it; kind: ray kind for veiled scenes (KIND_CAMERA when !veiledUsed)
 [ForceInline] func manifoldTrace<S: IScene>(scene: S, origin: float3, dir: float3, max_d: float, surface: bool, own: Hit,
     light: Hit, inout rng: uint, kind: uint) -> Hit {
     var pos: float3 = origin; var rem: float = max_d; var surf: bool = surface; var left: Hit = own;
@@ -2671,11 +2635,8 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
                 let tl2: float = dot(to_t, to_t);
                 projected = tl2 > 1e-12f;
                 if (projected) {
-                    var proj: Hit;
-                    if (scene.veiledUsed()) proj = manifoldTracePast(scene, origin, to_t * rsqrt(tl2), POW32, surface, own, noHit(),
-                        unused, manifoldKind(c, i, x_is_surface));
-                    else proj = manifoldTraceCaster(scene, origin, to_t * rsqrt(tl2), POW32, surface, own, noHit(),
-                        unused);
+                    let proj: Hit = manifoldTrace(scene, origin, to_t * rsqrt(tl2), POW32, surface, own, noHit(),
+                        unused, select(KIND_CAMERA, manifoldKind(c, i, x_is_surface), scene.veiledUsed()));
                     projected = proj.instance_index == c.hits[i].instance_index;
                     if (projected) cand.hits[i] = proj;
                 }
@@ -2816,10 +2777,8 @@ func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws:
             - ratio * v_p, c.refracting[i]);
         prev = p; hit = noHit();
         if (!(c.refracting[i] && sin2_t >= 1.0f)) {
-            if (scene.veiledUsed()) hit = manifoldTracePast(scene, p, normalize(wo), POW32, true, c.hits[i], light,
-            rng, manifoldKind(c, i + 1u, true));
-            else hit = manifoldTraceCaster(scene, p, normalize(wo), POW32, true, c.hits[i], light,
-            rng);
+            hit = manifoldTrace(scene, p, normalize(wo), POW32, true, c.hits[i], light, rng,
+                select(KIND_CAMERA, manifoldKind(c, i + 1u, true), scene.veiledUsed()));
         }
     }
     if (first && hit.instance_index == UINT_MAX) c.k = most;
@@ -2845,10 +2804,6 @@ func manifoldSameCaster(HELD material: Material, HELD c: ManifoldChain, i: uint)
 public struct ManifoldPoint { public float2 uv; public uint instance_index, triangle_index; }
 public struct ManifoldTrail {
     public float3 x; public uint kind; public float wavelength; public ManifoldPoint at[MANIFOLD_CHAIN];
-}
-func manifoldTrail(x: float3, kind: uint) -> ManifoldTrail {
-    var trail: ManifoldTrail = {}; trail.x = x; trail.kind = kind;
-    return trail;
 }
 
 // What the trials of one solve share, x where its rays set out
@@ -2996,7 +2951,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
             v.context.width, left, noHit());
         if (all(t1 == float3(0.0f))) return float3(0.0f);
         seg1_len = length(seg1);
-        if (surf_p.material.transmission > 0.0f && arrivesBehind(wi_x, steps[i].n_g)) f *= beerLambert(seg1_len, surf_p.material.absorption);
+        if (surf_p.material.transmission > 0.0f && dot(wi_x, steps[i].n_g) > 0.0f) f *= beerLambert(seg1_len, surf_p.material.absorption);
         let g_gen: float = abs(dot(steps[i].n_g, steps[i].v_p)) / (steps[i].d1 * steps[i].d1 * select(1.0f, det_area, i == 0u));
         f *= t1 * w_p * g_gen;
         let faced_n: float3 = select(steps[i].n_g, -steps[i].n_g, facingSign(surf_p.material.transmission, steps[i].n_g, wi_x) < 0.0f);
@@ -3094,13 +3049,6 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     return false;
 }
 
-// cos_theta_o = -1: no cone culling, casters bend light from any side
-func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
-    var bounds: LightBounds = scene.lightBounds(n);
-    bounds.cos_theta_o = -1.0f;
-    return bounds;
-}
-
 // Sample one light-tree emitter and one HDRI sky direction, connecting each via unbiased SMS
 [noinline] public func manifoldSample<S: IScene>(scene: S, HELD v: ManifoldVertex, rng_seed: uint, throughput: float3,
     spectral_weight: float3) -> float3 {
@@ -3118,12 +3066,15 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
             var leaf: uint4 = scene.lightNode(0u);
             while (leaf.x == 0u) {
                 let second: uint = scene.lightSecond(n);
-                let child: uint = pickChild(manifoldBounds(scene, n + 1u), manifoldBounds(scene, second), v.x,
-                    float3(0.0f), pick, prob);
+                // cos_theta_o = -1: no cone culling, casters bend light from any side
+                var b0: LightBounds = scene.lightBounds(n + 1u); b0.cos_theta_o = -1.0f;
+                var b1: LightBounds = scene.lightBounds(second); b1.cos_theta_o = -1.0f;
+                let child: uint = pickChild(b0, b1, v.x, float3(0.0f), pick, prob);
                 if (child > 1u) { prob = 0.0f; break; }
                 n = select(n + 1u, second, child == 1u); leaf = scene.lightNode(n);
             }
-            if (prob > 0.0f && (n > 0u || importance(manifoldBounds(scene, 0u), v.x, float3(0.0f)) > 0.0f)) {
+            var root: LightBounds = scene.lightBounds(0u); root.cos_theta_o = -1.0f;
+            if (prob > 0.0f && (n > 0u || importance(root, v.x, float3(0.0f)) > 0.0f)) {
                 let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
                 let shape: uint = select(0u, leaf.w, scene.lampsUsed());
                 if (scene.veiledUsed()) {
@@ -3156,11 +3107,9 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
                     var tri_idx: uint = UINT_MAX;
                     if (!lamp) tri_idx = scene.triangleOffset(leaf.y) + leaf.z;
                     let t: float3x3 = lightShape(scene, leaf, tri_idx, shape, v.x);
-                    let u1: float = random(rng); let u2: float = random(rng); let side: float = sqrt(u1);
-                    var uv: float2 = float2(side * (1.0f - u2), side * u2);
-                    if (shape == 1u) uv = float2(2.0f * u1 - 1.0f, 2.0f * u2 - 1.0f);
-                    else if (shape >= 2u) uv = side * float2(cos(2.0f * PI * u2), sin(2.0f * PI * u2));
-                    L_vec = select(1.0f - uv.x - uv.y, 1.0f - side, shape == 0u) * t[0] + uv.x * t[1] + uv.y * t[2];
+                    let u1: float = random(rng);
+                    var uv: float2;
+                    L_vec = shapePoint(t, shape, float2(u1, random(rng)), uv);
                     let nm: float3 = cross(t[1] - t[0], t[2] - t[0]); let nlen: float = length(nm);
                     if (nlen > 0.0f) {
                         L_rad = float3(0.5f * nlen * areaOver(shape) / prob); L_n = nm / nlen;
@@ -3326,7 +3275,7 @@ func manifoldBounds<S: IScene>(scene: S, n: uint) -> LightBounds {
         let manifolds: bool = !subsurface && b < last_b && withinLimits(taken(counts, BOUNCE_VOLUME), limits);
         if (scene.manifoldUsed()) {
             manifold_state = select(0u, select(17u, 1u, scene.fogSkyUsed()), manifolds);
-            if (!replay) trail = manifoldTrail(ray.origin, 0u);
+            if (!replay) { trail = {}; trail.x = ray.origin; trail.kind = 0u; }
         }
         if (!replay) {
             offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, b, counts,
@@ -3560,7 +3509,6 @@ func waveReservoir(s: WaveSample, seed: uint) -> Reservoir {
 }
 // The launch's walk: the vertex to suspend at, whether resumed, whether suspended, not kept
 public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool suspended; };
-func noWave() -> WaveWalk { var w: WaveWalk; w.stop = UINT_MAX; w.resume = false; w.suspended = false; return w; }
 #endif
 [ForceInline] func pathStart(dom: Domain, r: Reservoir, out ray: Ray, out hit: Hit, out spread: float, out width: float,
     out scatter_in: float3, out extinction_in: float3,
@@ -3645,7 +3593,7 @@ func pathWavelength(r: Reservoir) -> float2 {
 [ForceInline] public func walk<S: IScene, let RESAMPLE: bool = true, let REGEN: bool = false>(scene: S, dom: Domain,
     r: Reservoir, replay: bool, scale: float, inout sel: Selection) -> Shift {
 #ifdef FK_WAVE
-    var wave: WaveWalk = noWave();
+    var wave: WaveWalk; wave.stop = UINT_MAX; wave.resume = false; wave.suspended = false;
     return walkPaths<S, REGEN, RESAMPLE>(scene, dom, r, replay, scale, sel, wave, 0u);
 #else
     return walkPaths<S, REGEN, RESAMPLE>(scene, dom, r, replay, scale, sel);
@@ -3876,7 +3824,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (scene.mediaUsed()) {
                 turned = facingSign(surface.material.transmission, surface.geometry_n, ray.unit_direction) < 0.0f;
             }
-            is_inside = surface.material.transmission > 0.0f && arrivesBehind(ray.unit_direction, surface.geometry_n);
+            is_inside = surface.material.transmission > 0.0f && dot(ray.unit_direction, surface.geometry_n) > 0.0f;
             inner = withinSubsurface(scene, g_in) && is_inside && surfaceEncloses(surface);
             if (inner) spared++;
             facingRay(surface, ray.unit_direction);
@@ -4527,7 +4475,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 else manifold_state = select(0u, 1u, !wrong_side && nee && !hair && !at_caster && b < last_b
                     && ((mixed && !delta) || (!mixed && (spread_out || roughness >= MANIFOLD_ROUGH))));
                 // With the count, not at each vertex: a straight pass keeps both, x's
-                if (!replay && manifold_state == 1u) trail = manifoldTrail(ray.origin, 1u);
+                if (!replay && manifold_state == 1u) { trail = {}; trail.x = ray.origin; trail.kind = 1u; }
                 // Nor does one take a ray that rough glass's facets bounced on
                 if (((roughGlassUsed() || scene.reliefUsed()) && bounced > 0.0f) || grooved) manifold_state = 0u;
             }
@@ -5444,7 +5392,7 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     sel.sums = !scene.restirUsed();
     var r: Reservoir = emptyReservoir();
     var dom: Domain = {};
-    var wave: WaveWalk = noWave();
+    var wave: WaveWalk; wave.stop = UINT_MAX; wave.resume = false; wave.suspended = false;
     // Seeds the selection, and its reservoir where no path is selected
     let pixel_seed: uint = stream(hash(scene.frame()), path);
     if (resume) {
@@ -5509,7 +5457,7 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
         if (next != PART_NEXT) scene.addColor(p, float4(told * scale, 1.0f));
         // The next part of a sample past dispersive glass, suspended at its first vertex as a path is, so that it goes on
         // sorted among the others: walked to its end here, the threads beside it waited
-        wave = noWave();
+        wave.stop = UINT_MAX; wave.resume = false; wave.suspended = false;
         if (stop != UINT_MAX) wave.stop = 1u;
         scene.currentDomain(p, dom);
         seedDomain(scene, p, r.seed, dom);
