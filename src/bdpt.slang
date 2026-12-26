@@ -1629,6 +1629,25 @@ struct BdptJoining {
     else if (t <= last && lit) color += beta * emission * bdptEmitted(scene, hit, p, in_dir, dvcm, dvc, prev, prev_delta, share);
 }
 
+// SMS at a camera vertex x that is seen only past sharp glass: no light subpath joins the camera there, none a vertex
+// before it (dVCM = dVC = 0) nor the smooth casters past it, so that the path a ray off x follows through them to a light
+// is the camera subpath's alone, of weight 1. SMS brings it as in the path tracer, the ray only where SMS doesn't find it
+// again: each such path once. state: 1 off such an x, 1 + k past k smooth casters since, 0 else
+func bdptRefound<S: IScene>(scene: S, hit: Hit, light: float3, state: uint, trail: ManifoldTrail, hero: float, seed: uint) -> bool {
+    if (!scene.manifoldUsed() || state < 2u) return false;
+    let sky: bool = hit.instance_index == UINT_MAX;
+    if (sky && (state > 2u || !environmentMapped(scene) || !(environmentPdf(scene, light) > 0.0f))) return false;
+    if (!sky) {
+        let slot: uint = scene.lightSlot(hit); var held: bool = false;
+        if (slot != UINT_MAX && scene.lightBounds(0u).phi > 0.0f) lightLeaf(scene, slot, held);
+        if (!held) return false;
+    }
+    var met: ManifoldTrail = trail;
+    met.kind = 1u | ((state - 1u) << 2u);
+    met.wavelength = select(hero, 1.0f, hero == 0.0f);
+    return scene.manifoldRefound(met, light, hit, seed);
+}
+
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media in three colours, its indices those of the wavelength hero, 0 the d line's; every
 // strategy's contribution and the emission seen directly to color, splats to the film
@@ -1677,6 +1696,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     var shift_scale: float = 0.0f;
     var finished: bool = false;
     var joining: BdptJoining;
+    var manifold_state: uint = 0u;
+    var trail: ManifoldTrail = {};
     for (var b: uint = 0u; b <= BDPT_SURFACES; b++) {
         if (pending) {
             pending = false;
@@ -1727,6 +1748,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 continue;
             }
             viewed = false;
+            manifold_state = 0u;
             let p: float3 = ray.origin + collision * in_dir;
             dvcm *= select(dot(p - prev.p, p - prev.p), 0.0f, apart);
             apart = false;
@@ -1759,7 +1781,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             // Escaped after z_t-1: s = 0 against the sky's sample from it and its light subpaths
             // A camera ray's, on a transparent film: its share told once a sample, by its part of three colours (hero 0)
             if (t <= last && lit && !(prev_lobe == LOBE_NONE && scene.clears(select(0.0f,
-                clearShare(beta) / float(scene.samples()), hero == 0.0f)))) {
+                clearShare(beta) / float(scene.samples()), hero == 0.0f)))
+                && !bdptRefound(scene, hit, in_dir, manifold_state, trail, hero, hash(stream(seed, b + STREAM_MANIFOLD)))) {
                 var w_camera: float = bdptMis(bdptSkyEmission(scene, prev.p, in_dir) * share * bdptParts(dvc, int(reach)));
                 if (!prev_delta && environmentMapped(scene)) {
                     w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
@@ -1782,7 +1805,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 hit.distance);
             let left: bool = lamps_t == t && lampLeft(scene, hit, ray.origin, in_dir, prev.p);
             lamps_t = t;
-            if (!left && any(emission > float3(0.0f))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta,
+            if (!left && any(emission > float3(0.0f)) && !(t <= last && lit && bdptRefound(scene, hit, ray.origin, manifold_state,
+                trail, hero, hash(stream(seed, b + STREAM_MANIFOLD))))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta,
                 t, last, lit, dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, color);
             if (bdptPassed(prev_delta, counts, limits)) {
                 finished = true;
@@ -1809,7 +1833,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (is_inside) beta *= beerLambert(hit.distance, joining.surface.material.absorption);
         // Emission met: s = 0
         let emission: float3 = emitted(scene, joining.surface.material.emissive, in_dir, joining.surface.smooth_n);
-        if (any(emission > float3(0.0f))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta, t, last, lit,
+        if (any(emission > float3(0.0f)) && !(t <= last && lit && bdptRefound(scene, hit, ray.origin, manifold_state, trail,
+            hero, hash(stream(seed, b + STREAM_MANIFOLD))))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta, t, last, lit,
             dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, color);
         if (joining.surface.skip) {
             // No surface to its shader: a transparent pass, as the path tracer's
@@ -1828,6 +1853,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 continue;
             }
             viewed = false;
+            manifold_state = 0u;
             dvcm = 0.0f;
             for (var i: uint = 0u; i < reach; i++) dvc[i] = 0.0f;
             let p: float3 = ray.origin;
@@ -1916,10 +1942,32 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 medium.extinction, counts, t);
             pending = true;
         }
+        let at_caster: bool = scene.manifoldUsed() && scene.isManifoldCaster(hit);
+        let mixed: bool = fullTarget() && surfaceClosureCount(joining.surface) >= 2u;
+        var solved: bool = scene.manifoldUsed() && !at_caster && total > 0.0f && t + 2u <= last && dvcm == 0.0f;
+        for (var i: uint = 0u; i < reach && solved; i++) solved = dvc[i] == 0.0f;
+        if (solved) {
+            let n_dot_v: float = dot(liftNormal(scene, joining.surface), - in_dir);
+            var around: bool = false;
+            if (!mixed) solved = neeDecision(material, n_dot_v, eta.x, eta.y);
+            else solved = closuresNEE(surfaceClosureOffset(joining.surface), surfaceClosureCount(joining.surface), hero, n_dot_v, around);
+        }
+        if (solved) {
+            // Its casters by the indices of the sample's part, the d line's in three colours, which the parts of a wavelength
+            // then set right as the rest: they follow whatever glass the camera's own ray meets
+            if (scene.dispersionUsed()) parts = max(parts, 1u);
+            var mv: ManifoldVertex = {};
+            mv.x = p; mv.in_dir = in_dir; mv.is_surface = true; mv.is_inside = is_inside; mv.mixed = mixed;
+            mv.wavelength = select(hero, 1.0f, hero == 0.0f);
+            mv.surface = joining.surface; mv.material = material; mv.eta = eta; mv.facets = facets; mv.context = joining.context;
+            mv.b = t + 1u; mv.last_b = last; mv.counts = counts; mv.limits = limits; mv.sharp = true;
+            color += scene.manifoldCallable(mv, stream(seed, b + STREAM_MANIFOLD), joining.beta, float3(1.0f));
+        }
         let faced_off: float = joining.surface.geometry_offset;
         // What a groove's other side stops bounces on, the camera subpath's alone too but for the vertex's light samples
         var bounced: float = 0.0f;
         var zero_dvc: bool = false;
+        var unsolved: bool = false;  // Whether its ray leaves by a way no SMS solution takes
         if (t + 1u <= last && total > 0.0f && bdptRelief() && reliefStops(joining.surface, sampled.unit_direction)) {
             sampled.throughput *= total;
             total = 1.0f;
@@ -1928,6 +1976,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             bounced = - sampled.pdf;
             sampled.pdf = 0.0f;
             zero_dvc = true;
+            unsolved = true;
         }
         // Restore faced surface before reliefMet for joining (s >= 1) and bdptVertexDensities
         joining.surface.smooth_n = saved_sn;
@@ -1945,6 +1994,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             sampled.pdf = 0.0f;
             bounced = 0.0f;
             zero_dvc = true;
+            unsolved = true;
         }
         if (scene.dispersionUsed() && bdptPartsWide(parting, parts, hero, in_dir, sampled, is_inside, eta, material)) {
             finished = true;
@@ -1994,6 +2044,24 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         beta /= survival;
         prev = nee;
         prev_delta = !(sampled.pdf > 0.0f) && !apart;
+        if (scene.manifoldUsed()) {
+            let spread_out: bool = sampled.lobe == LOBE_DIFFUSE || sampled.lobe == LOBE_SHEEN_VELVET || sampled.lobe == LOBE_TOON
+                || sampled.lobe == LOBE_METAL;
+            let roughness: float = select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT);
+            let refracting: bool = material.transmission > 0.0f && material.ior != 1.0f;
+            if (unsolved || bounced > 0.0f) manifold_state = 0u;
+            else if (at_caster) {
+                if (manifold_state >= 1u && manifold_state <= MANIFOLD_CHAIN && material.roughness == 0.0f
+                    && sampled.lobe == select(LOBE_REFLECT, LOBE_REFRACT, refracting)) {
+                    trail.at[manifold_state - 1u] = ManifoldPoint(hit.uv, hit.instance_index, hit.triangle_index);
+                    manifold_state++;
+                } else manifold_state = 0u;
+            } else {
+                manifold_state = select(0u, 1u, solved && (spread_out || select(roughness >= MANIFOLD_ROUGH,
+                    roughness > 0.0f && !(sampled.lobe == LOBE_REFRACT && eta.x == eta.y), mixed)));
+                if (manifold_state == 1u) trail = {};
+            }
+        }
         prev_lobe = sampled.lobe;
         counts_left = counts;
         counts = counted(counts, kind);
@@ -2001,6 +2069,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let inside_after: bool = is_inside != (sampled.refracted && !through);
         ray = Ray(p + faced_off * select(nee.smooth_n, - nee.smooth_n, inside_after != through),
             out_dir);
+        if (scene.manifoldUsed() && manifold_state == 1u) trail.x = ray.origin;
         t++;
         hit = scene.traverseInstanceBVH(ray, true, POW32, true, noHit(), false, KIND_CAMERA, 0.0f);
     }
