@@ -2043,7 +2043,7 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
             rough = bouncesOn(surface.material, eta.x, eta.y);
             BSDF(in_dir, dir, surface.smooth_n, surface.material, eta.x, eta.y, refracted, facets,
                 surface.random_state, terms, pdfs);
-            if (skip_slot < 6u) pdfs[skip_slot] = 0.0f;
+            [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) if (i == skip_slot) pdfs[i] = 0.0f;
         }
         for (var i: uint = 0u; i < 6u; i++) {
             if (pdfs[i] > 0.0f) {
@@ -2084,9 +2084,12 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
     }
     return f;
 }
+// By fixed indices, as a GPU keeps an array addressed by a computed one in memory, not in registers
 [ForceInline] func addLobe(more: float3, slot: uint, inout f: float3, inout terms: float3[6], inout pdfs: float[6]) {
-    terms[slot] = select(float3(0.0f), terms[slot], pdfs[slot] > 0.0f) + more;
-    pdfs[slot] = max(pdfs[slot], LEAST_NORMAL);
+    [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) if (i == slot) {
+        terms[i] = select(float3(0.0f), terms[i], pdfs[i] > 0.0f) + more;
+        pdfs[i] = max(pdfs[i], LEAST_NORMAL);
+    }
     f += more;
 }
 
@@ -4366,9 +4369,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     let slot: uint = lobe_index - select(0u, 1u, lobe_index == LOBE_SHEEN_VELVET)
                         - select(0u, 2u, lobe_index == LOBE_TOON) - select(0u, 7u, lobe_index == LOBE_METAL);
                     // Directions the lobe can't sample carry no throughput
-                    if (pdfs[slot] > 0.0f && !(scene.reliefUsed() && reliefStops(surface, dir))) {
-                        lobe = SampleBSDF(dir, throughputs[slot] * closure_total, surface.random_state,
-                            lobe_index == LOBE_REFRACT, lobe_index, pdfs[slot]);
+                    var slot_throughput: float3 = float3(0.0f); var slot_pdf: float = 0.0f;
+                    [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) if (i == slot) { slot_throughput = throughputs[i]; slot_pdf = pdfs[i]; }
+                    if (slot_pdf > 0.0f && !(scene.reliefUsed() && reliefStops(surface, dir))) {
+                        lobe = SampleBSDF(dir, slot_throughput * closure_total, surface.random_state,
+                            lobe_index == LOBE_REFRACT, lobe_index, slot_pdf);
                         unaimed = lobe.pdf;
                         if (scene.aimUsed() && aim.w > 0.0f) aimLobe(scene, aim, throughputs, pdfs, false, lobe);
                     }
