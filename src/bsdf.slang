@@ -1721,7 +1721,7 @@ func glossAnisoReturn(w_loc: float3, alphas: float2, r: float) -> float {
 }
 
 // BSDF()'s lobes, terms = throughput * PDF, for those who read them by kind: LOBE_METAL's join the reflection
-[ForceInline] public func metalGlossy(material: Material, inout terms: float3[6], inout pdfs: float[6]) {
+[ForceInline] public func metalGlossy(HELD_MAT material: Material, inout terms: float3[6], inout pdfs: float[6]) {
     if (diffuseLobe(material) == LOBE_METAL) {
         terms[2] = select(float3(0.0f), terms[2], pdfs[2] > 0.0f) + select(float3(0.0f), terms[0], pdfs[0] > 0.0f);
         pdfs[2] += pdfs[0];
