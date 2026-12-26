@@ -9,7 +9,7 @@ __exported import noise;
 #define HELD_MAT
 #endif
 [ForceInline] func coldCopy(HELD_MAT x: Material) -> Material {
-    __target_switch { case cuda: __intrinsic_asm "BSDFMaterial($0)"; default: return x; }
+    __target_switch { case cuda: __intrinsic_asm "BSDFMaterial(*($0))"; default: return x; }
 }
 #else
 #define HELD
