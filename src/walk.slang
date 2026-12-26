@@ -1234,7 +1234,7 @@ public interface IScene {
 }
 
 #define SCENE_HOOK(T, N, P, W, C, ...) __target_intrinsic(wgsl, W) __target_intrinsic(cuda, C) __VA_ARGS__ public T N P;
-#define SCENE_CUDA(T, N, P, C) __target_intrinsic(cuda, C) public T N P;
+#define SCENE_CUDA(T, N, P, C, ...) __target_intrinsic(cuda, C) __VA_ARGS__ public T N P;
 #define SCENE_BOOL(T, N, P, W, C, ...) [ForceInline] __VA_ARGS__ public T N P { \
     __target_switch { case wgsl: return W; default: __intrinsic_asm C; } }
 public struct HookScene : IScene {
@@ -1259,24 +1259,13 @@ public struct HookScene : IScene {
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_HOOK, SCENE_CUDA, SCENE_BOOL)
     SCENE_BOOL(bool, regenerates, (), false, "fcptRegenerates()", override)
-    __target_intrinsic(wgsl, "0xFFFFFFFFu")
-    __target_intrinsic(cuda, "fcptTakeItem()")
-    override public uint takeItem();
-    __target_intrinsic(wgsl, "_ = $1")
-    __target_intrinsic(cuda, "fcptStorePathColor($0, $1)")
-    override public void storePathColor(uint item, float4 color);
+    SCENE_HOOK(uint, takeItem, (), "0xFFFFFFFFu", "fcptTakeItem()", override)
+    SCENE_HOOK(void, storePathColor, (uint item, float4 color), "_ = $1", "fcptStorePathColor($0, $1)", override)
     SCENE_BOOL(bool, partsApart, (), false, "fcptPartsApart()", override)
-    __target_intrinsic(wgsl, "0xFFFFFFFFu")
-    __target_intrinsic(cuda, "fcptPartingTurn($0)")
-    override public uint partingTurn(uint k);
-    __target_intrinsic(wgsl, "_ = $1")
-    __target_intrinsic(cuda, "fcptAddParting($0, $1)")
-    override public void addParting(int2 p, float4 parting);
-    __target_intrinsic(wgsl, "_ = $1")
-    __target_intrinsic(cuda, "fcptStoreParting($0, $1)")
-    override public void storeParting(uint item, float4 parting);
-    __target_intrinsic(cuda, "fcptWalkRegen($0, $1, $2, $3)")
-    override public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel);
+    SCENE_HOOK(uint, partingTurn, (uint k), "0xFFFFFFFFu", "fcptPartingTurn($0)", override)
+    SCENE_HOOK(void, addParting, (int2 p, float4 parting), "_ = $1", "fcptAddParting($0, $1)", override)
+    SCENE_HOOK(void, storeParting, (uint item, float4 parting), "_ = $1", "fcptStoreParting($0, $1)", override)
+    SCENE_CUDA(Shift, walkRegenCallable, (Domain dom, Reservoir r, float scale, inout Selection sel), "fcptWalkRegen($0, $1, $2, $3)", override)
 #ifdef FK_WAVE
     SCENE_WAVE(SCENE_CUDA)
 #endif
@@ -4586,9 +4575,7 @@ func passWalk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Re
 }
 func passShift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
     var sel: Selection = emptySelection();
-    if (r.w <= 0.0f) {
-        return Shift(float3(0.0f), 0.0f);
-    }
+    if (r.w <= 0.0f) return Shift(float3(0.0f), 0.0f);
     return passWalk(scene, dom, r, true, 0.0f, sel);
 }
 
@@ -4601,23 +4588,18 @@ EMPTY(, ShiftJob, emptyShiftJob, "ShiftJob{}")
 // Temporal round job t of p: previous sample into its current domain (t = 0), current into its previous (t = 1);
 // none in an unchanged view, where both keep their domains, or off the image
 public func temporalJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job: ShiftJob, target: bool) -> bool {
-    if (t > 1u || any(p >= int2(scene.renderSize())) || scene.sceneUnchanged() || q.x < 0) {
-        return false;
-    }
+    if (t > 1u || any(p >= int2(scene.renderSize())) || scene.sceneUnchanged() || q.x < 0) return false;
     if (t == 0u) {
         if (!target) {
             let head: uint4 = scene.reservoirPrevious(q, 0u);
-            job.r.path = head.y;
-            job.r.w = asfloat(head.z);
+            job.r.path = head.y; job.r.w = asfloat(head.z);
             return job.r.w > 0.0f;
         }
         job.r = scene.loadReservoirPrevious(q);
         return job.r.w > 0.0f && scene.storedDomainInitial(p, job.r.seed, job.dom);
     }
     job.r = scene.loadReservoirInitial(p);
-    if (!target && scene.previousScenes()) {
-        return job.r.w > 0.0f;
-    }
+    if (!target && scene.previousScenes()) return job.r.w > 0.0f;
     job.dom = scene.previousDomain(q, job.r.seed);
     var own: Domain = {};
     return job.r.w > 0.0f && (scene.previousScenes()
@@ -4625,9 +4607,7 @@ public func temporalJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout jo
 }
 func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
     var job: ShiftJob = emptyShiftJob();
-    if (!temporalJob(scene, p, q, t, job, true)) {
-        return Shift(float3(0.0f), 0.0f);
-    }
+    if (!temporalJob(scene, p, q, t, job, true)) return Shift(float3(0.0f), 0.0f);
     // On wgsl job 1 too in this frame's scene, the one it keeps
     __target_switch {
     case wgsl: return passShift(scene, job.dom, job.r);
@@ -4638,27 +4618,17 @@ func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
 
 // Spatial round job t of p: its sample into the domain of q, partner(p, t)
 public func spatialJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job: ShiftJob, target: bool) -> bool {
-    if (t > 2u || any(p < int2(0)) || any(p >= int2(scene.renderSize()))) {
-        return false;
-    }
+    if (t > 2u || any(p < int2(0)) || any(p >= int2(scene.renderSize()))) return false;
     let head: uint4 = scene.reservoirTemporal(p, 0u);
     if (!target) {
-        job.r.path = head.y;
-        job.r.w = asfloat(head.z);
+        job.r.path = head.y; job.r.w = asfloat(head.z);
         return job.r.w > 0.0f && all(q >= int2(0)) && all(q < int2(scene.renderSize()));
     }
-    if (!(asfloat(head.z) > 0.0f) || !scene.storedDomainTemporal(q, head.x, job.dom)) {
-        return false;
-    }
+    if (!(asfloat(head.z) > 0.0f) || !scene.storedDomainTemporal(q, head.x, job.dom)) return false;
     // Without a reconnection vertex or direction a replay reads the seed and the path alone
     let rc: uint = extractBits(head.y, PATH_RC, 2u);
-    if (rc == RC_SURFACE || rc == RC_ENV) {
-        job.r = scene.loadReservoirTemporal(p);
-    } else {
-        job.r.seed = head.x;
-        job.r.path = head.y;
-        job.r.w = asfloat(head.z);
-    }
+    if (rc == RC_SURFACE || rc == RC_ENV) job.r = scene.loadReservoirTemporal(p);
+    else { job.r.seed = head.x; job.r.path = head.y; job.r.w = asfloat(head.z); }
     return true;
 }
 
@@ -4674,9 +4644,7 @@ public func temporalBins<S: IScene>(scene: S, p: int2) -> uint[3] {
     let q: int2 = storedNeighbor(scene, p);
     for (var t: uint = 0u; t < 2u; t++) {
         var job: ShiftJob = emptyShiftJob();
-        if (temporalJob(scene, p, q, t, job, false)) {
-            bins[t] = shiftBin(job.r);
-        }
+        if (temporalJob(scene, p, q, t, job, false)) bins[t] = shiftBin(job.r);
     }
     return bins;
 }
@@ -4686,9 +4654,7 @@ public func spatialBins<S: IScene>(scene: S, p: int2) -> uint[3] {
     for (var t: uint = 0u; t < min(scene.restirNeighbours(), 3u); t++) {
         var job: ShiftJob = emptyShiftJob();
         // The job replayed in p's domain, its partner's sample, so that a group's jobs start at neighbouring pixels
-        if (spatialJob(scene, partner(scene, p, t), p, t, job, false)) {
-            bins[t] = shiftBin(job.r);
-        }
+        if (spatialJob(scene, partner(scene, p, t), p, t, job, false)) bins[t] = shiftBin(job.r);
     }
     return bins;
 }
@@ -4696,71 +4662,50 @@ public func spatialBins<S: IScene>(scene: S, p: int2) -> uint[3] {
 groupshared Atomic<uint> bin_jobs[SHIFT_BINS];
 groupshared uint bin_offsets[SHIFT_BINS];
 
-[ForceInline] void zeroBins(uint local_invocation_index) {
-    __target_switch {
-    case spirv: case cuda:
-        if (local_invocation_index < SHIFT_BINS) {
-            bin_jobs[local_invocation_index].store(0u);
-        }
-        GroupMemoryBarrierWithGroupSync();
-    default:
-        return;
-    }
+[ForceInline] func queuePrefix<S: IScene>(scene: S, end: uint) -> uint {
+    var start: uint = 0u;
+    for (var bin: uint = 0u; bin < end; bin++) start += scene.queueCountLoad(bin);
+    return start;
 }
 
 public func queueShifts<S: IScene, let COUNT: bool>(scene: S, p: int2, bins: uint[3], global_invocation_id: uint3,
     local_invocation_index: uint) {
     __target_switch {
     case cpp:
-        for (var t: uint = 0u; t < 3u; t++) {
-            if (bins[t] < SHIFT_BINS && COUNT) {
-                scene.queueCountAdd(bins[t], 1u);
-            } else if (bins[t] < SHIFT_BINS) {
-                var start: uint = 0u;
-                for (var bin: uint = 0u; bin < bins[t]; bin++) {
-                    start += scene.queueCountLoad(bin);
-                }
-                scene.queueJobStore(start + scene.queueCursorAdd(bins[t], 1u), uint(p.x) | (uint(p.y) << 14u) | (t << 28u));
-            }
+        for (var t: uint = 0u; t < 3u; t++) if (bins[t] < SHIFT_BINS) {
+            if (COUNT) scene.queueCountAdd(bins[t], 1u);
+            else scene.queueJobStore(queuePrefix(scene, bins[t]) + scene.queueCursorAdd(bins[t], 1u),
+                uint(p.x) | (uint(p.y) << 14u) | (t << 28u));
         }
     default:
-        zeroBins(local_invocation_index);
+        __target_switch {
+        case spirv: case cuda:
+            if (local_invocation_index < SHIFT_BINS) bin_jobs[local_invocation_index].store(0u);
+            GroupMemoryBarrierWithGroupSync();
+        default: break;
+        }
         var slots: uint[3] = {};
-        for (var t: uint = 0u; t < 3u; t++) {
-            if (bins[t] < SHIFT_BINS && COUNT) {
-                bin_jobs[bins[t]].add(1u);
-            } else if (bins[t] < SHIFT_BINS) {
-                slots[t] = bin_jobs[bins[t]].add(1u);
-            }
+        for (var t: uint = 0u; t < 3u; t++) if (bins[t] < SHIFT_BINS) {
+            let slot: uint = bin_jobs[bins[t]].add(1u);
+            if (!COUNT) slots[t] = slot;
         }
         GroupMemoryBarrierWithGroupSync();
         if (local_invocation_index < SHIFT_BINS) {
             let jobs: uint = bin_jobs[local_invocation_index].load();
-            if (jobs > 0u && COUNT) {
-                scene.queueCountAdd(local_invocation_index, jobs);
-            } else if (jobs > 0u) {
-                var start: uint = 0u;
-                for (var bin: uint = 0u; bin < local_invocation_index; bin++) {
-                    start += scene.queueCountLoad(bin);
-                }
-                bin_offsets[local_invocation_index] = start + scene.queueCursorAdd(local_invocation_index, jobs);
+            if (jobs > 0u) {
+                if (COUNT) scene.queueCountAdd(local_invocation_index, jobs);
+                else bin_offsets[local_invocation_index] = queuePrefix(scene, local_invocation_index)
+                    + scene.queueCursorAdd(local_invocation_index, jobs);
             }
         }
-        if (COUNT) {
-            return;
-        }
+        if (COUNT) return;
         GroupMemoryBarrierWithGroupSync();
-        for (var t: uint = 0u; t < 3u; t++) {
-            if (bins[t] < SHIFT_BINS) {
-                scene.queueJobStore(bin_offsets[bins[t]] + slots[t], uint(p.x) | (uint(p.y) << 14u) | (t << 28u));
-            }
-        }
+        for (var t: uint = 0u; t < 3u; t++) if (bins[t] < SHIFT_BINS)
+            scene.queueJobStore(bin_offsets[bins[t]] + slots[t], uint(p.x) | (uint(p.y) << 14u) | (t << 28u));
     }
     if (!COUNT && all(global_invocation_id.xy == uint2(0u))) {
         var groups: uint = 0u;
-        for (var bin: uint = 0u; bin < SHIFT_BINS; bin++) {
-            groups += (scene.queueCountLoad(bin) + 63u) / 64u;
-        }
+        for (var bin: uint = 0u; bin < SHIFT_BINS; bin++) groups += (scene.queueCountLoad(bin) + 63u) / 64u;
         scene.queueDispatchStore(min(groups, 65535u), (groups + 65534u) / 65535u, 1u);
     }
 }
@@ -4773,13 +4718,10 @@ public func queuedShift<S: IScene>(scene: S, workgroup_id: uint3, local_invocati
         let groups: uint = (jobs + 63u) / 64u;
         if (group < groups) {
             let index: uint = group * 64u + local_invocation_index;
-            if (index < jobs) {
-                return scene.queuedShifts(3u + 2u * SHIFT_BINS + start + index);
-            }
+            if (index < jobs) return scene.queuedShifts(3u + 2u * SHIFT_BINS + start + index);
             return UINT_MAX;
         }
-        group -= groups;
-        start += jobs;
+        group -= groups; start += jobs;
     }
     return UINT_MAX;
 }
@@ -5060,9 +5002,7 @@ public func restir_temporal_count<S: IScene>(scene: S, global_invocation_id: uin
     __target_switch {
     case wgsl: break;
     default:
-        if (!scene.sceneUnchanged() && all(p < int2(scene.renderSize()))) {
-            scene.storeTemporalNeighbor(p, pixelNeighbor(scene, p));
-        }
+        if (!scene.sceneUnchanged() && all(p < int2(scene.renderSize()))) scene.storeTemporalNeighbor(p, pixelNeighbor(scene, p));
     }
     queueShifts<S, true>(scene, p, temporalBins(scene, p), global_invocation_id, local_invocation_index);
 }
@@ -5070,11 +5010,7 @@ public func restir_temporal_count<S: IScene>(scene: S, global_invocation_id: uin
 public func restir_temporal_prepass<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_index: uint) {
     let p: int2 = int2(global_invocation_id.xy);
     let bins: uint[3] = temporalBins(scene, p);
-    for (var t: uint = 0u; t < 2u; t++) {
-        if (bins[t] == SHIFT_BINS) {
-            scene.storeTemporalShift(p, t, uint4(0u));
-        }
-    }
+    for (var t: uint = 0u; t < 2u; t++) if (bins[t] == SHIFT_BINS) scene.storeTemporalShift(p, t, uint4(0u));
     queueShifts<S, false>(scene, p, bins, global_invocation_id, local_invocation_index);
 }
 
@@ -5088,20 +5024,17 @@ public func restir_temporal_shift<S: IScene>(scene: S, workgroup_id: uint3, loca
 }
 
 public func restir_count<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_index: uint) {
-    let p: int2 = int2(global_invocation_id.xy);
-    queueShifts<S, true>(scene, p, spatialBins(scene, p), global_invocation_id, local_invocation_index);
+    queueShifts<S, true>(scene, int2(global_invocation_id.xy), spatialBins(scene, int2(global_invocation_id.xy)), global_invocation_id, local_invocation_index);
 }
 
 public func restir_prepass<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_index: uint) {
     let p: int2 = int2(global_invocation_id.xy);
     let bins: uint[3] = spatialBins(scene, p);
-    for (var t: uint = 0u; t < 3u; t++) {
-        if (bins[t] == SHIFT_BINS) {
-            // Its partner's shift; off the image, where no pixel stands for it, p's own
-            let q: int2 = partner(scene, p, t);
-            let seen: bool = all(q >= int2(0)) && all(q < int2(scene.renderSize()));
-            scene.storeShiftData(select(p, q, seen), t, uint4(0u));
-        }
+    for (var t: uint = 0u; t < 3u; t++) if (bins[t] == SHIFT_BINS) {
+        // Its partner's shift; off the image, where no pixel stands for it, p's own
+        let q: int2 = partner(scene, p, t);
+        let seen: bool = all(q >= int2(0)) && all(q < int2(scene.renderSize()));
+        scene.storeShiftData(select(p, q, seen), t, uint4(0u));
     }
     queueShifts<S, false>(scene, p, bins, global_invocation_id, local_invocation_index);
 }
@@ -5113,9 +5046,7 @@ public func restir_shift<S: IScene>(scene: S, workgroup_id: uint3, local_invocat
         let p: int2 = partner(scene, q, job >> 28u);
         var shift_job: ShiftJob = emptyShiftJob();
         var shifted: Shift = Shift(float3(0.0f), 0.0f);
-        if (spatialJob(scene, p, q, job >> 28u, shift_job, true)) {
-            shifted = passShift(scene, shift_job.dom, shift_job.r);
-        }
+        if (spatialJob(scene, p, q, job >> 28u, shift_job, true)) shifted = passShift(scene, shift_job.dom, shift_job.r);
         scene.storeShiftData(p, job >> 28u, uint4(asuint(shifted.f), asuint(shifted.jac)));
     }
 }
