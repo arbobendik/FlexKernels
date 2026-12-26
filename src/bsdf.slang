@@ -2830,12 +2830,13 @@ public func closureWeight(offset: uint, k: uint) -> float {
             random_state, throughputs, lp);
         if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
         let weight: float = closureWeight(offset, k);
-        for (var i: uint = 0u; i < 6u; i++) {
+        [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
-                let slot: uint = select(i, 2u, i == 0u && diffuseLobe(material) == LOBE_METAL);  // As metalGlossy
-                if (TERMS) terms[slot] += weight * throughputs[i] * lp[i];
+                // As metalGlossy; by fixed indices, which leave the arrays in registers
+                let glossy: bool = i == 0u && diffuseLobe(material) == LOBE_METAL;
+                if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
                 let p: float = weight / total * lp[i];
-                if (TERMS) pdfs[slot] += p;
+                if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
                 density += p;
             }
         }
