@@ -854,7 +854,7 @@ static const uint RELIEF_MOST = 1024u;
 // The other side's normal, out of glass as smooth_n
 [ForceInline] func reliefOther(n: float3, G: float3) -> float3 { return select(-G, G, dot(G, n) > 0.0f) - n; }
 // The side and the height the view meets, by a number of the vertex's own; relief_n is G from here on, toward the view,
-// while glass' smooth_n points out as ever; await: before light samples, relief_n the normal they set out along
+// while glass' smooth_n points out as ever; await: of what light passes straight, no side drawn
 [ForceInline] func reliefMet(inout surface: Surface, dir: float3, clear: bool = false, await: bool = false) {
     var G: float3;
     var shown: float;
@@ -876,7 +876,7 @@ static const uint RELIEF_MOST = 1024u;
             surface.groove = 1.0f - min(select(drawn, drawn - share, other) / select(share, 1.0f - share, other), 1.0f - 0x1p-24f)
                 * min(1.0f, 2.0f / select(shown, 2.0f - shown, other));
         }
-    } else if (await) surface.relief_n = surface.smooth_n;
+    }
 }
 // The mesh's normal where a groove was met, glass' pointing out as its smooth_n
 [ForceInline] func reliefNormalAt(smooth_n: float3, relief_n: float3) -> float3 {
@@ -3703,7 +3703,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (inner) spared++;
             facingRay(surface, ray.unit_direction);
             // SMS solves a caster by its bump's one normal, its paths then too
-            if (scene.reliefUsed()) reliefMet(surface, ray.unit_direction, !(scene.manifoldUsed() && scene.isManifoldCaster(hit)), true);
+            // Its side met here, as light samples ask of a groove what both its sides have alike, the mesh's normal (lit_n)
+            if (scene.reliefUsed()) reliefMet(surface, ray.unit_direction, !(scene.manifoldUsed() && scene.isManifoldCaster(hit)),
+                surface.skip);
             // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
             if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(extinction_in == float3(0.0f)))) {
                 throughput *= beerLambert(hit.distance, surface.material.absorption);
@@ -3722,7 +3724,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let footprint: bool = scatter && prev.pdf > 0.0f && prev.pdf * geometry_density * threshold <= 1.0f
             && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
         // The normal its light samples' rays set out along, a groove's sides the mesh's
-        let lit_n: float3 = select(surface.smooth_n, surfaceRelief(surface), scene.reliefUsed());
+        let lit_n: float3 = liftNormal(scene, surface);
         let n_dot_v: float = dot(lit_n, - ray.unit_direction);
         // First dispersive hit: P_d keeps the d line's indices, but where the path scattered widely before: λ drawn there
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && dispersive(surface.material)) {
@@ -3882,8 +3884,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (sky_on && scene.shadowlessUsed() && b < last_b) sky_hidden = skyPast(scene, ray.origin, surface, is_inside, sky.dir) << 4u;
         }
-        if (scene.reliefUsed() && scatter && surfaceGroove(surface) != 0.0f) reliefMet(surface, ray.unit_direction,
-            !(scene.manifoldUsed() && scene.isManifoldCaster(hit)));
         let grooves: bool = scene.reliefUsed() && !hair && scatter && (live || passing)
             && surfaceGroove(surface) > 0.0f;
         // The facets' draw, the lobes toward both samples and the ray that leaves, each from one place for flat faces and
