@@ -33,9 +33,7 @@ static const float BDPT_SUN = 1.0e4f;
 public static const uint LOBE_LIGHT = 16u;
 
 // Power heuristic
-[ForceInline] func bdptMis(x: float) -> float {
-    return x * x;
-}
+[ForceInline] func bdptMis(x: float) -> float { return x * x; }
 // The least density of a lobe in the weights, which any density alike for all strategies keeps whole: the one height of
 // rough glass's facets lets next to nothing leave along the face, height^Lambda, and 1 over it was no number
 static const float BDPT_LEAST_DENSITY = 1e-12f;
@@ -53,8 +51,7 @@ static const float BDPT_LEAST_DENSITY = 1e-12f;
 #define FK_BDPT_STRATEGY 0
 #endif
 [ForceInline] func bdptStrategy(w: float, kind: uint) -> float {
-    if (FK_BDPT_STRATEGY == 0) return w;
-    return select(0.0f, 1.0f, kind == uint(FK_BDPT_STRATEGY));
+    return select(select(0.0f, 1.0f, kind == uint(FK_BDPT_STRATEGY)), w, FK_BDPT_STRATEGY == 0);
 }
 
 // The path tracer's limits of bounces by kind, the transparent's T - 1 (T = 0 as 1): it scatters at a vertex as the
@@ -123,21 +120,15 @@ public struct BdptStart {
 func bdptWorld<S: IScene>(scene: S, dir: float3, depth: uint, kind: uint, crossing: uint) -> float3 {
     return scene.env_map_sample(dir, depth, select(select(LOBE_DIFFUSE, LOBE_REFLECT, kind == 1u), crossing, kind == 2u));
 }
-
 // The lobe light crossing a surface's face takes
 func bdptCrossing(HELD surface: Surface) -> uint {
     return select(LOBE_REFRACT, LOBE_DIFFUSE, isTranslucent(surface.material) && !(surface.material.transmission > 0.0f));
 }
-
 // What the sky a light subpath started from adds to its throughput, 1 where it holds its radiance: a world reading Light
 // Path as y_1 sees it at depth, joined by a bounce of row kind or, past y_1, by the lobe sampled there
 func bdptSky<S: IScene>(scene: S, HELD start: BdptStart, HELD y: BdptVertex, kind: uint, depth: uint) -> float3 {
-    if (!scene.worldReadsPath() || start.kind != 1u) {
-        return float3(1.0f);
-    }
-    if (y.index >= 2u) {
-        return scene.env_map_sample(start.omega, depth, start.first);
-    }
+    if (!scene.worldReadsPath() || start.kind != 1u) return float3(1.0f);
+    if (y.index >= 2u) return scene.env_map_sample(start.omega, depth, start.first);
     return bdptWorld(scene, start.omega, depth, kind, start.crossing);
 }
 
@@ -364,48 +355,38 @@ func bdptGrooved(HELD surface: Surface, HELD camera: Surface, l: float3, o: floa
 // Counts of bounces by kind summed field by field, each at most 31 as counted keeps it
 func bdptAdd(a: uint, b: uint) -> uint {
     var sum: uint = 0u;
-    for (var bits: uint = 0u; bits <= BOUNCE_TRANSPARENT; bits += 6u) {
+    for (var bits: uint = 0u; bits <= BOUNCE_TRANSPARENT; bits += 6u)
         sum |= min(extractBits(a, bits, 5u) + extractBits(b, bits, 5u), 31u) << bits;
-    }
     return sum;
 }
-
 // The depth hooks are asked with past bounces of a path's and the transparent passes among counts, as seenDepth's
 [ForceInline] func bdptDepth<S: IScene>(scene: S, bounces: uint, counts: uint) -> uint {
     return bounces + select(0u, extractBits(counts, BOUNCE_TRANSPARENT, 5u) << 16u, scene.passesSeen());
 }
-
 // The surfaces a connection edge crosses short of its end, each a transparent pass of the path tracer's sampled edges:
 // lamps and straight passes; own, the surface the edge leaves (none from the camera), never met again, as its shadow
-// query has it
-func bdptPasses<S: IScene>(scene: S, origin: float3, target: float3, own: Hit) -> uint {
-    let toward: float3 = target - origin;
-    let reach: float = length(toward);
-    var ray: Ray = Ray(origin, normalize(toward));
-    var along: float = 0.0f;
-    var left: Hit = own;
-    var passes: uint = 0u;
-    for (; passes < 32u; passes++) {
-        let hit: Hit = scene.traverseInstanceBVH(ray, true, reach - along, left.is_point_light == 0u, left, false, KIND_CAMERA,
-            along);
-        if (hit.instance_index == UINT_MAX || !(hit.distance < reach - along)) {
-            break;
-        }
-        along += hit.distance;
-        ray.origin += hit.distance * ray.unit_direction;
-        left = hit;
-    }
-    return passes;
-}
-
-// Those of an edge joining a light subpath's vertex, traced where the limits or the world it started from ask for them
-[ForceInline] func bdptEdge<S: IScene>(scene: S, HELD start: BdptStart, limits: uint, origin: float3, target: float3, own: Hit)
-    -> uint {
+// query has it; traced where the limits or the world it started from ask for them, added onto counts
+func bdptEdge<S: IScene>(scene: S, HELD start: BdptStart, limits: uint, origin: float3, target: float3, own: Hit,
+    inout counts: uint) -> uint {
+    var told: uint = counts;
     if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u
-        || (scene.passesSeen() && scene.worldReadsPath() && start.kind == 1u)) return bdptPasses(scene, origin, target, own);
-    return 0u;
+        || (scene.passesSeen() && scene.worldReadsPath() && start.kind == 1u)) {
+        let toward: float3 = target - origin;
+        let reach: float = length(toward);
+        var ray: Ray = Ray(origin, normalize(toward));
+        var along: float = 0.0f;
+        var left: Hit = own;
+        for (var passes: uint = 0u; passes < 32u; passes++) {
+            let hit: Hit = scene.traverseInstanceBVH(ray, true, reach - along, left.is_point_light == 0u, left, false,
+                KIND_CAMERA, along);
+            if (hit.instance_index == UINT_MAX || !(hit.distance < reach - along)) break;
+            along += hit.distance; ray.origin += hit.distance * ray.unit_direction; left = hit;
+            told = counted(told, BOUNCE_TRANSPARENT);
+        }
+        if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u) counts = told;
+    }
+    return told;
 }
-
 // The light tree's solid-angle density at the light point of slot j as sampled from the surface at p, its smooth
 // normal faced toward the point, lifted toward it as sampleLightTree lifts it: strategy s = 1's, whichever subpath
 // holds the vertex
@@ -415,38 +396,28 @@ func bdptNeePdf<S: IScene>(scene: S, HELD nee: BdptNee, j: uint, light_point: fl
     // 0 on the light itself, its limit nearing it, where a path meets the light no distance from its start, up to a few
     // roundings of the point: not 0 / 0, nor without bound where those leave the two aside in the light's plane
     let toward: float3 = light_point - start;
-    if (dot(toward, toward) <= 1e-13f * dot(light_point, light_point)) {
-        return 0.0f;
-    }
+    if (dot(toward, toward) <= 1e-13f * dot(light_point, light_point)) return 0.0f;
     return lightPdf<S, false>(scene, nee.p, select(n, float3(0.0f), nee.sided), start, j, light_point);
 }
-
 // The normal a surface faced lifts its rays along, a groove's sides seeing what stands above the mesh
 [ForceInline] func bdptLift(HELD faced: Surface) -> float3 {
-    if (!(bdptRelief() && surfaceGroove(faced) != 0.0f)) return faced.smooth_n;
-    return reliefNormal(faced);
+    if (bdptRelief() && surfaceGroove(faced) != 0.0f) return reliefNormal(faced);
+    return faced.smooth_n;
 }
 
 // A surface vertex's light sampling as the ray arriving along in_dir faces it
 func bdptSurfaceNee(HELD surface: Surface, p: float3, in_dir: float3) -> BdptNee {
     var faced: Surface = surface;
-    facingRay(faced, in_dir);
-    if (bdptRelief()) reliefMet(faced, in_dir, true);
+    bdptFace(faced, in_dir, 0.0f);
     return BdptNee(p, bdptLift(faced), faced.geometry_n, faced.geometry_offset, bdptSided(surface));
 }
-
 // The share of light subpaths starting from slot j of the light tree, its leaf and the leaf's node out, 0 where none:
 // of the starts past the sky's and the sun's, the host's by power
 func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4, out n: uint) -> float {
-    leaf = uint4(0u);
-    n = 0u;
-    if (j == UINT_MAX) {
-        return 0.0f;
-    }
+    leaf = uint4(0u); n = 0u;
+    if (j == UINT_MAX) return 0.0f;
     let share: float = scene.bdptShare(j);
-    if (!(share > 0.0f)) {
-        return 0.0f;
-    }
+    if (!(share > 0.0f)) return 0.0f;
     let trail_texel: uint4 = scene.lightTrail(j);
     var trail: uint2 = trail_texel.xy;
     leaf = scene.lightNode(0u);
@@ -455,91 +426,58 @@ func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4, out n: uint) -
         trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
         leaf = scene.lightNode(n);
     }
-    if (!scene.slotLeaf(n, j, trail_texel)) {
-        return 0.0f;
-    }
+    if (!scene.slotLeaf(n, j, trail_texel)) return 0.0f;
     let lights: uint4 = scene.bdptLights();
     return (1.0f - asfloat(lights.y) - asfloat(lights.z)) * share;
 }
-
-// The sun's density of a light subpath's direction omega toward it: uniform in the cone it subtends from the scene's
-// centre, 0 outside it, by the sine of the angle between them, as a small sun's cosines all round to 1
-func bdptSunDensity<S: IScene>(scene: S, sun: uint, omega: float3) -> float {
-    let light: Light = scene.light(sun);
-    let centre: float3 = scene.sceneSphere().xyz;
-    let to_sun: float3 = light.position - centre;
-    let across: float3 = cross(omega, normalize(to_sun));
-    return select(0.0f, sphereDensity(light.position, light.variance, centre), dot(omega, to_sun) > 0.0f
-        && dot(across, across) <= light.variance * light.variance / dot(to_sun, to_sun));
-}
-
 // The areas, seen along omega, of the scene's box's faces across x, y and z: |omega_k| times the face's own. Their sum
 // is the box's, a uniform point of which has density one over it across omega
 func bdptFaces<S: IScene>(scene: S, omega: float3) -> float3 {
     let h: float3 = scene.sceneExtent();
     return 4.0f * abs(omega) * h.yzx * h.zxy;
 }
-
-// Density across omega of a light subpath's origin at infinity, uniform on the scene's box seen along it; 0 for a box
-// seen edge on, which starts none
-func bdptBoxPdf<S: IScene>(scene: S, omega: float3) -> float {
-    let area: float = dot(bdptFaces(scene, omega), float3(1.0f));
-    return select(0.0f, 1.0f / area, area > 0.0f);
-}
-
 // The camera about which light from infinity starts more densely, its lens's centre, and the radius of its even middle
 func bdptEye<S: IScene>(scene: S, sphere: float4) -> float4 {
     return float4(scene.sampleCamera(sphere.xyz, float2(0.0f)).origin, sphere.w / 1024.0f);
 }
-
 // The most a light subpath from infinity starts aside of the camera over the middle's radius, squared: past all of the
 // scene
 func bdptEyeMost(sphere: float4, eye: float4) -> float {
     let most: float = (sphere.w + distance(eye.xyz, sphere.xyz)) / eye.w;
     return most * most;
 }
-
 // Density over the plane across omega of a light subpath's start whose line passes p: half uniform on the scene's box
 // seen along omega, half about the camera at a distance d by 1 / (PI ln(1 + most) (d^2 + r^2))
 func bdptDisk<S: IScene>(scene: S, p: float3, omega: float3) -> float {
     let sphere: float4 = scene.sceneSphere();
-    if (!(sphere.w > 0.0f)) {
-        return 0.0f;
-    }
+    if (!(sphere.w > 0.0f)) return 0.0f;
     let h: float3 = scene.sceneExtent();
     let hits_box: bool = all(abs(cross(p - sphere.xyz, omega)) <= h.yzx * abs(omega.zxy) + h.zxy * abs(omega.yzx));
+    let area: float = dot(bdptFaces(scene, omega), float3(1.0f));
     let eye: float4 = bdptEye(scene, sphere);
     let most: float = bdptEyeMost(sphere, eye);
     let near: float3 = cross(p - eye.xyz, omega) / eye.w;
     let d2: float = dot(near, near);
-    return 0.5f * (select(0.0f, bdptBoxPdf(scene, omega), hits_box)
+    return 0.5f * (select(0.0f, 1.0f / area, hits_box && area > 0.0f)
         + INV_PI * select(0.0f, 1.0f / (log(1.0f + most) * (d2 + 1.0f) * eye.w * eye.w), d2 <= most));
 }
-
 // Density of a light subpath from the sky toward omega through p: P_sky * PDF_environment(omega) * PDF_disk
 func bdptSkyEmission<S: IScene>(scene: S, p: float3, omega: float3) -> float {
     let share: float = asfloat(scene.bdptLights().y);
-    if (!(share > 0.0f)) {
-        return 0.0f;
-    }
+    if (!(share > 0.0f)) return 0.0f;
     return share * environmentPdf(scene, omega) * bdptDisk(scene, p, omega);
 }
-
 // An emitter's shape: a lamp's (c, c + a, c + b), a triangle's corners
 func bdptShape<S: IScene>(scene: S, leaf: uint4, lamp: bool) -> float3x3 {
-    if (lamp) {
-        return scene.worldTriangle(leaf.y, UINT_MAX);
-    }
+    if (lamp) return scene.worldTriangle(leaf.y, UINT_MAX);
     return scene.worldTriangle(leaf.y, scene.triangleOffset(leaf.y) + leaf.z);
 }
-
 // A lamp's directions over all: a spot's (its leaf's cone of cosine cos_o about w, -1 for a point lamp's) inside its cone
 // alone, over its share 2 PI (1 - cos_o) / (4 PI) of them
 func bdptWithin<S: IScene>(scene: S, node: uint, out_dir: float3) -> float {
     let cone: LightBounds = scene.lightBounds(node);
     return select(0.0f, 2.0f / (1.0f - cone.cos_theta_o), dot(out_dir, cone.w) >= cone.cos_theta_o);
 }
-
 // Density of a light subpath starting at the light point of the emitter hit leaving along out_dir to p: PDF_area *
 // PDF_direction, cosine-distributed about the emitting side's normal, either side of a two-sided triangle by half, a
 // soft lamp's its beam's through the light point; cos_light out, the emitting normal's, 1 at infinity and for a soft
@@ -551,15 +489,17 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, p: float3,
     if (scene.lampsUsed() && hit.is_point_light == 1u && hit.instance_index == sun) {
         // The sun at infinity: P_sun * PDF_cone(omega) * PDF_disk
         cos_light = 1.0f;
-        return asfloat(scene.bdptLights().z) * bdptSunDensity(scene, sun, - out_dir)
-            * bdptDisk(scene, p, - out_dir);
+        let light: Light = scene.light(sun);
+        let centre: float3 = scene.sceneSphere().xyz;
+        let to_sun: float3 = light.position - centre;
+        let across: float3 = cross(- out_dir, normalize(to_sun));
+        let sun_pdf: float = select(0.0f, sphereDensity(light.position, light.variance, centre), dot(- out_dir, to_sun) > 0.0f
+            && dot(across, across) <= light.variance * light.variance / dot(to_sun, to_sun));
+        return asfloat(scene.bdptLights().z) * sun_pdf * bdptDisk(scene, p, - out_dir);
     }
-    var leaf: uint4;
-    var node: uint;
+    var leaf: uint4; var node: uint;
     let probability: float = bdptTreeShare(scene, scene.lightSlot(hit), leaf, node);
-    if (!(probability > 0.0f)) {
-        return 0.0f;
-    }
+    if (!(probability > 0.0f)) return 0.0f;
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
     if (lamp && shape == 0u) {
@@ -773,11 +713,7 @@ func bdptSplat<S: IScene>(scene: S, HELD vertex: BdptVertex, HELD start: BdptSta
         return;
     }
     var counts: uint = vertex.counts;
-    var told: uint = counts;
-    for (var passes: uint = bdptEdge(scene, start, limits, seen.start, lifted, noHit()); passes > 0u; passes--) {
-        told = counted(told, BOUNCE_TRANSPARENT);
-    }
-    if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u) counts = told;
+    let told: uint = bdptEdge(scene, start, limits, seen.start, lifted, noHit(), counts);
     let camera_area: float = scene.cameraPdf(seen.start, - e).pdf_dir * cos_y / d2;
     let first: float = bdptFirst(scene, vertex, nee, start);
     var color: float3 = float3(0.0f);
@@ -1697,11 +1633,7 @@ func bdptJoin<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float
         return float3(0.0f);
     }
     var joined: uint = bdptAdd(counts, y.counts);
-    var told: uint = joined;
-    for (var passes: uint = bdptEdge(scene, start, limits, p + nee.offset * lift_z, lift_y, context.own); passes > 0u; passes--) {
-        told = counted(told, BOUNCE_TRANSPARENT);
-    }
-    if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) < 30u) joined = told;
+    let told: uint = bdptEdge(scene, start, limits, p + nee.offset * lift_z, lift_y, context.own, joined);
     var camera_forward: float3;
     var camera_reverse: float3;
     bdptVertexDensities(surface, medium, g, in_dir, e, hero, camera_forward, camera_reverse);
