@@ -74,6 +74,9 @@ struct TestScene : IScene {
     void viewedLight(uint item, float3 light) {}
     bool clears(float share) { return false; }
     bool manifoldUsed() { return false; }
+    bool aimUsed() { return true; }
+    float aimShare() { return 0.25f; }
+    float4 aim(float3 origin) { return float4(0.0f, 0.0f, 1.0f, 0.01f); }
     bool subsurfaceUsed() { return false; }
     Surface manifoldSurfaceAt(Hit hit, float3 origin, uint init_random_state, float3 dir, float length) {
         return surfaceAt(hit, origin, init_random_state);
