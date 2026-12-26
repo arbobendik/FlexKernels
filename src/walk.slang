@@ -866,11 +866,15 @@ static const uint RELIEF_MOST = 1024u;
             surface.relief_n = normalize(select(-G, G, dot(G, surface.smooth_n) > 0.0f));
             surface.groove = 1.0f;
         } else {
-            let random_side: Random = pcg(stream(surface.random_state, STREAM_RELIEF));
-            let other: bool = random_side.value >= shown;
+            // One number for both, what the side's choice leaves of it being even over [0, 1) again, and below 1 where a
+            // division rounds up, as a groove's bottom is no height the view meets; a side turned away is shown below 0
+            let share: float = clamp(shown, 0.0f, 1.0f);
+            let drawn: float = pcg(stream(surface.random_state, STREAM_RELIEF)).value;
+            let other: bool = drawn >= share;
             if (other) surface.smooth_n = reliefOther(surface.smooth_n, G);
             surface.relief_n = G;
-            surface.groove = 1.0f - pcg(random_side.state).value * min(1.0f, 2.0f / select(shown, 2.0f - shown, other));
+            surface.groove = 1.0f - min(select(drawn, drawn - share, other) / select(share, 1.0f - share, other), 1.0f - 0x1p-24f)
+                * min(1.0f, 2.0f / select(shown, 2.0f - shown, other));
         }
     } else if (await) surface.relief_n = surface.smooth_n;
 }
