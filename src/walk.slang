@@ -3091,11 +3091,39 @@ func sampleAim(aim: float4, uv: float2) -> float3 {
     pdf = aimedPdf(scene, aim, phaseHG(g, dot(in_dir, dir)), dir);
     return dir;
 }
-// A diffuse lobe's rays aimed alike: picked with P, a cosine's PDF = P cos / PI
-// => PDF' = (1 - q) PDF + q P PDF_lobe = PDF (1 - q + q PI PDF_lobe / cos), throughput' PDF' = throughput PDF
-[ForceInline] func aimLobe<S: IScene>(scene: S, aim: float4, n_dot_l: float, inout lobe: SampleBSDF) {
-    let more: float = 1.0f + scene.aimShare() * (PI * aimPdf(aim, lobe.unit_direction) / max(abs(n_dot_l), LEAST_NORMAL) - 1.0f);
+// The slot of BSDF() a lobe is
+[ForceInline] func lobeSlot(lobe: uint) -> uint {
+    return lobe - select(0u, 1u, lobe == LOBE_SHEEN_VELVET) - select(0u, 2u, lobe == LOBE_TOON) - select(0u, 7u, lobe == LOBE_METAL);
+}
+// An opaque surface's rays aimed alike. Along dir its lobes have f_i = throughput_i PDF_i, an aimed ray is of lobe i by the
+// chance S_i = f_i / sum f
+// => PDF_i' = (1 - q) PDF_i + q S_i PDF_lobe, throughput_i' PDF_i' = f_i
+// A lobe without extent, or whose facets the ray bounced on, no aimed ray takes: S_i = 0
+func aimLobe<S: IScene>(scene: S, aim: float4, HELD throughputs: float3[6], HELD pdfs: float[6], inout lobe: SampleBSDF) {
+    var all: float = 0.0f; var own: float = 0.0f; let slot: uint = lobeSlot(lobe.lobe);
+    for (var i: uint = 0u; i < 6u; i++) {
+        let f: float = select(0.0f, rgb_to_greyscale(throughputs[i]) * pdfs[i], i != 1u && pdfs[i] > 0.0f);
+        all += f;
+        if (i == slot) own = f;
+    }
+    let q: float = scene.aimShare();
+    var more: float = 1.0f - q;
+    if (lobe.pdf > 0.0f && own > 0.0f) more += q * own / all * aimPdf(aim, lobe.unit_direction) / lobe.pdf;
     lobe.pdf *= more; lobe.throughput /= more;
+}
+// An aimed ray of an opaque surface, u uniform in [0, 1) picking its lobe, without throughput where no lobe sends any
+func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HELD pdfs: float[6], random_state: uint, u: float)
+    -> SampleBSDF {
+    var all: float = 0.0f;
+    for (var i: uint = 0u; i < 6u; i++) all += select(0.0f, rgb_to_greyscale(throughputs[i]) * pdfs[i], i != 1u && pdfs[i] > 0.0f);
+    var past: float = 0.0f; var slot: uint = 6u;
+    for (var i: uint = 0u; i < 6u; i++) {
+        let f: float = select(0.0f, rgb_to_greyscale(throughputs[i]) * pdfs[i], i != 1u && pdfs[i] > 0.0f);
+        if (f > 0.0f && past <= u * all) slot = i;
+        past += f;
+    }
+    if (slot == 6u) return SampleBSDF(toward, float3(0.0f), random_state, false, LOBE_DIFFUSE, 0.0f);
+    return SampleBSDF(toward, throughputs[slot], random_state, false, select(slotLobe(slot), metal, slot == 0u), pdfs[slot]);
 }
 
 // Subsurface scattering's flights are drawn by each channel in proportion to what it carries, P(c) = T_c / sum T
@@ -4097,10 +4125,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var bounced: float = 0.0f;
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
-            // A diffuse vertex's aim at the sun, and its lobe's PDF without: the light samples' rival as they weigh it
+            // An opaque vertex's aim at the sun, and its lobe's PDF without: the light samples' rival as they weigh it
             var aim: float4 = float4(0.0f); var unaimed: float = 0.0f; var aimed_here: bool = false;
-            if (scene.aimUsed() && nee && !mixed && !hair && !grooved && material.transmission == 0.0f && !isTranslucent(material)
-                && select(left.lobe, lobe_index, connect || arrived) == LOBE_DIFFUSE) {
+            if (scene.aimUsed() && nee && !mixed && !hair && !grooved && material.transmission == 0.0f
+                && !isTranslucent(material)) {
                 aim = scene.aim(ray.origin + surface.geometry_offset * select(1.0f, -1.0f, is_inside) * liftNormal(scene, surface));
                 if (!(dot(aim.xyz, surface.smooth_n) * n_dot_v > 0.0f)) aim.w = 0.0f;
             }
@@ -4129,17 +4157,19 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 else lobe = left;
                 if (scene.aimUsed() && aim.w > 0.0f) {
                     let address: uint = noiseAddress(r.seed, b);
-                    if (draw(address, NOISE_AIM).value < scene.aimShare()) {
-                        let toward: float3 = sampleAim(aim, drawPair(address, NOISE_PHASE_1));
-                        var throughputs: float3[6]; var pdfs: float[6];
-                        BSDF(ray.unit_direction, toward, surface.smooth_n, material, eta.x, eta.y, false, facets,
-                            surface.random_state, throughputs, pdfs);
-                        aimed_here = pdfs[0] > 0.0f && !(scene.reliefUsed() && reliefStops(surface, toward));
-                        lobe = SampleBSDF(toward, select(float3(0.0f), throughputs[0], aimed_here), surface.random_state, false,
-                            LOBE_DIFFUSE, select(0.0f, pdfs[0], aimed_here));
+                    let u: float = draw(address, NOISE_AIM).value / scene.aimShare();
+                    var toward: float3 = lobe.unit_direction;
+                    if (u < 1.0f) toward = sampleAim(aim, drawPair(address, NOISE_PHASE_1));
+                    var throughputs: float3[6]; var pdfs: float[6];
+                    BSDF(ray.unit_direction, toward, surface.smooth_n, material, eta.x, eta.y, false, facets,
+                        surface.random_state, throughputs, pdfs);
+                    if (u < 1.0f) {
+                        lobe = sampleAimLobe(toward, diffuseLobe(material), throughputs, pdfs, surface.random_state, u);
+                        if (scene.reliefUsed() && reliefStops(surface, toward)) lobe.throughput = float3(0.0f);
+                        aimed_here = any(lobe.throughput > float3(0.0f));
                     }
                     unaimed = lobe.pdf;
-                    if (unaimed > 0.0f) aimLobe(scene, aim, dot(surface.smooth_n, lobe.unit_direction), lobe);
+                    aimLobe(scene, aim, throughputs, pdfs, lobe);
                 }
                 // No closure of any weight, or a hair sample of no density: the path ends
                 if (!(select(closure_total, lobe.pdf, hair) > 0.0f)) END_PATH(fail);
@@ -4179,7 +4209,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                         lobe = SampleBSDF(dir, throughputs[slot] * closure_total, surface.random_state,
                             lobe_index == LOBE_REFRACT, lobe_index, pdfs[slot]);
                         unaimed = lobe.pdf;
-                        if (scene.aimUsed() && aim.w > 0.0f) aimLobe(scene, aim, dot(surface.smooth_n, dir), lobe);
+                        if (scene.aimUsed() && aim.w > 0.0f) aimLobe(scene, aim, throughputs, pdfs, lobe);
                     }
                 }
             }
