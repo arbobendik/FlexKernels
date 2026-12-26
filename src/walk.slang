@@ -15,7 +15,11 @@ implementing pathtracer;
 #define HELD
 #ifndef FK_BDPT
 #define HELD_SURF inout
+#ifndef FK_NOISE_LINKED
 #define HELD_WGSL_SURF inout
+#else
+#define HELD_WGSL_SURF
+#endif
 #else
 #define HELD_SURF
 #define HELD_WGSL_SURF
@@ -503,10 +507,9 @@ func shadowContext<S: IScene>(scene: S, HELD surface: Surface, turned: bool, ext
     if (surfaceEncloses(surface)) {
         let sides: MediumSides = mediumSides(scene, surface, select(surface.geometry_n, - surface.geometry_n, turned),
             Medium(float3(0.0f), extinction, 0.0f), filling, dir, own);
-        context = ShadowContext(sides.behind.extinction, sides.front.extinction, sides.fillings, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
-        if (turned) {
-            context = ShadowContext(sides.front.extinction, sides.behind.extinction, sides.fillings.zwxy, surface.geometry_n, depth, lobe, true, length, width, own, fiber);
-        }
+        context.extinction_behind = select(sides.behind.extinction, sides.front.extinction, turned);
+        context.extinction_front = select(sides.front.extinction, sides.behind.extinction, turned);
+        context.fillings = select(turned, sides.fillings.zwxy, sides.fillings);
     }
     if (absorbs(scene, surface)) {
         context.extinction_behind = glassExtinction(surface.material);
@@ -875,47 +878,36 @@ static const uint RELIEF_MOST = 1024u;
 // The other side's normal, out of glass as smooth_n
 [ForceInline] func reliefOther(n: float3, G: float3) -> float3 { return select(-G, G, dot(G, n) > 0.0f) - n; }
 // The side and the height the view meets, by a number of the vertex's own; relief_n is G from here on, toward the view,
-// while glass' smooth_n points out as ever
-[ForceInline] func reliefMet(inout surface: Surface, dir: float3, clear: bool = false) {
+// while glass' smooth_n points out as ever; await: before light samples, relief_n the normal they set out along
+[ForceInline] func reliefMet(inout surface: Surface, dir: float3, clear: bool = false, await: bool = false) {
     var G: float3;
     var shown: float;
     if (reliefShown(surface, dir, G, shown, clear)) {
-        let random_side: Random = pcg(stream(surface.random_state, STREAM_RELIEF));
-        let other: bool = random_side.value >= shown;
-        if (other) surface.smooth_n = reliefOther(surface.smooth_n, G);
-        surface.relief_n = G;
         // Its rays lift along the mesh's normal, not the bump's, which facingRay may have found behind the face
         if (!(surface.material.transmission > 0.0f)) surface.geometry_offset = select(- abs(surface.geometry_offset),
             abs(surface.geometry_offset), dot(G, surface.geometry_n) > 0.0f);
-        surface.groove = 1.0f - pcg(random_side.state).value * min(1.0f, 2.0f / select(shown, 2.0f - shown, other));
-    }
-}
-// Before that, and all its light samples' rays need of it, so that none keeps a groove across them: relief_n the normal they
-// set out along, the mesh's as the bump's faces, or the bump's own where there is no groove; reliefMet asked after them
-[ForceInline] func reliefAwaits(inout surface: Surface, dir: float3, clear: bool = false) {
-    var G: float3;
-    var shown: float;
-    if (reliefShown(surface, dir, G, shown, clear)) {
-        surface.relief_n = normalize(select(-G, G, dot(G, surface.smooth_n) > 0.0f));
-        if (!(surface.material.transmission > 0.0f)) surface.geometry_offset = select(- abs(surface.geometry_offset),
-            abs(surface.geometry_offset), dot(G, surface.geometry_n) > 0.0f);
-        surface.groove = 1.0f;
-    } else surface.relief_n = surface.smooth_n;
+        if (await) {
+            surface.relief_n = normalize(select(-G, G, dot(G, surface.smooth_n) > 0.0f));
+            surface.groove = 1.0f;
+        } else {
+            let random_side: Random = pcg(stream(surface.random_state, STREAM_RELIEF));
+            let other: bool = random_side.value >= shown;
+            if (other) surface.smooth_n = reliefOther(surface.smooth_n, G);
+            surface.relief_n = G;
+            surface.groove = 1.0f - pcg(random_side.state).value * min(1.0f, 2.0f / select(shown, 2.0f - shown, other));
+        }
+    } else if (await) surface.relief_n = surface.smooth_n;
 }
 // The mesh's normal where a groove was met, glass' pointing out as its smooth_n
 [ForceInline] func reliefNormalAt(smooth_n: float3, relief_n: float3) -> float3 {
     let G: float3 = normalize(relief_n);
     return select(-G, G, dot(G, smooth_n) > 0.0f);
 }
-[ForceInline] func reliefNormal(HELD surface: Surface) -> float3 { return reliefNormalAt(surface.smooth_n, surfaceRelief(surface)); }
 // The normal rays set out along: a groove's sides', what stands above the mesh
 [ForceInline] func liftNormalAt<S: IScene>(scene: S, smooth_n: float3, relief_n: float3, groove: float) -> float3 {
     var n: float3 = smooth_n;
     if (scene.reliefUsed() && groove != 0.0f) n = reliefNormalAt(smooth_n, relief_n);
     return n;
-}
-[ForceInline] func liftNormal<S: IScene>(scene: S, HELD surface: Surface) -> float3 {
-    return liftNormalAt(scene, surface.smooth_n, surfaceRelief(surface), surfaceGroove(surface));
 }
 
 // How far up the other side a ray along d meets it, 0 where it leaves
@@ -938,6 +930,10 @@ func reliefAhead(m: float3, G: float3, height: float, d: float3) -> float {
         stops = over <= min(above * along, along);
     }
     return stops;
+}
+[ForceInline] func reliefNormal(HELD surface: Surface) -> float3 { return reliefNormalAt(surface.smooth_n, surfaceRelief(surface)); }
+[ForceInline] func liftNormal<S: IScene>(scene: S, HELD surface: Surface) -> float3 {
+    return liftNormalAt(scene, surface.smooth_n, surfaceRelief(surface), surfaceGroove(surface));
 }
 [ForceInline] func reliefStops(HELD surface: Surface, d: float3) -> bool {
     return reliefStopsAt(surface.smooth_n, surfaceRelief(surface), surfaceGroove(surface), surface.material.transmission, d);
@@ -1799,26 +1795,6 @@ func hairLight<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, HELD 
     refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6], out density: float, out rough: bool) {
     closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, refracted, random_state, terms, pdfs, density, rough);
 }
-// A surface's lobes toward dir by BSDF slot, those of PDF 0 not reaching it: terms BSDF * n_dot_l, and mis the density
-// MIS weighs each by, its own, of a mix's closures summed their one; past slot skip_slot of a caster's lobe SMS takes,
-// none (6); rough: whether facetsToward may add to them
-[ForceInline] func surfaceLobes(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavelength: float, eta: float2,
-    refracted: bool, HELD facets: Facets, skip_slot: uint, out terms: float3[6], out pdfs: float[6], out mis: float[6],
-    out rough: bool) {
-    if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
-        var density: float;
-        mixLobes(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
-            refracted, surface.random_state, terms, pdfs, density, rough);
-        for (var i: uint = 0u; i < 6u; i++) mis[i] = density;
-    } else {
-        rough = bouncesOn(surface.material, eta.x, eta.y);
-        BSDF(in_dir, dir, surface.smooth_n, surface.material, eta.x, eta.y, refracted, facets,
-            surface.random_state, terms, pdfs);
-        if (skip_slot < 6u) pdfs[skip_slot] = 0.0f;
-        mis = pdfs;
-        for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) terms[i] *= pdfs[i];
-    }
-}
 
 // What rough glass's facets bounce on toward a light sample of PDF density, over it, weighed as glassToward does
 // glassToward of a surface, or of a mix's rough glass closures by their weights. Of closure k, picked with the share s = w_k / W, a
@@ -1969,30 +1945,18 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         return float3(0.0f);
     var toward: Toward = Toward(l, density, competing, sky, float3(0.0f));
     var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
-    var first: SampleBSDF = reliefFirst(in_dir, surface, wavelength, eta, facets);
-    if (any(first.throughput != float3(0.0f)) && reliefStops(surface, first.unit_direction))
-        reliefOn(surface, first, wavelength, toward, hidden, none, 0u);
-    return toward.lit;
-}
-
-// The ray off the side of a groove the view meets
-[ForceInline] func reliefFirst(in_dir: float3, HELD_SURF surface: Surface, wavelength: float, eta: float2, HELD facets: Facets) -> SampleBSDF {
-    var mat: Material = surface.material;
-    var at_eta: float2 = eta;
-    var at_facets: Facets = facets;
-    var total: float = 1.0f;
+    var mat: Material = surface.material; var at_eta: float2 = eta; var at_facets: Facets = facets; var total: float = 1.0f;
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
         let picked: ClosurePick = closuresPick(in_dir, surface.smooth_n, surfaceClosureOffset(surface),
             surfaceClosureCount(surface), wavelength, surface.random_state);
-        mat = picked.material;
-        at_facets = picked.facets;
-        at_eta = picked.eta;
-        total = picked.total;
+        mat = picked.material; at_facets = picked.facets; at_eta = picked.eta; total = picked.total;
     }
     var first: SampleBSDF = sampleBSDF(in_dir, surface.smooth_n, mat, at_eta.x, at_eta.y, at_facets,
         surface.random_state, float2(0.0f));
     first.throughput *= total;
-    return first;
+    if (any(first.throughput != float3(0.0f)) && reliefStops(surface, first.unit_direction))
+        reliefOn(surface, first, wavelength, toward, hidden, none, 0u);
+    return toward.lit;
 }
 
 // A light sample by the surface's lobes, those that don't reach it left out, each weighed against its density where
@@ -2032,23 +1996,34 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
         terms = {};
         pdfs = {};
     } else {
-        var mis: float[6];
+        let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
+        var mix_density: float = 0.0f;
         var rough: bool;
-        surfaceLobes(in_dir, dir, surface, wavelength, eta, refracted, facets, skip_slot, terms, pdfs, mis, rough);
+        if (mixed) {
+            mixLobes(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
+                refracted, surface.random_state, terms, pdfs, mix_density, rough);
+        } else {
+            rough = bouncesOn(surface.material, eta.x, eta.y);
+            BSDF(in_dir, dir, surface.smooth_n, surface.material, eta.x, eta.y, refracted, facets,
+                surface.random_state, terms, pdfs);
+            if (skip_slot < 6u) pdfs[skip_slot] = 0.0f;
+        }
         for (var i: uint = 0u; i < 6u; i++) {
             if (pdfs[i] > 0.0f) {
+                if (!mixed) terms[i] *= pdfs[i];
+                let mis_i: float = select(pdfs[i], mix_density, mixed);
                 var rival: bool = competing;
                 var hide: bool = false;
-                if (hidden != 0u) {
+                if (fullTarget() && hidden != 0u) {
                     // A metal's slot 0 is glossy
                     let kind: uint = bounceKind(select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !refracted),
                         i == 0u && refracted);
                     rival = competing && metAlso(hidden >> 4u, kind);
                     hide = ((hidden >> (kind / 6u)) & 1u) != 0u;
                 }
-                let ratio: float = select(0.0f, mis[i] / density, rival && density != 0.0f);
+                let ratio: float = select(0.0f, mis_i / density, rival && density != 0.0f);
                 if (hide) terms[i] = float3(0.0f);
-                terms[i] /= select(1.0f + ratio * ratio, select(0.0f, mis[i], rival) + density, sky);
+                terms[i] /= select(1.0f + ratio * ratio, select(0.0f, mis_i, rival) + density, sky);
                 f += terms[i];
             }
         }
@@ -2685,7 +2660,7 @@ func manifoldVertexWeight(HELD v: ManifoldVertex, wi_x: float3, out passes: bool
     passes = wrongSide(v.is_inside, false, wi_x, v.surface.geometry_n);
     if (fullTarget() && v.mixed) {
         var density_x: float; var terms: float3[6]; var lobes: float[6]; var rough: bool;
-        closuresLobes(v.in_dir, wi_x, v.surface.smooth_n, surfaceClosureOffset(v.surface), surfaceClosureCount(v.surface),
+        mixLobes(v.in_dir, wi_x, v.surface.smooth_n, surfaceClosureOffset(v.surface), surfaceClosureCount(v.surface),
             v.wavelength, passes, v.surface.random_state, terms, lobes, density_x, rough);
         var f_mixed: float3 = float3(0.0f);
         for (var i: uint = 0u; i < 6u; i++) { if ((slots >> i & 1u) != 0u) f_mixed += terms[i]; }
@@ -2892,29 +2867,25 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     if (((L_hidden >> (manifoldKind(c, c.k, true) / 6u)) & 1u) != 0u) return float3(0.0f);
     var L_term: float3 = sky_rad;
     var sun_dist: float = POW32;
-    if (!is_distant) {
-        if (L_hit.instance_index == UINT_MAX) L_term = L_rad / (last_d2 * last_d2);
-        else {
+    if (!is_distant && L_hit.instance_index == UINT_MAX) {
+        L_term = L_rad / (last_d2 * last_d2);
+    } else if (L_hit.instance_index != UINT_MAX) {
+        var L_pt: float3 = L_vec; var L_dist: float = last_d2; var L_scale: float = 1.0f;
+        if (is_distant) {
+            let light: Light = scene.light(L_hit.instance_index);
+            sun_dist = raySphere(light.position, light.variance, Ray(steps[c.k - 1u].p, last_wo_p), POW32);
+            if (!(sun_dist < POW32)) return float3(0.0f);
+            L_pt = steps[c.k - 1u].p + last_wo_p * sun_dist; L_dist = sun_dist;
+        } else {
             let facing: float = dot(L_n, last_wo_p);
             if (L_one_sided && !(facing > 0.0f || last_d2 < -2.0f * L_r * facing)) return float3(0.0f);
-            let surf_L: Surface = scene.lightSurfaceAt(L_hit, L_vec, hash(rng ^ 0x165667b1u), last_wo_p,
-                seen_b + c.k, last_d2);
-            let emit_L: float3 = select(emitted(scene, surf_L.material.emissive, last_wo_p, surf_L.smooth_n),
-                float3(0.0f), surf_L.skip);
-            L_term = emit_L * L_rad * (abs(facing) / (last_d2 * last_d2));
+            L_scale = abs(facing) / (last_d2 * last_d2);
         }
-        if (all(L_term == float3(0.0f))) return float3(0.0f);
-    } else if (L_hit.instance_index != UINT_MAX) {
-        let light: Light = scene.light(L_hit.instance_index);
-        sun_dist = raySphere(light.position, light.variance, Ray(steps[c.k - 1u].p, last_wo_p), POW32);
-        if (!(sun_dist < POW32)) return float3(0.0f);
-        let surf_L: Surface = scene.lightSurfaceAt(L_hit, steps[c.k - 1u].p + last_wo_p * sun_dist,
-            hash(rng ^ 0x165667b1u), last_wo_p, seen_b + c.k, sun_dist);
-        let emit_L: float3 = select(emitted(scene, surf_L.material.emissive, last_wo_p, surf_L.smooth_n),
-            float3(0.0f), surf_L.skip);
-        L_term = emit_L * L_rad;
-        if (all(L_term == float3(0.0f))) return float3(0.0f);
+        let surf_L: Surface = scene.lightSurfaceAt(L_hit, L_pt, hash(rng ^ 0x165667b1u), last_wo_p, seen_b + c.k, L_dist);
+        L_term = select(emitted(scene, surf_L.material.emissive, last_wo_p, surf_L.smooth_n), float3(0.0f), surf_L.skip)
+            * L_rad * L_scale;
     }
+    if (all(L_term == float3(0.0f))) return float3(0.0f);
     var f: float3 = throughput * f_x * select(1.0f, 2.0f, sided);
     var p_start: float3 = x; var left: Hit = noHit(); var lobe_p: uint = v.context.lobe;
     var surface: bool = v.is_surface; var seg1_len: float = v.context.length;
@@ -3813,7 +3784,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (inner) spared++;
             facingRay(surface, ray.unit_direction);
             // SMS solves a caster by its bump's one normal, its paths then too
-            if (scene.reliefUsed()) reliefAwaits(surface, ray.unit_direction, !(scene.manifoldUsed() && scene.isManifoldCaster(hit)));
+            if (scene.reliefUsed()) reliefMet(surface, ray.unit_direction, !(scene.manifoldUsed() && scene.isManifoldCaster(hit)), true);
             // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
             if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(extinction_in == float3(0.0f)))) {
                 throughput *= beerLambert(hit.distance, surface.material.absorption);
