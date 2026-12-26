@@ -67,9 +67,9 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (SampleBSDF [a-zA-Z]+Sample|float [a-zA-Z]+PDF)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF|bool bouncesOn|float (leavingChance|glassLeaving))\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  sampleHalfVector)\(/__device__ __forceinline__ \1(/' $@
-	case $@ in */bdpt.cuh) sed -i -E '/ (skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|bdpt[A-Za-z]+|metalUnder|layersLight(Slow)?|layersMean)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@; \
+	case $@ in */bdpt.cuh) sed -i -E '/ (skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|bdpt[A-Za-z]+|metalUnder|layersLight(Slow)?|layersMean|reliefOn|reliefToward)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@; \
 		sed -i -E '/^static __device__.*(bdptSideDensity|bdptDensity|bdptVertexDensities|bdptGrooved|bdptFactor)_0\(/,/^\}/ s/^([ ]*)for\(;;\)/\1#pragma unroll 1\n\1for(;;)/' $@;; \
-		*) sed -i -E '/ (skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@;; esac
+		*) sed -i -E '/ (skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|reliefOn|reliefToward)_0\(/!s/^static __device__ __noinline__ /static __device__ /' $@;; esac
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightSeen_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  manifold_hook|bool manifold_refound_hook)\(/static __device__ \1(/' $@
