@@ -180,7 +180,7 @@ static void addBall(uint32_t instance, V center, float radius, int levels, const
 // ---- Lamps (FCPT's, leaf.x 2): shape 0 a sphere of radius r about c, 1 a rectangle c + u a + v b, |u|, |v| <= 1, 2 an
 // ellipse, u^2 + v^2 <= 1, 3 a soft lamp, the disk of radius r about c facing each point it lights; rectangles and
 // ellipses emit toward -(a x b), radiance L; a sphere or soft lamp a spot where cone > -1, emitting toward directions
-// within the cone of that cosine about axis alone
+// within the cone of that cosine about axis alone, a rectangle or an ellipse within its about -(a x b) (a lamp's spread)
 struct Lamp { V c, a, b; float r; uint32_t shape; V L; V axis = V(0, 0, 1); float cone = -1; };
 static std::vector<Lamp> lamps;
 static uint32_t sun = NONE;  // The lamp at infinity, else NONE
@@ -413,8 +413,9 @@ static void buildScene(char id) {
         if (id == 'k') {
             // A sphere lamp, a rectangle facing down and an ellipse on the back wall facing the camera
             lamps.push_back({V(-0.45f, 0.25f, -0.35f), ZERO, ZERO, 0.1f, 0, V(12, 10, 8)});
-            lamps.push_back({V(0.45f, 0.92f, -0.45f), V(0, 0, 0.12f), V(0.18f, 0, 0), 0, 1, V(20, 20, 20)});
-            lamps.push_back({V(0.35f, -0.25f, -0.97f), V(0, 0.15f, 0), V(0.2f, 0, 0), 0, 2, V(4, 8, 14)});
+            lamps.push_back({V(0.45f, 0.92f, -0.45f), V(0, 0, 0.12f), V(0.18f, 0, 0), 0, 1, V(20, 20, 20),
+                V(0, 0, 1), 0.8f});  // Shining into 37 degrees about straight down alone, the ellipse into 18
+            lamps.push_back({V(0.35f, -0.25f, -0.97f), V(0, 0.15f, 0), V(0.2f, 0, 0), 0, 2, V(4, 8, 14), V(0, 0, 1), 0.95f});
         }
         if (id == 'l') {
             // The sun 1e9 away, 0.5 degrees in radius, a dim sky and a small emitter on the right wall
@@ -1053,12 +1054,12 @@ V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t depth, uint
     mistold += passed_seen && lobe == 3 && depth != 2u << 16;
     if (k == 0 && !lightReaches(depth)) return ZERO;
     if (l.shape == 0 || l.shape == 3) return dotv(scaled(dir, -1), l.axis) >= l.cone ? l.L : ZERO;
-    return dotv(dir, crossv(l.a, l.b)) > 0 ? l.L : ZERO;
+    return dotv(dir, unit(crossv(l.a, l.b))) > fmaxf(l.cone, 0) ? l.L : ZERO;
 }
 // Lamps' points asked of: off their lamp (none may be: a sphere's off its sphere, a soft lamp's farther than r from c and
 // a start's off the disk across its direction), and light subpaths' starts (startsLight) and those
-// of them leaving a rectangle's or an ellipse's back, against its emitting side -(a x b), or outside a spot's cone (none
-// may); the sun aside, its starts on the scene's bounding box; of emissive triangles (two-sided on the CPU) likewise the
+// of them leaving a rectangle's or an ellipse's back, against its emitting side -(a x b), or outside a spot's cone or its
+// own (none may); the sun aside, its starts on the scene's bounding box; of emissive triangles (two-sided on the CPU) likewise the
 // points off their triangle and the starts
 static bool startsLight(uint32_t state, uint32_t depth, float length);
 static long lamp_off = 0, lamp_starts = 0, lamp_behind = 0, tri_off = 0, tri_starts = 0;
@@ -1072,7 +1073,7 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
             const float u = dotv(d, l.a) / dotv(l.a, l.a), v = dotv(d, l.b) / dotv(l.b, l.b);
             lamp_off += fabsf(dotv(d, unit(n))) > 1e-5f
                 || (l.shape == 1 ? fmaxf(fabsf(u), fabsf(v)) : u * u + v * v) > 1 + 1e-5f;
-            lamp_behind += start && dotv(dir, n) <= 0;
+            lamp_behind += start && dotv(dir, unit(n)) <= fmaxf(l.cone - 1e-5f, 0);
         } else {
             lamp_behind += start && dotv(scaled(dir, -1), l.axis) < l.cone - 1e-5f;
             // A ball's start lies within it by twice the rounding of its coordinates (offFace)
@@ -1254,6 +1255,7 @@ void HookScene_addColor_0(I2 p, Vector<float, 4> c) {
 }
 
 // ---- SCENE_BDPT: splat added as given to pixel floor(raster); the box bounding the scene, the sun apart
+float HookScene_lightSpread_0(uint32_t k) { return lamps[k].cone > 0 ? 1 - lamps[k].cone * lamps[k].cone : 1; }
 void HookScene_splat_0(V2 raster, V value) {
     splats++;
     if (!onImage(raster)) { splats_off++; return; }
@@ -1993,7 +1995,7 @@ int main(int argc, char** argv) {
         const bool unstarted = mode != "pt" && mode != "trace" && BDPT_STRATEGY != 1 && (scene == 'k' && !lamp_starts || glowing && !tri_starts
             || (scene == 'j' || scene == 'l') && !far_starts);
         const bool bad = lamp_off || lamp_behind || tri_off || far_off || far_unparallel || unstarted;
-        printf("scene %c emitters: %ld light subpaths started on lamps, %ld leaving a lamp's back or outside a spot's cone, "
+        printf("scene %c emitters: %ld light subpaths started on lamps, %ld leaving a lamp's back or outside its cone, "
             "%ld points off their lamp; %ld started on emissive triangles, %ld points off their triangle; %ld from the sky "
             "and sun, %ld off the scene's box, %ld not parallel to their bundle%s\n", scene, lamp_starts, lamp_behind,
             lamp_off, tri_starts, tri_off, far_starts, far_off, far_unparallel, bad ? "  FAILED" : "");

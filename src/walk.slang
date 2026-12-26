@@ -1167,6 +1167,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
 // a light subpath makes
 #define SCENE_BDPT(X) \
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
+    /* A flat lamp's spread: sin^2 of half its angle, 1 of a half-sphere */ \
+    X(float, lightSpread, (uint index), "1.0", "fcptLightSpread($0)") \
     /* Into the host's second sum, light's parting (partsApart) */ \
     X(void, splatParting, (float2 raster, float3 value), "_ = $1", "fcptSplatParting($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \

@@ -476,10 +476,16 @@ func bdptWithin<S: IScene>(scene: S, node: uint, out_dir: float3) -> float {
     let cone: LightBounds = scene.lightBounds(node);
     return select(0.0f, 2.0f / (1.0f - cone.cos_theta_o), dot(out_dir, cone.w) >= cone.cos_theta_o);
 }
+// The share of a face's directions by the cosine that lie in a flat lamp's spread, sin^2 of half of it, past which it
+// shines nothing: 1 of a half-sphere and of a triangle
+func bdptSpread<S: IScene>(scene: S, leaf: uint4, lamp: bool) -> float {
+    if (!lamp) return 1.0f;
+    return scene.lightSpread(leaf.y);
+}
 // Density of a light subpath starting at the light point of the emitter hit leaving along out_dir to p: PDF_area *
-// PDF_direction, cosine-distributed about the emitting side's normal, either side of a two-sided triangle by half, a
-// soft lamp's its beam's through the light point; cos_light out, the emitting normal's, 1 at infinity and for a soft
-// lamp's beam; 0 for the emitters starting none
+// PDF_direction, cosine-distributed about the emitting side's normal within a lamp's spread, either side of a two-sided
+// triangle by half, a soft lamp's its beam's through the light point; cos_light out, the emitting normal's, 1 at infinity
+// and for a soft lamp's beam; 0 for the emitters starting none
 func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, p: float3, out_dir: float3, out cos_light: float)
     -> float {
     cos_light = 0.0f;
@@ -529,8 +535,9 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, p: float3,
         cos_light = abs(cos_light);
         side = 0.5f;
     }
-    return select(0.0f, probability / (length(face) * areaOver(shape) * 0.5f) * cos_light * INV_PI * side,
-        cos_light > 0.0f);
+    let spread: float = bdptSpread(scene, leaf, lamp);
+    return select(0.0f, probability / (length(face) * areaOver(shape) * 0.5f) * cos_light * INV_PI * side / spread,
+        cos_light > 0.0f && 1.0f - cos_light * cos_light <= spread);
 }
 
 // Where the ray from p toward a soft lamp's beam start (omega) meets the disk facing p about the lamp's centre, the
@@ -884,11 +891,13 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     if (!lamp || shape != 3u) {
         random_dir = bundlePoint(2.0f * drawPair(shared, NOISE_LENS_X), bundle.y, random_dir, BDPT_SPREAD);
     }
-    // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / PI
+    // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / PI, u up to a flat lamp's spread, PDF over it
+    let spread: float = select(1.0f, bdptSpread(scene, leaf, lamp), shape != 0u && shape != 3u);
+    random_dir.x *= spread;
     var cos_light: float = sqrt(1.0f - random_dir.x);
     let local: float3 = float3(sqrt(random_dir.x) * cos(2.0f * PI * random_dir.y), cos_light,
         sqrt(random_dir.x) * sin(2.0f * PI * random_dir.y));
-    pdf_dir = cos_light * INV_PI;
+    pdf_dir = cos_light * INV_PI / spread;
     var normal: float3;
     // The lamps bdptEmission gives no density, the sun's, start none
     if (lamp && shape == 0u && !(scene.light(leaf.y).variance > 0.0f && scene.light(leaf.y).variance < BDPT_SUN)) {
