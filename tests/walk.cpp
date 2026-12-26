@@ -354,8 +354,10 @@ static bool lobe_world = false;
 // A sky drawn from cell (1, 0) of its 4 x 2 alone, its draws' directions held to that cell, z up
 static bool one_cell = false;
 static int cell_draws = 0, cell_misses = 0;
+static long lit_rays = 0, scatterings = 0;  // The rays of light samples within media, and the vertices there
 V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2> filling, uint32_t, uint32_t depth, uint32_t,
     bool surface, float length, float, Hit left, Hit light) {
+    lit_rays += !surface;
     if (lamp_unshadowed && light.is_point_light) return ONE;
     const V from = ray.origin - segment_start;
     if (checking && !surface) segments++, misfits += fabsf(sqrtf(dotv(from, from)) - length) > 1e-6f;
@@ -573,6 +575,7 @@ Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay ray, V* glow) {
 static bool scatters_checked = false;
 static int scatters = 0, scatter_misfits = 0;
 void HookScene_scattered_0(V scatter, V extinction) {
+    scatterings++;
     if (scatters_checked) scatters++, scatter_misfits += scatter.x != 2 || extinction.x != 2;
 }
 static unsigned keyless = 0;  // Cells asked of no key, which no medium has
@@ -4220,6 +4223,24 @@ int main(int argc, char** argv) {
             resampled = kept, summing = !kept;
             furnace(kept ? "white wax, rough, kept" : "white wax, rough", camera, center, 0.3f, 1, failed);
         }
+        // A lamp within white wax lights it as much by its samples, of one step in 16 behind a face that refracts, as by the
+        // rays alone that meet it
+        lamp_pos = center, lamp_radius = 0.4f, lamp_glow = 1, sky = 0, cdf = false;
+        for (const float ior : {1.4f, 1.0f}) for (const bool kept : {false, true}) {
+            resampled = kept, summing = !kept;
+            scene = {{center, 1, false, dielectric(ior), 1, true, {scaled(ONE, 10), scaled(ONE, 10), 0x1p-11f}}};
+            char name[64];
+            snprintf(name, sizeof name, "lamp in wax, IOR %g%s", ior, kept ? ", kept" : "");
+            lamp_sampled = false;
+            const double met = furnace(name, camera, center, 0.3f, NAN, failed, 0, SPARSE_ROW_ERROR);
+            lamp_sampled = true, lit_rays = scatterings = 0;
+            furnace("  its light sampled too", camera, center, 0.3f, met, failed, 0, SPARSE_ROW_ERROR);
+            const double each = double(lit_rays) / scatterings;
+            const bool ok = met > 0.1 && (ior == 1 ? each > 0.9 : fabs(each * 16 - 1) < 0.05);
+            failed += !ok;
+            printf("  %.4f light samples a step%s\n", each, ok ? "" : "  FAILED");
+        }
+        lamp_pos = LAMP, lamp_radius = lamp_glow = 0, lamp_sampled = false, sky = 1, cdf = true;
         // and one 333 mean free paths wide, whose steps double past 4096: 0.99453 with their albedo kept as it is
         const float dense = 0.99997f / 0.003f;
         scene[0] = {center, 1, false, dielectric(1), 1, true, {scaled(ONE, dense), scaled(ONE, 1 / 0.003f), 0x1p-11f}};
