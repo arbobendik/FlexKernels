@@ -1610,7 +1610,10 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     var off: bool = surface;
     var left: Hit = own;
     let kind: uint = scene.passingKind(light);
-    while (met < MET_GLOW) {
+    // Only a surface that glows can be the light's own object: before a lamp or the sky, which a lamp without shadows
+    // reaches through all that lies between, nothing past the first that every kind meets changes the answer
+    let most: uint = select(MET_KINDS, MET_GLOW, light.instance_index != UINT_MAX && light.is_point_light == 0u);
+    while (met < most) {
         let hit: Hit = scene.traverseInstanceBVH(from, false, rest, off, left, false, kind, 0.0f);
         if (hit.instance_index == UINT_MAX || !(hit.distance < rest)) {
             break;
