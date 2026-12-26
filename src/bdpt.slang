@@ -2059,7 +2059,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             } else {
                 manifold_state = select(0u, 1u, solved && (spread_out || select(roughness >= MANIFOLD_ROUGH,
                     roughness > 0.0f && !(sampled.lobe == LOBE_REFRACT && eta.x == eta.y), mixed)));
-                if (manifold_state == 1u) { trail = {}; trail.x = p; }
+                if (manifold_state == 1u) trail = {};
             }
         }
         prev_lobe = sampled.lobe;
@@ -2069,6 +2069,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let inside_after: bool = is_inside != (sampled.refracted && !through);
         ray = Ray(p + faced_off * select(nee.smooth_n, - nee.smooth_n, inside_after != through),
             out_dir);
+        if (scene.manifoldUsed() && manifold_state == 1u) trail.x = ray.origin;
         t++;
         hit = scene.traverseInstanceBVH(ray, true, POW32, true, noHit(), false, KIND_CAMERA, 0.0f);
     }
