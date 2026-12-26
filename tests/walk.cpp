@@ -75,6 +75,7 @@ static int sides = 0, side_misfits = 0;
 // A lamp of this radius and radiance no light sample picks, which rays pass, shadow rays without meeting it
 static float lamp_radius = 0, lamp_glow = 0;
 static const V LAMP(3, 0, 0);
+static V lamp_pos = LAMP;
 static bool lamp_soft = false;  // Or a soft one, a disk facing where the ray was last bent
 static uint32_t lamp_veiled = 0;  // The kinds of rays it is hidden from
 static bool lamp_sampled = false;  // Light samples pick it
@@ -137,9 +138,9 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
         }
     }
     if (lamps && lamp_radius > 0 && !(kind < 24 && lamp_veiled >> kind / 6 & 1) && !left.is_point_light) {  // The one lamp, left out where the ray goes on past it
-        const V to = LAMP - ray.origin, faced = to + scaled(ray.unit_direction, gone);
+        const V to = lamp_pos - ray.origin, faced = to + scaled(ray.unit_direction, gone);
         const float t = lamp_soft ? dotv(to, faced) / dotv(ray.unit_direction, faced)
-            : raySphere_0(LAMP, lamp_radius, &ray, hit.distance);
+            : raySphere_0(lamp_pos, lamp_radius, &ray, hit.distance);
         const V on = scaled(ray.unit_direction, t) - to;
         if (!lamp_soft || t > 0 && dotv(on, on) <= lamp_radius * lamp_radius)
         if (t < hit.distance) hit = {Vector<float, 2>(0, 0), 1000000u, 0, 1, t};
@@ -272,7 +273,7 @@ Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
 }
 LightBounds HookScene_lightBounds_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return LightBounds{mesh_lo, mesh_hi, V(0, 0, 1), tree_empty ? 0.0f : 1.0f, -1};
-    return lamp_sampled ? LightBounds{LAMP, LAMP, V(1, 0, 0), 1, -1}
+    return lamp_sampled ? LightBounds{lamp_pos, lamp_pos, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
 uint32_t HookScene_lightSlot_0(Hit hit) {
@@ -281,7 +282,7 @@ uint32_t HookScene_lightSlot_0(Hit hit) {
 static bool slot_leaf = false;
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return !tree_empty && (slot_leaf || lamp_sampled || mesh_light != 0xFFFFFFFFu); }
 Light HookScene_light_0(uint32_t) {
-    return lamp_sampled ? Light{LAMP, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
+    return lamp_sampled ? Light{lamp_pos, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
@@ -3774,6 +3775,72 @@ int main(int argc, char** argv) {
             failed += !ok;
             printf("manifold sky past a clear slab onto a white floor: off %.5f (sd %.3f), SMS on %.5f (sd %.3f)%s\n",
                 e_off, e_sd, e_on, o_sd, ok ? "" : "  FAILED");
+        }
+        // 5k. G3 SMS fixes: (a) zero-radius lamp through mapped-normal casters, (b) huge sun sphere cone sampling,
+        // (c) skipping pass-1 HDRI SMS at volume vertices when fog_sky is false
+        {
+            // (a) Zero-radius point lamp through a mapped-normal slab (analytic paraxial) and waving bumped sheet
+            buildBox(V(-0.3f, -0.4f, 0.6f), V(0.5f, 0.4f, 1.0f));
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+            bounces = 3, cdf = false, sun_rad = 0, sun = true, sun_pos = V(0, 0, 5), sun_intensity = 10;
+            map_amp = 1e-6f, map_freq = 0;
+            const double truth = 0.8 / 3.141592653589793 * 0.96 * 0.96 * 10 / pow(4 + 0.4 / 1.5 + 0.6, 2);
+            double m[3], se[3], sd[3];
+            manifold_on = true; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, m, se, sd, 1u << 20);
+            bool ok = fabs(m[0] - truth) <= fmax(3 * se[0], 1e-3 * truth);
+            failed += !ok;
+            printf("manifold mapped slab, zero-radius lamp: analytic %.5f, SMS %.5f +- %.5f%s\n", truth, m[0], se[0], ok ? "" : "  FAILED");
+            buildSheet(4, 4, -2, 2, -2, 2, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            map_amp = 0.15f, map_freq = 8.0f, bounces = 1, caster_draws_max = 0;
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 12, m, se, sd, 1u << 20);
+            ok = m[0] > 0.03 && m[0] < 0.06 && caster_draws_max < 2000;
+            failed += !ok;
+            printf("manifold bumped sheet, zero-radius lamp: SMS %.5f +- %.5f, max seeds %ld%s\n", m[0], se[0], caster_draws_max, ok ? "" : "  FAILED");
+            sun = false, sun_pos = SUN, sun_intensity = 1e8f, map_amp = map_freq = 0;
+            // (b) Huge sun sphere (R >= MANIFOLD_SUN at z = 1e9) through 1-face sheet, 2-face slab, bumped sheet
+            const float sr = 4.59e6f, ssin = sr / 1e9f;
+            lamp_pos = V(0, 0, 1e9f), lamp_radius = sr, lamp_glow = 1.0f / (3.14159265f * ssin * ssin), lamp_sampled = true;
+            bounces = 1, caster_draws = sms_lit = 0;
+            const double sun1 = 0.8 / 3.141592653589793 * 0.96 / 2.25;
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, m, se, sd, 1u << 20);
+            ok = fabs(m[0] - sun1) <= fmax(3 * se[0], 2e-3 * sun1) && sms_lit > 8000;
+            failed += !ok;
+            printf("manifold huge sun sphere, 1-face sheet: analytic %.5f, SMS %.5f +- %.5f, lit %ld%s\n", sun1, m[0], se[0], sms_lit, ok ? "" : "  FAILED");
+            buildBox(V(-6, -6, 0.6f), V(6, 6, 1.0f));
+            bounces = 2, sms_lit = 0;
+            const double sun2 = 0.8 / 3.141592653589793 * 0.96 * 0.96;
+            runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, m, se, sd, 1u << 20);
+            ok = fabs(m[0] - sun2) <= fmax(3 * se[0], 2e-3 * sun2) && sms_lit > 8000;
+            failed += !ok;
+            printf("manifold huge sun sphere, 2-face slab: analytic %.5f, SMS %.5f +- %.5f, lit %ld%s\n", sun2, m[0], se[0], sms_lit, ok ? "" : "  FAILED");
+            buildSheet(16, 4, -2, 2, -2, 2, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            map_amp = 0.15f, map_freq = 8.0f, bounces = 1, sms_lit = 0;
+            const float wsr = 1e8f, wsin = wsr / 1e9f;
+            lamp_radius = wsr, lamp_glow = 1.0f / (3.14159265f * wsin * wsin);
+            double pm[3], pse[3], psd[3];
+            manifold_on = false; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 16, pm, pse, psd, 1u << 20);
+            manifold_on = true; runRay3(V(0, 0, 0.5f), V(0, 0, -1), 1 << 14, m, se, sd, 1u << 21);
+            const double zb = zOf(m[0], se[0], pm[0], pse[0]);
+            ok = m[0] > 0.05 && zb <= 3 && sms_lit > 8000;
+            failed += !ok;
+            printf("manifold huge sun sphere, bumped sheet: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f), lit %ld%s\n", pm[0], pse[0], m[0], se[0], zb, sms_lit, ok ? "" : "  FAILED");
+            lamp_pos = LAMP, lamp_radius = lamp_glow = 0, lamp_sampled = false, map_amp = map_freq = 0;
+            // (c) Volume vertex skips pass-1 HDRI SMS when fog_sky is false and preserves sky escape energy
+            const Medium haze = {scaled(ONE, 0.5f), scaled(ONE, 0.5f), 0};
+            buildSheet(4, 4, -4, 4, -4, 4, [](float, float) { return 1.0f; }, [](float, float) { return Vector<float, 2>(0, 0); });
+            scene = {{V(0, 0, 0), 4, false, dielectric(1.0f), 1, true, haze}};
+            camera_fog = haze, cdf = true, sun_rad = 50, sky = 0, fog_sky = false, bounces = 2;
+            for (const float rough : {0.0f, 0.05f}) {
+                mesh_mat.roughness = rough;
+                double f_off, f_on, o_se2, e_se2, o_sd2, e_sd2;
+                manifold_on = false; f_off = runRay(V(0, 0, 0.2f), V(0, 0, -1), 1 << 13, e_se2, e_sd2);
+                caster_draws = 0, manifold_on = true; f_on = runRay(V(0, 0, 0.2f), V(0, 0, -1), 1 << 13, o_se2, o_sd2);
+                ok = f_off > 0 && f_on == f_off && caster_draws == 0;
+                failed += !ok;
+                printf("manifold fog_sky=false rough %.2f skips HDRI SMS: off %.5f, on %.5f, draws %ld%s\n", rough, f_off, f_on, caster_draws, ok ? "" : "  FAILED");
+            }
+            mesh_mat.roughness = 0, camera_fog = none, fog_sky = true, bounces = 8;
+            scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
         // A clear ball of 320 faces with the round ball's normals gives each ray that meets it, by its outline too, all of
         // an even sky, but for what circles within past a path's last vertex

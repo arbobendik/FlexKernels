@@ -92,6 +92,8 @@ static const float MANIFOLD_ULPS = 9.5367432e-7f;
 static const float FACE_ROUNDING = 9.5367432e-7f;
 // Pivot stepped while |det| > MANIFOLD_CONDITION |col_1| |col_2|
 static const float MANIFOLD_CONDITION = 1e-6f;
+// Sun spheres of at least this radius are sampled over their visible cone as distant lights (matching BDPT_SUN)
+static const float MANIFOLD_SUN = 1.0e4f;
 // BSDF slot masks: diffuse {3, 4} beside 0, which is a metal's glossy, transmission {1}, reflection {2}, coat {5}
 static const uint4 MANIFOLD_SLOTS = uint4(24u, 2u, 4u, 32u);
 // SMS at an unmixed x: its diffuse slots, else roughness >= MANIFOLD_ROUGH
@@ -2808,8 +2810,9 @@ public struct ManifoldTrail {
 struct ManifoldAim { float3 x; bool is_surface; float3 axis, ref; float3 L_vec; bool is_distant; Hit L_hit; uint most; }
 func manifoldAim(x: float3, is_surface: bool, L_vec: float3, is_distant: bool, L_hit: Hit) -> ManifoldAim {
     let axis: float3 = select(normalize(L_vec - x), L_vec, is_distant);
-    // Sky past two or more casters: the path tracer's
-    return ManifoldAim(x, is_surface, axis, manifoldRef(axis), L_vec, is_distant, L_hit, select(MANIFOLD_CHAIN, 1u, is_distant));
+    // Sky past two or more casters: the path tracer's; distant sun lamps solve full chains
+    return ManifoldAim(x, is_surface, axis, manifoldRef(axis), L_vec, is_distant, L_hit,
+        select(MANIFOLD_CHAIN, 1u, is_distant && L_hit.instance_index == UINT_MAX));
 }
 func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint) -> Hit {
     return scene.sampleManifoldCaster(solve.x, solve.axis, float3(random(rng), random(rng), random(rng)));
@@ -2879,17 +2882,18 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         | kinds.z * uint(v.mixed || v.material.coat_roughness >= MANIFOLD_ROUGH) * MANIFOLD_SLOTS.w;
     if (!(walked && ((v.is_surface && slots != 0u) || (!v.is_surface && manifoldLive(v, c, BOUNCE_VOLUME)))))
         return float3(0.0f);
-    if (is_distant) {
+    if (is_distant && L_hit.instance_index == UINT_MAX) {
         let lobe_0: uint = select(LOBE_REFLECT, LOBE_REFRACT, c.refracting[c.k - 1u]);
         sky_rad = scene.env_map_sample(L_vec, seen_b + c.k,
             lobe_0 | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)) * L_rad;
         if (all(sky_rad == float3(0.0f))) return float3(0.0f);
     }
-    // A light no path meets, a lamp of no size, is SMS's whole, trials without a bound: none through a mapped normal, whose
-    // solutions may be too many to be found again
+    // A light no path meets, a lamp of no size, is SMS's whole, trials without a bound; under a mapped normal, roulette
+    // starts at MANIFOLD_TRIALS so E[trials] <= 2 M + 1 stays small while keeping E[N] = 1 / p exact
     let unmet: bool = !is_distant && L_hit.instance_index == UINT_MAX;
+    var mapped: bool = false;
     for (var i: uint = 0u; i < c.k && unmet && scene.manifoldNormalUsed(); i++) {
-        if (any(scene.manifoldNormal(c.hits[i], 1.0f)[0].xyz != float3(0.0f))) return float3(0.0f);
+        if (any(scene.manifoldNormal(c.hits[i], 1.0f)[0].xyz != float3(0.0f))) mapped = true;
     }
     var det_area: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN] = {};
     if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, det_area, steps)
@@ -2906,6 +2910,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     let last_wo_p: float3 = steps[c.k - 1u].wo_p; let last_d2: float = steps[c.k - 1u].d2;
     if (((L_hidden >> (manifoldKind(c, c.k, true) / 6u)) & 1u) != 0u) return float3(0.0f);
     var L_term: float3 = sky_rad;
+    var sun_dist: float = POW32;
     if (!is_distant) {
         if (L_hit.instance_index == UINT_MAX) L_term = L_rad / (last_d2 * last_d2);
         else {
@@ -2917,6 +2922,16 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
                 float3(0.0f), surf_L.skip);
             L_term = emit_L * L_rad * (abs(facing) / (last_d2 * last_d2));
         }
+        if (all(L_term == float3(0.0f))) return float3(0.0f);
+    } else if (L_hit.instance_index != UINT_MAX) {
+        let light: Light = scene.light(L_hit.instance_index);
+        sun_dist = raySphere(light.position, light.variance, Ray(steps[c.k - 1u].p, last_wo_p), POW32);
+        if (!(sun_dist < POW32)) return float3(0.0f);
+        let surf_L: Surface = scene.lightSurfaceAt(L_hit, steps[c.k - 1u].p + last_wo_p * sun_dist,
+            hash(rng ^ 0x165667b1u), last_wo_p, seen_b + c.k, sun_dist);
+        let emit_L: float3 = select(emitted(scene, surf_L.material.emissive, last_wo_p, surf_L.smooth_n),
+            float3(0.0f), surf_L.skip);
+        L_term = emit_L * L_rad;
         if (all(L_term == float3(0.0f))) return float3(0.0f);
     }
     var f: float3 = throughput * f_x * select(1.0f, 2.0f, sided);
@@ -2950,7 +2965,8 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         p_start = steps[i].p + abs(surf_p.geometry_offset) * select(-steps[i].n_s, steps[i].n_s, along);
         left = hit_star; lobe_p = select(LOBE_REFLECT, LOBE_REFRACT, c.refracting[i]); surface = true;
     }
-    let seg2_len: float = select(shadowLength(L_vec - p_start), POW32, is_distant);
+    let seg2_len: float = select(shadowLength(L_vec - p_start),
+        select(POW32, shadowLength(last_wo_p * sun_dist), L_hit.instance_index != UINT_MAX), is_distant);
     var disk: float = POW32;
     if (L_soft) disk = rayLight(scene.light(L_hit.instance_index), float4(0.0f, 0.0f, 0.0f, 1.0f), float4(0.0f),
         Ray(p_start, last_wo_p), POW32);
@@ -2967,10 +2983,11 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
     manifoldStar(scene, c.k, steps, star, dup_tol2);
+    let sure: uint = select(MANIFOLD_SURE_TRIALS, MANIFOLD_TRIALS, mapped);
     var counted: uint = 0u;
     for (var t: uint = 1u; unmet || t <= MANIFOLD_TRIALS; t++) {
         if (manifoldFinds(scene, solve, c, star, dup_tol2, rng)) break;
-        if (t > MANIFOLD_SURE_TRIALS) {
+        if (t > sure) {
             rng = hash(rng);
             while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
             if (rng % t < 2u) break;
@@ -2979,7 +2996,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     }
     // sum_{s=1..n} w_s = min(n, M) + max(n (n^2 - 1) - M (M^2 - 1), 0) / (3 M (M - 1)), as sum_{s=1..n} s (s - 1) =
     // n (n^2 - 1) / 3
-    let m: float = float(MANIFOLD_SURE_TRIALS); let n: float = float(counted);
+    let m: float = float(sure); let n: float = float(counted);
     return contrib * (1.0f + min(n, m) + max(n * (n * n - 1.0f) - m * (m * m - 1.0f), 0.0f) / (3.0f * m * (m - 1.0f)));
 }
 
@@ -2987,7 +3004,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
 // the share of it manifoldSolve brings, so that a path not found again brings the rest. Its own points are the solution, of
 // the facets m_i = C_i about n_i it met, a smooth face's too, C_i 0 but for the lifts and rounding of its rays
 [noinline] public func manifoldAgain<S: IScene>(scene: S, HELD trail: ManifoldTrail, light: float3, lit: Hit, seed: uint) -> bool {
-    var rng: uint = seed; var L_vec: float3 = light; let is_distant: bool = lit.instance_index == UINT_MAX;
+    var rng: uint = seed; var L_vec: float3 = light; var is_distant: bool = lit.instance_index == UINT_MAX;
     let is_surface: bool = (trail.kind & 1u) != 0u;
     var c: ManifoldChain = {}; c.wavelength = trail.wavelength;
     var from: float3 = trail.x;
@@ -2998,16 +3015,22 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         manifoldCaster(scene, c.hits[i], i, from, false, c, rng);
         c.m[i] = float3(0.0f, 0.0f, 1.0f); from = manifoldPoint(scene, c.hits[i]);
     }
-    // A soft lamp's disk is met, its sphere sampled: where the ray enters it, or from within
-    // leaves it; at the rim, missed by rounding, its nearest point
+    // A huge sun sphere is solved by direction in its cone from x; a soft lamp's disk is met, its sphere sampled
     var held: bool;
-    if (flatLampsFeature() && scene.lampsUsed() && lit.is_point_light == 1u && !is_distant
-        && lightLeaf(scene, scene.lightSlot(lit), held).w == 3u) {
-        let lamp: Light = scene.light(lit.instance_index); let way: float3 = normalize(light - from);
-        let near: float3 = from + dot(lamp.position - from, way) * way - lamp.position; let d2: float = dot(near, near);
-        let r2: float = lamp.variance * lamp.variance; let within: bool = dot(from - lamp.position, from - lamp.position) < r2;
-        L_vec = lamp.position + select(near * (lamp.variance * rsqrt(max(d2, LEAST_NORMAL))),
-            near + select(-1.0f, 1.0f, within) * sqrt(max(r2 - d2, 0.0f)) * way, d2 < r2);
+    if (scene.lampsUsed() && lit.is_point_light == 1u && !is_distant) {
+        let shape: uint = select(0u, lightLeaf(scene, scene.lightSlot(lit), held).w, flatLampsFeature());
+        let lamp: Light = scene.light(lit.instance_index);
+        if (shape == 0u && lamp.variance >= MANIFOLD_SUN) {
+            L_vec = normalize(light - from);
+            if (!(raySphere(lamp.position, lamp.variance, Ray(trail.x, L_vec), POW32) < POW32)) return false;
+            is_distant = true;
+        } else if (shape == 3u) {
+            let way: float3 = normalize(light - from);
+            let near: float3 = from + dot(lamp.position - from, way) * way - lamp.position; let d2: float = dot(near, near);
+            let r2: float = lamp.variance * lamp.variance; let within: bool = dot(from - lamp.position, from - lamp.position) < r2;
+            L_vec = lamp.position + select(near * (lamp.variance * rsqrt(max(d2, LEAST_NORMAL))),
+                near + select(-1.0f, 1.0f, within) * sqrt(max(r2 - d2, 0.0f)) * way, d2 < r2);
+        }
     }
     let solve: ManifoldAim = manifoldAim(trail.x, is_surface, L_vec, is_distant, lit);
     var steps: ManifoldStep[MANIFOLD_CHAIN] = {}; var err2: float; var facing: bool;
@@ -3065,6 +3088,14 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
                     soft = shape == 3u && light.variance > 0.0f;
                     if (light.variance == 0.0f) {
                         L_vec = light.position; L_rad = light.color * light.intensity / prob; ok = true;
+                    } else if (shape == 0u && light.variance >= MANIFOLD_SUN) {
+                        let u1: float = random(rng);
+                        L_vec = sampleSphere(light.position, light.variance, v.x, u1, random(rng));
+                        let pdf: float = prob * sphereDensity(light.position, light.variance, v.x);
+                        if (pdf > 0.0f) {
+                            is_distant = true; L_rad = float3(1.0f / pdf);
+                            L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f); ok = true;
+                        }
                     } else {
                         let z: float = 1.0f - 2.0f * random(rng); let r: float = sqrt(max(1.0f - z * z, 0.0f));
                         let a: float = 2.0f * PI * random(rng); let sn: float3 = float3(r * cos(a), r * sin(a), z);
@@ -3086,7 +3117,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
                     }
                 }
             }
-        } else if (pass == 1u && environmentMapped(scene)) {
+        } else if (pass == 1u && environmentMapped(scene) && (v.is_surface || scene.fogSkyUsed())) {
             let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
             let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random(rng));
             let col: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random(rng));
@@ -3243,7 +3274,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         }
         let manifolds: bool = !subsurface && b < last_b && withinLimits(taken(counts, BOUNCE_VOLUME), limits);
         if (scene.manifoldUsed()) {
-            manifold_state = select(0u, 1u, manifolds);
+            manifold_state = select(0u, select(17u, 1u, scene.fogSkyUsed()), manifolds);
             if (!replay) { trail = {}; trail.x = ray.origin; trail.kind = 0u; }
         }
         if (!replay) {
@@ -3854,14 +3885,15 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             n_dot_v, around);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         let at_caster: bool = scene.manifoldUsed() && !point_light_lighting && scatter && scene.isManifoldCaster(hit);
-        // manifold_state s > 0: chain left x s - 1 casters back; casters s <= MANIFOLD_CHAIN and lights past: SMS only
-        let manifold_from_x: bool = at_caster && manifold_state >= 1u && manifold_state <= MANIFOLD_CHAIN;
+        // manifold_state low nibble s > 0: chain left x s - 1 casters back; bit 4: volume x without fogSkyUsed
+        let m_count: uint = manifold_state & 15u;
+        let manifold_from_x: bool = at_caster && m_count >= 1u && m_count <= MANIFOLD_CHAIN;
         if (scene.manifoldUsed() && !replay && manifold_from_x)
-            trail.at[manifold_state - 1u] = ManifoldPoint(hit.uv, hit.instance_index, hit.triangle_index);
+            trail.at[m_count - 1u] = ManifoldPoint(hit.uv, hit.instance_index, hit.triangle_index);
         let caster_refracting: bool = material.transmission > 0.0f && material.ior != 1.0f;
         let skip_slot: uint = select(6u, select(2u, 1u, caster_refracting), manifold_from_x);
-        // Sky light past one caster is SMS's; past two or more, the path tracer's
-        let sky_skip: uint = select(6u, skip_slot, manifold_state == 1u);
+        // Sky light past one caster is SMS's when x samples sky; past two or more, the path tracer's
+        let sky_skip: uint = select(6u, skip_slot, m_count == 1u && (manifold_state & 16u) == 0u);
         // Emission met, of the surface or a point light, weighted against light sampling at the vertex the ray left
         var emission: float3 = emitted(scene, material.emissive, ray.unit_direction, front_n);
         if (point_light_lighting) {
@@ -3874,9 +3906,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         // Its light past casters: SMS's where a trial finds it again, else this path's at full weight, unresampled
         var unfound: bool = false;
-        if (scene.manifoldUsed() && manifold_state >= 2u && manifoldDraws(scene, hit)) {
+        if (scene.manifoldUsed() && m_count >= 2u && manifoldDraws(scene, hit)) {
             if (!replay && rgb_to_greyscale(emission) > 0.0f) {
-                trail.kind = (trail.kind & 3u) | ((manifold_state - 1u) << 2u); trail.wavelength = wavelength;
+                trail.kind = (trail.kind & 3u) | ((m_count - 1u) << 2u); trail.wavelength = wavelength;
                 unfound = !scene.manifoldRefound(trail, ray.origin, hit, hash(stream(r.seed, b + STREAM_MANIFOLD)));
             }
             if (!unfound) emission = float3(0.0f);
@@ -4467,7 +4499,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             last = !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), lobeRead(prev.lobe));
         }
         // One of casters SMS solves past, whose light samples left their light out, traces it too
-        if (scene.manifoldUsed() && !replay && live && manifold_state >= 2u) last = false;
+        if (scene.manifoldUsed() && !replay && live && (manifold_state & 15u) >= 2u) last = false;
         if (replay && last) {
             return fail;
         }
@@ -4521,11 +4553,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (hit.instance_index == UINT_MAX) {
             var escaped: Shift = fail;
             var dark: bool = false;
-            if (scene.manifoldUsed() && environmentMapped(scene) && manifold_state >= 2u) {
+            let m_esc: uint = manifold_state & 15u;
+            if (scene.manifoldUsed() && environmentMapped(scene) && m_esc >= 2u && (manifold_state & 16u) == 0u) {
                 // Past one caster SMS's where a trial finds it again, else this path's at full weight, unresampled; past
                 // more a last vertex's light sample took it
-                dark = select(!replay && nee_vertex.has(VERTEX_LAST), replay, manifold_state == 2u);
-                if (manifold_state == 2u && !replay) {
+                dark = select(!replay && nee_vertex.has(VERTEX_LAST), replay, m_esc == 2u);
+                if (m_esc == 2u && !replay) {
                     let sky: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, counts, spared);
                     trail.kind = (trail.kind & 3u) | 4u; trail.wavelength = wavelength;
                     // A direction the sky's distribution holds no density of SMS never draws: a world by kinds of rays
