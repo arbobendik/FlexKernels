@@ -457,11 +457,13 @@ func bdptDisk<S: IScene>(scene: S, p: float3, omega: float3) -> float {
 // Density of a light subpath from the sky toward omega through p: P_sky * PDF_environment(omega) * PDF_disk
 func bdptSkyEmission<S: IScene>(scene: S, p: float3, omega: float3) -> float {
     let share: float = asfloat(scene.bdptLights().y);
-    return select(0.0f, share * environmentPdf(scene, omega) * bdptDisk(scene, p, omega), share > 0.0f);
+    if (!(share > 0.0f)) return 0.0f;
+    return share * environmentPdf(scene, omega) * bdptDisk(scene, p, omega);
 }
 // An emitter's shape: a lamp's (c, c + a, c + b), a triangle's corners
 func bdptShape<S: IScene>(scene: S, leaf: uint4, lamp: bool) -> float3x3 {
-    return scene.worldTriangle(leaf.y, select(scene.triangleOffset(leaf.y) + leaf.z, UINT_MAX, lamp));
+    if (lamp) return scene.worldTriangle(leaf.y, UINT_MAX);
+    return scene.worldTriangle(leaf.y, scene.triangleOffset(leaf.y) + leaf.z);
 }
 // A lamp's directions over all: a spot's (its leaf's cone of cosine cos_o about w, -1 for a point lamp's) inside its cone
 // alone, over its share 2 PI (1 - cos_o) / (4 PI) of them
