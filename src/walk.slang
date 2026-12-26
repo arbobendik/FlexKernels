@@ -3996,53 +3996,36 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var skyward: bool = false;
         if (arrived) {
             // The stored path takes over at the reconnection vertex
-            if (!footprint) {
-                return fail;
-            }
+            if (!footprint) return fail;
             // The stored path goes on as it did only from the same spectral state at x_k
-            if (scene.dispersionUsed() && extractBits(r.path, PATH_SPECTRAL, 2u) % 3u != spectral) {
-                return fail;
-            }
-            throughput *= geometry_density;
-            density *= geometry_density;
-            if (k == end && end_type == END_EMIT) {
+            if (scene.dispersionUsed() && extractBits(r.path, PATH_SPECTRAL, 2u) % 3u != spectral) return fail;
+            throughput *= geometry_density; density *= geometry_density;
+            if (k == end && end_type == END_EMIT)
                 return Shift(pathColor(throughput * emission, spectral_weight, wavelength) / r.jac, density / r.jac);
-            }
             // Light sampling at the reconnection vertex replays its random numbers, as the light may have moved
             if (k == end && end_type == END_NEE) {
-                if (!nee || !(rgb_to_greyscale(light.radiance) > 0.0f)) {
-                    return fail;
-                }
+                if (!nee || !(rgb_to_greyscale(light.radiance) > 0.0f)) return fail;
                 return Shift(pathColor(throughput * lit, spectral_weight, wavelength) / r.jac, density / r.jac);
             }
             if (k == end && end_type == END_SKY) {
                 if (!nee || (scene.passesSeen() && extractBits(counts, BOUNCE_TRANSPARENT, 5u)
-                    != extractBits(r.bounces, BOUNCE_TRANSPARENT, 5u))) {
-                    return fail;
-                }
+                    != extractBits(r.bounces, BOUNCE_TRANSPARENT, 5u))) return fail;
                 skyward = true;
-            } else if (nee != (extractBits(r.path, PATH_NEE, 1u) == 1u)) {
-                return fail;
-            }
+            } else if (nee != (extractBits(r.path, PATH_NEE, 1u) == 1u)) return fail;
         } else if (replay && b == stop && (!scatter || (rc != RC_SURFACE && rc != RC_ENV))) {
             if (rc == RC_LIGHT && nee && !footprint && end_type == END_SKY) {
-                if (hair) {
-                    return fail;
-                }
+                if (hair) return fail;
                 skyward = true;
             } else if (rc == RC_LIGHT && nee && !footprint) {
                 // Forced reconnection to the light vertex of next event estimation (Sec. 6.2.3), the point its replayed
                 // random numbers pick again (unit Jacobian)
-                if (!(rgb_to_greyscale(light.radiance) > 0.0f)) {
-                    return fail;
-                }
+                if (!(rgb_to_greyscale(light.radiance) > 0.0f)) return fail;
                 return Shift(pathColor(throughput * lit, spectral_weight, wavelength), 1.0f);
             }
             // A point light met, or emission seen right after a vertex, against its next event estimation
             if (rc == RC_NONE && ((end_type == END_POINT && point_light_lighting)
-                || (end_type == END_EMIT && scatter && !footprint))) {
+                || (end_type == END_EMIT && scatter && !footprint)))
                 return Shift(pathColor(throughput * emission, spectral_weight, wavelength), 1.0f);
-            }
             if (!skyward) return fail;
         } else if (!replay && scatter) {
             if (scene.passUsed()) view<S, REGEN>(scene, r, nee_vertex, sel, pathColor(throughput * emission,
@@ -4051,47 +4034,32 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // Reconnection at this vertex for paths ending here
                 var here: Reservoir = chain;
                 if (RESAMPLE && !sel.sums && !chain_found && footprint) {
-                    here.path = insertBits(insertBits(insertBits(insertBits(chain.path, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
-                    here.path = insertBits(here.path, spectral, PATH_SPECTRAL, 2u);
+                    here.path = reconnectPath(chain.path, b, prev, spectral);
                     here.jac = prev.pdf * geometry_density;
                     // The sky stored there came past shadows that may read the passes before it
                     if (scene.passesSeen()) here.bounces = counts & ~BOUNCE_GUARDS;
                     withReservoirHit(here, hit);
                 }
                 // Emission seen directly carries no randomness to resample, shading adds it
-                if (b > 0u && any(emission != float3(0.0f))) {
-                    // here is the chain but where it reconnects here, which no found chain does; its suffix is replayed, no
-                    // radiance of it stored
-                    let f: float3 = pathColor(throughput * emission, spectral_weight, wavelength);
-                    offerEnd<S, RESAMPLE>(scene, sel, here, END_EMIT, b, f, scale, density);
-                }
-                else if (b == 0u) {
-                    sel.glow += finite(pathColor(throughput * emission, spectral_weight, wavelength));
-                }
-                if (nee && any(lit != float3(0.0f))) {
-                    offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput, light.dir,
-                        light.radiance, throughput * lit, END_NEE, scale, density, spectral_weight, wavelength);
-                }
-                if (skies && any(sky.color != float3(0.0f))) {
-                    offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput, sky.dir,
-                        sky.radiance, throughput * sky.color, END_SKY, scale, density, spectral_weight, wavelength);
-                }
+                if (b > 0u && any(emission != float3(0.0f)))
+                    offerEnd<S, RESAMPLE>(scene, sel, here, END_EMIT, b,
+                        pathColor(throughput * emission, spectral_weight, wavelength), scale, density);
+                else if (b == 0u) sel.glow += finite(pathColor(throughput * emission, spectral_weight, wavelength));
+                if (nee && any(lit != float3(0.0f)))
+                    offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput,
+                        light.dir, light.radiance, throughput * lit, END_NEE, scale, density, spectral_weight, wavelength);
+                if (skies && any(sky.color != float3(0.0f)))
+                    offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput,
+                        sky.dir, sky.radiance, throughput * sky.color, END_SKY, scale, density, spectral_weight, wavelength);
             }
             if (scene.manifoldUsed() && nee && !hair && !at_caster && b < last_b) {
                 var mv: ManifoldVertex = {};
-                mv.x = ray.origin; mv.in_dir = ray.unit_direction;
-                mv.is_surface = true; mv.is_inside = is_inside; mv.mixed = mixed;
-                mv.wavelength = wavelength; mv.surface = surface; mv.material = material;
-                mv.eta = eta; mv.facets = facets; mv.context = context; mv.b = b; mv.last_b = last_b; mv.counts = counts;
-                mv.limits = limits;
-                let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
-                    spectral_weight);
-                if (any(mf != float3(0.0f))) {
-                    if (RESAMPLE && !sel.sums) sel.glow += finite(mf / density);
-                    else offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, chain, footprint, b, counts,
-                        chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale, density,
-                            float3(1.0f), 0.0f);
-                }
+                mv.x = ray.origin; mv.in_dir = ray.unit_direction; mv.is_surface = true; mv.is_inside = is_inside;
+                mv.mixed = mixed; mv.wavelength = wavelength; mv.surface = surface; mv.material = material;
+                mv.eta = eta; mv.facets = facets; mv.context = context; mv.b = b; mv.last_b = last_b;
+                mv.counts = counts; mv.limits = limits;
+                offerManifold<S, RESAMPLE>(scene, sel, chain_found, chain, footprint, b, counts, chain_throughput, mv,
+                    stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight);
             }
         }
         if (replay && skyward) {
@@ -4121,38 +4089,25 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
             }
             if (connect) {
-                if (is_inside != (extractBits(r.path, PATH_INSIDE, 1u) == 1u)) {
-                    return fail;
-                }
-                if (rc == RC_SURFACE) {
-                    reconnection = scene.hitPosition(rc_hit);
-                }
+                if (is_inside != (extractBits(r.path, PATH_INSIDE, 1u) == 1u)) return fail;
+                if (rc == RC_SURFACE) reconnection = scene.hitPosition(rc_hit);
                 // A translucent material's diffuse lobe connects through to the other side of its smooth normal too
                 refracted = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE && dot(surface.smooth_n, select(r.dir, reconnection - ray.origin, rc == RC_SURFACE)) * n_dot_v < 0.0f);
-                if (rc == RC_SURFACE) {
+                if (rc == RC_SURFACE)
                     dir = normalize(reconnection - (ray.origin + surface.geometry_offset * select(1.0f, -1.0f, is_inside != refracted) * liftNormal(scene, surface)));
-                }
                 // The path tracer samples again or mirrors directions sampled to the wrong side of the face, which no density reaches
-                if (!hair && wrongSide(is_inside, refracted, dir, surface.geometry_n)) {
-                    return fail;
-                }
+                if (!hair && wrongSide(is_inside, refracted, dir, surface.geometry_n)) return fail;
             } else if (!arrived) {
-                var bsdf_sampled: SampleBSDF;
-                if (hair) bsdf_sampled = scene.sampleHair(surfaceHair(surface), material.albedo,
+                if (hair) lobe = scene.sampleHair(surfaceHair(surface), material.albedo,
                     material.specular_tint, ray.unit_direction, surface.random_state);
-                else bsdf_sampled = left;
+                else lobe = left;
                 // No closure of any weight, or a hair sample of no density: the path ends
-                if (!(select(closure_total, bsdf_sampled.pdf, hair) > 0.0f)) {
-                    END_PATH(fail);
-                }
+                if (!(select(closure_total, lobe.pdf, hair) > 0.0f)) END_PATH(fail);
                 // Rays sampled to the wrong side of a leaning face are mirrored
-                wrong_side = !hair && wrongSide(is_inside, bsdf_sampled.refracted, bsdf_sampled.unit_direction, surface.geometry_n);
-                if (wrong_side) bsdf_sampled.unit_direction -= 2.0f * dot(bsdf_sampled.unit_direction, surface.geometry_n) * surface.geometry_n;
-                lobe_index = bsdf_sampled.lobe;
-                dir = bsdf_sampled.unit_direction;
-                refracted = bsdf_sampled.refracted;
-                lobe = bsdf_sampled;
-                lobe.pdf = select(bsdf_sampled.pdf, 0.0f, wrong_side);
+                wrong_side = !hair && wrongSide(is_inside, lobe.refracted, lobe.unit_direction, surface.geometry_n);
+                if (wrong_side) lobe.unit_direction -= 2.0f * dot(lobe.unit_direction, surface.geometry_n) * surface.geometry_n;
+                lobe_index = lobe.lobe; dir = lobe.unit_direction; refracted = lobe.refracted;
+                if (wrong_side) lobe.pdf = 0.0f;
                 // Bounced on, a ray has no density for reuse, only its last bounce's against the light samples, in a mix's
                 // closure times its share, as facetsToward weighs them; past a groove's sides each pick is theirs too
                 if ((roughGlassUsed() || scene.reliefUsed()) && lobe.pdf < 0.0f) {
@@ -4235,18 +4190,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
             }
             if (arrived) {
-                if (!inverse_footprint) {
-                    return fail;
-                }
+                if (!inverse_footprint) return fail;
                 if (end_type != END_EMIT && end_type != END_POINT) {
                     // An escape right after x_k is weighted against next event estimation with its new incoming direction
                     var weight: float = 1.0f;
-                    if (k == end && end_type == END_ENV) {
-                        weight = escapeWeight(scene, select(0.0f, mis_pdf, nee), r.dir);
-                    }
-                    if ((k < end || scene.passesSeen()) && !suffixWithin(counts, r.bounces, limits)) {
-                        return fail;
-                    }
+                    if (k == end && end_type == END_ENV) weight = escapeWeight(scene, select(0.0f, mis_pdf, nee), r.dir);
+                    if ((k < end || scene.passesSeen()) && !suffixWithin(counts, r.bounces, limits)) return fail;
                     var f: float3 = throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight;
                     if (scene.dispersionUsed() && extractBits(r.path, PATH_SPECTRAL, 1u) == 1u) {
                         let drawn: float2 = pathWavelength(r);
@@ -4255,23 +4204,15 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     return Shift(f / r.jac, density * lobe.pdf / r.jac);
                 }
                 // The weight of emission depends on the reconnected BSDF, the suffix replays instead of its radiance
-                throughput *= lobe.pdf;
-                density *= lobe.pdf;
+                throughput *= lobe.pdf; density *= lobe.pdf;
             }
             // A replayed path meeting the criteria before x_k is not in the image of the shift
-            if ((replay && b <= stop && footprint && inverse_footprint) || (connect && !rough)) {
-                return fail;
-            }
-            if (connect) {
-                throughput *= lobe.throughput * lobe.pdf;
-                density = lobe.pdf;
-            } else {
-                throughput *= max(lobe.throughput, float3(0.0f));
-            }
+            if ((replay && b <= stop && footprint && inverse_footprint) || (connect && !rough)) return fail;
+            if (connect) { throughput *= lobe.throughput * lobe.pdf; density = lobe.pdf; }
+            else throughput *= max(lobe.throughput, float3(0.0f));
             if (RESAMPLE && !replay && !sel.sums && !chain_found && footprint && inverse_footprint) {
-                chain.path = insertBits(insertBits(insertBits(insertBits(chain.path, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u), prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u);
-                chain.path = insertBits(chain.path, spectral, PATH_SPECTRAL, 2u);
-                chain.path = insertBits(insertBits(chain.path, lobe_index, PATH_LOBE, 3u), select(0u, 1u, nee), PATH_NEE, 1u);
+                chain.path = insertBits(insertBits(reconnectPath(chain.path, b, prev, spectral), lobe_index, PATH_LOBE, 3u),
+                    select(0u, 1u, nee), PATH_NEE, 1u);
                 chain.jac = prev.pdf * geometry_density * lobe.pdf;
                 chain.dir = dir;
                 withReservoirHit(chain, hit);
@@ -4298,17 +4239,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
             }
             // Its bounce by kind, a transparent pass's apart
-            if (!straight && !inner) {
-                counts = taken(counts, bounceKind(lobe_index, through));
-            }
-            if (fullTarget()) {
-                // Omega = 1 / PDF ~= PI * theta^2
-                // => spread += 2 * theta = 2 * sqrt(1 / (PI * PDF)), at most PI; delta lobes keep it
-                spread += select(0.0f, min(2.0f * sqrt(1.0f / (PI * lobe.pdf)), PI), !delta);
-            }
-            if (refracted && !through) {
-                is_inside = !is_inside;
-            }
+            if (!straight && !inner) counts = taken(counts, bounceKind(lobe_index, through));
+            // Omega = 1 / PDF ~= PI * theta^2 => spread += 2 * sqrt(1 / (PI * PDF)), at most PI; delta lobes keep it
+            if (fullTarget()) spread += select(0.0f, min(2.0f * sqrt(1.0f / (PI * lobe.pdf)), PI), !delta);
+            if (refracted && !through) is_inside = !is_inside;
             if (absorbs(scene, surface)) {
                 // The glass's behind its face; before it, what the path came through, unknown where it came from behind
                 if (dot(dir, surface.geometry_n) < 0.0f) extinction_in = glassExtinction(material);
@@ -4326,11 +4260,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 filling = select(sides.fillings.xy, sides.fillings.zw, front);
                 if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
             }
+            let lift_n: float3 = liftNormal(scene, surface);
             ray.unit_direction = dir;
-            ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(1.0f, -1.0f, is_inside != through) * liftNormal(scene, surface);
+            ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(1.0f, -1.0f, is_inside != through) * lift_n;
             if (scene.veiledUsed() && !straight && !unbent) {
                 if (!nee_vertex.has(VERTEX_LIT)) { // No light sample's vertex, its rays start as the path's
-                    nee_vertex.smooth_n = liftNormal(scene, surface);
+                    nee_vertex.smooth_n = lift_n;
                     nee_vertex.offset = select(surface.geometry_offset, - surface.geometry_offset, is_inside != through);
                 }
                 nee_vertex.flags = (nee_vertex.flags & ((1u << VERTEX_KIND) - 1u) & ~VERTEX_VIEWED)
