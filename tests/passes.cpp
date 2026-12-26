@@ -110,6 +110,8 @@ bool fcptPartsApart() { return false; }
 uint32_t HookScene_partingTurn_0(uint32_t) { return 0xFFFFFFFFu; }
 void HookScene_addParting_0(Vector<int32_t, 2>, Vector<float, 4>) {}
 void HookScene_storeParting_0(uint32_t, Vector<float, 4>) {}
+bool fcptForesees(uint32_t) { return false; }
+void HookScene_foretell_0(uint32_t, bool) {}
 // A missed path sees 0.5 at its scale
 static Vector<float, 3> missed_color(0, 0, 0);
 Vector<float, 3> HookScene_missed_0(Vector<int32_t, 2>, Domain, float scale) {

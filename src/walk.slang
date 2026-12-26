@@ -141,6 +141,10 @@ public static const uint KIND_PASSING = 36u;
 // which way it goes hangs on what they share, and one path, not up to three. Past a scattering in a volume or a diffuse
 // bounce P_d never ends for its colors' parting: what they light there is blurred, and P_l alone left red, green and blue
 // specks all over a dark sea floor lit through bottles.
+// Regenerating, a host may foresee from a pixel's earlier samples (foresees) that P_d would end there: the path then takes l
+// at its first dispersive facet, before any diffuse or volume bounce, and walks as P_l alone, no path thrown away. As
+// unbiased where that hangs on earlier samples only and holds for a turn and all the samples it stands for, turns weighing
+// as many as they stand for: such a turn's parting is 0, its samples' light whole, and any mix of the two kinds is right.
 // Every 4th: from 1 to 8 at walls of 3.5 mm each less noise by the rays traced, but 8 leaves five times 4's colored specks
 public static const uint DISPERSION_EVERY = 4u;
 // The sun's diameter is 0.0093: past it P_d and P_l seldom meet one light, and their difference is noise
@@ -1281,6 +1285,10 @@ public interface IScene {
         return SampleBSDF();
 #endif
     }
+    // Of a regenerating launch: whether item's pixel's paths part too wide past dispersive glass, by its samples of earlier
+    // launches; what a path of it tells: that it met such glass, then that it parted too wide
+    public bool foresees(uint item) { return false; }
+    public void foretell(uint item, bool wide) {}
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_DECL, SCENE_DECL_CUDA, SCENE_DECL)
     public bool regenerates() { return false; }
@@ -1338,6 +1346,8 @@ public struct HookScene : IScene {
     SCENE_HOOK(uint, partingTurn, (uint k), "0xFFFFFFFFu", "fcptPartingTurn($0)", override)
     SCENE_HOOK(void, addParting, (int2 p, float4 parting), "_ = $1", "fcptAddParting($0, $1)", override)
     SCENE_HOOK(void, storeParting, (uint item, float4 parting), "_ = $1", "fcptStoreParting($0, $1)", override)
+    SCENE_BOOL(bool, foresees, (uint item), false, "fcptForesees($0)", override)
+    SCENE_HOOK(void, foretell, (uint item, bool wide), "", "fcptForetell($0, $1)", override)
     SCENE_CUDA(Shift, walkRegenCallable, (Domain dom, Reservoir r, float scale, inout Selection sel), "fcptWalkRegen($0, $1, $2, $3)", override)
 #ifdef FK_WAVE
     SCENE_WAVE(SCENE_CUDA)
@@ -3922,7 +3932,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && surfaceDispersive(surface)) {
             let past_k: bool = select(RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
                 rc == RC_SURFACE && b > k, replay);
-            let alone: bool = !any(parting != float3(0.0f)) && past_k;
+            var alone: bool = !any(parting != float3(0.0f)) && past_k;
+            if (REGEN && !replay && !any(parting != float3(0.0f))
+                && (counts & (31u << BOUNCE_VOLUME | 31u << BOUNCE_DIFFUSE)) == 0u) {
+                scene.foretell(sel.random_state, false);
+                alone = scene.foresees(sel.random_state);
+                // Its parting followed beside it, so that it tells of it as P_d does
+                if (alone) parting = float3(LEAST_NORMAL);
+            }
             if (alone) {
                 let drawn: float2 = pathWavelength(r);
                 wavelength = drawn.x;
@@ -4460,13 +4477,22 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // P_d ends
             if (scene.dispersionUsed() && any(parting != float3(0.0f)) && !straight) {
                 if (hair || rough || spread_out || bounced > 0.0f) parting = float3(LEAST_NORMAL);
-                else parting = partingPast(parting, ray.unit_direction, dir, refracted, eta, material);
+                else if (REGEN && wavelength > 0.0f) {
+                    // Beside a path at one wavelength that line's glass, F as far from it as from d
+                    var own: Material = material;
+                    own.ior = dispersedIor(material.ior, material.dispersion, wavelength);
+                    parting = partingPast(parting, ray.unit_direction, dir, refracted, eta, own);
+                } else parting = partingPast(parting, ray.unit_direction, dir, refracted, eta, material);
                 // Along a facet's normal, or mirrored by it, exactly 0, which stands for no glass met
                 if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
                 if (refracted && is_inside && dot(parting, parting) > DISPERSION_APART * DISPERSION_APART
                     && (counts & (31u << BOUNCE_VOLUME | 31u << BOUNCE_DIFFUSE)) == 0u) {
-                    if (!replay) fail.jac = 2.0f;
-                    END_PATH(fail);
+                    if (REGEN && !replay) scene.foretell(sel.random_state, true);
+                    if (!REGEN || wavelength == 0.0f) {
+                        if (!replay) fail.jac = 2.0f;
+                        END_PATH(fail);
+                    }
+                    parting = float3(0.0f);
                 }
             }
             // Its bounce by kind, a transparent pass's apart
