@@ -88,6 +88,13 @@ public struct BdptVertex {
     public uint counts;
 }
 [ForceInline] func bdptIsMedium(HELD v: BdptVertex) -> bool { return v.instance_index == UINT_MAX; }
+// Where the camera's rays aim from a scattering vertex in a medium (samplePhaseAimed), as from the path tracer's: its lobe,
+// of the point alone, so that both subpaths ask one density of it. A light vertex keeps it in what only surfaces have
+[ForceInline] func bdptAim<S: IScene>(scene: S, p: float3, g: float) -> float4 {
+    if (!scene.aimUsed() || withinSubsurface(scene, g)) return float4(0.0f);
+    return scene.aim(p);
+}
+[ForceInline] func bdptAimOf(HELD v: BdptVertex) -> float4 { return float4(v.uv, v.distance, asfloat(v.triangle_index)); }
 
 // A vertex as the light tree samples from it: its point, its smooth and geometry normals and lift (all 0 in a medium),
 // light all around it
@@ -298,12 +305,16 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     return density;
 }
 
-// A vertex's forward and reverse MIS densities by the kind of bounce, a phase function's symmetric
-[noinline] func bdptVertexDensities(HELD surface: Surface, medium: bool, g: float, in_dir: float3, out_dir: float3,
+// A camera vertex's in a medium keeps its aim where a surface has its smooth normal and offset
+[ForceInline] func bdptAimAt(HELD surface: Surface) -> float4 { return float4(surface.smooth_n, surface.geometry_offset); }
+// A vertex's forward and reverse MIS densities by the kind of bounce, a phase function's symmetric but for the camera's
+// aim, which a medium's vertex has forward, asked for the camera's alone
+[noinline] func bdptVertexDensities<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, in_dir: float3, out_dir: float3,
     hero: float, out forward: float3, out reverse: float3) {
     if (medium) {
         forward = float3(phaseHG(g, dot(in_dir, out_dir)), 0.0f, 0.0f);
         reverse = forward;
+        if (scene.aimUsed()) forward.x = aimedPdf(scene, bdptAimAt(surface), reverse.x, out_dir);
         return;
     }
     for (var k: uint = 0u; k < 2u; k++) {
@@ -563,11 +574,12 @@ func bdptLightTerms<S: IScene>(scene: S, HELD vertex: BdptVertex, origin: float3
         let phase: float = phaseHG(vertex.g_size, dot(in_dir, vertex.l));
         forward = float3(phase, 0.0f, 0.0f);
         reverse = forward;
+        if (scene.aimUsed()) reverse.x = aimedPdf(scene, bdptAimOf(vertex), phase, vertex.l);
         nee = BdptNee(vertex.p, float3(0.0f), float3(0.0f), 0.0f, true);
         return float3x3(float3(phase), float3(0.0f), float3(0.0f));
     }
     let surface: Surface = bdptShade(scene, vertex, origin, in_dir);
-    bdptVertexDensities(surface, false, 0.0f, - vertex.l, - in_dir, hero, forward, reverse);
+    bdptVertexDensities(scene, surface, false, 0.0f, - vertex.l, - in_dir, hero, forward, reverse);
     nee = bdptSurfaceNee(surface, vertex.p, in_dir);
     return bdptTerms(surface, in_dir, vertex.l, hero) / abs(dot(surface.geometry_n, vertex.l));
 }
@@ -1126,8 +1138,11 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             if (count == 1u) counts = select(counts - min(counts, 1u << BOUNCE_TRANSPARENT), 0u, sampled.pdf > 0.0f);
             var factor: float3 = float3(1.0f);
             if (bdptIsMedium(lights[yi])) {
-                // dVC = Mis(1 / PDF) * (dVC * Mis(PDF) + dVCM), dVCM = Mis(1 / PDF), the phase symmetric
-                dvc = bdptRoot(dvc * sampled.pdf, bdptFirst(scene, lights[yi], count, BdptNee(lights[yi].p,
+                // dVC = Mis(1 / PDF) * (dVC * Mis(PDF_camera) + dVCM), dVCM = Mis(1 / PDF), the phase symmetric but for
+                // the camera's aim
+                var camera_pdf: float = sampled.pdf;
+                if (scene.aimUsed()) camera_pdf = aimedPdf(scene, bdptAimOf(lights[yi]), sampled.pdf, lights[yi].l);
+                dvc = bdptRoot(dvc * camera_pdf, bdptFirst(scene, lights[yi], count, BdptNee(lights[yi].p,
                     float3(0.0f), float3(0.0f), 0.0f, true), start)) / sampled.pdf;
                 dvcm = 1.0f / sampled.pdf;
                 if (count >= 2u) counts = counted(counts, BOUNCE_VOLUME);
@@ -1147,7 +1162,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
                 if (sampled.pdf > 0.0f) {
                     var forward_d: float3;
                     var reverse_d: float3;
-                    bdptVertexDensities(surface, false, 0.0f, - lights[yi].l, o, hero, forward_d, reverse_d);
+                    bdptVertexDensities(scene, surface, false, 0.0f, - lights[yi].l, o, hero, forward_d, reverse_d);
                     let forward: float = forward_d[kind];
                     if (!(forward > 0.0f)) break;
                     // dVC = Mis(cos_out / PDF_forward) * (dVC * Mis(PDF_reverse) + dVCM), dVCM = Mis(1 / PDF_forward)
@@ -1180,6 +1195,12 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             count++;
             lights[count - 1u] = BdptVertex(float2(0.0f), UINT_MAX, 0u, POW32, p, - ray.unit_direction, beta,
                 dvcm, dvc, v_state, medium.g, v_counts);
+            if (scene.aimUsed()) {
+                let aim: float4 = bdptAim(scene, p, medium.g);
+                lights[count - 1u].uv = aim.xy;
+                lights[count - 1u].distance = aim.z;
+                lights[count - 1u].triangle_index = asuint(aim.w);
+            }
             if (count >= most) break;
             var phase_pdf: float;
             let out_dir: float3 = samplePhase(medium.g, ray.unit_direction, v_state, phase_pdf);
@@ -1338,7 +1359,9 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
     wavelength: float, competing: bool) -> float3 {
     if (medium) {
         let phase: float = phaseHG(g, dot(in_dir, light.dir));
-        return light.radiance * phase * powerHeuristic(light.density, select(0.0f, phase, competing
+        var pdf: float = phase;
+        if (scene.aimUsed()) pdf = aimedPdf(scene, bdptAimAt(surface), phase, light.dir);
+        return light.radiance * phase * powerHeuristic(light.density, select(0.0f, pdf, competing
             && light.density > 0.0f));
     }
     if (bdptHairy(scene, surface)) return hairLight(scene, surface, in_dir, light, competing);
@@ -1412,7 +1435,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                 let emission: float = bdptEmission(scene, light.emitter, light.emitter_point, p, - l, cos_light);
                 let cos_z: float = select(abs(dot(nee.geometry_n, l)), 1.0f, medium);
                 var reverse: float3 = float3(0.0f);
-                if (!hair) bdptVertexDensities(surface, medium, g, in_dir, l, hero, forward, reverse);
+                if (!hair) bdptVertexDensities(scene, surface, medium, g, in_dir, l, hero, forward, reverse);
                 for (var k: uint = 0u; k < kinds; k++) {
                     if (all(f[k] == float3(0.0f))) {
                         continue;
@@ -1472,7 +1495,9 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                     else met = skyPast(scene, p, surface, is_inside, dir);
                 }
                 if (scene.fogSkyUsed() && medium) {
-                    walked *= skyPhase(scene, g, in_dir, dir, competing && met == 0u, float4(0.0f));
+                    var aim: float4 = float4(0.0f);
+                    if (scene.aimUsed()) aim = bdptAimAt(surface);
+                    walked *= skyPhase(scene, g, in_dir, dir, competing && met == 0u, aim);
                     if (scene.worldReadsPath()) walked *= scene.env_map_sample(dir, b, LOBE_DIFFUSE);
                 } else {
                     walked *= bdptWalkedSky(scene, surface, in_dir, dir, pdf, hero, is_inside, competing && met == 0u,
@@ -1484,7 +1509,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
         if (weighed && any(radiance > float3(0.0f))) {
             let cos_z: float = select(abs(dot(nee.geometry_n, dir)), 1.0f, medium);
             var reverse: float3 = float3(0.0f);
-            if (!hair) bdptVertexDensities(surface, medium, g, in_dir, dir, hero, forward, reverse);
+            if (!hair) bdptVertexDensities(scene, surface, medium, g, in_dir, dir, hero, forward, reverse);
             let emission: float = bdptSkyEmission(scene, p, dir);
             for (var k: uint = 0u; k < kinds; k++) {
                 if (all(f[k] == float3(0.0f))) {
@@ -1548,7 +1573,7 @@ func bdptJoin<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float
     let told: uint = bdptEdge(scene, start, limits, p + nee.offset * lift_z, lift_y, context.own, joined);
     var camera_forward: float3;
     var camera_reverse: float3;
-    bdptVertexDensities(surface, medium, g, in_dir, e, hero, camera_forward, camera_reverse);
+    bdptVertexDensities(scene, surface, medium, g, in_dir, e, hero, camera_forward, camera_reverse);
     let first: float = bdptFirst(scene, y, y_index, light_nee, start);
     var color: float3 = float3(0.0f);
     for (var kz: uint = 0u; kz < select(3u, 1u, medium); kz++) {
@@ -1667,6 +1692,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     var parting: float3 = float3(0.0f);
     // The t of the last lamp gone past
     var lamps_t: uint = 0u;
+    // Whether the ray was aimed at the sun, and refracted alone since
+    var aimed: bool = false;
     // Whether the vertex left is hair, or one whose facets or groove the ray bounced on in, which no light subpath joins: no
     // strategy but the light sample there shares what the ray off it meets
     var apart: bool = false;
@@ -1743,15 +1770,29 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             dvcm *= select(dot(p - prev.p, p - prev.p), 0.0f, apart);
             apart = false;
             let nee: BdptNee = BdptNee(p, float3(0.0f), float3(0.0f), 0.0f, true);
+            var aim: float4 = float4(0.0f);
+            if (scene.aimUsed()) {
+                aim = bdptAim(scene, p, medium.g);
+                joining.surface.smooth_n = aim.xyz;
+                joining.surface.geometry_offset = aim.w;
+            }
             bdptQueue(joining, true, medium.g, nee, in_dir, ShadowContext(medium.extinction, medium.extinction,
                 uint4(filling, filling), in_dir, depth, lobe, false, collision, 0.0f, noHit(), false), address, lobe,
                 beta, dvcm, false, filling, medium.extinction, counts, t);
             pending = true;
             var phase_pdf: float;
-            let out_dir: float3 = samplePhase(medium.g, in_dir, address, phase_pdf);
-            shift_pending = true; shift_first = dvcm / phase_pdf; shift_scale = 1.0f;
+            // No roulette of an aimed ray while it refracts alone, as the walk's: its throughput is small by its density alone
+            var out_dir: float3;
+            shift_scale = 1.0f;
+            if (scene.aimUsed()) {
+                out_dir = samplePhaseAimed(scene, medium.g, in_dir, aim, address, phase_pdf, aimed);
+                shift_scale = phaseHG(medium.g, dot(in_dir, out_dir)) / phase_pdf;
+                beta *= shift_scale;
+            } else out_dir = samplePhase(medium.g, in_dir, address, phase_pdf);
+            shift_pending = true; shift_first = dvcm / phase_pdf;
             dvcm = 1.0f / phase_pdf;
-            let survival: float = survivalProbability(abs(beta), 1.0f);
+            var survival: float = survivalProbability(abs(beta), 1.0f);
+            if (scene.aimUsed() && aimed && survival > 0.0f) survival = 1.0f;
             if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) {
                 finished = true;
                 continue;
@@ -2007,7 +2048,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (sampled.pdf > 0.0f) {
             var forward_d: float3;
             var reverse_d: float3;
-            bdptVertexDensities(joining.surface, false, 0.0f, in_dir, out_dir, hero, forward_d, reverse_d);
+            bdptVertexDensities(scene, joining.surface, false, 0.0f, in_dir, out_dir, hero, forward_d, reverse_d);
             let forward: float = forward_d[kind / 6u];
             if (!(forward > 0.0f)) {
                 finished = true;
@@ -2026,7 +2067,11 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             apart = true;
         }
         beta *= max(sampled.throughput * total, float3(0.0f));
-        let survival: float = survivalProbability(abs(beta), 1.0f);
+        var survival: float = survivalProbability(abs(beta), 1.0f);
+        if (scene.aimUsed()) {
+            aimed = aimed && sampled.lobe == LOBE_REFRACT;
+            if (aimed && survival > 0.0f) survival = 1.0f;
+        }
         if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) {
             finished = true;
             continue;
