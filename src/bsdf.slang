@@ -207,15 +207,19 @@ __extern_cpp public struct ToonProfile {
 
 // What reads a table is one function in SPIR-V, where every read fills an array of its own with the whole of it: copied into
 // each call, tables came to half a million numbers in a program, and to most of the memory compiling it took
-// And there such a function's material comes by one place of the thread's: as an argument each of 272 calls kept a copy of its
-// own in the frame of the bidirectional program, 48 of its 59 KB a thread
 #ifdef FK_NOISE_LINKED
 #define TABLED(ELSEWHERE) [noinline]
+#else
+#define TABLED(ELSEWHERE) ELSEWHERE
+#endif
+// And there such a function's material comes by one place of the thread's: as an argument each of 272 calls kept a copy of its
+// own in the frame of the bidirectional program, 48 of its 59 KB a thread. In that program alone: path tracing, whose frame
+// is small, never came back by it on NVIDIA's driver from a scene with a coat, a sheen and a brushed metal (Xid 109)
+#if defined(FK_NOISE_LINKED) && defined(FK_BDPT)
+#define LENT
 static Material lent_material;
 [ForceInline] public void lend(Material material) { lent_material = material; }
 [ForceInline] public Material lent() { return lent_material; }
-#else
-#define TABLED(ELSEWHERE) ELSEWHERE
 #endif
 
 // SHEEN_ALBEDO nodes per side, least sheen_roughness
@@ -1239,7 +1243,7 @@ static const float LAYER_NODES[8] = {0.068371f, 0.287131f, 0.624548f, 0.917471f,
 static const float LAYER_WEIGHTS[8] = {0.018633f, 0.170167f, 0.436017f, 0.375182f, 0.013621f, 0.100178f, 0.349875f, 0.536326f};
 static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.9238795f};
 static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
-#ifdef FK_NOISE_LINKED
+#ifdef LENT
 [ForceInline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
     lend(material);
     return layersMeanLent(r, n_i, coat_frame);
@@ -1305,14 +1309,14 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     let alpha: float = material.roughness * material.roughness;
     if (!layered && (!anisotropyUsed() || material.anisotropy == 0.0f || !(alpha > 0.0f)))
         return float3(glossLight(r, alpha, mu));
-#ifdef FK_NOISE_LINKED
+#ifdef LENT
     lend(material);
     return layersLightLent(w, l, n_i, mu);
 #else
     return layersLightSlow(w, l, n_i, mu, coldCopy(material));
 #endif
 }
-#ifdef FK_NOISE_LINKED
+#ifdef LENT
 [noinline] func layersLightLent(w: Weights, l: float3, n_i: float3, mu: float) -> float3 {
     let material: Material = lent();
 #else
@@ -1397,7 +1401,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         / sqrt(max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL)));
 }
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
-#ifdef FK_NOISE_LINKED
+#ifdef LENT
 [ForceInline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
     lend(material);
     return metalUnderLent(v, l, n_i, known);
@@ -1731,7 +1735,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     return velvetUsed() && material.velvet > 0.0f;
 }
 
-#ifdef FK_NOISE_LINKED
+#ifdef LENT
 [ForceInline] func sheenRow(material: Material) -> SheenRow {
     lend(material);
     return sheenRowLent();
