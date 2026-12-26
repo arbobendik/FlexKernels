@@ -16,7 +16,7 @@ public static const uint NOISE_LAYERS = 32u;
 public static const uint NOISE_UNBOUND = 0xFFFFFFFFu;
 
 // Random variables of a vertex, each its own texel offset, a pair's second member channel 1 of its first's texel,
-// named by the first alone; 12 and 13 are free
+// named by the first alone; 13 is free
 public static const uint NOISE_SECOND = 0x80000000u;
 public static const uint NOISE_HALF_1 = 0u;
 public static const uint NOISE_COAT_1 = 1u;
@@ -30,6 +30,7 @@ public static const uint NOISE_RR = 8u;
 public static const uint NOISE_COVERAGE = 9u;
 public static const uint NOISE_FLIGHT = 10u;
 public static const uint NOISE_PHASE_1 = 11u;
+public static const uint NOISE_AIM = 12u;
 // Random variables of a path, read at bounce 0 past the vertex's
 public static const uint NOISE_CAMERA_X = 14u;
 public static const uint NOISE_LENS_X = 15u;
