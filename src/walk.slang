@@ -684,9 +684,7 @@ float interpolate(float a, float b, float t) {
     let sin_theta_x: float = select(sin_theta_w * node.cos_theta_o - cos_theta_w * sin_theta_o, 0.0f, cos_theta_w > node.cos_theta_o);
     let cos_theta_p: float = cosSubClamped(sin_theta_x, cos_theta_x, sin_theta_b, cos_theta_b);
     // theta_p >= theta_e = PI / 2 => no light
-    if (cos_theta_p <= 0.0f) {
-        return 0.0f;
-    }
+    if (cos_theta_p <= 0.0f) return 0.0f;
     let cos_theta_i: float = - dot(wi, normal);
     var facing: float = 1.0f;
     if (dot(normal, normal) != 0.0f) facing = cosSubClamped(sine(cos_theta_i), cos_theta_i, sin_theta_b, cos_theta_b);
@@ -704,9 +702,7 @@ float interpolate(float a, float b, float t) {
 // One step down the light tree by the children's importance, pick rescaled
 [CudaDeviceExport] public func pickChild(first: LightBounds, second: LightBounds, p: float3, normal: float3, inout pick: float, inout probability: float) -> uint {
     let shares: float2 = float2(importance(first, p, normal), importance(second, p, normal));
-    if (shares.x == 0.0f && shares.y == 0.0f) {
-        return 2u;
-    }
+    if (shares.x == 0.0f && shares.y == 0.0f) return 2u;
     let total: float = shares.x + shares.y;
     let child: uint = uint(shares.y > 0.0f && pick * total >= shares.x);
     pick = min((pick * total - float(child) * shares.x) / select(shares.x, shares.y, child == 1u), 0.99999994f);
@@ -730,11 +726,8 @@ float interpolate(float a, float b, float t) {
 [CudaDeviceExport] public func sphereDensity(center: float3, radius: float, p: float3) -> float {
     // sin^2(theta_max) = radius^2 / distance^2
     let sin2: float = radius * radius / dot(center - p, center - p);
-    if (sin2 >= 1.0f) {
-        return 0.25f / PI;
-    }
-    // 1 - cos_theta_max = sin^2 / (1 + cos_theta_max)
-    // => PDF = (1 + cos_theta_max) / (2 * PI * sin^2)
+    if (sin2 >= 1.0f) return 0.25f / PI;
+    // 1 - cos_theta_max = sin^2 / (1 + cos_theta_max) => PDF = (1 + cos_theta_max) / (2 * PI * sin^2)
     return (1.0f + sqrt(1.0f - sin2)) / (2.0f * PI * sin2);
 }
 
@@ -755,22 +748,11 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
     let tca: float = dot(L, ray.unit_direction);
     let perp: float3 = L - tca * ray.unit_direction;
     let d2: float = dot(perp, perp);
-    if (d2 > radius * radius) {
-        return POW32;
-    }
-
+    if (d2 > radius * radius) return POW32;
     let thc: float = sqrt(radius * radius - d2);
-    let t0: float = tca - thc;
-    let t1: float = tca + thc;
-
-    if (t0 > BIAS && t0 < max_len) {
-        return t0;
-    }
-
-    if (t1 > BIAS && t1 < max_len) {
-        return t1;
-    }
-
+    let t0: float = tca - thc; let t1: float = tca + thc;
+    if (t0 > BIAS && t0 < max_len) return t0;
+    if (t1 > BIAS && t1 < max_len) return t1;
     return POW32;
 }
 
@@ -787,23 +769,16 @@ func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float
 // before the ray's origin, where it was last bent, an ellipse; else its sphere
 [CudaDeviceExport] public func rayLight(light: Light, a_row: float4, b_row: float4, ray: Ray, max_len: float,
     gone: float = 0.0f) -> float {
-    let a: float3 = a_row.xyz;
-    let b: float3 = b_row.xyz;
+    let a: float3 = a_row.xyz; let b: float3 = b_row.xyz;
     let to_light: float3 = light.position - ray.origin;
     let soft: bool = !(dot(a, a) > 0.0f) && a_row.w > 0.0f && light.variance > 0.0f;
-    if (!(dot(a, a) > 0.0f) && !soft) {
-        return raySphere(light.position, light.variance, ray, max_len);
-    }
+    if (!(dot(a, a) > 0.0f) && !soft) return raySphere(light.position, light.variance, ray, max_len);
     var n: float3 = to_light + gone * ray.unit_direction;
     if (!soft) n = cross(a, b);
     let facing: float = dot(ray.unit_direction, n);
-    if (!(facing > 0.0f)) {
-        return POW32;
-    }
+    if (!(facing > 0.0f)) return POW32;
     let t: float = dot(to_light, n) / facing;
-    if (!(t > BIAS && t < max_len)) {
-        return POW32;
-    }
+    if (!(t > BIAS && t < max_len)) return POW32;
     let p: float3 = ray.origin + t * ray.unit_direction - light.position;
     if (soft) return select(POW32, t, dot(p, p) <= light.variance * light.variance);
     let uv: float2 = float2(dot(p, a) / dot(a, a), dot(p, b) / dot(b, b));
@@ -1585,9 +1560,7 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
         n = select(n + 1u, second, child == 1u);
         leaf = scene.lightNode(n);
     }
-    if (probability == 0.0f || (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f))) {
-        return sample;
-    }
+    if (probability == 0.0f || (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f))) return sample;
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
     var shadow: float3;
@@ -1618,9 +1591,7 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
         }
     } else {
         var triangle_index: uint = UINT_MAX;
-        if (!lamp) {
-            triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-        }
+        if (!lamp) triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
         let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v); about t[0] on a rectangle at
         // (2 * u - 1, 2 * v - 1), on an ellipse at sqrt(u) (cos, sin)(2 * PI * v)
@@ -1628,15 +1599,11 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
         var uv: float2;
         let point: float3 = shapePoint(t, shape, random_uv, uv);
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
-        if (lamp && !(dot(normal, point - origin) > 0.0f)) {
-            return sample;
-        }
+        if (lamp && !(dot(normal, point - origin) > 0.0f)) return sample;
         if (sided) {
             lift_n = smooth_n * sign(dot(geometry_n, point - origin));
             start = origin + geometry_offset * lift_n;
-        } else if (!(dot(smooth_n, point - origin) > 0.0f)) {
-            return sample;
-        }
+        } else if (!(dot(smooth_n, point - origin) > 0.0f)) return sample;
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
         emitter_point = point;
         sample.dir = normalize(point - start);
@@ -2198,11 +2165,8 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD_SURF surface
 // target, so the sky sample's own code stays main's
 [noinline] func skyColor<S: IScene>(scene: S, dir: float3, terms: float3[6], pdfs: float[6], depth: uint) -> float3 {
     var color: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f && any(terms[i] != float3(0.0f))) {
-            color += terms[i] * scene.env_map_sample(dir, depth, slotLobe(i));
-        }
-    }
+    for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f && any(terms[i] != float3(0.0f)))
+        color += terms[i] * scene.env_map_sample(dir, depth, slotLobe(i));
     return color;
 }
 
@@ -2215,9 +2179,7 @@ func skyPhase<S: IScene>(scene: S, g: float, in_dir: float3, dir: float3, compet
 
 // w = PDF_lobe / (PDF_lobe + PDF_env), 1 for delta lobes and without environment sampling
 func escapeWeight<S: IScene>(scene: S, pdf: float, dir: float3) -> float {
-    if (pdf <= 0.0f || !environmentMapped(scene)) {
-        return 1.0f;
-    }
+    if (pdf <= 0.0f || !environmentMapped(scene)) return 1.0f;
     return pdf / (pdf + environmentPdf(scene, dir));
 }
 
@@ -4423,27 +4385,17 @@ func centerOf<S: IScene>(scene: S, p: int2, previous: bool) -> Domain {
 // not summing to 1
 public func temporalNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
     let dom: Domain = centerOf(scene, p, false);
-    if (previousValid(scene, p) && sameDomain(centerOf(scene, p, true), dom)) {
-        return p;
-    }
+    if (previousValid(scene, p) && sameDomain(centerOf(scene, p, true), dom)) return p;
     // A center past every surface sees infinity, where samples of the pixel may still hit: a point of its ray does where
     // rays are parallel, their cone's spread 0; a blind pixel, its spread below 0, or one of no ray finds none
     let missed: bool = dom.hit.instance_index == UINT_MAX;
-    if (missed && (dom.spread < 0.0f || dom.hit.distance == 0.0f)) {
-        return int2(-1);
-    }
+    if (missed && (dom.spread < 0.0f || dom.hit.distance == 0.0f)) return int2(-1);
     let q: int2 = int2(floor(scene.pixelOf(select(dom.x1, dom.x0 + POW32 * (dom.x1 - dom.x0),
         missed && dom.spread > 0.0f), true)));
-    if (!previousValid(scene, q)) {
-        return int2(-1);
-    }
-    if (missed) {
-        return q;
-    }
+    if (!previousValid(scene, q)) return int2(-1);
+    if (missed) return q;
     let previous: Domain = centerOf(scene, q, true);
-    if (previous.hit.instance_index == dom.hit.instance_index && distance(previous.x1, dom.x1) <= dom.hit.distance * 8.0f / float(scene.renderSize().x)) {
-        return q;
-    }
+    if (previous.hit.instance_index == dom.hit.instance_index && distance(previous.x1, dom.x1) <= dom.hit.distance * 8.0f / float(scene.renderSize().x)) return q;
     let dual: int2 = int2(floor(float2(p + q) + 1.0f - scene.pixelOf(previous.x1, false)));
     return select(int2(-1), dual, previousValid(scene, dual));
 }
@@ -4752,18 +4704,15 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
             color = float3(0.0f);
             sel.random_state = scene.takeItem();
         }
-        if (sel.random_state == UINT_MAX) {
-            return false;
-        }
+        if (sel.random_state == UINT_MAX) return false;
         let pixel: uint = sel.random_state % (size.x * size.y);
         let p: int2 = int2(int(pixel % size.x), int(pixel / size.x));
         var dom: Domain = {};
         w = select(0.0f, 1.0f, scene.currentDomain(p, dom));
         // The item's sample k of the pixel, as restir_initial's of frame + sample at one path per pixel
         let k: uint = scene.frame() + sel.random_state / (size.x * size.y);
-        if (scene.dispersionUsed() && scene.partsApart() && !again) {
+        if (scene.dispersionUsed() && scene.partsApart() && !again)
             scene.storeParting(sel.random_state, float4(float3(0.0f), select(0.0f, w, partingDue(scene, k))));
-        }
         if (w > 0.0f && beginPath(scene, p, pixel, k, dom, scale, r, path, color)) {
             if (again) r.path = part;
             return true;
@@ -4792,15 +4741,11 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
     var r: Reservoir;
     var path: Domain;
     // Past dispersive glass a sample's next part is one turn more of this loop, the samples' light before it apart
-    var before: float3 = float3(0.0f);
-    var glow: float3 = float3(0.0f);
-    var again: bool = false;
+    var before: float3 = float3(0.0f); var glow: float3 = float3(0.0f); var again: bool = false;
     for (var i: uint = 0u; i < scene.samples(); i += select(1u, 0u, again)) {
         let k: uint = scene.frame() * scene.samples() + i;
         if (!again && partingDue(scene, k)) scene.addParting(p, float4(0.0f, 0.0f, 0.0f, 1.0f));
-        if (!again && !beginPath(scene, p, pixel, k, dom, scale, r, path, seen)) {
-            continue;
-        }
+        if (!again && !beginPath(scene, p, pixel, k, dom, scale, r, path, seen)) continue;
         let end: float = passWalk<S, STORE>(scene, path, r, false, scale, initial).jac;
         if (scene.dispersionUsed()) {
             var told: float3 = float3(0.0f);
@@ -4808,21 +4753,11 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
             again = (next & PART_NEXT) != 0u;
             if (next == PART_TOLD) scene.addParting(p, float4(told, 0.0f));
             else if (next != 0u && next != PART_NEXT) seen += told * scale;
+            if (!again) { before += initial.color; glow += initial.glow; initial.color = float3(0.0f); initial.glow = float3(0.0f); }
         }
-        if (scene.dispersionUsed() && !again) {
-            before += initial.color;
-            glow += initial.glow;
-            initial.color = float3(0.0f);
-            initial.glow = float3(0.0f);
-        }
-        if (STORE && initial.r.seed == r.seed) {
-            hit = path.hit;
-        }
+        if (STORE && initial.r.seed == r.seed) hit = path.hit;
     }
-    if (scene.dispersionUsed()) {
-        initial.color = before;
-        initial.glow = glow;
-    }
+    if (scene.dispersionUsed()) { initial.color = before; initial.glow = glow; }
     seen += initial.glow / float(scene.samples());
     // p's layer: sel.color + seen + primary emission (none where sel.sums); not by initial under ReSTIR
     scene.addColor(p, float4(select(seen, seen + initial.color, initial.sums), 1.0f));
@@ -4833,19 +4768,13 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
 public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
     // A group's threads past the image's edge, whose pixel would be the next row's
-    if (any(global_invocation_id.xy >= scene.renderSize())) {
-        return;
-    }
+    if (any(global_invocation_id.xy >= scene.renderSize())) return;
     var dom: Domain = {};
     let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     let current: bool = scene.currentDomain(p, dom);
-    if (scene.dispersionUsed() && scene.partsApart()) {
-        scene.storeParting(pixel, float4(0.0f, 0.0f, 0.0f, select(0.0f, 1.0f, current && partingDue(scene, scene.frame()))));
-    }
-    if (!current) {
-        scene.storePathColor(pixel, float4(0.0f));
-        return;
-    }
+    if (scene.dispersionUsed() && scene.partsApart())
+        scene.storeParting(pixel, float4(float3(0.0f), select(0.0f, 1.0f, current && partingDue(scene, scene.frame()))));
+    if (!current) { scene.storePathColor(pixel, float4(0.0f)); return; }
     var initial: Selection = emptySelection();
     initial.random_state = pixel;
     initial.sums = true;
@@ -5056,45 +4985,31 @@ groupshared uint duplication_seeds[576];
 
 // Seed of last frame's reservoir at q, 0 for none or outside the image
 uint previousSeed<S: IScene>(S scene, int2 q) {
-    if (!(all(q >= int2(0)) && all(q < int2(scene.renderSize())))) {
-        return 0u;
-    }
+    if (!(all(q >= int2(0)) && all(q < int2(scene.renderSize())))) return 0u;
     let l0: uint4 = scene.reservoirPrevious(q, 0u);
     return select(0u, l0.x, asfloat(l0.z) > 0.0f);
 }
 
 public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, local_invocation_id: uint3, local_invocation_index: uint) {
+    let p: int2 = int2(global_invocation_id.xy);
+    var own: uint = 0u;
+    var count: uint = 0u;
     __target_switch {
     case cpp:
-        let own: uint = previousSeed(scene, int2(global_invocation_id.xy));
-        var count: uint = 0u;
-        for (var y: int = -8; y <= 8; y++) {
-            for (var x: int = -8; x <= 8; x++) {
-                count += select(0u, 1u, previousSeed(scene, int2(global_invocation_id.xy) + int2(x, y)) == own);
-            }
-        }
-        let score: float = select(0.0f, float(count - 1u) / 288.0f, own != 0u);
-        scene.storeDuplication(int2(global_invocation_id.xy), uint4(asuint(score), 0u, 0u, 0u));
+        own = previousSeed(scene, p);
+        for (var y: int = -8; y <= 8; y++) for (var x: int = -8; x <= 8; x++)
+            count += select(0u, 1u, previousSeed(scene, p + int2(x, y)) == own);
     default:
         let corner: int2 = int2(global_invocation_id.xy - local_invocation_id.xy) - 8;
-        for (var i: uint = local_invocation_index; i < 576u; i += 64u) {
+        for (var i: uint = local_invocation_index; i < 576u; i += 64u)
             duplication_seeds[i] = previousSeed(scene, corner + int2(int(i % 24u), int(i / 24u)));
-        }
         GroupMemoryBarrierWithGroupSync();
-        let own: uint = duplication_seeds[(local_invocation_id.y + 8u) * 24u + local_invocation_id.x + 8u];
-        if (own == 0u) {
-            scene.storeDuplication(int2(global_invocation_id.xy), uint4(0u));
-            return;
-        }
-        var count: uint = 0u;
-        for (var y: uint = 0u; y < 17u; y++) {
-            for (var x: uint = 0u; x < 17u; x++) {
-                count += select(0u, 1u, duplication_seeds[(local_invocation_id.y + y) * 24u + local_invocation_id.x + x] == own);
-            }
-        }
-        let score: float = float(count - 1u) / 288.0f;
-        scene.storeDuplication(int2(global_invocation_id.xy), uint4(asuint(score), 0u, 0u, 0u));
+        own = duplication_seeds[(local_invocation_id.y + 8u) * 24u + local_invocation_id.x + 8u];
+        if (own != 0u) for (var y: uint = 0u; y < 17u; y++) for (var x: uint = 0u; x < 17u; x++)
+            count += select(0u, 1u, duplication_seeds[(local_invocation_id.y + y) * 24u + local_invocation_id.x + x] == own);
     }
+    let score: float = select(0.0f, float(count - 1u) / 288.0f, own != 0u);
+    scene.storeDuplication(p, uint4(asuint(score), 0u, 0u, 0u));
 }
 #endif
 
