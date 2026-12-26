@@ -1803,6 +1803,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (collision < hit.distance) {
             if (scene.mediaUsed()) cop.n = float3(0.0f);
             // A medium vertex z_t: dVCM * Mis(d^2), its distance density outside the weights
+            scene.scattered(medium.scatter, medium.extinction);
             if (t + 1u > last || !withinLimits(counts, limits)) {
                 finished = true;
                 continue;
