@@ -3062,7 +3062,11 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
     inout prev: Vertex, inout nee_vertex: NEEVertex, inout sel: Selection, wavelength: float,
     spectral_weight: float3, inout last_b: uint, limits: uint, inout counts: uint, inout manifold_state: uint,
-    inout trail: ManifoldTrail, inout spared: uint, out ended: Shift) -> bool {
+    inout trail: ManifoldTrail, inout spared: uint, out ended: Shift
+#ifdef FK_WAVE
+    , wave_stop: uint, inout in_flight: bool
+#endif
+    ) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
     let varying: bool = scene.varyingUsed() && any(filling != UINT_MAX);
     let subsurface: bool = withinSubsurface(scene, g_in);
@@ -3078,6 +3082,15 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     glowed = float3(0.0f);
     let g_around: float = g_in;  // A volume alone scattering by its own g leaves the medium's around it as it is
     while (hit.instance_index != UINT_MAX) {
+#ifdef FK_WAVE
+        // A wave takes a path one vertex on, one of fog as one of a surface: suspended before the flight to the next, as the
+        // threads beside it else wait for the path that scatters most. Not subsurface scattering, of any number of steps
+        if (collides && !subsurface && !scene.manifoldUsed() && b + 1u >= wave_stop) {
+            g_in = g_around;
+            in_flight = true;
+            return true;
+        }
+#endif
         var along: float = hit.distance;
         let shares: float3 = flightShares(subsurface, throughput);
         if (varying) {
@@ -3356,6 +3369,10 @@ public struct WaveState {
     uint camera_b; uint b; float3 color; float3 glow; uint seed; uint rpath;
     uint manifold_state; uint counts;
 };
+// Of its manifold_state, past the state's 8 bits and the 22 of the vertices spared: suspended before a flight through fog, its
+// next vertex b, and that flight the camera's
+static const uint WAVE_CROSSING = 1u << 30u;
+static const uint WAVE_CAMERA = 1u << 31u;
 // What ReSTIR keeps of a path beside its state, 128 bytes: how to reconnect to it and its selection, of a reservoir what a
 // path's others don't tell: its seed is the path's, and its weight and confidence come with its end
 struct WaveSample { float2 uv; uint instance_index; uint triangle_index; float3 dir; float jac; uint path; uint bounces; };
@@ -3564,6 +3581,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #endif
     var raster: float2 = dom.raster;
     var path_done: bool = false;
+#ifdef FK_WAVE
+    // Whether the path stands before a flight through fog, not at a vertex, and whether that is its camera's still
+    var in_flight: bool = false;
+    var from_camera: bool = true;
+#endif
     // The vertices subsurface scattering spares the bounces
     var spared: uint = 0u;
 #ifdef FK_WAVE
@@ -3571,9 +3593,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         camera_b = wave.s.camera_b;
         raster = wave.s.raster;
         if (scene.subsurfaceUsed()) {
-            spared = wave.s.manifold_state >> 8u;
-            manifold_state &= 255u;
+            spared = extractBits(wave.s.manifold_state, 8u, 22u);
         }
+        in_flight = (wave.s.manifold_state & WAVE_CROSSING) != 0u;
+        from_camera = in_flight && (wave.s.manifold_state & WAVE_CAMERA) != 0u;
+        camera_pending = in_flight;
+        manifold_state &= 255u;
     }
     for (var b: uint = select(camera_b + 1u, wave.s.b, wave.resume); ; b++) {
 #else
@@ -3607,6 +3632,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (camera_pending) {
             camera_pending = false;
+#ifdef FK_WAVE
+            // A resumed path's flight goes on here, any segment's, from the vertex before
+            let resumes: bool = in_flight;
+            in_flight = false;
+            if (resumes) b--;
+            else {
+#endif
             // Where a ray set out, past straight passes too: the length it is shaded at
             if (scene.passesSeen()) nee_vertex.origin = ray.origin;
             // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
@@ -3618,32 +3650,60 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 g_in = camera.g;
             }
             if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+#ifdef FK_WAVE
+            }
+            var ended: Shift = {};
+            let media: bool = scene.cameraMediaUsed() || (scene.mediaUsed() && resumes);
+            let in_medium: bool = media && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
+            var camera_last: uint = lastVertex(scene, counts, reservoirs) + spared;
+#else
             var ended: Shift = {};
             // A camera in no medium has none to cross, nor, in a scene of none, its escape before the walk's own
             let in_medium: bool = scene.cameraMediaUsed()
                 && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
             var camera_last: uint = lastVertex(scene, counts, reservoirs);
+#endif
             if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
                 width, spread, prev, nee_vertex, sel, wavelength, spectral_weight,
-                camera_last, limits, counts, manifold_state, trail, spared, ended)) {
+                camera_last, limits, counts, manifold_state, trail, spared, ended
+#ifdef FK_WAVE
+                , wave.stop, in_flight
+#endif
+                )) {
+#ifdef FK_WAVE
+                if (in_flight) continue;
+#endif
                 if (scene.dispersionUsed() && !replay) END_PATH(fail);
                 END_PATH(ended);
             }
+#ifdef FK_WAVE
+            if (media && hit.instance_index == UINT_MAX) {
+#else
             if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
+#endif
                 let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale,
                     chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, spectral_weight,
                     wavelength, counts, spared, sel);
                 if (scene.dispersionUsed() && !replay) END_PATH(fail);
                 END_PATH(escaped);
             }
+#ifdef FK_WAVE
+            if (!from_camera && b >= camera_last) glowed = float3(0.0f);  // As past a surface's
+#endif
             toHit(scene, hit, replay, filling, scatter_in, extinction_in, g_in, weight, glowed, spread, density,
                 spectral_weight, wavelength, ray, throughput, width, sel);
+#ifdef FK_WAVE
+            if (from_camera)
+#endif
             camera_b = b;
+#ifdef FK_WAVE
+            from_camera = false;
+#endif
             b++;
         }
 #ifdef FK_WAVE
-        if (b >= wave.stop) {
+        if (in_flight || b >= wave.stop) {
             // No wavelength, no weight of it: in its place what the path knows of its parting
             if (scene.dispersionUsed() && wavelength == 0.0f) spectral_weight = parting;
 #define WAVE_SAVE(T, n) wave.s.n = n;
@@ -3654,7 +3714,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 wave.x.threshold = threshold;
             }
             wave.s.camera_b = camera_b; wave.s.raster = raster; wave.s.b = b;
-            wave.s.manifold_state = manifold_state | spared << 8u; wave.s.counts = counts;
+            wave.s.manifold_state = manifold_state | spared << 8u | select(0u, WAVE_CROSSING, in_flight)
+                | select(0u, WAVE_CAMERA, from_camera);
+            wave.s.counts = counts;
             if (scene.manifoldUsed()) scene.waveTrailSave(wave_path, trail);
             // Read for reconnections alone: without resampling none kept across the walk to be stored
             if (!RESAMPLE) { wave.s.prev = Vertex(prev.lobe, 0.0f, 0.0f, false); wave.s.camera_b = 0u; }
@@ -4353,7 +4415,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, trail, spared,
-                ended)) {
+                ended
+#ifdef FK_WAVE
+                , wave.stop, in_flight
+#endif
+                )) {
+#ifdef FK_WAVE
+                if (in_flight) continue;
+#endif
                 if (scene.dispersionUsed() && !replay) END_PATH(fail);
                 END_PATH(ended);
             }
