@@ -1638,77 +1638,129 @@ public struct BdptJoining {
     else if (t <= last && lit) color += beta * emission * bdptEmitted(scene, hit, p, in_dir, dvcm, dvc, prev, prev_delta, share);
 }
 
-// One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
-// by segment through the media in three colours, its indices those of the wavelength hero, 0 the d line's; every
-// strategy's contribution and the emission seen directly to color, splats to the film
-func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], HELD start: BdptStart, hero: float,
-    inout parts: uint, inout color: float3) {
-    // The camera: dVCM = Mis(1 / PDF_camera), dVC = 0, its segment from the near plane in the camera's medium
-    var ray: Ray = Ray(dom.x0, normalize(dom.x1 - dom.x0));
-    let camera: CameraPdf = scene.cameraPdf(dom.x0, ray.unit_direction);
-    if (!(camera.pdf_dir > 0.0f)) {
-        return;
-    }
-    var hit: Hit = dom.hit;
-    hit.distance = length(dom.x1 - dom.x0);
-    var filling: uint2;
-    var medium: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
-    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
-    var dvcm: float = 1.0f / camera.pdf_dir;
-    let reach: uint = min(scene.lightBounces(), BDPT_VERTICES - 1u) + 1u;
-    var dvc: float[BDPT_VERTICES];
-    for (var i: uint = 0u; i < BDPT_VERTICES; i++) dvc[i] = 0.0f;
-    var beta: float3 = float3(1.0f);
-    var viewed: bool = true;
-    // The vertex the ray left, for the light tree's density of the emission met, delta lobes none
-    var prev: BdptNee = BdptNee(camera.origin, float3(0.0f), float3(0.0f), 0.0f, true);
-    var prev_delta: bool = true;
-    var parting: float3 = float3(0.0f);
-    // The t of the last lamp gone past
-    var lamps_t: uint = 0u;
-    // Whether the vertex left is hair, or one whose facets or groove the ray bounced on in, which no light subpath joins: no
-    // strategy but the light sample there shares what the ray off it meets
-    var apart: bool = false;
-    var prev_lobe: uint = LOBE_NONE;
-    var t: uint = 1u;
+// A camera subpath stopped where the vertex it left, z_t, awaits its connections (pending): what its walk goes on with. Walk
+// and connections run one after the other, on CUDA each in its own direct callable, so that their stacks don't sum
+public struct BdptWalk {
+    public Ray ray;
+    public Hit hit;
+    public Medium medium;
+    public uint2 filling;
+    public float dvcm;
+    public float dvc[BDPT_VERTICES];
+    public float3 beta;
+    public float3 parting;
+    public BdptNee prev;  // The vertex the ray left, for the light tree's density of the emission met, delta lobes none
+    public uint lamps_t;  // The t of the last lamp gone past
+    public uint prev_lobe;
+    public uint t;
     // The bounces by kind up to z_t-1 and the passes up to here (counts), those but z_t-1's and the passes past it
     // (counts_left): z_t-1's label, the lobe it sampled, and the last edge's passes uncounted where it is the last
     // scattering vertex
+    public uint counts;
+    public uint counts_left;
+    public float shift_first;
+    public float shift_scale;
+    public bool shift_pending;
+    public bool viewed;
+    public bool prev_delta;
+    // Whether the vertex left is hair, or one whose facets or groove the ray bounced on in, which no light subpath joins: no
+    // strategy but the light sample there shares what the ray off it meets
+    public bool apart;
+    public bool pending;
+    public bool finished;
+    public uint b;
+};
+
+// A camera's subpath from the domain met: dVCM = Mis(1 / PDF_camera), dVC = 0, its segment from the near plane in the
+// camera's medium; false where the camera has no density there
+func bdptBegin<S: IScene>(scene: S, dom: Domain, out w: BdptWalk) -> bool {
+    let direction: float3 = normalize(dom.x1 - dom.x0);
+    let camera: CameraPdf = scene.cameraPdf(dom.x0, direction);
+    var hit: Hit = dom.hit;
+    hit.distance = length(dom.x1 - dom.x0);
+    var filling: uint2;
+    let medium: Medium = scene.cameraMedium(direction, hit.distance, filling);
+    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+    var dvc: float[BDPT_VERTICES] = {};
+    w = BdptWalk(Ray(dom.x0, direction), hit, medium, filling, 1.0f / camera.pdf_dir, dvc, float3(1.0f), float3(0.0f),
+        BdptNee(camera.origin, float3(0.0f), float3(0.0f), 0.0f, true), 0u, LOBE_NONE, 1u, 0u, 0u, 0.0f, 0.0f, false,
+        true, true, false, false, false, 0u);
+    return camera.pdf_dir > 0.0f;
+}
+
+// The light subpaths a camera vertex may join, their light vertices' most
+[ForceInline] func bdptReach<S: IScene>(scene: S) -> uint { return min(scene.lightBounces(), BDPT_VERTICES - 1u) + 1u; }
+
+// The connections of the vertex the walk w stopped at, to color: s = 1 by the light tree, by the sky, then s = j + 2, the
+// strategies of up to L + 2 light vertices, count of them kept
+func bdptLit<S: IScene>(scene: S, last: uint, share: float, hero: float, HELD w: BdptWalk, HELD joining: BdptJoining,
+    inout color: float3) {
+    let dvc: float = bdptParts(w.dvc, int(bdptReach(scene)) - 1);
+    for (var k: uint = 0u; k < select(1u, 2u, scene.shadowsApart()); k++) {
+        color += bdptLightSample(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
+            joining.context, joining.address, joining.context.depth, joining.lobe, joining.beta, joining.dvcm, dvc, hero,
+            joining.is_inside, joining.filling, joining.extinction, share, k == 1u, joining.t + 2u <= last);
+    }
+}
+func bdptSkied<S: IScene>(scene: S, last: uint, share: float, hero: float, HELD w: BdptWalk, HELD joining: BdptJoining,
+    inout color: float3) {
+    let dvc: float = bdptParts(w.dvc, int(bdptReach(scene)) - 1);
+    for (var k: uint = 0u; k < select(1u, 2u, scene.shadowsApart()); k++) {
+        color += bdptSkySample(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
+            joining.context, joining.address, joining.context.depth, joining.lobe, joining.beta, joining.dvcm, dvc, hero,
+            joining.is_inside, joining.filling, joining.extinction, share, k == 1u, joining.t + 2u <= last);
+    }
+}
+func bdptJoined<S: IScene>(scene: S, last: uint, share: float, count: uint, inout lights: BdptVertex[BDPT_VERTICES],
+    HELD start: BdptStart, hero: float, HELD w: BdptWalk, HELD joining: BdptJoining, inout color: float3) {
+    let reach: uint = bdptReach(scene);
     let limits: uint = bdptLimits(scene);
-    var counts: uint = 0u;
-    var counts_left: uint = 0u;
-    // A vertex's connections, s = 1 and s >= 2, made from one place, at the loop's next turn (the module's compile
-    // inlines them, as they trace, at every call)
-    var pending: bool = false;
-    var shift_pending: bool = false;
-    var shift_first: float = 0.0f;
-    var shift_scale: float = 0.0f;
-    var finished: bool = false;
-    var joining: BdptJoining;
-    for (var b: uint = 0u; b <= BDPT_SURFACES; b++) {
-        if (pending) {
-            pending = false;
-            // s = 1, then s = j + 2: the strategies of up to L + 2 light vertices
-            for (var k: uint = 0u; k < select(1u, 2u, scene.shadowsApart()); k++) {
-                color += bdptLightSample(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
-                    joining.context, joining.address, joining.context.depth, joining.lobe, joining.beta, joining.dvcm,
-                    bdptParts(dvc, int(reach) - 1), hero, joining.is_inside, joining.filling, joining.extinction, share,
-                    k == 1u, joining.t + 2u <= last);
-            }
-            let joined: uint = select(count, 0u, !joining.medium && bdptHairy(scene, joining.surface));
-            for (var j: uint = 0u; j < joined && joining.t + j <= min(last - 2u, start.limit); j++) {
-                color += bdptJoin(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
-                    joining.context, lights[j], j + 1u, start, joining.t - 1u, joining.beta,
-                    select(j + 2u <= reach, joining.dvcm, 0.0f), bdptParts(dvc, int(reach) - int(j) - 2), hero,
-                    joining.counts, limits) / share;
-            }
-            if (shift_pending) {
-                shift_pending = false;
-                bdptShift(dvc, reach, shift_first, shift_scale);
-            }
-        }
-        if (finished || b == BDPT_SURFACES) {
+    let joined: uint = select(count, 0u, !joining.medium && bdptHairy(scene, joining.surface));
+    for (var j: uint = 0u; j < joined && joining.t + j <= min(last - 2u, start.limit); j++) {
+        color += bdptJoin(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
+            joining.context, lights[j], j + 1u, start, joining.t - 1u, joining.beta,
+            select(j + 2u <= reach, joining.dvcm, 0.0f), bdptParts(w.dvc, int(reach) - int(j) - 2), hero,
+            joining.counts, limits) / share;
+    }
+}
+
+// One camera sample past its light subpath: its camera subpath walked on from w, segment by segment through the media in
+// three colours, its indices those of the wavelength hero, 0 the d line's, to its next vertex with connections to make
+// (joining, w.pending) or its end; the emission met and seen directly to color, splats to the film
+func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, hero: float, inout parts: uint,
+    inout w: BdptWalk, inout joining: BdptJoining, inout color: float3) {
+    var ray: Ray = w.ray;
+    var hit: Hit = w.hit;
+    var medium: Medium = w.medium;
+    var filling: uint2 = w.filling;
+    var dvcm: float = w.dvcm;
+    var dvc: float[BDPT_VERTICES] = w.dvc;
+    var beta: float3 = w.beta;
+    var parting: float3 = w.parting;
+    var prev: BdptNee = w.prev;
+    var lamps_t: uint = w.lamps_t;
+    var prev_lobe: uint = w.prev_lobe;
+    var t: uint = w.t;
+    var counts: uint = w.counts;
+    var counts_left: uint = w.counts_left;
+    var shift_first: float = w.shift_first;
+    var shift_scale: float = w.shift_scale;
+    var shift_pending: bool = w.shift_pending;
+    var viewed: bool = w.viewed;
+    var prev_delta: bool = w.prev_delta;
+    var apart: bool = w.apart;
+    var pending: bool = w.pending;
+    var finished: bool = w.finished;
+    var b: uint = w.b;
+    let reach: uint = bdptReach(scene);
+    let limits: uint = bdptLimits(scene);
+    pending = false;
+    if (shift_pending) {  // Past the vertex now connected
+        shift_pending = false;
+        bdptShift(dvc, reach, shift_first, shift_scale);
+    }
+    for (; b <= BDPT_SURFACES; b++) {
+        if (pending || finished || b == BDPT_SURFACES) {
             break;
         }
         // Emission met past z_t-1, the last scattering vertex: the volume bounces before it
