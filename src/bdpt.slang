@@ -91,12 +91,12 @@ public struct BdptVertex {
 
 // A vertex as the light tree samples from it: its point, its smooth and geometry normals and lift (all 0 in a medium),
 // light all around it
-struct BdptNee {
-    float3 p;
-    float3 smooth_n;
-    float3 geometry_n;
-    float offset;
-    bool sided;
+public struct BdptNee {
+    public float3 p;
+    public float3 smooth_n;
+    public float3 geometry_n;
+    public float offset;
+    public bool sided;
 }
 
 // The light subpath's start y_0: its point, slot and cosine toward y_1, or the light at infinity it comes from
@@ -1365,8 +1365,8 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
         faced.material, faced.random_state), pdf, competing, depth, 6u);
 }
 
-// s = 1 at the camera vertex z_t, the last scattering vertex: the light tree's sample and the sky's, each kind of
-// bounce of z_t by its own densities; f the BSDF or phase toward a direction
+// s = 1 at the camera vertex z_t, the last scattering vertex: the light tree's sample, and the sky's (bdptSkySample), each
+// kind of bounce of z_t by its own densities; f the BSDF or phase toward a direction
 // w = 1 / (Mis(PDF_bsdf / PDF_direct) + 1 + Mis(PDF_emission cos_z / (PDF_direct cos_light))
 //     * (dVCM + dVC * Mis(PDF_reverse)))
 // Where surfaces pass a shadow ray otherwise than a path's (shadowsApart), T_shadow and T_path, no other strategy
@@ -1436,7 +1436,20 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
         if (bdptRelief() && !medium) color += beta * bdptBounced(surface, in_dir, light.dir, hero, light.density)
             * light.radiance * bdptStrategy(1.0f, 2u);
     }
-    // The sky's sample by its CDF, the path tracer's at a surface
+    return color;
+}
+
+// s = 1's other light sample, as bdptLightSample's: the sky's by its CDF, the path tracer's at a surface
+func bdptSkySample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, HELD nee: BdptNee, in_dir: float3,
+    HELD context: ShadowContext, address: uint, b: uint, lobe: uint, beta: float3, dvcm: float, dvc: float,
+    hero: float, is_inside: bool, filling: uint2,
+    extinction: float3, share: float, passing: bool, competing: bool) -> float3 {
+    var color: float3 = float3(0.0f);
+    let p: float3 = nee.p;
+    let kinds: uint = select(3u, 1u, medium);
+    let hair: bool = !medium && bdptHairy(scene, surface);
+    var forward: float3;
+    let weighed: bool = passing || !scene.shadowsApart();
     if (environmentMapped(scene) && (scene.fogSkyUsed() || weighed || !medium)) {
         // The direction the path tracer's sky sample draws; the terms of the strategies toward it first, so that no
         // shadow ray is traced where no lobe reaches the sky, then the light along it through one shadow ray, a
@@ -1588,7 +1601,7 @@ func bdptShift(inout dvc: float[BDPT_VERTICES], reach: uint, first: float, scale
 }
 
 // A camera vertex z_t awaiting its connections: what bdptLightSample and bdptJoin read of it
-struct BdptJoining {
+public struct BdptJoining {
     Surface surface;
     bool medium;
     float g;
