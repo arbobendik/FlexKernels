@@ -2066,6 +2066,29 @@ func bdptWalkOn<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         t++;
         hit = scene.traverseInstanceBVH(ray, true, POW32, true, noHit(), false, KIND_CAMERA, 0.0f);
     }
+    w.ray = ray;
+    w.hit = hit;
+    w.medium = medium;
+    w.filling = filling;
+    w.dvcm = dvcm;
+    w.dvc = dvc;
+    w.beta = beta;
+    w.parting = parting;
+    w.prev = prev;
+    w.lamps_t = lamps_t;
+    w.prev_lobe = prev_lobe;
+    w.t = t;
+    w.counts = counts;
+    w.counts_left = counts_left;
+    w.shift_first = shift_first;
+    w.shift_scale = shift_scale;
+    w.shift_pending = shift_pending;
+    w.viewed = viewed;
+    w.prev_delta = prev_delta;
+    w.apart = apart;
+    w.pending = pending;
+    w.finished = finished;
+    w.b = b;
 }
 
 // Rank of i in a permutation of [0, n) hashed by seed (Kensler's permute: a bijection on the next power of two,
@@ -2113,11 +2136,26 @@ func bdptLightCuda(seed: uint, bundle: uint2, last: uint, scale: float, share: f
     case cuda: __intrinsic_asm "fcptBdptLight($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
     }
 }
-func bdptSampleCuda(dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
-    inout color: float3) {
+func bdptWalkCuda(dom: Domain, seed: uint, last: uint, share: float, hero: float, inout parts: uint, inout w: BdptWalk,
+    inout joining: BdptJoining, inout color: float3) {
     __target_switch {
-    case cuda: __intrinsic_asm "fcptBdptSample($0, $1, $2, $3, $4, $5, $6, $7, $8, $9)";
+    case cuda: __intrinsic_asm "fcptBdptWalk($0, $1, $2, $3, $4, $5, $6, $7, $8)";
+    }
+}
+func bdptLitCuda(last: uint, share: float, hero: float, HELD w: BdptWalk, HELD joining: BdptJoining, inout color: float3) {
+    __target_switch {
+    case cuda: __intrinsic_asm "fcptBdptLit($0, $1, $2, $3, $4, $5)";
+    }
+}
+func bdptSkiedCuda(last: uint, share: float, hero: float, HELD w: BdptWalk, HELD joining: BdptJoining, inout color: float3) {
+    __target_switch {
+    case cuda: __intrinsic_asm "fcptBdptSkied($0, $1, $2, $3, $4, $5)";
+    }
+}
+func bdptJoinedCuda(last: uint, share: float, count: uint, inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart,
+    hero: float, HELD w: BdptWalk, HELD joining: BdptJoining, inout color: float3) {
+    __target_switch {
+    case cuda: __intrinsic_asm "fcptBdptJoined($0, $1, $2, $3, $4, $5, $6, $7, $8)";
     }
 }
 func bdptLightCall<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float,
@@ -2128,12 +2166,24 @@ func bdptLightCall<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     default: return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start);
     }
 }
-func bdptSampleCall<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
-    inout color: float3) {
+func bdptWalkCall<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, hero: float, inout parts: uint,
+    inout w: BdptWalk, inout joining: BdptJoining, inout color: float3) {
     __target_switch {
-    case cuda: bdptSampleCuda(dom, seed, last, share, count, lights, start, hero, parts, color);
-    default: bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color);
+    case cuda: bdptWalkCuda(dom, seed, last, share, hero, parts, w, joining, color);
+    default: bdptWalkOn(scene, dom, seed, last, share, hero, parts, w, joining, color);
+    }
+}
+func bdptConnectCall<S: IScene>(scene: S, last: uint, share: float, count: uint, inout lights: BdptVertex[BDPT_VERTICES],
+    start: BdptStart, hero: float, HELD w: BdptWalk, HELD joining: BdptJoining, inout color: float3) {
+    __target_switch {
+    case cuda:
+        bdptLitCuda(last, share, hero, w, joining, color);
+        bdptSkiedCuda(last, share, hero, w, joining, color);
+        if (count > 0u) bdptJoinedCuda(last, share, count, lights, start, hero, w, joining, color);
+    default:
+        bdptLit(scene, last, share, hero, w, joining, color);
+        bdptSkied(scene, last, share, hero, w, joining, color);
+        bdptJoined(scene, last, share, count, lights, start, hero, w, joining, color);
     }
 }
 
@@ -2201,7 +2251,14 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
                 by * select(scale, 1.0f, parted), share, hero, spectral_weight, parted, parts, lights, start);
             if (begun) {
                 var met: float3 = float3(0.0f);
-                bdptSampleCall(scene, path, seed, last, share, count, lights, start, hero, parts, met);
+                var walk: BdptWalk;
+                var joining: BdptJoining;
+                var walks: bool = bdptBegin(scene, path, walk);
+                while (walks) {
+                    bdptWalkCall(scene, path, seed, last, share, hero, parts, walk, joining, met);
+                    walks = walk.pending && !walk.finished;
+                    if (walk.pending) bdptConnectCall(scene, last, share, count, lights, start, hero, walk, joining, met);
+                }
                 let light: float3 = by * finite(pathColor(met, spectral_weight, hero));
                 if (parted) scene.addParting(p, float4(light, 0.0f));
                 else color += light;
@@ -2216,11 +2273,26 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     HookScene scene;
     return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start);
 }
-[CudaDeviceExport] public func bdpt_sample_hook(dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
+[CudaDeviceExport] public func bdpt_walk_hook(dom: Domain, seed: uint, last: uint, share: float, hero: float,
+    inout parts: uint, inout w: BdptWalk, inout joining: BdptJoining, inout color: float3) {
+    HookScene scene;
+    bdptWalkOn(scene, dom, seed, last, share, hero, parts, w, joining, color);
+}
+[CudaDeviceExport] public func bdpt_lit_hook(last: uint, share: float, hero: float, HELD w: BdptWalk,
+    HELD joining: BdptJoining, inout color: float3) {
+    HookScene scene;
+    bdptLit(scene, last, share, hero, w, joining, color);
+}
+[CudaDeviceExport] public func bdpt_skied_hook(last: uint, share: float, hero: float, HELD w: BdptWalk,
+    HELD joining: BdptJoining, inout color: float3) {
+    HookScene scene;
+    bdptSkied(scene, last, share, hero, w, joining, color);
+}
+[CudaDeviceExport] public func bdpt_joined_hook(last: uint, share: float, count: uint,
+    inout lights: BdptVertex[BDPT_VERTICES], HELD start: BdptStart, hero: float, HELD w: BdptWalk, HELD joining: BdptJoining,
     inout color: float3) {
     HookScene scene;
-    bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color);
+    bdptJoined(scene, last, share, count, lights, start, hero, w, joining, color);
 }
 [CudaDeviceExport] public func bdpt_hook(global_invocation_id: uint3) { HookScene scene; bdpt(scene, global_invocation_id); }
 #endif
