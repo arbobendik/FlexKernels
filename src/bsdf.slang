@@ -469,11 +469,23 @@ public float inverseSqrt(float x) {
 #else
 #define ON_WGSL(NAME)
 #endif
-FEATURE(sheenUsed, ON_GLSL("(SHEEN)") ON_HOST("#ifndef FK_SHEEN\n#define FK_SHEEN true\n#endif\n", "(FK_SHEEN)"), ON_WGSL("(SHEEN)"))
-FEATURE(velvetUsed, ON_GLSL("(VELVET)") ON_HOST("#ifndef FK_VELVET\n#define FK_VELVET true\n#endif\n", "(FK_VELVET)"), )
-FEATURE(anisotropyUsed, ON_GLSL("(ANISOTROPY)") ON_HOST("#ifndef FK_ANISOTROPY\n#define FK_ANISOTROPY true\n#endif\n", "(FK_ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
-FEATURE(translucencyUsed, ON_GLSL("(TRANSLUCENT)") ON_HOST("#ifndef FK_TRANSLUCENT\n#define FK_TRANSLUCENT true\n#endif\n", "(FK_TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
-FEATURE(coatUsed, ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT true\n#endif\n", "(FK_COAT)"), ON_WGSL("(COAT)"))
+// On SPIR-V the importing module says so by its pipeline's constants: true alone would compile the sheen's and coat's tables
+// into every scene, over half of a plain one's walk
+#ifdef FK_NOISE_LINKED
+extern public bool fkSheenUsed();
+extern public bool fkVelvetUsed();
+extern public bool fkAnisotropyUsed();
+extern public bool fkTranslucencyUsed();
+extern public bool fkCoatUsed();
+#define ON_SPIRV(NAME) case spirv: return NAME();
+#else
+#define ON_SPIRV(NAME)
+#endif
+FEATURE(sheenUsed, ON_SPIRV(fkSheenUsed) ON_GLSL("(SHEEN)") ON_HOST("#ifndef FK_SHEEN\n#define FK_SHEEN true\n#endif\n", "(FK_SHEEN)"), ON_WGSL("(SHEEN)"))
+FEATURE(velvetUsed, ON_SPIRV(fkVelvetUsed) ON_GLSL("(VELVET)") ON_HOST("#ifndef FK_VELVET\n#define FK_VELVET true\n#endif\n", "(FK_VELVET)"), )
+FEATURE(anisotropyUsed, ON_SPIRV(fkAnisotropyUsed) ON_GLSL("(ANISOTROPY)") ON_HOST("#ifndef FK_ANISOTROPY\n#define FK_ANISOTROPY true\n#endif\n", "(FK_ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
+FEATURE(translucencyUsed, ON_SPIRV(fkTranslucencyUsed) ON_GLSL("(TRANSLUCENT)") ON_HOST("#ifndef FK_TRANSLUCENT\n#define FK_TRANSLUCENT true\n#endif\n", "(FK_TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
+FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT true\n#endif\n", "(FK_COAT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
 FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
