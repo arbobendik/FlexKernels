@@ -8,9 +8,13 @@ __exported import noise;
 #else
 #define HELD_MAT
 #endif
+[ForceInline] func coldCopy(HELD_MAT x: Material) -> Material {
+    __target_switch { case cuda: __intrinsic_asm "BSDFMaterial(*($0))"; default: return x; }
+}
 #else
 #define HELD
 #define HELD_MAT
+#define coldCopy(x) (x)
 #endif
 
 public static const float PI = 3.141592653589793;
@@ -803,7 +807,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             throughputs[1] = refractBSDF(1.0f, material, w);
             throughputs[2] = reflectBSDF(1.0f, w) * carried;
             if (!refracted && w.p_reflect > 0.0f && metalLayered(material, w.gloss < 0.0f))
-                throughputs[2] += w.brushed * ((metalUnder(v, out_dir, n_i, w.mean, material) - 1.0f) / w.p_reflect);
+                throughputs[2] += w.brushed * ((metalUnder(v, out_dir, n_i, w.mean, coldCopy(material)) - 1.0f) / w.p_reflect);
         }
     }
     // Sheen
@@ -1231,7 +1235,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 [noinline] func layersMeanLent(r: float, n_i: float3, coat_frame: CoatFrame) -> float3 {
     let material: Material = lent();
 #else
-[noinline] func layersMean(r: float, n_i: float3, HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
+[noinline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
 #endif
     let row: SheenRow = sheenRow(material);
     let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
@@ -1293,14 +1297,14 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     lend(material);
     return layersLightLent(w, l, n_i, mu);
 #else
-    return layersLightSlow(w, l, n_i, mu, material);
+    return layersLightSlow(w, l, n_i, mu, coldCopy(material));
 #endif
 }
 #ifdef FK_NOISE_LINKED
 [noinline] func layersLightLent(w: Weights, l: float3, n_i: float3, mu: float) -> float3 {
     let material: Material = lent();
 #else
-[noinline] func layersLightSlow(HELD w: Weights, l: float3, n_i: float3, mu: float, HELD material: Material) -> float3 {
+[noinline] func layersLightSlow(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
 #endif
     let r: float = max(w.gloss, 0.0f);
     let layered: bool = (sheenUsed() || coatUsed()) && w.mean.x > 0.0f;
@@ -1389,7 +1393,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 [noinline] func metalUnderLent(v: float3, l: float3, n_i: float3, known: float3) -> float3 {
     let material: Material = lent();
 #else
-[noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, HELD material: Material) -> float3 {
+[noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
 #endif
     let coat_frame: CoatFrame = coatFace(material, n_i);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
@@ -1486,7 +1490,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     // What layers pass of a round metal toward l; a stretched one's is known only where its facets let the light go
     let under: bool = metalLayered(material, behind) && !brushedMetal(material);
     var lit: float3 = float3(1.0f);
-    if (under) lit = metalUnder(v, reflect(in_dir, h), n_i, facets.mean, material);
+    if (under) lit = metalUnder(v, reflect(in_dir, h), n_i, facets.mean, coldCopy(material));
     let drawn: Weights = facetWeights(drawn_half, drawn_layer, layered, material, scale, sheen_component, toon_component,
         rebound, sheen, toon, lit);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
@@ -1494,7 +1498,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     var over: float3 = facets.over;
     if (any(ggx_n != h)) {
         if (layered && !behind) over = layersOver(reflect(in_dir, ggx_n), n_i, sheen_profile.row, material, coat_frame);
-        if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, material);
+        if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, coldCopy(material));
         leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level,
             select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
     }
@@ -1662,7 +1666,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     // A round metal's rebounces in front: + rebound * loss(l) / mean
     if (!through && w.round.y > 0.0f) {
         var lit: float3 = float3(1.0f);
-        if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, w.mean, material);
+        if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, w.mean, coldCopy(material));
         f += w.rebound * lit * (w.round.y * metalLoss(w.round.x, dot(n_i, l)) / side);
     }
     return f / w.p_diffuse;
@@ -2184,21 +2188,21 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
         if (!stopped) {
             if (!refracts && metalLayered(material, w.gloss < 0.0f))
                 sampled.throughput += w.brushed
-                    * ((metalUnder(v, sampled.unit_direction, n_i, w.mean, material) - 1.0f) / w.p_reflect);
+                    * ((metalUnder(v, sampled.unit_direction, n_i, w.mean, coldCopy(material)) - 1.0f) / w.p_reflect);
             return sampled;
         }
         let height: float = facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), refracts);
         if (metal) {
             // What layers pass of it where it leaves, and of what it sends the light sample
             let before: float3 = toward.lit;
-            sampled = bounceOn<true>(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
+            sampled = bounceOn<true>(sampled, height, random_g, n_i, alpha, frame, coldCopy(material), eta_i, eta_o, toward);
             if (metalLayered(material, w.gloss < 0.0f)) {
-                sampled.throughput *= metalUnder(v, sampled.unit_direction, n_i, w.mean, material);
-                if (toward.density > 0.0f) toward.lit = before + (toward.lit - before) * metalUnder(v, toward.l, n_i, w.mean, material);
+                sampled.throughput *= metalUnder(v, sampled.unit_direction, n_i, w.mean, coldCopy(material));
+                if (toward.density > 0.0f) toward.lit = before + (toward.lit - before) * metalUnder(v, toward.l, n_i, w.mean, coldCopy(material));
             }
             return sampled;
         }
-        return bounceOn<false>(sampled, height, random_g, n_i, alpha, frame, material, eta_i, eta_o, toward);
+        return bounceOn<false>(sampled, height, random_g, n_i, alpha, frame, coldCopy(material), eta_i, eta_o, toward);
     }
     // Refractive case
     if (u - toon_share < w.p_diffuse + w.p_refract) {
@@ -2381,7 +2385,7 @@ struct Toward {
     // The gloss between material.ior and 1, as vertexEta's; a metal whole has none
     let whole: bool = material.metallic >= 1.0f;
     if (layeredBy(material, coat_frame) && (whole || material.transmission < 1.0f))
-        facets.mean = layersMean(select(glossR(material, 1.0f, material.ior), 0.0f, whole), n_i, material, coat_frame);
+        facets.mean = layersMean(select(glossR(material, 1.0f, material.ior), 0.0f, whole), n_i, coldCopy(material), coat_frame);
     return facets;
 }
 
