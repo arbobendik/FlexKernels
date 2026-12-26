@@ -2665,6 +2665,10 @@ public struct ManifoldVertex {
     public ShadowContext context; public uint b;
     // Bounce limits
     public uint last_b, counts, limits;
+#ifdef FK_BDPT // Whether smooth casters alone are its, and its light in the scene's three colours whatever the wavelength:
+    // bidirectional tracing's, which weighs a wavelength itself and leaves a rough caster to its paths
+    public bool sharp;
+#endif
 }
 
 // Evaluate vertex F_x(wi_x) (phaseHG at volume scatter or BSDF * cos at surface) and segment-1 ray origin/medium
@@ -2849,6 +2853,9 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     if (seed_hit.instance_index == UINT_MAX) return float3(0.0f);
     c.hits[0] = seed_hit;
     let walked: bool = manifoldContinue(scene, x, solve.ref, L_hit, true, solve.most, c, rng);
+#ifdef FK_BDPT
+    for (var i: uint = 0u; i < c.k && v.sharp; i++) { if (c.alpha[i] > 0.0f) return float3(0.0f); }
+#endif
     let kinds: uint3 = uint3(uint(manifoldLive(v, c, BOUNCE_DIFFUSE)), uint(manifoldLive(v, c, BOUNCE_TRANSMISSION)),
         uint(manifoldLive(v, c, BOUNCE_GLOSSY)));
     // A mixed x's closures summed per slot: its slots by kind alone
@@ -2953,7 +2960,11 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         L_soft), ext_1, fill_1, hash(shading ^ 0x27d4eb2fu),
         seen_b + c.k, lobe_p, true, seg1_len, v.context.width, left, L_hit);
     if (all(t2 == float3(0.0f))) return float3(0.0f);
+#ifdef FK_BDPT
+    let contrib: float3 = pathColor(f * t2 * L_term, c.spectral_weight, select(c.wavelength, 0.0f, v.sharp));
+#else
     let contrib: float3 = pathColor(f * t2 * L_term, c.spectral_weight, c.wavelength);
+#endif
     let mag: float = resamplingTarget(contrib);
     if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
