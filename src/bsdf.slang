@@ -1678,7 +1678,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 }
 
 // BSDF()'s lobes, terms = throughput * PDF, for those who read them by kind: LOBE_METAL's join the reflection
-[ForceInline] public func metalGlossy(material: Material, inout terms: float3[6], inout pdfs: float[6]) {
+[ForceInline] public func metalGlossy(HELD_MAT material: Material, inout terms: float3[6], inout pdfs: float[6]) {
     if (diffuseLobe(material) == LOBE_METAL) {
         terms[2] = select(float3(0.0f), terms[2], pdfs[2] > 0.0f) + select(float3(0.0f), terms[0], pdfs[0] > 0.0f);
         pdfs[2] += pdfs[0];
