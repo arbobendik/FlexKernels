@@ -19,7 +19,11 @@ implementing pathtracer;
 #define HELD
 #ifndef FK_BDPT
 #define HELD_SURF inout
+#ifndef FK_NOISE_LINKED
 #define HELD_WGSL_SURF inout
+#else
+#define HELD_WGSL_SURF
+#endif
 #else
 #define HELD_SURF
 #define HELD_WGSL_SURF
