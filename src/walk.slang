@@ -3093,6 +3093,22 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     return select(float3(1.0f), carried * (3.0f / sum), subsurface && sum > 0.0f);
 }
 
+[ForceInline] func offerManifold<S: IScene, let RESAMPLE: bool>(scene: S, inout sel: Selection, chain_found: bool,
+    chain: Reservoir, footprint: bool, b: uint, counts: uint, chain_throughput: float3, HELD mv: ManifoldVertex,
+    seed: uint, throughput: float3, scale: float, density: float, spectral_weight: float3) {
+    let mf: float3 = scene.manifoldCallable(mv, seed, throughput, spectral_weight);
+    if (any(mf != float3(0.0f))) {
+        if (RESAMPLE && !sel.sums) sel.glow += finite(mf / density);
+        else offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, chain, footprint, b, counts, chain_throughput,
+            float3(0.0f), float3(0.0f), mf, END_NEE, scale, density, float3(1.0f), 0.0f);
+    }
+}
+
+[ForceInline] func reconnectPath(path: uint, b: uint, prev: Vertex, spectral: uint) -> uint {
+    return insertBits(insertBits(insertBits(insertBits(insertBits(path, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u),
+        prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u), spectral, PATH_SPECTRAL, 2u);
+}
+
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
     chain: Reservoir, chain_throughput: float3, is_inside: bool, inout filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
@@ -3108,9 +3124,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     var collides: bool = any(scatter_in > 0.0f) && filling.x == UINT_MAX;
     if (filling.x != UINT_MAX) collides = abs(scene.majorant(filling.x)) > 0.0f;
     if (varying && filling.y != UINT_MAX) collides = collides || abs(scene.majorant(filling.y)) > 0.0f;
-    if (replay && b == stop && (rc == RC_SURFACE || rc == RC_ENV) && collides) {
-        return true;
-    }
+    if (replay && b == stop && (rc == RC_SURFACE || rc == RC_ENV) && collides) return true;
     if (collides) prev.pdf = 0.0f;
     // Tracking weight and emission up to the next collision
     weight = float3(1.0f);
@@ -3127,7 +3141,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
                 select(select(b, 0u, b == UINT_MAX), seenDepth(scene, b + 1u, spared, counts), scene.passesSeen()),
                 select(hit.distance, hit.distance + distance(nee_vertex.origin, ray.origin), scene.passesSeen()),
                 0.0f));
-            scatter_in = medium.scatter, extinction_in = medium.extinction, g_in = medium.g;
+            scatter_in = medium.scatter; extinction_in = medium.extinction; g_in = medium.g;
         } else if (collides) {
             // c = floor(3 u), PDF_c(t) = scatter_c * exp(-scatter_c * t)
             // CDF_c(t) = 1 - exp(-scatter_c * t) = 3 u - c
@@ -3141,45 +3155,30 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
             }
             along = scatterDistance(scatter_in, u);
         }
-        if (!(along < hit.distance)) {
-            break;
-        }
+        if (!(along < hit.distance)) break;
         scene.scattered(scatter_in, extinction_in);
-        if (varying && !replay && b + 1u <= last_b) {
+        if (varying && !replay && b + 1u <= last_b)
             sel.glow += finite(pathColor(throughput * glowed, spectral_weight, wavelength) / density);
-        }
         glowed = float3(0.0f);
         b++;
         if (subsurface) {
-            last_b++;
-            spared++;
+            last_b++; spared++;
             if (spared > SUBSURFACE_MOST) return true;
         }
-        if (b > last_b || !withinLimits(counts, limits)) {
-            return true;
-        }
+        if (b > last_b || !withinLimits(counts, limits)) return true;
         ray.origin += along * ray.unit_direction;
         let seen_length: float = select(along, distance(nee_vertex.origin, ray.origin), scene.passesSeen());
-        if (!varying) {
-            throughput *= flightWeight(scatter_in, extinction_in, along, true, shares);
-        } else {
-            throughput *= weight;
-        }
+        throughput *= select(flightWeight(scatter_in, extinction_in, along, true, shares), weight, varying);
         weight = float3(1.0f);
-        if (fullTarget()) {
-            width += spread * along;
-            spread += PI;
-        }
+        if (fullTarget()) { width += spread * along; spread += PI; }
         // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends
         let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
         var f: float3 = float3(0.0f);
+        let ctx: ShadowContext = ShadowContext(extinction_in, extinction_in, uint4(filling, filling), ray.unit_direction,
+            seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(), false);
         if (sampled) {
-            light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b)
-                , ShadowContext(extinction_in, extinction_in, uint4(filling, filling), ray.unit_direction,
-                    seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width,
-                noHit(), false)
-                );
+            light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b), ctx);
             var hidden: uint = 0u;
             if (scene.veiledUsed()) hidden = lightVeils(scene, light);
             if (((hidden >> (kind / 6u)) & 1u) != 0u) light.radiance = float3(0.0f);
@@ -3223,35 +3222,21 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
             if (!replay) { trail = {}; trail.x = ray.origin; trail.kind = 0u; }
         }
         if (!replay) {
-            offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain, false, b, counts,
+            let has_rc: bool = extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE;
+            offerLit<S, RESAMPLE>(scene, sel, has_rc, chain, chain, false, b, counts,
                 chain_throughput, float3(0.0f), float3(0.0f), f, END_NEE, scale, density, spectral_weight, wavelength);
             if (scene.fogSkyUsed() && any(sky_f != float3(0.0f)))
-                offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
-                chain, chain, false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), sky_f, END_SKY, scale,
-                density, spectral_weight, wavelength);
-            if (scene.manifoldUsed()) {
-                if (manifolds) {
-                    var mv: ManifoldVertex = {};
-                    mv.x = ray.origin; mv.in_dir = ray.unit_direction;
-                    mv.g_in = g_in; mv.wavelength = wavelength; mv.b = b; mv.last_b = last_b; mv.counts = counts;
-                    mv.limits = limits;
-                    mv.context = ShadowContext(extinction_in, extinction_in, uint4(filling, filling),
-                        ray.unit_direction, seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false,
-                        seen_length, width, noHit(), false);
-                    let mf: float3 = scene.manifoldCallable(mv, stream(r.seed, b + STREAM_MANIFOLD), throughput,
-                        spectral_weight);
-                    if (any(mf != float3(0.0f))) {
-                        if (RESAMPLE && !sel.sums) sel.glow += finite(mf / density);
-                        else offerLit<S, RESAMPLE>(scene, sel, extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE, chain, chain,
-                            false, b, counts, chain_throughput, float3(0.0f), float3(0.0f), mf, END_NEE, scale,
-                            density, float3(1.0f), 0.0f);
-                    }
-                }
+                offerLit<S, RESAMPLE>(scene, sel, has_rc, chain, chain, false, b, counts, chain_throughput,
+                    float3(0.0f), float3(0.0f), sky_f, END_SKY, scale, density, spectral_weight, wavelength);
+            if (scene.manifoldUsed() && manifolds) {
+                var mv: ManifoldVertex = {};
+                mv.x = ray.origin; mv.in_dir = ray.unit_direction; mv.g_in = g_in; mv.wavelength = wavelength;
+                mv.b = b; mv.last_b = last_b; mv.counts = counts; mv.limits = limits; mv.context = ctx;
+                offerManifold<S, RESAMPLE>(scene, sel, has_rc, chain, false, b, counts, chain_throughput, mv,
+                    stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight);
             }
             let survival_probability: float = survivalProbability(abs(throughput), density);
-            if (survival_probability < 1.0f && survival_probability <= draw(noiseAddress(r.seed, b), NOISE_RR).value) {
-                return true;
-            }
+            if (survival_probability < 1.0f && survival_probability <= draw(noiseAddress(r.seed, b), NOISE_RR).value) return true;
             density *= survival_probability;
         }
         // The last vertex's light samples take all light but a sky they don't sample, which its phase ray brings where it is lit
@@ -3268,17 +3253,13 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         if (scene.veiledUsed()) {
             nee_vertex.flags |= vertexTold(kind, arrivalLobe(b, prev.lobe), seenDepth(scene, b, spared, counts));
             if (!subsurface && scene.insideVeiled(ray, BOUNCE_VOLUME)) {
-                scatter_in = float3(0.0f);
-                extinction_in = float3(0.0f);
-                filling = uint2(UINT_MAX);
+                scatter_in = float3(0.0f); extinction_in = float3(0.0f); filling = uint2(UINT_MAX);
             }
         }
         // Scattering vertex: never reconnected, its sky weighed by nee_vertex alone
         prev = Vertex(LOBE_DIFFUSE, 0.0f, 1.0f, is_inside);
         if (b >= last_b && ((scene.fogSkyUsed() && environmentMapped(scene))
-            || !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), prev.lobe))) {
-            return true;
-        }
+            || !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), prev.lobe))) return true;
         hit = scene.traverseInstanceBVH(ray, true, POW32, false, noHit(), false,
             select(BOUNCE_VOLUME, KIND_CAMERA, subsurface), 0.0f);
     }
