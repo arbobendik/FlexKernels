@@ -743,6 +743,12 @@ void HookScene_addParting_0(Vector<int32_t, 2> p, Vector<float, 4> parting) {
     sum = Vector<float, 4>(sum.x + parting.x, sum.y + parting.y, sum.z + parting.z, sum.w + parting.w);
 }
 void HookScene_storeParting_0(uint32_t item, Vector<float, 4> parting) { item_partings[item] = parting; }
+// Where a trial path before the first sample finds colours that part widely
+static bool trials = false, wide_here = false;
+static int wides = 0;
+bool HookScene_partingTrial_0() { return trials && regen_frame == turns_from; }
+void HookScene_tellWide_0(Vector<int32_t, 2>) { wide_here = true, wides++; }
+bool HookScene_partsWide_0(uint32_t) { return wide_here; }
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
     if (filming) { film_light = film_light + V(color.x, color.y, color.z); return; }
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
@@ -1340,7 +1346,7 @@ static void anyCount(int& failed) {
             double sums[3] = {}, squares[3] = {};
             film_samples = each;
             for (unsigned i = 0; i < pixels; i++) {
-                film_light = film_parting = ZERO, film_turns = 0;
+                film_light = film_parting = ZERO, film_turns = 0, wide_here = false;
                 unsigned all = 0, turns = 0;
                 for (const View view : views) {
                     for (regen_frame = view.first; regen_frame < view.first + view.frames; regen_frame++)
@@ -1382,6 +1388,12 @@ static void anyCount(int& failed) {
                 render(FILM * FILM / 16, {{0, together ? 1 : n}}, together ? n : 1, mean, se);
                 snprintf(what, sizeof what, "N = %u %s%s", n, together ? "in a launch" : "launches", told);
                 held(what, mean, se);
+                // Pixels whose trial path parts widely draw a wavelength where the glass is met, the others stay as they are
+                if (apart && !restir) {
+                    trials = true, wides = 0, render(FILM * FILM / 16, {{0, together ? 1 : n}}, together ? n : 1, mean, se), trials = false;
+                    snprintf(what, sizeof what, "N = %u %s, %d after a trial", n, together ? "in one" : "launches", wides);
+                    held(what, mean, se);
+                }
             }
             for (const unsigned from : {3u, 0u}) {
                 render(FILM * FILM / 16, {{0, 3}, {from, 5}}, 1, mean, se);

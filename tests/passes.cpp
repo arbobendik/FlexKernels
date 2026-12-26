@@ -107,6 +107,9 @@ static Hit stored_hit[W * H];
 bool HookScene_restirUsed_0() { return reuse; }
 uint32_t HookScene_samples_0() { return 4; }
 bool fcptPartsApart() { return false; }
+bool HookScene_partingTrial_0() { return false; }
+void HookScene_tellWide_0(Vector<int32_t, 2>) {}
+bool HookScene_partsWide_0(uint32_t) { return false; }
 uint32_t HookScene_partingTurn_0(uint32_t) { return 0xFFFFFFFFu; }
 void HookScene_addParting_0(Vector<int32_t, 2>, Vector<float, 4>) {}
 void HookScene_storeParting_0(uint32_t, Vector<float, 4>) {}

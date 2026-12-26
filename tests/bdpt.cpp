@@ -1263,6 +1263,9 @@ void HookScene_splat_0(V2 raster, V value) {
 // Light's parting apart (apart=1), at every fourth sample: over K = N / 4 turns, here by the frame, whose light is over N
 static bool parts_apart = false;
 bool fcptPartsApart() { return parts_apart; }
+bool HookScene_partingTrial_0() { return false; }
+void HookScene_tellWide_0(I2) {}
+bool HookScene_partsWide_0(uint32_t) { return false; }
 uint32_t HookScene_partingTurn_0(uint32_t k) { return k % 4 ? 0xFFFFFFFFu : k / 4; }
 static V turned(V parting) { return V(parting.x * 4 / paths, parting.y * 4 / paths, parting.z * 4 / paths); }
 void HookScene_addParting_0(I2 p, Vector<float, 4> parting) {

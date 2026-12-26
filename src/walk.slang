@@ -133,6 +133,9 @@ public static const uint KIND_PASSING = 36u;
 // lies past.
 // A host may keep a second sum (partsApart): the parting, P_l less P_d, of n = 1 at turns of its own choosing goes there and
 // the sample's three colours, F(P_d), whole to the first, the picture being sum / N + parting / K for K turns in N samples.
+// Of a pixel where most colours part widely (partsWide) every path takes its wavelength where it meets the glass, whole and
+// without parts, for none is then walked to the glass's far side to end there: told by a trial path before the pixel's first
+// sample, whose light counts nowhere, so that no counted sample has a say in how it is drawn.
 // Its mean is E[F(P_d)] + E[P_l - P_d] for every N and K >= 1, as the turns hang on no light, where n = 4 at every fourth
 // sample of a pixel is right over four samples alone. Light whose path ends at n = 1 anyway stays in the first.
 // A path that meets the glass after x_k takes w(l) / p(l) F(P_l)(l) there for all its light, without parts: as unbiased, for
@@ -1195,6 +1198,11 @@ public interface IScene {
     public bool partsApart() { return false; }
     public uint partingTurn(uint k) { return UINT_MAX; }
     public void addParting(int2 p, float4 parting) {}
+    // Before a view's first sample whether a trial path tells where colours part widely; it did at p; whether at a pixel, whose
+    // turns the host then leaves out, its light being whole in the first sum
+    public bool partingTrial() { return false; }
+    public void tellWide(int2 p) {}
+    public bool partsWide(uint pixel) { return false; }
     public void storeParting(uint item, float4 parting) {}
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel) {
         return Shift(float3(0.0f), 0.0f);
@@ -1240,6 +1248,9 @@ public struct HookScene : IScene {
     SCENE_BOOL(bool, partsApart, (), false, "fcptPartsApart()", override)
     SCENE_HOOK(uint, partingTurn, (uint k), "0xFFFFFFFFu", "fcptPartingTurn($0)", override)
     SCENE_HOOK(void, addParting, (int2 p, float4 parting), "_ = $1", "fcptAddParting($0, $1)", override)
+    SCENE_HOOK(bool, partingTrial, (), "false", "fcptPartingTrial()", override)
+    SCENE_HOOK(void, tellWide, (int2 p), "_ = $0", "fcptTellWide($0)", override)
+    SCENE_HOOK(bool, partsWide, (uint pixel), "false", "fcptPartsWide($0)", override)
     SCENE_HOOK(void, storeParting, (uint item, float4 parting), "_ = $1", "fcptStoreParting($0, $1)", override)
     SCENE_CUDA(Shift, walkRegenCallable, (Domain dom, Reservoir r, float scale, inout Selection sel), "fcptWalkRegen($0, $1, $2, $3)", override)
 #ifdef FK_WAVE
@@ -3724,7 +3735,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && dispersive(surface.material)) {
             let past_k: bool = select(RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
                 rc == RC_SURFACE && b > k, replay);
-            let alone: bool = !any(parting != float3(0.0f)) && past_k;
+            let alone: bool = !any(parting != float3(0.0f)) && (past_k || (scene.partsApart() && !replay
+                && extractBits(r.path, PATH_PARTED, 1u) == 1u));
             if (alone) {
                 let drawn: float2 = pathWavelength(r);
                 wavelength = drawn.x;
@@ -4646,6 +4658,8 @@ func beginPath<S: IScene>(scene: S, p: int2, pixel: uint, k: uint, dom: Domain, 
     r = emptyReservoir();
     r.seed = noiseOrigin(uint2(p), k);
     r.path = insertBits(0u, wavelengthStratum(pixel, k), PATH_STRATUM, 7u);
+    // Before its parts the mark of one of a wavelength alone, as past them of colours that parted widely
+    if (scene.dispersionUsed() && scene.partsApart() && scene.partsWide(pixel)) r.path = insertBits(r.path, 1u, PATH_PARTED, 1u);
     path = dom;
     if (seedDomain(scene, p, r.seed, path)) {
         return true;
@@ -4777,11 +4791,23 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
     var path: Domain;
     // Past dispersive glass a sample's next part is one turn more of this loop, the samples' light before it apart
     var before: float3 = float3(0.0f); var glow: float3 = float3(0.0f); var again: bool = false;
+    var trial: bool = scene.dispersionUsed() && scene.partsApart() && !scene.restirUsed() && scene.partingTrial();
     for (var i: uint = 0u; i < scene.samples(); i += select(1u, 0u, again)) {
-        let k: uint = scene.frame() * scene.samples() + i;
-        if (!again && partingDue(scene, k)) scene.addParting(p, float4(0.0f, 0.0f, 0.0f, 1.0f));
-        if (!again && !beginPath(scene, p, pixel, k, dom, scale, r, path, seen)) continue;
+        // The trial's numbers no sample's
+        let k: uint = scene.frame() * scene.samples() + i + select(0u, 0x40000000u, trial);
+        if (!again && !trial && partingDue(scene, k)) scene.addParting(p, float4(0.0f, 0.0f, 0.0f, 1.0f));
+        let missed: float3 = seen;
+        if (!again && !beginPath(scene, p, pixel, k, dom, scale, r, path, seen)) {
+            if (trial) { trial = false; seen = missed; i--; }
+            continue;
+        }
         let end: float = passWalk<S, STORE>(scene, path, r, false, scale, initial).jac;
+        if (trial) {
+            if (end == 2.0f) scene.tellWide(p);
+            trial = false; seen = missed; initial.color = float3(0.0f); initial.glow = float3(0.0f);
+            i--;
+            continue;
+        }
         if (scene.dispersionUsed()) {
             var told: float3 = float3(0.0f);
             let next: uint = nextPart(scene, initial, r, end, pixel, k, scene.restirUsed(), told);
