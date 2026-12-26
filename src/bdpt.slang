@@ -1478,7 +1478,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                     else met = skyPast(scene, p, surface, is_inside, dir);
                 }
                 if (scene.fogSkyUsed() && medium) {
-                    walked *= skyPhase(scene, g, in_dir, dir, competing && met == 0u);
+                    walked *= skyPhase(scene, g, in_dir, dir, competing && met == 0u, float4(0.0f));
                     if (scene.worldReadsPath()) walked *= scene.env_map_sample(dir, b, LOBE_DIFFUSE);
                 } else {
                     walked *= bdptWalkedSky(scene, surface, in_dir, dir, pdf, hero, is_inside, competing && met == 0u,
