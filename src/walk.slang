@@ -9,8 +9,14 @@ implementing pathtracer;
 // caller's frame whether or not a scene ever takes that call
 #ifdef FK_HELD
 #define HELD __constref
+#define HELD_SURF __constref
 #else
 #define HELD
+#ifndef FK_BDPT
+#define HELD_SURF inout
+#else
+#define HELD_SURF
+#endif
 #endif
 #ifdef FK_RESTIR
 
@@ -284,6 +290,37 @@ __extern_cpp public struct Surface {
     __extern_cpp public float groove = 0.0f;
 }
 
+[ForceInline] func nonWgsl<T>(value: T, none: T) -> T {
+    __target_switch { case wgsl: return none; default: return value; }
+}
+[ForceInline] func reliefVal3(value: float3) -> float3 {
+    __target_switch { case wgsl: return select(float3(0.0f), value, reliefFeature()); default: return value; }
+}
+[ForceInline] func reliefVal1(value: float) -> float {
+    __target_switch { case wgsl: return select(0.0f, value, reliefFeature()); default: return value; }
+}
+#define SURFACE_FIELD(T, field, F, none) [ForceInline] func F(HELD surface: Surface) -> T { return nonWgsl(surface.field, none); }
+SURFACE_FIELD(float, coverage, surfaceCoverage, 1.0f)
+SURFACE_FIELD(bool, encloses, surfaceEncloses, false)
+SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())
+SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)
+SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
+SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
+SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
+[ForceInline] func surfaceRelief(HELD surface: Surface) -> float3 { return reliefVal3(surface.relief_n); }
+[ForceInline] func surfaceGroove(HELD surface: Surface) -> float { return reliefVal1(surface.groove); }
+#ifndef FK_HELD
+#define surfaceCoverage(s) nonWgsl((s).coverage, 1.0f)
+#define surfaceEncloses(s) nonWgsl((s).encloses, false)
+#define surfaceVolume(s) nonWgsl((s).volume, Medium())
+#define surfaceFills(s) nonWgsl((s).fills, UINT_MAX)
+#define surfaceHair(s) nonWgsl((s).hair, float3(0.0f))
+#define surfaceClosureOffset(s) nonWgsl((s).closure_offset, 0u)
+#define surfaceClosureCount(s) nonWgsl((s).closure_count, 0u)
+#define surfaceRelief(s) reliefVal3((s).relief_n)
+#define surfaceGroove(s) reliefVal1((s).groove)
+#endif
+
 // Media on either side of the vertex and the segment reaching it, for its shadow rays
 __extern_cpp public struct ShadowContext {
     __extern_cpp public float3 extinction_behind;
@@ -427,7 +464,7 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
 }
 
 // A volume alone's face: the second slot alone, leaving into the volume alone around it
-func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3,
+func mediumSides<S: IScene>(scene: S, HELD surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3,
     hit: Hit) -> MediumSides {
     var sides: MediumSides = MediumSides(medium, medium, uint4(filling, filling));
     // Its face is a vertex as any other's, spending one of the path's bounces (LAST_VERTEX)
@@ -448,11 +485,17 @@ func mediumSides<S: IScene>(scene: S, surface: Surface, n: float3, medium: Mediu
 }
 
 // Whether a surface bounds glass absorbing by its material: closed (encloses), as a pane built as one plane has no way through it
-[ForceInline] func absorbs<S: IScene>(scene: S, surface: Surface) -> bool {
-    return absorptiveUsed() && !scene.mediaUsed() && surface.material.transmission > 0.0f && surface.encloses;
+[ForceInline] func absorbsAt<S: IScene>(scene: S, transmission: float, encloses: bool) -> bool {
+    return absorptiveUsed() && !scene.mediaUsed() && transmission > 0.0f && encloses;
 }
+[ForceInline] func absorbs<S: IScene>(scene: S, HELD surface: Surface) -> bool {
+    return absorbsAt(scene, surface.material.transmission, surface.encloses);
+}
+#ifndef FK_HELD
+#define absorbs(scene, s) absorbsAt(scene, (s).material.transmission, (s).encloses)
+#endif
 // Its extinction: beerLambert's sigma_a = -ln(absorption)
-func glassExtinction(material: Material) -> float3 {
+func glassExtinction(HELD material: Material) -> float3 {
     return - log(max(material.absorption, float3(BIAS)));
 }
 
@@ -818,7 +861,7 @@ static const uint RELIEF_MOST = 1024u;
 // Past glass the same groove from within: m, G and s to -m, -G and 1 - s (reliefPast).
 // Whether a surface faced is a groove to a ray along dir, glass from either side where clear, but for one that bends
 // nothing: what is translucent keeps its bump's normal as it is, and a strand of hair has none; shown x_n
-[ForceInline] func reliefShown(HELD surface: Surface, dir: float3, out G: float3, out shown: float, clear: bool = false) -> bool {
+[ForceInline] func reliefShown(HELD_SURF surface: Surface, dir: float3, out G: float3, out shown: float, clear: bool = false) -> bool {
     let g: float3 = surfaceRelief(surface);
     if (all(g == float3(0.0f))) {
         G = float3(0.0f);
@@ -872,14 +915,18 @@ static const uint RELIEF_MOST = 1024u;
     }
 }
 // The mesh's normal where a groove was met, glass' pointing out as its smooth_n
-[ForceInline] func reliefNormal(surface: Surface) -> float3 {
-    let G: float3 = normalize(surfaceRelief(surface));
-    return select(-G, G, dot(G, surface.smooth_n) > 0.0f);
+[ForceInline] func reliefNormalAt(smooth_n: float3, relief_n: float3) -> float3 {
+    let G: float3 = normalize(relief_n);
+    return select(-G, G, dot(G, smooth_n) > 0.0f);
 }
+[ForceInline] func reliefNormal(HELD surface: Surface) -> float3 { return reliefNormalAt(surface.smooth_n, surfaceRelief(surface)); }
 // The normal rays set out along: a groove's sides', what stands above the mesh
-[ForceInline] func liftNormal<S: IScene>(scene: S, surface: Surface) -> float3 {
-    if (!(scene.reliefUsed() && surfaceGroove(surface) != 0.0f)) return surface.smooth_n;
-    return reliefNormal(surface);
+[ForceInline] func liftNormalAt<S: IScene>(scene: S, smooth_n: float3, relief_n: float3, groove: float) -> float3 {
+    if (!(scene.reliefUsed() && groove != 0.0f)) return smooth_n;
+    return reliefNormalAt(smooth_n, relief_n);
+}
+[ForceInline] func liftNormal<S: IScene>(scene: S, HELD surface: Surface) -> float3 {
+    return liftNormalAt(scene, surface.smooth_n, surfaceRelief(surface), surfaceGroove(surface));
 }
 
 // How far up the other side a ray along d meets it, 0 where it leaves
@@ -889,17 +936,25 @@ func reliefAhead(m: float3, G: float3, height: float, d: float3) -> float {
     return select(0.0f, max(ahead, LEAST_NORMAL), toward > 0.0f && ahead <= 1.0f);
 }
 // Whether it meets it at all, past glass from within
-[ForceInline] func reliefStops(HELD surface: Surface, d: float3) -> bool {
-    if (surfaceGroove(surface) == 0.0f) return false;
-    var along: float = dot(surface.smooth_n, d);
-    var over: float = dot(surfaceRelief(surface), d);
-    var above: float = 1.0f - abs(surfaceGroove(surface));
-    if (surface.material.transmission > 0.0f) {
-        if (dot(surface.smooth_n, surfaceRelief(surface)) < 0.0f) along = -along;
+[ForceInline] func reliefStopsAt(smooth_n: float3, relief_n: float3, groove: float, transmission: float, d: float3) -> bool {
+    if (groove == 0.0f) return false;
+    var along: float = dot(smooth_n, d);
+    var over: float = dot(relief_n, d);
+    var above: float = 1.0f - abs(groove);
+    if (transmission > 0.0f) {
+        if (dot(smooth_n, relief_n) < 0.0f) along = -along;
         if (along < 0.0f) { along = -along; over = -over; above = 1.0f - above; }
     }
     return over <= min(above * along, along);
 }
+[ForceInline] func reliefStops(HELD surface: Surface, d: float3) -> bool {
+    return reliefStopsAt(surface.smooth_n, surfaceRelief(surface), surfaceGroove(surface), surface.material.transmission, d);
+}
+#ifndef FK_HELD
+#define reliefNormal(s) reliefNormalAt((s).smooth_n, surfaceRelief(s))
+#define liftNormal(scene, s) liftNormalAt(scene, (s).smooth_n, surfaceRelief(s), surfaceGroove(s))
+#define reliefStops(s, d) reliefStopsAt((s).smooth_n, surfaceRelief(s), surfaceGroove(s), (s).material.transmission, d)
+#endif
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
     return (is_inside == refracted) != (dot(dir, geometry_n) > 0.0f);
@@ -909,20 +964,6 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
 [ForceInline] func emptySurface() -> Surface {
     __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
 }
-#define SURFACE_FIELD(T, field, F, none) [ForceInline] func F(surface: Surface) -> T { \
-    __target_switch { case wgsl: return none; default: return surface.field; } }
-SURFACE_FIELD(float, coverage, surfaceCoverage, 1.0f)  // coverage of a surface; on wgsl one without it
-SURFACE_FIELD(bool, encloses, surfaceEncloses, false)  // encloses of a surface; on wgsl one without it
-SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())  // volume of a surface; on wgsl one without it
-SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)  // fills of a surface; on wgsl one without it
-SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
-SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
-SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
-// On wgsl by the scene's switch
-#define RELIEF_FIELD(T, field, F, none) [ForceInline] func F(surface: Surface) -> T { \
-    __target_switch { case wgsl: if (!reliefFeature()) return none; return surface.field; default: return surface.field; } }
-RELIEF_FIELD(float3, relief_n, surfaceRelief, float3(0.0f))
-RELIEF_FIELD(float, groove, surfaceGroove, 0.0f)
 #define SCENE_DECL(T, N, P, W, C, ...) public T N P;
 #define SCENE_DECL_CUDA(T, N, P, C) public T N P;
 #ifdef FK_BDPT
@@ -1523,7 +1564,7 @@ func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: u
     return met;
 }
 // metBy of the sky toward dir from a surface
-func skyPast<S: IScene>(scene: S, origin: float3, surface: Surface, is_inside: bool, dir: float3) -> uint {
+func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_inside: bool, dir: float3) -> uint {
     let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
     return metBy(scene, Ray(origin + surface.geometry_offset * select(liftNormal(scene, surface), - liftNormal(scene, surface), inside), dir),
         POW32, true, noHit(), noHit());
@@ -1763,7 +1804,7 @@ func lampLeft<S: IScene>(scene: S, HELD hit: Hit, p: float3, dir: float3, from: 
 // throughput * PDF_hair = f * cos, radiance = L / PDF_light
 // w_light = PDF_light^2 / (PDF_light^2 + PDF_hair^2) = 1 / (1 + PDF_hair^2 / PDF_light^2)
 // Delta lights or no competing sample: w_light = 1
-func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: TreeSample, competing: bool) -> float3 {
+func hairLight<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, HELD light: TreeSample, competing: bool) -> float3 {
     let l: SampleBSDF = scene.connectHair(surfaceHair(surface), surface.material.albedo, surface.material.specular_tint, in_dir, light.dir);
     return l.throughput * l.pdf / select(1.0f, 1.0f + l.pdf * l.pdf / (light.density * light.density), competing && light.density > 0.0f) * light.radiance;
 }
@@ -1777,8 +1818,8 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 // A surface's lobes toward dir by BSDF slot, those of PDF 0 not reaching it: terms BSDF * n_dot_l, and mis the density
 // MIS weighs each by, its own, of a mix's closures summed their one; past slot skip_slot of a caster's lobe SMS takes,
 // none (6); rough: whether facetsToward may add to them
-[ForceInline] func surfaceLobes(in_dir: float3, dir: float3, surface: Surface, wavelength: float, eta: float2,
-    refracted: bool, facets: Facets, skip_slot: uint, out terms: float3[6], out pdfs: float[6], out mis: float[6],
+[ForceInline] func surfaceLobes(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavelength: float, eta: float2,
+    refracted: bool, HELD facets: Facets, skip_slot: uint, out terms: float3[6], out pdfs: float[6], out mis: float[6],
     out rough: bool) {
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
         var density: float;
@@ -1798,7 +1839,7 @@ func hairLight<S: IScene>(scene: S, surface: Surface, in_dir: float3, light: Tre
 // glassToward of a surface, or of a mix's rough glass closures by their weights. Of closure k, picked with the share s = w_k / W, a
 // sampled ray has the density s * p, so its light sample is weighed by density / s against p
 // => w_k * p / (1 + (s * p / density)^2) a lamp's, w_k * p / (density + s * p) = W * p / (density / s + p) a sky's
-func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float, eta: float2, refracted: bool,
+func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavelength: float, eta: float2, refracted: bool,
     HELD facets: Facets, density: float, competing: bool, sky: bool) -> float3 {
     let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
     let offset: uint = surfaceClosureOffset(surface);
@@ -1872,7 +1913,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
 
 // A ray off a groove that its other side stops, bounced on until it leaves, and what each bounce sends toward two samples of
 // lights by the way; its pdf as bounceOn's, 0 of a last lobe without spread
-[noinline] func reliefOn(surface: Surface, first: SampleBSDF, wavelength: float, inout toward: Toward,
+[noinline] func reliefOn(HELD_SURF surface: Surface, first: SampleBSDF, wavelength: float, inout toward: Toward,
     hidden: uint, inout second: Toward, second_hidden: uint) -> SampleBSDF {
     var G: float3 = surfaceRelief(surface);
     let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
@@ -1962,7 +2003,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
 
 // What a groove's further bounces send toward a light sample, over its density, as facetsToward of rough glass: by the
 // numbers the ray leaves with
-[noinline] func reliefToward(in_dir: float3, l: float3, surface: Surface, wavelength: float, eta: float2, facets: Facets,
+[noinline] func reliefToward(in_dir: float3, l: float3, HELD_SURF surface: Surface, wavelength: float, eta: float2, HELD facets: Facets,
     density: float, competing: bool, sky: bool, hidden: uint = 0u) -> float3 {
     if (!(surfaceGroove(surface) > 0.0f) || !(surface.material.transmission > 0.0f || dot(surfaceRelief(surface), l) > 0.0f))
         return float3(0.0f);
@@ -1975,7 +2016,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
 }
 
 // The ray off the side of a groove the view meets
-[ForceInline] func reliefFirst(in_dir: float3, HELD surface: Surface, wavelength: float, eta: float2, HELD facets: Facets) -> SampleBSDF {
+[ForceInline] func reliefFirst(in_dir: float3, HELD_SURF surface: Surface, wavelength: float, eta: float2, HELD facets: Facets) -> SampleBSDF {
     var mat: Material = surface.material;
     var at_eta: float2 = eta;
     var at_facets: Facets = facets;
@@ -2001,7 +2042,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD surface: Surface, wavelength
 #ifdef FK_CPU // Kept for the closures' test, as the walk asks towardLobes
 [CudaDeviceExport] public
 #endif
-func lightSeen(in_dir: float3, HELD light: TreeSample, HELD surface: Surface, wavelength: float, eta: float2, competing: bool,
+func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surface, wavelength: float, eta: float2, competing: bool,
     HELD facets: Facets, skip_slot: uint) -> float3 {
     return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, 0u);
 }
@@ -2014,27 +2055,28 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD surface: Surface, wa
     return hidden;
 }
 // And of a light hidden from kinds of rays, to the lobes whose rays would meet it
-func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD surface: Surface, wavelength: float, eta: float2, competing: bool,
+func lightSeenPast(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surface, wavelength: float, eta: float2, competing: bool,
     HELD facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
     return lightLobes(in_dir, light, surface, wavelength, eta, competing, facets, skip_slot, hidden);
 }
-[ForceInline] func lightLobes(in_dir: float3, light: TreeSample, surface: Surface, wavelength: float, eta: float2,
-    competing: bool, facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
+[ForceInline] func lightBehindAt(in_dir: float3, dir: float3, geometry_n: float3) -> bool {
+    return dot(geometry_n, - in_dir) * dot(geometry_n, dir) <= 0.0f;
+}
+#define lightBehind(in_dir, dir, s) lightBehindAt(in_dir, dir, (s).geometry_n)
+[ForceInline] func lightLobes(in_dir: float3, light: TreeSample, HELD_SURF surface: Surface, wavelength: float, eta: float2,
+    competing: bool, HELD facets: Facets, skip_slot: uint, hidden: uint) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
     return towardLobes(false, false, false, false, in_dir, light.dir, surface, wavelength, eta,
         lightBehind(in_dir, light.dir, surface), facets, light.density, competing, skip_slot, hidden, terms, pdfs)
         * light.radiance;
 }
-[ForceInline] func lightBehind(in_dir: float3, dir: float3, surface: Surface) -> bool {
-    return dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, dir) <= 0.0f;
-}
 // The surface's lobes toward dir, a light sample's of PDF density as lightSeen weighs them or, sky, the sky's as skySeen does;
 // one place for both, as OptiX keeps the memory of the lobes for each. relief: a bump's groove may stop it; bounces: with its
 // further ones, by the kind of the lobe each leaves by where something asks for it, apart. hidden as lightVeils tells it;
 // terms and pdfs for skyShared
 [ForceInline] func towardLobes(sky: bool, relief: bool, bounces: bool, apart: bool, in_dir: float3, dir: float3,
-    surface: Surface, wavelength: float, eta: float2, refracted: bool, facets: Facets, density: float, competing: bool,
+    HELD_SURF surface: Surface, wavelength: float, eta: float2, refracted: bool, HELD facets: Facets, density: float, competing: bool,
     skip_slot: uint, hidden: uint, out terms: float3[6], out pdfs: float[6], further: bool = false, past: bool = false)
     -> float3 {
     var mis: float[6];
@@ -2185,22 +2227,22 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 // w_balance = pdf / (pdf + PDF_lobe)
 // => throughput * PDF_lobe / pdf * w_balance = throughput * PDF_lobe / (PDF_lobe + pdf); w_balance = 1 where no escape
 // competes (the last vertex, whose BSDF ray is not traced)
-func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float, eta: float2,
+func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavelength: float, eta: float2,
     is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint, met: uint = 0u) -> float3 {
     return skyLobes(scene, false, float3(0.0f), in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing,
         depth, skip_slot, met, ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false, 0.0f, 0.0f,
         noHit(), false), 0u);
 }
 // Its sum, of what reaches each lobe where the scene hides objects from kinds of rays (veiledUsed)
-func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float3, HELD surface: Surface, wavelength: float,
+func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavelength: float,
     eta: float2, is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint, skip_slot: uint,
     HELD context: ShadowContext, random_state: uint, met: uint) -> float3 {
     return skyLobes(scene, true, origin, in_dir, dir, surface, wavelength, eta, is_inside, facets, pdf, competing, depth,
         skip_slot, met, context, random_state);
 }
-[ForceInline] func skyLobes<S: IScene>(scene: S, past: bool, origin: float3, in_dir: float3, dir: float3, surface: Surface,
-    wavelength: float, eta: float2, is_inside: bool, facets: Facets, pdf: float, competing: bool, depth: uint,
-    skip_slot: uint, met: uint, context: ShadowContext, random_state: uint) -> float3 {
+[ForceInline] func skyLobes<S: IScene>(scene: S, past: bool, origin: float3, in_dir: float3, dir: float3, HELD_SURF surface: Surface,
+    wavelength: float, eta: float2, is_inside: bool, HELD facets: Facets, pdf: float, competing: bool, depth: uint,
+    skip_slot: uint, met: uint, HELD context: ShadowContext, random_state: uint) -> float3 {
     var terms: float3[6];
     var pdfs: float[6];
     let f: float3 = towardLobes(true, scene.reliefUsed(), scene.reliefUsed(), past || scene.worldReadsPath(), in_dir, dir,
@@ -2209,8 +2251,8 @@ func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float
     return skyShared(scene, past, origin, f, dir, surface, is_inside, depth, context, random_state, terms, pdfs);
 }
 // What of them reaches the sky, f their sum
-[ForceInline] func skyShared<S: IScene>(scene: S, past: bool, origin: float3, sum: float3, dir: float3, surface: Surface, is_inside: bool,
-    depth: uint, context: ShadowContext, random_state: uint, inout terms: float3[6], inout pdfs: float[6]) -> float3 {
+[ForceInline] func skyShared<S: IScene>(scene: S, past: bool, origin: float3, sum: float3, dir: float3, HELD_SURF surface: Surface, is_inside: bool,
+    depth: uint, HELD context: ShadowContext, random_state: uint, inout terms: float3[6], inout pdfs: float[6]) -> float3 {
     var f: float3 = sum;
     if (past) { // Last, of all a lobe brings
         skyPassed(scene, origin, surface, is_inside, dir, context, random_state, terms, pdfs);
@@ -2237,7 +2279,7 @@ func skySeenPast<S: IScene>(scene: S, origin: float3, in_dir: float3, dir: float
 }
 
 // The kind of rays of a BSDF slot's, refracted those of the far side
-[ForceInline] func slotKind(i: uint, material: Material, refracted: bool) -> uint {
+[ForceInline] func slotKind(i: uint, HELD material: Material, refracted: bool) -> uint {
     return bounceKind(select(slotLobe(i), diffuseLobe(material), i == 0u && !refracted), i == 0u && refracted);  // A metal's glossy
 }
 // The lobe of a BSDF slot
