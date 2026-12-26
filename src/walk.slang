@@ -10,7 +10,11 @@ implementing pathtracer;
 #ifdef FK_HELD
 #define HELD __constref
 #define HELD_SURF __constref
+#ifdef FK_BDPT
+#define HELD_WGSL_SURF __constref
+#else
 #define HELD_WGSL_SURF
+#endif
 #else
 #define HELD
 #ifndef FK_BDPT
@@ -2020,7 +2024,8 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
             addLobe(more, select(2u, 1u, refracted), f, terms, pdfs);
         }
     }
-    if (relief && bounces && surfaceGroove(surface) > 0.0f) {
+    if (relief && bounces && surfaceGroove(surface) > 0.0f
+        && (surface.material.transmission > 0.0f || dot(surfaceRelief(surface), dir) > 0.0f)) {
         for (var kind: uint = 0u; kind < select(1u, select(2u, 3u, surface.material.transmission > 0.0f), apart); kind++) {
             let more: float3 = reliefToward(in_dir, dir, surface, wavelength, eta, facets, select(1.0f, density, sky || density > 0.0f),
                 competing && (sky || density > 0.0f), sky, select(0u, 7u & ~(1u << kind), apart) | hidden);
