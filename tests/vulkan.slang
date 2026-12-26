@@ -7,6 +7,11 @@ export public bool fkRoughGlassUsed() { return true; }
 export public bool fkRoughDiffuseUsed() { return true; }
 export public bool fkReliefUsed() { return true; }
 export public bool fkThinUsed() { return true; }
+export public bool fkSheenUsed() { return true; }
+export public bool fkVelvetUsed() { return true; }
+export public bool fkAnisotropyUsed() { return true; }
+export public bool fkTranslucencyUsed() { return true; }
+export public bool fkCoatUsed() { return true; }
 // Nor any closures: no surface of the test's has two or more
 export public Material fkClosureMaterial(uint offset, uint k) { Material material = {}; return material; }
 export public float fkClosureWeight(uint offset, uint k) { return 0.0f; }
