@@ -3064,15 +3064,21 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
 // PDF_lobe = 1 / (PI K (a^2 + s)^2), K = integral_0^4 ds / (a^2 + s)^2 = 1 / a^2 - 1 / (a^2 + 4)
 // => half within sqrt(s) = a, a tail over the whole sphere
 // PDF = (1 - q) p(mu) + q PDF_lobe
-[ForceInline] func aimedPdf<S: IScene>(scene: S, aim: float4, phase: float, dir: float3) -> float {
-    var pdf: float = phase;
-    if (scene.aimUsed() && aim.w > 0.0f) {
-        let off: float3 = dir - aim.xyz; let past: float = aim.w + dot(off, off);
-        pdf = phase + scene.aimShare() * (INV_PI / ((1.0f / aim.w - 1.0f / (aim.w + 4.0f)) * past * past) - phase);
-    }
-    return pdf;
+[ForceInline] func aimPdf(aim: float4, dir: float3) -> float {
+    let off: float3 = dir - aim.xyz; let past: float = aim.w + dot(off, off);
+    return INV_PI / ((1.0f / aim.w - 1.0f / (aim.w + 4.0f)) * past * past);
 }
 // CDF(s) = (1 / a^2 - 1 / (a^2 + s)) / K = u => s = 1 / (1 / a^2 - u K) - a^2
+func sampleAim(aim: float4, uv: float2) -> float3 {
+    let s: float = clamp(1.0f / (1.0f / aim.w - uv.x * (1.0f / aim.w - 1.0f / (aim.w + 4.0f))) - aim.w, 0.0f, 4.0f);
+    let r: float = sqrt(s * (1.0f - 0.25f * s)); let angle: float = 2.0f * PI * uv.y;
+    return normalize(tangentToWorld(float3(r * cos(angle), 1.0f - 0.5f * s, r * sin(angle)), aim.xyz));
+}
+[ForceInline] func aimedPdf<S: IScene>(scene: S, aim: float4, phase: float, dir: float3) -> float {
+    var pdf: float = phase;
+    if (scene.aimUsed() && aim.w > 0.0f) pdf = phase + scene.aimShare() * (aimPdf(aim, dir) - phase);
+    return pdf;
+}
 [ForceInline] func samplePhaseAimed<S: IScene>(scene: S, g: float, in_dir: float3, aim: float4, address: uint, out pdf: float,
     out aimed: bool) -> float3 {
     aimed = scene.aimUsed() && aim.w > 0.0f && draw(address, NOISE_AIM).value < scene.aimShare();
@@ -3081,12 +3087,15 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         pdf = aimedPdf(scene, aim, pdf, dir);
         return dir;
     }
-    let uv: float2 = drawPair(address, NOISE_PHASE_1);
-    let s: float = clamp(1.0f / (1.0f / aim.w - uv.x * (1.0f / aim.w - 1.0f / (aim.w + 4.0f))) - aim.w, 0.0f, 4.0f);
-    let r: float = sqrt(s * (1.0f - 0.25f * s)); let angle: float = 2.0f * PI * uv.y;
-    let dir: float3 = normalize(tangentToWorld(float3(r * cos(angle), 1.0f - 0.5f * s, r * sin(angle)), aim.xyz));
+    let dir: float3 = sampleAim(aim, drawPair(address, NOISE_PHASE_1));
     pdf = aimedPdf(scene, aim, phaseHG(g, dot(in_dir, dir)), dir);
     return dir;
+}
+// A diffuse lobe's rays aimed alike: picked with P, a cosine's PDF = P cos / PI
+// => PDF' = (1 - q) PDF + q P PDF_lobe = PDF (1 - q + q PI PDF_lobe / cos), throughput' PDF' = throughput PDF
+[ForceInline] func aimLobe<S: IScene>(scene: S, aim: float4, n_dot_l: float, inout lobe: SampleBSDF) {
+    let more: float = 1.0f + scene.aimShare() * (PI * aimPdf(aim, lobe.unit_direction) / max(abs(n_dot_l), LEAST_NORMAL) - 1.0f);
+    lobe.pdf *= more; lobe.throughput /= more;
 }
 
 // Subsurface scattering's flights are drawn by each channel in proportion to what it carries, P(c) = T_c / sum T
@@ -4088,6 +4097,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var bounced: float = 0.0f;
             // Sample leaving this vertex, without density when sampled to the wrong side of the face
             var lobe: SampleBSDF = SampleBSDF();
+            // A diffuse vertex's aim at the sun, and its lobe's PDF without: the light samples' rival as they weigh it
+            var aim: float4 = float4(0.0f); var unaimed: float = 0.0f; var aimed_here: bool = false;
+            if (scene.aimUsed() && nee && !mixed && !hair && !grooved && material.transmission == 0.0f && !isTranslucent(material)
+                && select(left.lobe, lobe_index, connect || arrived) == LOBE_DIFFUSE) {
+                aim = scene.aim(ray.origin + surface.geometry_offset * select(1.0f, -1.0f, is_inside) * liftNormal(scene, surface));
+                if (!(dot(aim.xyz, surface.smooth_n) * n_dot_v > 0.0f)) aim.w = 0.0f;
+            }
             if (mixed && !hair && (!leaves || connect || arrived)) {
                 let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
                     surfaceClosureCount(surface), wavelength, surface.random_state);
@@ -4111,6 +4127,20 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (hair) lobe = scene.sampleHair(surfaceHair(surface), material.albedo,
                     material.specular_tint, ray.unit_direction, surface.random_state);
                 else lobe = left;
+                if (scene.aimUsed() && aim.w > 0.0f) {
+                    let address: uint = noiseAddress(r.seed, b);
+                    if (draw(address, NOISE_AIM).value < scene.aimShare()) {
+                        let toward: float3 = sampleAim(aim, drawPair(address, NOISE_PHASE_1));
+                        var throughputs: float3[6]; var pdfs: float[6];
+                        BSDF(ray.unit_direction, toward, surface.smooth_n, material, eta.x, eta.y, false, facets,
+                            surface.random_state, throughputs, pdfs);
+                        aimed_here = pdfs[0] > 0.0f && !(scene.reliefUsed() && reliefStops(surface, toward));
+                        lobe = SampleBSDF(toward, select(float3(0.0f), throughputs[0], aimed_here), surface.random_state, false,
+                            LOBE_DIFFUSE, select(0.0f, pdfs[0], aimed_here));
+                    }
+                    unaimed = lobe.pdf;
+                    if (unaimed > 0.0f) aimLobe(scene, aim, dot(surface.smooth_n, lobe.unit_direction), lobe);
+                }
                 // No closure of any weight, or a hair sample of no density: the path ends
                 if (!(select(closure_total, lobe.pdf, hair) > 0.0f)) END_PATH(fail);
                 // Rays sampled to the wrong side of a leaning face are mirrored
@@ -4148,6 +4178,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     if (pdfs[slot] > 0.0f && !(scene.reliefUsed() && reliefStops(surface, dir))) {
                         lobe = SampleBSDF(dir, throughputs[slot] * closure_total, surface.random_state,
                             lobe_index == LOBE_REFRACT, lobe_index, pdfs[slot]);
+                        unaimed = lobe.pdf;
+                        if (scene.aimUsed() && aim.w > 0.0f) aimLobe(scene, aim, dot(surface.smooth_n, dir), lobe);
                     }
                 }
             }
@@ -4182,6 +4214,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 || (!arrived && b < last_b
                     && (!connect || (rough && (emit_end || (rc == RC_ENV && mapped))))));
             var mis_pdf: float = lobe.pdf;
+            if (scene.aimUsed() && aim.w > 0.0f && lobe.pdf > 0.0f) mis_pdf = unaimed;
             if ((roughGlassUsed() || scene.reliefUsed()) && bounced > 0.0f) mis_pdf = bounced;
             if (mixed && !hair && mis_live) {
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
@@ -4289,7 +4322,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     filling = uint2(UINT_MAX);
                 }
             }
-            let aimed: uint = select(0u, manifold_state & AIMED, straight || lobe_index == LOBE_REFRACT);
+            var aimed: uint = select(0u, manifold_state & AIMED, straight || lobe_index == LOBE_REFRACT);
+            if (aimed_here) aimed = AIMED;
             if (scene.manifoldUsed() && !straight) {
                 // A ray redrawn past the face, x's or a caster's, which no SMS solution takes, leaves its light the path tracer's
                 if (manifold_from_x) manifold_state = select(0u, manifold_state + 1u, !wrong_side && lobe_index == select(LOBE_REFLECT, LOBE_REFRACT, caster_refracting));
