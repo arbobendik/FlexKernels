@@ -2024,34 +2024,41 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
 // terms and pdfs for skyShared
 [ForceInline] func towardLobes(sky: bool, relief: bool, bounces: bool, apart: bool, in_dir: float3, dir: float3,
     HELD_SURF surface: Surface, wavelength: float, eta: float2, refracted: bool, HELD facets: Facets, density: float, competing: bool,
-    skip_slot: uint, hidden: uint, out terms: float3[6], out pdfs: float[6], further: bool = false, past: bool = false)
+    skip_slot: uint, hidden: uint, out terms: float3[6], out pdfs: float[6])
     -> float3 {
-    var mis: float[6];
-    var rough: bool;
-    surfaceLobes(in_dir, dir, surface, wavelength, eta, refracted, facets, skip_slot, terms, pdfs, mis, rough);
-    let stops: bool = relief && reliefStops(surface, dir);
-    if (stops) pdfs = {};
     var f: float3 = float3(0.0f);
-    for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) {
-            // A groove's further bounce by the kind it leaves by: through glass where it ends past the face, glossy where glass
-            // lets it back out; a metal's slot 0 is glossy
-            var kind: uint = bounceKind(select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !refracted),
-                i == 0u && refracted);
-            if (further && (past || i == 1u)) kind = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
-            let rival: bool = competing && metAlso(hidden >> 4u, kind);
-            let ratio: float = select(0.0f, mis[i] / density, rival && density != 0.0f);
-            if (((hidden >> (kind / 6u)) & 1u) != 0u) terms[i] = float3(0.0f);
-            terms[i] /= select(1.0f + ratio * ratio, select(0.0f, mis[i], rival) + density, sky);
-            f += terms[i];
+    let stops: bool = relief && reliefStops(surface, dir);
+    if (stops) {
+        terms = {};
+        pdfs = {};
+    } else {
+        var mis: float[6];
+        var rough: bool;
+        surfaceLobes(in_dir, dir, surface, wavelength, eta, refracted, facets, skip_slot, terms, pdfs, mis, rough);
+        for (var i: uint = 0u; i < 6u; i++) {
+            if (pdfs[i] > 0.0f) {
+                var rival: bool = competing;
+                var hide: bool = false;
+                if (hidden != 0u) {
+                    // A metal's slot 0 is glossy
+                    let kind: uint = bounceKind(select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !refracted),
+                        i == 0u && refracted);
+                    rival = competing && metAlso(hidden >> 4u, kind);
+                    hide = ((hidden >> (kind / 6u)) & 1u) != 0u;
+                }
+                let ratio: float = select(0.0f, mis[i] / density, rival && density != 0.0f);
+                if (hide) terms[i] = float3(0.0f);
+                terms[i] /= select(1.0f + ratio * ratio, select(0.0f, mis[i], rival) + density, sky);
+                f += terms[i];
+            }
         }
-    }
-    // As leaving by the glossy or the transmitted lobe
-    let side: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, select(refracted, past, further));
-    if (roughGlassUsed() && rough && ((hidden >> (side / 6u)) & 1u) == 0u && !stops) {
-        let more: float3 = facetsToward(in_dir, dir, surface, wavelength, eta, refracted, facets,
-            select(1.0f, density, sky || density > 0.0f), competing && (sky || density != 0.0f) && metAlso(hidden >> 4u, side), sky);
-        addLobe(more, select(2u, 1u, refracted), f, terms, pdfs);
+        // As leaving by the glossy or the transmitted lobe
+        let side: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, refracted);
+        if (roughGlassUsed() && rough && ((hidden >> (side / 6u)) & 1u) == 0u) {
+            let more: float3 = facetsToward(in_dir, dir, surface, wavelength, eta, refracted, facets,
+                select(1.0f, density, sky || density > 0.0f), competing && (sky || density != 0.0f) && metAlso(hidden >> 4u, side), sky);
+            addLobe(more, select(2u, 1u, refracted), f, terms, pdfs);
+        }
     }
     if (relief && bounces && surfaceGroove(surface) > 0.0f) {
         for (var kind: uint = 0u; kind < select(1u, select(2u, 3u, surface.material.transmission > 0.0f), apart); kind++) {
