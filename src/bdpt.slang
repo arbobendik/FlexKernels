@@ -2083,7 +2083,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             sampled.throughput *= total;
             total = 1.0f;
             var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
-            sampled = reliefOn(faced, sampled, hero, none, 0u);
+            var none2: Toward = none;
+            sampled = reliefOn(faced, sampled, hero, none, 0u, none2, 0u);
             bounced = - sampled.pdf;
             sampled.pdf = 0.0f;
             zero_dvc = true;
