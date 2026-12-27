@@ -2479,9 +2479,12 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return (stream(pixel, STREAM_WAVELENGTH) + n * 2654435769u) >> 25u;
 }
 
-// u within that stratum: (stratum + u) / 128
-[CudaDeviceExport] public func stratifiedWavelengthU(pixel: uint, n: uint, u: float) -> float {
-    return (float(wavelengthStratum(pixel, n)) + u) / 128.0f;
+// u of a path's wavelength by its seed alone, sample k of texel (x, y) (noiseOrigin): the bits of k reversed, so that every
+// 2^m samples in a row are even, from a start of the texel's by which its neighbours are too, folded so that both ends
+// meet: under a clear pane before an even sky 64 samples leave 0.1 % of its colour, golden ratio steps of 128 strata 3.7 %
+[CudaDeviceExport] public func wavelengthU(seed: uint) -> float {
+    let at: uint = reversebits(seed >> 22u) + (seed & 2047u) * 3242174889u + (seed >> 11u & 2047u) * 2447445414u;
+    return 1.0f - abs(float(at >> 8u) * 0x1p-23f - 1.0f);
 }
 
 // integral w_c(λ) r(λ) dλ = rgb_c, 0 <= r(λ) <= max(rgb) for rgb >= 0
