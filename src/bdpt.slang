@@ -1649,7 +1649,7 @@ func bdptShift(inout dvc: float[BDPT_VERTICES], reach: uint, first: float, scale
 }
 
 // A camera vertex z_t awaiting its connections: what bdptLightSample and bdptJoin read of it
-struct BdptJoining {
+public struct BdptJoining {
     Surface surface;
     bool medium;
     float g;
@@ -1706,6 +1706,31 @@ func bdptRefound<S: IScene>(scene: S, hit: Hit, light: float3, state: uint, trai
     return scene.manifoldRefound(met, light, hit, seed);
 }
 
+// A camera vertex's light samples, and its join with a light vertex, each on CUDA in an OptiX direct callable of its own,
+// called from the one place that makes them: OptiX holds the deepest callable's stack twice, which with them inlined was
+// most of the camera subpath's
+func bdptLit<S: IScene>(scene: S, HELD joining: BdptJoining, dvc: float, hero: float, share: float, passing: bool,
+    last: uint) -> float3 {
+    return bdptLightSample(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
+        joining.context, joining.address, joining.context.depth, joining.lobe, joining.beta, joining.dvcm, dvc, hero,
+        joining.is_inside, joining.filling, joining.extinction, share, passing, joining.t + 2u <= last, joining.aim);
+}
+func bdptJoined<S: IScene>(scene: S, HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint, HELD start: BdptStart,
+    dvcm: float, dvc: float, hero: float, limits: uint) -> float3 {
+    return bdptJoin(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir, joining.context, y,
+        y_index, start, joining.t - 1u, joining.beta, dvcm, dvc, hero, joining.counts, limits, joining.aim);
+}
+func bdptLitCuda(HELD joining: BdptJoining, dvc: float, hero: float, share: float, passing: bool, last: uint) -> float3 {
+    __target_switch {
+    case cuda: __intrinsic_asm "fcptBdptLit($0, $1, $2, $3, $4, $5)";
+    }
+}
+func bdptJoinedCuda(HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint, HELD start: BdptStart, dvcm: float,
+    dvc: float, hero: float, limits: uint) -> float3 {
+    __target_switch {
+    case cuda: __intrinsic_asm "fcptBdptJoined($0, $1, $2, $3, $4, $5, $6, $7)";
+    }
+}
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media in three colours, its indices those of the wavelength hero, 0 the d line's; every
 // strategy's contribution and the emission seen directly to color, splats to the film
@@ -1763,17 +1788,25 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             pending = false;
             // s = 1, then s = j + 2: the strategies of up to L + 2 light vertices
             for (var k: uint = 0u; k < select(1u, 2u, scene.shadowsApart()); k++) {
-                color += bdptLightSample(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
-                    joining.context, joining.address, joining.context.depth, joining.lobe, joining.beta, joining.dvcm,
-                    bdptParts(dvc, int(reach) - 1), hero, joining.is_inside, joining.filling, joining.extinction, share,
-                    k == 1u, joining.t + 2u <= last, joining.aim);
+                __target_switch {
+                case cuda: color += bdptLitCuda(joining, bdptParts(dvc, int(reach) - 1), hero, share, k == 1u, last);
+                default: color += bdptLightSample(scene, joining.surface, joining.medium, joining.g, joining.nee,
+                    joining.in_dir, joining.context, joining.address, joining.context.depth, joining.lobe, joining.beta,
+                    joining.dvcm, bdptParts(dvc, int(reach) - 1), hero, joining.is_inside, joining.filling,
+                    joining.extinction, share, k == 1u, joining.t + 2u <= last, joining.aim);
+                }
             }
             let joined: uint = select(count, 0u, !joining.medium && bdptHairy(scene, joining.surface));
             for (var j: uint = 0u; j < joined && joining.t + j <= min(last - 2u, start.limit); j++) {
-                color += bdptJoin(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
+                __target_switch {
+                case cuda: color += bdptJoinedCuda(joining, lights[j], j + 1u, start,
+                    select(j + 2u <= reach, joining.dvcm, 0.0f), bdptParts(dvc, int(reach) - int(j) - 2), hero,
+                    limits) / share;
+                default: color += bdptJoin(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
                     joining.context, lights[j], j + 1u, start, joining.t - 1u, joining.beta,
                     select(j + 2u <= reach, joining.dvcm, 0.0f), bdptParts(dvc, int(reach) - int(j) - 2), hero,
                     joining.counts, limits, joining.aim) / share;
+                }
             }
             if (shift_pending) {
                 shift_pending = false;
@@ -2321,6 +2354,16 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     out start: BdptStart) -> uint {
     HookScene scene;
     return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start);
+}
+[CudaDeviceExport] public func bdpt_lit_hook(HELD joining: BdptJoining, dvc: float, hero: float, share: float, passing: bool,
+    last: uint) -> float3 {
+    HookScene scene;
+    return bdptLit(scene, joining, dvc, hero, share, passing, last);
+}
+[CudaDeviceExport] public func bdpt_joined_hook(HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint,
+    HELD start: BdptStart, dvcm: float, dvc: float, hero: float, limits: uint) -> float3 {
+    HookScene scene;
+    return bdptJoined(scene, joining, y, y_index, start, dvcm, dvc, hero, limits);
 }
 [CudaDeviceExport] public func bdpt_sample_hook(dom: Domain, seed: uint, last: uint, share: float, count: uint,
     inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
