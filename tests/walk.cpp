@@ -173,6 +173,9 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
 // map_amp 0
 static float map_amp = 0, map_freq = 0, map_tilt = 0, map_len = 0;
 bool fcptManifoldNormalUsed() { return true; }
+// The mesh's triangles from here on part no light; and the first shape's albedo by squares of a width along x and y
+static uint32_t mesh_parting = 0xFFFFFFFFu;
+static float squares = 0;
 static V mappedRaw(V p, float length) {
     return V(-map_amp * sinf(map_freq * p.x) - map_tilt - map_len * (length - 1), 0, 1);
 }
@@ -200,6 +203,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const V ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z) : normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
         Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
         if (mesh_halved && tr.p[0].x < 0) surface.material.ior = 1.2f;
+        if (hit.triangle_index >= mesh_parting) surface.material.dispersion = 0, surface.material.ior = 1.5f;
         if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
         if (hit.triangle_index == mesh_light) surface.material.emissive = scaled(ONE, 5);
         return surface;
@@ -222,6 +226,9 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
     Surface surface = {smooth, n, shape_lift, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
+    if (squares > 0 && hit.instance_index == 0 && (int(floorf(origin.x / squares))
+        + int(floorf(origin.y / squares))) % 2)
+        surface.material.albedo = V(0.1f, 0.3f, 0.6f);
     if (bumps) {
         const float to = pcg(hash(state ^ 0x5bd1e995u)).value < 0.5f ? bumps : -bumps;
         const V aside = V(1, 0, 0) - scaled(smooth, smooth.x);
@@ -596,12 +603,15 @@ float HookScene_majorantCell_0(uint32_t, uint32_t cell) { return 1.25f * 0.3f * 
 static V oneIndex(const Domain& dom, const Reservoir& r) {
     const Vector<float, 2> drawn = sampleWavelength(wavelengthU(r.seed));
     const std::vector<Shape> parting = scene;
+    const Material mesh_parted = mesh_mat;
+    if (dispersive(mesh_mat)) mesh_mat.ior = dispersedIor(mesh_mat.ior, mesh_mat.dispersion, drawn.x),
+        mesh_mat.dispersion = 0;
     for (Shape& shape : scene) if (dispersive(shape.material))
         shape.material.ior = dispersedIor(shape.material.ior, shape.material.dispersion, drawn.x), shape.material.dispersion = 0;
     Selection sel = {};
     sel.sums = true;
     walk_hook(dom, r, false, 1, &sel);
-    scene = parting;
+    scene = parting, mesh_mat = mesh_parted;
     return pathColor(sel.color + sel.glow, scaled(wavelengthWeights(drawn.x), 1 / drawn.y), drawn.x);
 }
 
