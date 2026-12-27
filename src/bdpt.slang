@@ -787,7 +787,7 @@ func bdptConcentric(q: float2) -> float2 {
 // Omega = 2 PI (1 - cos_o)), the bundle's on a square BDPT_ARC across through the concentric map, mirrored back at the
 // cone's edge, turned about w at random
 func bdptCone(cone: LightBounds, address: uint, cell: uint, jitter: float2) -> float3 {
-    let turn: float2 = bdptConcentric(bundlePoint(2.0f * drawPair(address, NOISE_LENS_X), cell, jitter,
+    let turn: float2 = bdptConcentric(bundlePoint(2.0f * drawPair(address, NOISE_BDPT_DIR), cell, jitter,
         min(BDPT_ARC / (2.0f * acos(cone.cos_theta_o)), 1.0f)));
     let rise: float = turn.x * (1.0f - cone.cos_theta_o);
     let sin_t: float = sqrt(max(rise * (2.0f - rise), 0.0f));
@@ -907,9 +907,8 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         random_uv = bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y, random_uv, BDPT_PATCH);
         if (lamp && shape >= 2u) random_uv = bdptConcentric(random_uv);
     }
-    // NOISE_LENS_X stays untouched for DoF, so triangles, rectangles, and ellipses keep main's ~1.35% 0.5-deg floor
     if (!lamp || shape != 3u) {
-        random_dir = bundlePoint(2.0f * drawPair(shared, NOISE_LENS_X), bundle.y, random_dir, BDPT_SPREAD);
+        random_dir = bundlePoint(2.0f * drawPair(shared, NOISE_BDPT_DIR), bundle.y, random_dir, BDPT_SPREAD);
     }
     // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / PI
     var cos_light: float = sqrt(1.0f - random_dir.x);
