@@ -695,14 +695,47 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
     return medium;
 }
 
+// PROBE, never for main: every contribution of over PROBE_LEAST with its strategy, its weight and the vertices of its subpaths
+static const float PROBE_LEAST = 20.0f;
+struct ProbePath {
+    __extern_cpp float4 a[14];
+    __extern_cpp uint code[14];
+    __extern_cpp uint instance[14];
+    __extern_cpp uint triangle[14];
+    __extern_cpp uint n;
+};
+func probeStep(inout path: ProbePath, code: uint, instance: uint, tri: uint, a: float4) {
+    if (path.n < 14u) { path.a[path.n] = a; path.code[path.n] = code; path.instance[path.n] = instance; path.triangle[path.n] = tri; }
+    path.n++;
+}
+func probeCuda(inout path: ProbePath, seed: uint, kind: uint, t: uint, light: float3, weight: float, hero: float) {
+    __target_switch { case cuda: __intrinsic_asm "fcptProbe($0, $1, $2, $3, $4, $5, $6)"; }
+}
+func probeLightCuda(seed: uint, i: uint, instance: uint, tri: uint, p: float3, beta: float) {
+    __target_switch { case cuda: __intrinsic_asm "fcptProbeLight($0, $1, $2, $3, $4, $5)"; }
+}
+func probeSplatCuda(raster: float2, seed: uint, n: uint, kind: uint, light: float3, weight: float, hero: float) {
+    __target_switch { case cuda: __intrinsic_asm "fcptProbeSplat($0, $1, $2, $3, $4, $5, $6)"; }
+}
+func probeOver(light: float3) -> bool { return max(abs(light.x), max(abs(light.y), abs(light.z))) > PROBE_LEAST; }
+func probeTold(inout path: ProbePath, seed: uint, kind: uint, t: uint, light: float3, weight: float, hero: float) {
+    __target_switch { case cuda: if (probeOver(light)) probeCuda(path, seed, kind, t, light, weight, hero); return; default: return; }
+}
+func probeLight(seed: uint, i: uint, instance: uint, tri: uint, p: float3, beta: float) {
+    __target_switch { case cuda: probeLightCuda(seed, i, instance, tri, p, beta); return; default: return; }
+}
+func probeSplat(raster: float2, seed: uint, n: uint, kind: uint, light: float3, weight: float, hero: float) -> bool {
+    __target_switch { case cuda: if (!probeOver(light)) return false; probeSplatCuda(raster, seed, n, kind, light, weight, hero); return true; default: return false; }
+}
+
 // Light tracing, t = 1: the light vertex seen through a lens point, splatted at its raster position, each kind of
 // bounce of y_j (j >= 2) within the limits
 // C = beta * f(e, l) |ns.l| / |ng.l| * |ng.e| * We / PDF_lens, PDF_lens the lens point's solid-angle density at y
 // w = 1 / (1 + Mis(PDF_camera_area) * (dVCM + dVC * Mis(PDF_reverse)))
 func bdptSplat<S: IScene>(scene: S, HELD vertex: BdptVertex, y_index: uint, HELD start: BdptStart, scale: float, hero: float,
-    spectral_weight: float3, limits: uint, parted: bool) {
+    spectral_weight: float3, limits: uint, parted: bool) -> bool {
     let seen: CameraSample = scene.sampleCamera(vertex.p, drawPair(vertex.state, NOISE_LENS_X));
-    if (!(seen.importance > 0.0f && seen.pdf > 0.0f)) return;
+    if (!(seen.importance > 0.0f && seen.pdf > 0.0f)) return false;
     let to_camera: float3 = seen.origin - vertex.p;
     let d2: float = dot(to_camera, to_camera);
     let e: float3 = to_camera * rsqrt(d2);
@@ -710,7 +743,7 @@ func bdptSplat<S: IScene>(scene: S, HELD vertex: BdptVertex, y_index: uint, HELD
     var reverse: float3;
     var nee: BdptNee;
     let f: float3x3 = bdptLightTerms(scene, vertex, seen.origin, - e, hero, forward, reverse, nee);
-    if (all(f[0] == float3(0.0f)) && all(f[1] == float3(0.0f)) && all(f[2] == float3(0.0f))) return;
+    if (all(f[0] == float3(0.0f)) && all(f[1] == float3(0.0f)) && all(f[2] == float3(0.0f))) return false;
     let y_medium: bool = bdptIsMedium(vertex);
     let cos_y: float = select(abs(dot(nee.geometry_n, e)), 1.0f, y_medium);
     // The vertex lifted toward the camera, the camera ray from the near plane short of it
@@ -724,22 +757,24 @@ func bdptSplat<S: IScene>(scene: S, HELD vertex: BdptVertex, y_index: uint, HELD
     let transmitted: float3 = scene.shadowTransmittanceIn(ray, length(toward), camera.extinction, filling,
         vertex.state, 0u, LOBE_NONE | select(0u, LOBE_PASSING, scene.shadowsApart()), false, length(toward), 0.0f,
         noHit(), noHit());
-    if (all(transmitted == float3(0.0f))) return;
+    if (all(transmitted == float3(0.0f))) return false;
     var counts: uint = vertex.counts;
     let told: uint = bdptEdge(scene, start, limits, seen.start, lifted, noHit(), counts);
     let camera_area: float = scene.cameraPdf(seen.start, - e).pdf_dir * cos_y / d2;
     let first: float = bdptFirst(scene, vertex, y_index, nee, start);
-    var color: float3 = float3(0.0f);
+    var color: float3 = float3(0.0f); var told_w: float = 0.0f;
     for (var k: uint = 0u; k < select(3u, 1u, y_medium); k++) {
         if (all(f[k] == float3(0.0f)) || !withinLimits(select(counts, counted(counts, bdptKindBits(k, y_medium)),
             y_index >= 2u), limits)) continue;
         let w_light: float = bdptMis(camera_area * bdptRoot(first, vertex.dvc * reverse[k]));
         color += vertex.beta * f[k] * cos_y * seen.importance / seen.pdf * transmitted
             * bdptSky(scene, start, y_index, k, bdptDepth(scene, y_index - 1u, told)) * bdptStrategy(1.0f / (1.0f + w_light), 3u);
+        told_w = max(told_w, 1.0f / (1.0f + w_light));
     }
     let value: float3 = finite(pathColor(color, spectral_weight, hero) * scale);
     if (parted) scene.splatParting(seen.raster, value);
     else scene.splat(seen.raster, value);
+    return probeSplat(seen.raster, vertex.state, y_index, start.kind, value * select(float(scene.samples()), 1.0f, parted), told_w, select(hero, - hero, parted));
 }
 
 // A cell's point of a bundle's 8 x 8 grid of light rays: the cell (column cell % 8, row cell / 8) of the square of the
@@ -1348,7 +1383,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     // Each vertex traced to the camera, t = 1, from one place: the module's compile inlines bdptSplat (it traces) at
     // every call
     for (var j: uint = 0u; j < count; j++) {
-        bdptSplat(scene, lights[j], j + 1u, start, scale / share, hero, spectral_weight, limits, parted);
+        if (bdptSplat(scene, lights[j], j + 1u, start, scale / share, hero, spectral_weight, limits, parted)) for (var i: uint = 0u; i <= j; i++) probeLight(lights[j].state, i, lights[i].instance_index, lights[i].triangle_index, lights[i].p, max(lights[i].beta.x, max(lights[i].beta.y, lights[i].beta.z)));
     }
     return count;
 }
@@ -1586,7 +1621,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
 //     + Mis(PDF_light_area) * (dVCM_z + dVC_z * Mis(PDF_z_reverse)))
 func bdptJoin<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, HELD nee: BdptNee, in_dir: float3,
     HELD context: ShadowContext, HELD y: BdptVertex, y_index: uint, HELD start: BdptStart, b: uint, beta: float3,
-    dvcm: float, dvc: float, hero: float, counts: uint, limits: uint, aim: float4) -> float3 {
+    dvcm: float, dvc: float, hero: float, counts: uint, limits: uint, aim: float4, inout told_w: float) -> float3 {
     let p: float3 = nee.p;
     let to_y: float3 = y.p - p;
     let d2: float = dot(to_y, to_y);
@@ -1626,6 +1661,7 @@ func bdptJoin<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float
             let w_cam: float = bdptMis(light_forward[ky] * cos_z / d2 * bdptRoot(dvcm, dvc * camera_reverse[kz]));
             let camera: float3 = beta * f_z[kz] * cos_y / d2 * transmitted * bdptSky(scene, start, y_index, ky, bdptDepth(scene, b + y_index, told));
             color += camera * f_y[ky] * y.beta * bdptStrategy(1.0f / (w_light + 1.0f + w_cam), 4u);
+            told_w = max(told_w, 1.0f / (w_light + 1.0f + w_cam));
         }
     }
     return color;
@@ -1756,9 +1792,11 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     var joining: BdptJoining;
     var manifold_state: uint = 0u;
     var trail: ManifoldTrail = {};
+    var pp: ProbePath; pp.n = 0u; var pwas: float3 = float3(0.0f);
     for (var b: uint = 0u; b <= BDPT_SURFACES; b++) {
         if (pending) {
             pending = false;
+            pwas = color;
             // s = 1, then s = j + 2: the strategies of up to L + 2 light vertices
             for (var k: uint = 0u; k < select(1u, 2u, scene.shadowsApart()); k++) {
                 color += bdptLightSample(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
@@ -1766,12 +1804,19 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                     bdptParts(dvc, int(reach) - 1), hero, joining.is_inside, joining.filling, joining.extinction, share,
                     k == 1u, joining.t + 2u <= last, joining.aim);
             }
+            probeTold(pp, seed, 1u + 100u * parts, joining.t, color - pwas, -1.0f, hero);
             let joined: uint = select(count, 0u, !joining.medium && bdptHairy(scene, joining.surface));
             for (var j: uint = 0u; j < joined && joining.t + j <= min(last - 2u, start.limit); j++) {
-                color += bdptJoin(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
+                var told_w: float = 0.0f;
+                let light: float3 = bdptJoin(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
                     joining.context, lights[j], j + 1u, start, joining.t - 1u, joining.beta,
                     select(j + 2u <= reach, joining.dvcm, 0.0f), bdptParts(dvc, int(reach) - int(j) - 2), hero,
-                    joining.counts, limits, joining.aim) / share;
+                    joining.counts, limits, joining.aim, told_w) / share;
+                color += light;
+                if (probeOver(light)) {
+                    probeTold(pp, seed, 2u + j + 100u * parts, joining.t, light, told_w, hero);
+                    for (var i: uint = 0u; i <= j; i++) probeLight(seed, i, lights[i].instance_index, lights[i].triangle_index, lights[i].p, max(lights[i].beta.x, max(lights[i].beta.y, lights[i].beta.z)));
+                }
             }
             if (shift_pending) {
                 shift_pending = false;
@@ -1797,7 +1842,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             stream(seed, select(b - 1u + STREAM_MEDIUM, STREAM_CAMERA, b == 0u)),
             MediumRay(prev_lobe == LOBE_NONE, lobeRead(prev_lobe), select(select(b - 1u, 0u, b == 0u), depth, scene.passesSeen()), hit.distance,
             0.0f), weight, glowed);
-        if (t + 1u <= last) color += beta * glowed;
+        if (t + 1u <= last) { color += beta * glowed; probeTold(pp, seed, 20u + 100u * parts, t, beta * glowed, 1.0f, hero); }
         beta *= weight;
         if (collision < hit.distance) {
             // A medium vertex z_t: dVCM * Mis(d^2), its distance density outside the weights
@@ -1831,6 +1876,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 shift_scale = phaseHG(medium.g, dot(in_dir, out_dir)) / phase_pdf;
                 beta *= shift_scale;
             } else out_dir = samplePhase(medium.g, in_dir, address, phase_pdf);
+            probeStep(pp, select(100u, 101u, aimed), UINT_MAX, 0u, float4(p, max(beta.x, max(beta.y, beta.z))));
             shift_pending = true; shift_first = dvcm / phase_pdf;
             dvcm = 1.0f / phase_pdf;
             var survival: float = survivalProbability(abs(beta), 1.0f);
@@ -1860,9 +1906,11 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 if (!prev_delta && environmentMapped(scene)) {
                     w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
                 }
-                color += beta * environment(scene, in_dir, depth - 1u, lobeRead(prev_lobe)
+                let met: float3 = beta * environment(scene, in_dir, depth - 1u, lobeRead(prev_lobe)
                     | select(0u, LOBE_ESCAPE, scene.flagsEscapes()))
                     * bdptStrategy(1.0f / (1.0f + w_camera), 1u);
+                color += met;
+                probeTold(pp, seed, 0u + 100u * parts, t, met, 1.0f / (1.0f + w_camera), hero);
             }
             finished = true;
             continue;
@@ -1991,6 +2039,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 continue;
             }
             beta *= sampled.throughput * total;
+            probeStep(pp, 200u, hit.instance_index, hit.triangle_index, float4(ray.origin, max(beta.x, max(beta.y, beta.z))));
             counts = counted(counts, BOUNCE_TRANSPARENT);
             bdptCross(scene, joining.surface, raw_gn, hit, in_dir, in_dir, medium, filling);
             hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, KIND_CAMERA, gone);
@@ -2035,7 +2084,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             mv.wavelength = select(hero, 1.0f, hero == 0.0f);
             mv.surface = joining.surface; mv.material = material; mv.eta = eta; mv.facets = facets; mv.context = joining.context;
             mv.b = t + 1u; mv.last_b = last; mv.counts = counts; mv.limits = limits; mv.sharp = true;
-            color += scene.manifoldCallable(mv, stream(seed, b + STREAM_MANIFOLD), joining.beta, float3(1.0f));
+            let solved_light: float3 = scene.manifoldCallable(mv, stream(seed, b + STREAM_MANIFOLD), joining.beta, float3(1.0f));
+            color += solved_light;
+            probeTold(pp, seed, 22u + 100u * parts, t, solved_light, 1.0f, hero);
         }
         let faced_off: float = joining.surface.geometry_offset;
         // What a groove's other side stops bounces on, the camera subpath's alone too but for the vertex's light samples
@@ -2129,6 +2180,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             apart = true;
         }
         beta *= max(sampled.throughput * total, float3(0.0f));
+        probeStep(pp, 300u + sampled.lobe + select(0u, 20u, aimed_here) + select(0u, 40u, sampled.refracted), hit.instance_index, hit.triangle_index, float4(p, max(beta.x, max(beta.y, beta.z))));
         var survival: float = survivalProbability(abs(beta), 1.0f);
         if (scene.aimUsed()) {
             aimed = aimed_here || (aimed && sampled.lobe == LOBE_REFRACT);
