@@ -2474,7 +2474,9 @@ func wavelengthSum(i: uint) -> float {
 // 2^m samples in a row are even, from a start of the texel's by which its neighbours are too, folded so that both ends
 // meet: under a clear pane before an even sky 64 samples leave 0.1 % of its colour, golden ratio steps of 128 strata 3.7 %
 [CudaDeviceExport] public func wavelengthU(seed: uint) -> float {
-    let at: uint = reversebits(seed >> 22u) + (seed & 2047u) * 3242174889u + (seed >> 11u & 2047u) * 2447445414u;
+    var at: uint = (seed & 2047u) * 3242174889u + (seed >> 11u & 2047u) * 2447445414u;
+    // reversebits(seed >> 22), which GLSL ES 3.00 doesn't have
+    for (var i: uint = 0u; i < 10u; i++) at += (seed >> (22u + i) & 1u) << (31u - i);
     return 1.0f - abs(float(at >> 8u) * 0x1p-23f - 1.0f);
 }
 
