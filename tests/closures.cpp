@@ -458,6 +458,25 @@ int main() {
     // Control: Lambert alone (IOR 1, specular level 0, no reflection), whose density sampleBSDF draws exactly
     MIX[0] = Material{ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ZERO, ZERO, 0.5f, 0, 0, ZERO};
     ok = histogram("Lambert alone", 1) && ok;
+    // Glass that parts light under a coat or a sheen, half matte: at a wavelength as glass of the index it has there
+    double parted = 0;
+    for (const bool coated : {true, false}) for (unsigned s = 0; s < 4096; s++) {
+        Material glass = material(Vector<float, 3>(0.9f, 0.7f, 0.5f), 0.2f, 0, 0.5f);
+        glass.ior = 1.5f, glass.dispersion = 0.5f;
+        if (coated) glass.coat = 0.5f, glass.coat_roughness = 0.3f, glass.coat_ior = 1.5f, glass.coat_tint = ONE;
+        else glass.sheen = V(0.4f, 0.4f, 0.4f);
+        const V in_dir = negate_0(dir(1.4f * (s % 64) / 64, 0.1f * s)), out = dir(1.5f * (s / 64) / 64, 2.3f * s);
+        const float wavelength = 0.4f + 0.3f * (s % 7) / 6;
+        float density, own;
+        MIX[0] = glass;
+        const V f = closuresBSDF(in_dir, out, n, 0, 1, wavelength, false, s, &density);
+        glass.ior = dispersedIor(1.5f, 0.5f, wavelength), glass.dispersion = 0, MIX[0] = glass;
+        const V g = closuresBSDF(in_dir, out, n, 0, 1, 0, false, s, &own);
+        parted = fmax(parted, fabs(f.y - g.y) / fmax(g.y, 1e-3f) + fabs(density - own) / fmax(own, 1e-3f));
+    }
+    printf("closures: glass under a layer at a wavelength off its index's by %.2e%s\n", parted,
+        parted < 1e-4 ? "" : "  FAILED");
+    ok = parted < 1e-4 && ok;
     MIX[0] = material(Vector<float, 3>(1, 0.78f, 0.34f), 0.3f, 1, 0), WEIGHTS[0] = 0.5f;
     double worst = 0;
     for (unsigned s = 0; s < 4096; s++) {
