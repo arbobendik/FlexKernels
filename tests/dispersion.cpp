@@ -103,15 +103,18 @@ int main() {
         Material refractive = glass;
         refractive.ior = dispersedIor(glass.ior, glass.dispersion, wavelength);
         const Vector<float, 2> eta = vertexEta(refractive, c);
-        double sum = 0;
-        for (unsigned i = 0; i < 1u << 16; i++)
-            sum += sampleBSDF(in_dir, n, glass, eta.x, eta.y, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 16);
-        if (roughness == 0) smooth = fmax(smooth, fabs(sum - 1));
+        double sum = 0, square = 0;
+        for (unsigned i = 0; i < 1u << 16; i++) {
+            const double back = sampleBSDF(in_dir, n, glass, eta.x, eta.y, hash(i), Vector<float, 2>(0, 0)).throughput.x;
+            sum += back / (1 << 16), square += back * back / (1 << 16);
+        }
+        // 1 in the mean, as the lobe is picked at the d line: within 4 standard errors
+        if (roughness == 0) smooth = fmax(smooth, fabs(sum - 1) - 4 * sqrt(fmax(square - sum * sum, 0) / (1 << 16)));
         else rough = fmax(rough, sum - 1);
     }
     const bool kept = smooth < 1e-5 && rough < 0.005;
     ok = ok && kept;
-    printf("energy per wavelength: smooth glass off 1 by %.1e, rough glass at most %+.4f over 1%s\n", smooth, rough,
+    printf("energy per wavelength: smooth glass off 1 by %.1e past 4 errors, rough glass at most %+.4f over 1%s\n", smooth, rough,
         kept ? "" : "  FAILED");
     // Through two faces of a prism into a coloured light: a hero and its companions, lit at the second face by light samples and
     // bounces weighed by the three's mean density, against one wavelength a path, by channel, and with less noise where rough. A
