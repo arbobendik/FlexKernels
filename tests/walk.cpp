@@ -602,6 +602,20 @@ static Parts partsPast(const Domain& dom, Reservoir path, float end, int i, cons
     return {scaled(at.color - pathColor(sel.color, weight, drawn.x), n), scaled(at.glow - pathColor(sel.glow, weight, drawn.x), n)};
 }
 
+// What a path of r's seed brings by glass that parts nothing, of the index that seed's wavelength has: the light at that
+// wavelength, whose mean is the scene's
+static V oneIndex(const Domain& dom, const Reservoir& r) {
+    const Vector<float, 2> drawn = sampleWavelength(wavelengthU(r.seed));
+    const std::vector<Shape> parting = scene;
+    for (Shape& shape : scene) if (dispersive(shape.material))
+        shape.material.ior = dispersedIor(shape.material.ior, shape.material.dispersion, drawn.x), shape.material.dispersion = 0;
+    Selection sel = {};
+    sel.sums = true;
+    walk_hook(dom, r, false, 1, &sel);
+    scene = parting;
+    return pathColor(sel.color + sel.glow, scaled(wavelengthWeights(drawn.x), 1 / drawn.y), drawn.x);
+}
+
 static bool summing = false, seen = false;
 // The pixel by its resampled sample, f * W after finalize, in place of the offered sum
 static bool resampled = false;
@@ -1222,7 +1236,7 @@ static void widelyScattered(int& failed) {
 }
 
 // A coloured ball of rough glass that parts light, under a sun and the sky, sampled or not, before a coloured ball and wall: a
-// path's hero and its companions bring what one wavelength a path from the camera on brings, by channel, with less noise
+// path's hero and its companions bring what glass of one index a path does, by channel, with less noise
 static void companions(int& failed) {
     const V camera(0, 0, 3);
     const Medium none = {ZERO, ZERO};
@@ -1243,11 +1257,12 @@ static void companions(int& failed) {
             const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
             for (const uint32_t alone : {0u, 1u}) {
                 Reservoir r = {};
-                r.seed = hash(5 * i + 2 + alone), r.path = alone << 24 | stratumOf(i);
+                r.seed = hash(5 * i + 2 + alone), r.path = stratumOf(i);
                 Selection sel = {};
                 sel.sums = true;
-                walk_hook({camera, camera + scaled(dir, hit.distance), hit}, r, false, 1, &sel);
-                const V y = sel.color + sel.glow;
+                const Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
+                if (!alone) walk_hook(dom, r, false, 1, &sel);
+                const V y = alone ? oneIndex(dom, r) : sel.color + sel.glow;
                 for (int c = 0; c < 3; c++) sums[alone][c] += double(y[c]) / N, squares[alone][c] += double(y[c]) * y[c] / N;
             }
         }
