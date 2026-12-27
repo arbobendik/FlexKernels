@@ -554,8 +554,12 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, p: float3,
         cos_light = abs(cos_light);
         side = 0.5f;
     }
-    return select(0.0f, probability / (length(face) * areaOver(shape) * 0.5f) * cos_light * INV_PI * side,
-        cos_light > 0.0f);
+    // A flat lamp's within its spread alone, over its share of the cosines: sin^2 of the angle about the normal below it
+    var spread: float = 1.0f;
+    if (lamp) spread = scene.lightSpread(leaf.y);
+    let across: float3 = cross(out_dir, normalize(face));
+    return select(0.0f, probability / (length(face) * areaOver(shape) * 0.5f) * cos_light * INV_PI * side / spread,
+        cos_light > 0.0f && (spread >= 1.0f || dot(across, across) <= spread));
 }
 
 // Where the ray from p toward a soft lamp's beam start (omega) meets the disk facing p about the lamp's centre, the
@@ -907,14 +911,22 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         random_uv = bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y, random_uv, BDPT_PATCH);
         if (lamp && shape >= 2u) random_uv = bdptConcentric(random_uv);
     }
-    if (!lamp || shape != 3u) {
+    // Below a half-sphere's a flat lamp's spread is the bundle's own patch, its 8 x 8 grid over all of it, shifted
+    var spread: float = 1.0f;
+    if (lamp && (shape == 1u || shape == 2u)) spread = scene.lightSpread(leaf.y);
+    if (spread < 1.0f) {
+        random_dir = drawPair(shared, NOISE_BDPT_DIR)
+            + (float2(float(bundle.y % 8u), float(bundle.y / 8u)) + random_dir) / 8.0f;
+        random_dir = random_dir - floor(random_dir);
+        random_dir.x *= spread;
+    } else if (!lamp || shape != 3u) {
         random_dir = bundlePoint(2.0f * drawPair(shared, NOISE_BDPT_DIR), bundle.y, random_dir, BDPT_SPREAD);
     }
-    // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / PI
+    // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / (PI spread), u below the spread
     var cos_light: float = sqrt(1.0f - random_dir.x);
     let local: float3 = float3(sqrt(random_dir.x) * cos(2.0f * PI * random_dir.y), cos_light,
         sqrt(random_dir.x) * sin(2.0f * PI * random_dir.y));
-    pdf_dir = cos_light * INV_PI;
+    pdf_dir = cos_light * INV_PI / spread;
     var normal: float3;
     // The lamps bdptEmission gives no density, the sun's, start none
     if (lamp && shape == 0u && !(scene.light(leaf.y).variance > 0.0f && scene.light(leaf.y).variance < BDPT_SUN)) {
