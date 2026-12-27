@@ -1731,10 +1731,10 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
 
 // The leaf where the trail of a light's slot ends, w a lamp's shape: 0 ball, 1 rectangle, 2 ellipse, 3 soft; held where it is
 // the light's, as light sampling draws it
-func lightLeaf<S: IScene>(scene: S, slot: uint, out held: bool) -> uint4 {
+func lightLeaf<S: IScene>(scene: S, slot: uint, out held: bool, out n: uint) -> uint4 {
     let trail_texel: uint4 = scene.lightTrail(slot);
     var trail: uint2 = trail_texel.xy;
-    var n: uint = 0u;
+    n = 0u;
     var leaf: uint4 = scene.lightNode(0u);
     while (leaf.x == 0u) {
         n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
@@ -1743,6 +1743,9 @@ func lightLeaf<S: IScene>(scene: S, slot: uint, out held: bool) -> uint4 {
     }
     held = scene.slotLeaf(n, slot, trail_texel);
     return leaf;
+}
+[ForceInline] func lightLeaf<S: IScene>(scene: S, slot: uint, out held: bool) -> uint4 {
+    var n: uint; return lightLeaf(scene, slot, held, n);
 }
 
 // Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
@@ -5221,27 +5224,10 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 HOOK_EXPORT(passing, (medium: Medium, material: uint2, origin: float3, direction: float3, from: float, to: float,
     inout state: uint, ray: MediumRay, absorbing: bool, inout glowed: float3), float3, medium, material, origin,
     direction, from, to, state, ray, absorbing, glowed)
-// SMS at vertex v, the scene's manifoldCallable on HookScene: CUDA's direct callable runs it
-[CudaDeviceExport] public func manifold_hook(v: ManifoldVertex, seed: uint, throughput: float3, spectral_weight: float3)
-    -> float3 {
-    __target_switch {
-    case cuda:
-    case cpp:
-        HookScene scene;
-        return manifoldSample(scene, v, seed, throughput, spectral_weight);
-    default: return float3(0.0f);
-    }
-}
-// Whether it finds a path's light again, its manifoldRefound alike
-[CudaDeviceExport] public func manifold_refound_hook(trail: ManifoldTrail, light: float3, lit: Hit, seed: uint) -> bool {
-    __target_switch {
-    case cuda:
-    case cpp:
-        HookScene scene;
-        return manifoldAgain(scene, trail, light, lit, seed);
-    default: return false;
-    }
-}
+#define HOOK_SWITCH(N, F, P, R, DEF, ...) [CudaDeviceExport] public func N P -> R {     __target_switch { case cuda: case cpp: HookScene scene; return F(scene, __VA_ARGS__); default: return DEF; } }
+// SMS at vertex v (manifoldCallable) and refound check (manifoldRefound), CUDA direct callables
+HOOK_SWITCH(manifold_hook, manifoldSample, (v: ManifoldVertex, seed: uint, throughput: float3, spectral_weight: float3), float3, float3(0.0f), v, seed, throughput, spectral_weight)
+HOOK_SWITCH(manifold_refound_hook, manifoldAgain, (trail: ManifoldTrail, light: float3, lit: Hit, seed: uint), bool, false, trail, light, lit, seed)
 #ifndef FK_REGEN_ALONE
 HOOK_EXPORT(walk, (dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection), Shift, dom, r, replay,
     scale, sel)

@@ -307,6 +307,14 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
 
 // A camera vertex's in a medium keeps its aim where a surface has its smooth normal and offset
 [ForceInline] func bdptAimAt(HELD surface: Surface) -> float4 { return float4(surface.smooth_n, surface.geometry_offset); }
+// Russian roulette on a camera subpath; aimed rays survive while refracting alone
+[ForceInline] func bdptSurvive(inout beta: float3, keep: bool, address: uint) -> bool {
+    var survival: float = survivalProbability(abs(beta), 1.0f);
+    if (keep && survival > 0.0f) survival = 1.0f;
+    if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) return false;
+    beta /= survival;
+    return true;
+}
 // A vertex's forward and reverse MIS densities by the kind of bounce, a phase function's symmetric but for the camera's
 // aim, which a medium's vertex has forward, asked for the camera's alone
 [noinline] func bdptVertexDensities<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, in_dir: float3, out_dir: float3,
@@ -416,15 +424,9 @@ func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4, out n: uint) -
     if (j == UINT_MAX) return 0.0f;
     let share: float = scene.bdptShare(j);
     if (!(share > 0.0f)) return 0.0f;
-    let trail_texel: uint4 = scene.lightTrail(j);
-    var trail: uint2 = trail_texel.xy;
-    leaf = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
-        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
-        leaf = scene.lightNode(n);
-    }
-    if (!scene.slotLeaf(n, j, trail_texel)) return 0.0f;
+    var held: bool;
+    leaf = lightLeaf(scene, j, held, n);
+    if (!held) return 0.0f;
     let lights: uint4 = scene.bdptLights();
     return (1.0f - asfloat(lights.y) - asfloat(lights.z)) * share;
 }
@@ -1803,13 +1805,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             } else out_dir = samplePhase(medium.g, in_dir, address, phase_pdf);
             shift_pending = true; shift_first = dvcm / phase_pdf;
             dvcm = 1.0f / phase_pdf;
-            var survival: float = survivalProbability(abs(beta), 1.0f);
-            if (scene.aimUsed() && aimed && survival > 0.0f) survival = 1.0f;
-            if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) {
-                finished = true;
-                continue;
-            }
-            beta /= survival;
+            if (!bdptSurvive(beta, scene.aimUsed() && aimed, address)) { finished = true; continue; }
             prev = nee;
             prev_delta = false;
             prev_lobe = LOBE_DIFFUSE;
@@ -2079,16 +2075,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             apart = true;
         }
         beta *= max(sampled.throughput * total, float3(0.0f));
-        var survival: float = survivalProbability(abs(beta), 1.0f);
-        if (scene.aimUsed()) {
-            aimed = aimed && sampled.lobe == LOBE_REFRACT;
-            if (aimed && survival > 0.0f) survival = 1.0f;
-        }
-        if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) {
-            finished = true;
-            continue;
-        }
-        beta /= survival;
+        if (scene.aimUsed()) aimed = aimed && sampled.lobe == LOBE_REFRACT;
+        if (!bdptSurvive(beta, scene.aimUsed() && aimed, address)) { finished = true; continue; }
         prev = nee;
         prev_delta = !(sampled.pdf > 0.0f) && !apart;
         if (scene.manifoldUsed()) {
@@ -2264,17 +2252,7 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     }
     scene.addColor(p, float4(seen + color * scale, 1.0f));
 }
-[CudaDeviceExport] public func bdpt_light_hook(seed: uint, bundle: uint2, last: uint, scale: float, share: float,
-    hero: float, spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
-    out start: BdptStart) -> uint {
-    HookScene scene;
-    return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start);
-}
-[CudaDeviceExport] public func bdpt_sample_hook(dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
-    inout color: float3) {
-    HookScene scene;
-    bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color);
-}
+[CudaDeviceExport] public func bdpt_light_hook(seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float, spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES], out start: BdptStart) -> uint { HookScene scene; return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start); }
+[CudaDeviceExport] public func bdpt_sample_hook(dom: Domain, seed: uint, last: uint, share: float, count: uint, inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint, inout color: float3) { HookScene scene; bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color); }
 [CudaDeviceExport] public func bdpt_hook(global_invocation_id: uint3) { HookScene scene; bdpt(scene, global_invocation_id); }
 #endif
