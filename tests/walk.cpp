@@ -1403,6 +1403,42 @@ static void anyCount(int& failed) {
     filming = false, film_samples = 1, regen_restir = false, regen_frame = 0;
 }
 
+// Before an even white world a clear ball changes no light, whatever a path does in it, so that a pixel's error past it is its
+// wavelengths' alone: next to none after 64 samples in a row, by launches and by regeneration, where they are even (wavelengthU)
+static void evenWavelengths(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    Material glass = dielectric(1.5f);
+    glass.dispersion = 0.0169f;
+    scene = {{V(0, 0, -20), 22, false, glass, 1, false, none}};
+    bounces = 30, sky = 1, sun = false, cdf = true, camera_fog = none, fkBounceLimits = 0x1F7DF7DFu, regen_restir = false;
+    const unsigned N = 64;
+    for (const bool regenerates : {false, true}) {
+        double sums[RP][3] = {}, light2 = 0, color2 = 0, mean = 0;
+        for (regen_frame = 0; regen_frame < N; regen_frame += regenerates ? RS : 1) {
+            regen = regenerates, next_item = RP;
+            if (regen) for (unsigned i = 0; i < 64; i++) restir_initial_regen_hook(Vector<uint32_t, 3>(i % 8, i / 8, 0));
+            for (unsigned i = 0; i < (regen ? RP * RS : RP); i++) if (regen_frame + i / RP < N) {
+                const V dir(((i % RW) + 0.5f) / RW - 0.5f, 0.5f - (i % RP / RW + 0.5f) / RH, -1);
+                if (!regen) film_light = ZERO, film_ray = normv(dir), filming = true,
+                    restir_initial_hook(Vector<uint32_t, 3>(i, 0, 0)), filming = false;
+                for (int c = 0; c < 3; c++) sums[i % RP][c] += double(regen ? item_colors[i][c] : film_light[c]) / N;
+            }
+        }
+        regen = false;
+        // The last pixel is outside the image
+        for (unsigned i = 0; i < RP - 1; i++) {
+            const double light = 0.2126 * sums[i][0] + 0.7152 * sums[i][1] + 0.0722 * sums[i][2];
+            mean += light / (RP - 1), light2 += (light - 1) * (light - 1) / (RP - 1);
+            for (int c = 0; c < 3; c++) color2 += (sums[i][c] - light) * (sums[i][c] - light) / (3 * (RP - 1));
+        }
+        const bool wrong = !(sqrt(light2 + color2) < 0.005);
+        failed += wrong;
+        printf("a clear ball before an even world, 64 samples%s: %.5f of 1, light off by %.5f, colour by %.5f%s\n",
+            regenerates ? " regenerated" : "", mean, sqrt(light2), sqrt(color2), wrong ? "  FAILED" : "");
+    }
+    regen_frame = 0;
+}
+
 // ReSTIR's paths end by vertex 30, at 40 bounces allowed too, and with them the parts of those past dispersive glass: seen
 // through a ball of it within a room of white glowing walls, each bounce of which adds as much, the light of 30 bounces
 // with ReSTIR off, by launches and by waves
@@ -1809,6 +1845,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "counts")) return anyCount(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "even")) return evenWavelengths(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "long")) return longPaths(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "past")) return widelyScattered(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "film")) return clearFilm(failed), failed;
@@ -2864,8 +2901,9 @@ int main(int argc, char** argv) {
                 for (int c = 0; c < 3; c++) sums[0][c] += y[c], sums[1][c] += at[c], squares[c] += (y[c] - at[c]) * (y[c] - at[c]);
             }
             for (int c = 0; c < 3; c++) {
-                const double off = (sums[0][c] - sums[1][c]) / N, se = sqrt(squares[c] / N - off * off) / sqrt(N);
-                const bool ok = fabs(off) <= 4 * se && se < 0.01 * sums[1][c] / N;
+                const double off = (sums[0][c] - sums[1][c]) / N, se = sqrt(fmax(squares[c] / N - off * off, 0) / N);
+                // Where every path brings the same, by its rounding in single precision
+                const bool ok = fabs(off) < 4 * se + 1e-6 * sums[1][c] / N && se < 0.01 * sums[1][c] / N;
                 bad += !ok;
                 printf("dispersion%s, channel %d: %.5f, by glass of one index %.5f, off %.5f +- %.5f%s\n",
                     along ? " along a wall's normal" : rough ? " past a rough wall" : "", c, sums[0][c] / N,
@@ -4404,6 +4442,7 @@ int main(int argc, char** argv) {
     clearFilm(failed);
     pastShadowless(failed);
     anyCount(failed);
+    evenWavelengths(failed);
     longPaths(failed);
     bumped(failed);
     return failed;
