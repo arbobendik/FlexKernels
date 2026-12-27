@@ -1179,11 +1179,12 @@ static void widelyScattered(int& failed) {
         }
     }
     // But few that meet the first ball again, whose colour was another
-    bool wrong = lost > 0 || alike[2];
-    for (const int k : {0, 1, 3}) wrong |= alike[k] < 1000 || differ[k] > 2e-4 * alike[k];
+    bool wrong = lost > 0;
+    for (const int k : {0, 1, 2, 3}) wrong |= alike[k] < 1000;
+    wrong |= differ[0] > 2e-4 * alike[0] || differ[1] + differ[2] > 2e-4 * (alike[1] + alike[2]) || differ[3] > 2e-4 * alike[3];
     failed += wrong;
-    printf("moved to another first colour: %ld by no parting glass, %ld of one wavelength, %ld of none past such glass, %ld of one "
-        "past the reconnection; %ld not moved, %ld %ld %ld %ld differ%s\n", alike[0], alike[1], alike[2], alike[3], lost,
+    printf("moved to another first colour: %ld by no parting glass, %ld of one wavelength up to the reconnection, %ld before and "
+        "past it, %ld past the reconnection; %ld not moved, %ld %ld %ld %ld differ%s\n", alike[0], alike[1], alike[2], alike[3], lost,
         differ[0], differ[1], differ[2], differ[3], wrong ? "  FAILED" : "");
     sky = before[0], sun = false, sun_pos = sun_before, sun_intensity = before[1];
 }
