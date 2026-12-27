@@ -2510,6 +2510,111 @@ func wavelengthIor(HELD_MAT material: Material, wavelength: float) -> float {
     return f;
 }
 
+// Hero wavelength spectral sampling (Wilkie and others 2014): a path goes the way of its hero λ_h, drawn by u, and brings the
+// light of its companions λ_j, by u + 1 / 3 and u + 2 / 3, too. Of the way so far r_j = prod p_j / p_h and g_j = prod f_j / f_h, p_j
+// and f_j density and light of the lobe it left each facet by at λ_j's indices, r_h = g_h = 1:
+// f_c = sum_j w_c(λ_j) / p(λ_j) * upsample(f, λ_j) * g_j / sum_j r_j
+// => a way's three heroes give each λ_j the shares p_h / sum_j p_j, whose sum is 1: unbiased. r_j = g_j = 0 of a companion the
+// way has parted from; of both, one wavelength's path
+__extern_cpp public struct Spectrum {
+    __extern_cpp public float3 weight; // w(λ_h) / p(λ_h)
+    __extern_cpp public float2 companions;
+    __extern_cpp public float2 r;
+    __extern_cpp public float2 g;
+}
+[CudaDeviceExport] public func spectrumOf(u: float, drawn: float2) -> Spectrum {
+    return Spectrum(wavelengthWeights(drawn.x) / drawn.y, float2(sampleWavelength(frac(u + 1.0f / 3.0f)).x,
+        sampleWavelength(frac(u + 2.0f / 3.0f)).x), float2(1.0f), float2(1.0f));
+}
+[ForceInline] func companionColor(f: float3, wavelength: float) -> float3 {
+    let i: uint = min(uint(max((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f)), 79u);
+    return wavelengthWeights(wavelength) * (upsample(f, wavelength) * WAVELENGTH_STEP / (WAVELENGTH_CDF[i + 1u] - WAVELENGTH_CDF[i]));
+}
+[CudaDeviceExport] public func spectrumColor(f: float3, spectrum: Spectrum, wavelength: float) -> float3 {
+    var color: float3 = pathColor(f, spectrum.weight, wavelength);
+    if (any(spectrum.r > float2(0.0f))) {
+        color += companionColor(f, spectrum.companions.x) * spectrum.g.x + companionColor(f, spectrum.companions.y) * spectrum.g.y;
+        color /= 1.0f + spectrum.r.x + spectrum.r.y;
+    }
+    return color;
+}
+// Whether companions follow a lobe: a refraction, a reflection or a coat whose light differs by λ in one factor of all three
+// colours, as g_j is one. At any other they end, whichever the hero is
+[ForceInline] func follows(HELD_MAT material: Material, lobe: uint) -> bool {
+    return (lobe == LOBE_REFRACT || lobe == LOBE_REFLECT || lobe == LOBE_COAT) && !(material.metallic > 0.0f)
+        && all(material.specular_tint == float3(1.0f)) && all(material.sheen == float3(0.0f))
+        && (!(material.coat > 0.0f) || all(material.coat_tint == float3(1.0f)));
+}
+// The light of a lobe toward dir, grey, and its density at a wavelength's indices; of a smooth face its share of both, none
+// refracted, as each λ_j has a direction of its own
+[noinline] func lobeAt(in_dir: float3, dir: float3, n: float3, n_dot_v: float, HELD_MAT material: Material, facets: Facets,
+    random_state: uint, lobe: uint, wavelength: float) -> float2 {
+    let eta: float2 = wavelengthEta(material, n_dot_v, wavelength);
+    if (select(material.roughness, material.coat_roughness, lobe == LOBE_COAT) > 0.0f) {
+        var throughputs: float3[6]; var pdfs: float[6];
+        BSDF(in_dir, dir, n, material, eta.x, eta.y, lobe == LOBE_REFRACT, facets, random_state, throughputs, pdfs);
+        var at: float2 = float2(0.0f);
+        [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) if (i == lobe && pdfs[i] > 0.0f)
+            at = float2(rgb_to_greyscale(throughputs[i]) * pdfs[i], pdfs[i]);
+        return at;
+    }
+    let v: float3 = negate(in_dir);
+    let n_i: float3 = facing(n, v);
+    let w: Weights = lobeWeights(in_dir, v, n_i, facets, facets.h, facets.coat_h, anisotropicFrame(material, n_i),
+        sheenProfile(v, n_i, material), coatFrame(material, n_i), material, eta.x, eta.y);
+    if (lobe == LOBE_COAT) return float2(rgb_to_greyscale(w.coat), w.p_coat);
+    return select(float2(rgb_to_greyscale(w.F), w.p_reflect), float2(0.0f), lobe == LOBE_REFRACT);
+}
+// The companions past a face that the hero left along dir by lobe, and in place of its density the mean of all three's there,
+// sum_j r_j p_j / sum_j r_j, by which its light is weighed against a light sample
+[CudaDeviceExport] public func followed(spectrum: Spectrum, wavelength: float, in_dir: float3, dir: float3, n: float3,
+    n_dot_v: float, HELD_MAT material: Material, facets: Facets, random_state: uint, lobe: uint, inout density: float) -> Spectrum {
+    var past: Spectrum = spectrum;
+    past.r = float2(0.0f);
+    past.g = float2(0.0f);
+    if (follows(material, lobe)) {
+        let own: float2 = lobeAt(in_dir, dir, n, n_dot_v, material, facets, random_state, lobe, wavelength);
+        let first: float2 = lobeAt(in_dir, dir, n, n_dot_v, material, facets, random_state, lobe, spectrum.companions.x);
+        let second: float2 = lobeAt(in_dir, dir, n, n_dot_v, material, facets, random_state, lobe, spectrum.companions.y);
+        if (all(own > float2(0.0f))) {
+            past.r = spectrum.r * float2(first.y, second.y) / own.y;
+            past.g = spectrum.g * float2(first.x, second.x) / own.x;
+        }
+        density *= (1.0f + past.r.x + past.r.y) / (1.0f + spectrum.r.x + spectrum.r.y);
+    }
+    return past;
+}
+// What a face sends of light toward a light sample's dir of PDF density, each wavelength's by its own indices, in the colours
+// of spectrumColor: each lobe weighed as towardLobes weighs it, by the mean density of the three where companions follow it
+[noinline] [CudaDeviceExport] public func spectrumToward(spectrum: Spectrum, wavelength: float, in_dir: float3, dir: float3,
+    n: float3, n_dot_v: float, HELD_MAT material: Material, refracted: bool, facets: Facets, random_state: uint, light: float3,
+    density: float, competing: bool, sky: bool) -> float3 {
+    var colors: float3[6] = {};
+    var means: float[6] = {};
+    for (var j: uint = 0u; j < 3u; j++) {
+        let at: float = select(select(spectrum.companions.y, spectrum.companions.x, j == 1u), wavelength, j == 0u);
+        let r: float = select(select(spectrum.r.y, spectrum.r.x, j == 1u), 1.0f, j == 0u);
+        let g: float = select(select(spectrum.g.y, spectrum.g.x, j == 1u), 1.0f, j == 0u);
+        if (!(r > 0.0f)) continue;
+        let eta: float2 = wavelengthEta(material, n_dot_v, at);
+        var throughputs: float3[6]; var pdfs: float[6];
+        BSDF(in_dir, dir, n, material, eta.x, eta.y, refracted, facets, random_state, throughputs, pdfs);
+        [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) {
+            let all_three: bool = follows(material, i);
+            if (!(pdfs[i] > 0.0f) || (j > 0u && !all_three)) continue;
+            let share: float = select(1.0f, 1.0f / (1.0f + spectrum.r.x + spectrum.r.y), all_three);
+            colors[i] += companionColor(light * throughputs[i] * pdfs[i], at) * (g * share);
+            means[i] += pdfs[i] * r * share;
+        }
+    }
+    var color: float3 = float3(0.0f);
+    for (var i: uint = 0u; i < 6u; i++) {
+        let ratio: float = select(0.0f, means[i] / density, competing && density != 0.0f);
+        color += colors[i] / select(1.0f + ratio * ratio, density * (1.0f + ratio), sky);
+    }
+    return color;
+}
+
 // Decide between next event estimation and emission on the next hit, as the path tracer does
 [CudaDeviceExport] public func neeDecision(material: Material, n_dot_v: float, eta_i: float, eta_o: float) -> bool {
     // Calculate fresnel term
