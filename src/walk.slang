@@ -2377,12 +2377,12 @@ func lastVertex<S: IScene>(scene: S, counts: uint, resampled: bool) -> uint {
     return - log(1.0f - (u - float(c))) / select(select(scatter.x, scatter.y, c == 1u), scatter.z, c == 2u);
 }
 
-// dC/du, dC/dv; area = |dp/du x dp/dv|; gx = d(s.h, t.h)/dx, gl = d(s.h, t.h)/dL
+// Compact walk/Jacobian step: 100 B (shading vectors recomputed once on converged hits in manifoldShade)
 struct ManifoldStep {
-    float2 C, duv, dC_du, dC_dv;
-    float det_area, d1, area;
-    float3 p, dp_du, dp_dv, gx_s, gx_t, gl_s, gl_t;
-    bool ok, facing;
+    float2 C, dC_du, dC_dv;
+    float d1, area;
+    float3 p, dp_du, dp_dv;
+    float4 b_prev, b_next;
 }
 struct ManifoldShade { float3 n_s, n_g, n_i, v_p, wo_p, h; float2 eta; }
 
@@ -2398,30 +2398,29 @@ func unitDeriv(u: float3, d_raw: float3, inv_l: float) -> float3 {
     return inv_l * (d_raw - u * dot(u, d_raw));
 }
 
-// Half-vector constraint C(p) = (s.h - m.x, t.h - m.y) and exact 2x2 Jacobian dC/d(u, v) on a triangle hit;
-// outward: ManifoldChain's
-func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_distant: bool, refracting: bool,
-    ior: float, outward: float, ref: float3, m_local: float3) -> ManifoldStep {
-    var r: ManifoldStep = {};
-    let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
+// Half-vector constraint C(p) = (s.h - m.x, t.h - m.y), 2x2 diagonal Jacobian and off-diagonal chain blocks
+func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float3x3, L_vec: float3, is_distant: bool,
+    refracting: bool, ior: float, ref: float3, m_local: float2, has_prev: bool, pdu: float3, pdv: float3,
+    has_next: bool, ndu: float3, ndv: float3, out r: ManifoldStep, out facing: bool) -> bool {
+    r = {}; facing = false;
     let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
     r.dp_du = tri[1] - tri[0]; r.dp_dv = tri[2] - tri[0];
     let ng_raw: float3 = cross(r.dp_du, r.dp_dv);
     let area2: float = dot(ng_raw, ng_raw);
-    if (!(area2 > 1e-20f)) return r;
+    if (!(area2 > 1e-20f)) return false;
     let area_scale: float = sqrt(area2);
     r.p = tri[0] + hit.uv.x * r.dp_du + hit.uv.y * r.dp_dv;
     var dn_raw_du: float3 = vn[1] - vn[0]; var dn_raw_dv: float3 = vn[2] - vn[0]; var dn_dl: float3 = float3(0.0f);
     let n_raw: float3 = vn[0] + hit.uv.x * dn_raw_du + hit.uv.y * dn_raw_dv;
     let n_len2: float = dot(n_raw, n_raw);
-    if (!(n_len2 > 1e-12f)) return r;
+    if (!(n_len2 > 1e-12f)) return false;
     var inv_nl: float = rsqrt(n_len2); var n_s: float3 = n_raw * inv_nl;
     let to_x: float3 = x - r.p; let d1_2: float = dot(to_x, to_x);
-    if (!(d1_2 > 1e-12f)) return r;
+    if (!(d1_2 > 1e-12f)) return false;
     r.d1 = sqrt(d1_2); let inv_d1: float = 1.0f / r.d1; let v_p: float3 = to_x * inv_d1;
     if (scene.manifoldNormalUsed()) {
         // Shaded at the length d1 = |x - p|, d d1 / du = -v_p . dp/du
-        let mapped: float4x4 = scene.manifoldNormal(hit, r.d1);
+        let mapped: float4x4 = scene.manifoldNormal(Hit(hit.uv, hit.instance_index, hit.triangle_index, 0u, 0.0f), r.d1);
         if (dot(mapped[0].xyz, mapped[0].xyz) > 0.0f) {
             n_s = mapped[0].xyz; inv_nl = 1.0f; dn_dl = mapped[3].xyz;
             dn_raw_du = mapped[1].xyz - dn_dl * dot(v_p, r.dp_du); dn_raw_dv = mapped[2].xyz - dn_dl * dot(v_p, r.dp_dv);
@@ -2438,7 +2437,7 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
         wo_p = L_vec;
     } else {
         let to_l: float3 = L_vec - r.p; let d2_2: float = dot(to_l, to_l);
-        if (!(d2_2 > 1e-12f)) return r;
+        if (!(d2_2 > 1e-12f)) return false;
         d2 = sqrt(d2_2); let inv_d2: float = 1.0f / d2; wo_p = to_l * inv_d2;
         dwo_du = unitDeriv(wo_p, -r.dp_du, inv_d2); dwo_dv = unitDeriv(wo_p, -r.dp_dv, inv_d2);
     }
@@ -2447,43 +2446,47 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: Hit, L_vec: float3, is_di
     let dh_raw_du: float3 = select(dv_du + dwo_du, sgn * (eta.x * dv_du + eta.y * dwo_du), refracting);
     let dh_raw_dv: float3 = select(dv_dv + dwo_dv, sgn * (eta.x * dv_dv + eta.y * dwo_dv), refracting);
     let h_len2: float = dot(h_raw, h_raw);
-    if (!(h_len2 > 1e-12f)) return r;
+    if (!(h_len2 > 1e-12f)) return false;
     let inv_hl: float = rsqrt(h_len2); let h: float3 = h_raw * inv_hl;
     let dh_du: float3 = unitDeriv(h, dh_raw_du, inv_hl); let dh_dv: float3 = unitDeriv(h, dh_raw_dv, inv_hl);
     let ref_t: float3 = manifoldFrameRef(ref, vn);
     let r_dot_n: float = dot(ref_t, n_i); let s_raw: float3 = ref_t - n_i * r_dot_n;
     let s_len2: float = dot(s_raw, s_raw);
-    if (!(s_len2 > 1e-8f)) return r;
+    if (!(s_len2 > 1e-8f)) return false;
     let inv_sl: float = rsqrt(s_len2); let s: float3 = s_raw * inv_sl; let t: float3 = cross(n_i, s);
     let ds_du: float3 = unitDeriv(s, -dni_du * r_dot_n - n_i * dot(ref_t, dni_du), inv_sl);
     let ds_dv: float3 = unitDeriv(s, -dni_dv * r_dot_n - n_i * dot(ref_t, dni_dv), inv_sl);
     let dt_du: float3 = cross(dni_du, s) + cross(n_i, ds_du);
     let dt_dv: float3 = cross(dni_dv, s) + cross(n_i, ds_dv);
     r.C = float2(dot(s, h) - m_local.x, dot(t, h) - m_local.y);
-    let dC_du: float2 = float2(dot(ds_du, h) + dot(s, dh_du), dot(dt_du, h) + dot(t, dh_du));
-    let dC_dv: float2 = float2(dot(ds_dv, h) + dot(s, dh_dv), dot(dt_dv, h) + dot(t, dh_dv));
-    let det_uv: float = dC_du.x * dC_dv.y - dC_dv.x * dC_du.y;
-    r.det_area = abs(det_uv) / area_scale;
-    if (det_uv != 0.0f) {
-        r.duv = float2(-(dC_dv.y * r.C.x - dC_dv.x * r.C.y), -(-dC_du.y * r.C.x + dC_du.x * r.C.y)) / det_uv;
-        r.ok = true;
-    }
-    r.dC_du = dC_du; r.dC_dv = dC_dv; r.area = area_scale; r.facing = dot(n_i, h) > 0.0f;
+    r.dC_du = float2(dot(ds_du, h) + dot(s, dh_du), dot(dt_du, h) + dot(t, dh_du));
+    r.dC_dv = float2(dot(ds_dv, h) + dot(s, dh_dv), dot(dt_dv, h) + dot(t, dh_dv));
+    r.area = area_scale;
+    facing = dot(n_i, h) > 0.0f;
+    let det_uv: float = r.dC_du.x * r.dC_dv.y - r.dC_dv.x * r.dC_du.y;
+    if (!(has_prev || has_next) && det_uv == 0.0f) return false;
     // d(s.h)/dx = c_v / d1 (a - v (v.a)), a = (s - h (h.s)) / |h_raw|, c_v = select(1, sgn eta.x, refracting);
-    // d/dL alike by wo, d2, eta.y
-    let c_v: float = select(1.0f, sgn * eta.x, refracting); let c_w: float = select(1.0f, sgn * eta.y, refracting);
+    // d/dL alike by wo, d2, eta.y; dC_i / d(u, v)_j = (gs, gt) . (dp_j/du, dp_j/dv): b_prev (j = i - 1), b_next (j = i + 1)
     let a_s: float3 = (s - h * dot(h, s)) * inv_hl; let a_t: float3 = (t - h * dot(h, t)) * inv_hl;
-    r.gx_s = c_v * inv_d1 * (a_s - v_p * dot(v_p, a_s)); r.gx_t = c_v * inv_d1 * (a_t - v_p * dot(v_p, a_t));
-    if (scene.manifoldNormalUsed()) {
-        // And by the normal's length d1, d d1 / dx = v_p
-        let dni_dl: float3 = unitDeriv(n_s, dn_dl, inv_nl) * side;
-        let ds_dl: float3 = unitDeriv(s, -dni_dl * r_dot_n - n_i * dot(ref_t, dni_dl), inv_sl);
-        r.gx_s += dot(ds_dl, h) * v_p; r.gx_t += dot(cross(dni_dl, s) + cross(n_i, ds_dl), h) * v_p;
+    if (has_prev) {
+        let c_v: float = select(1.0f, sgn * eta.x, refracting);
+        var gx_s: float3 = c_v * inv_d1 * (a_s - v_p * dot(v_p, a_s));
+        var gx_t: float3 = c_v * inv_d1 * (a_t - v_p * dot(v_p, a_t));
+        if (scene.manifoldNormalUsed()) {
+            // And by the normal's length d1, d d1 / dx = v_p
+            let dni_dl: float3 = unitDeriv(n_s, dn_dl, inv_nl) * side;
+            let ds_dl: float3 = unitDeriv(s, -dni_dl * r_dot_n - n_i * dot(ref_t, dni_dl), inv_sl);
+            gx_s += dot(ds_dl, h) * v_p; gx_t += dot(cross(dni_dl, s) + cross(n_i, ds_dl), h) * v_p;
+        }
+        r.b_prev = float4(dot(gx_s, pdu), dot(gx_s, pdv), dot(gx_t, pdu), dot(gx_t, pdv));
     }
-    if (!is_distant) {
-        r.gl_s = c_w / d2 * (a_s - wo_p * dot(wo_p, a_s)); r.gl_t = c_w / d2 * (a_t - wo_p * dot(wo_p, a_t));
+    if (has_next) {
+        let c_w: float = select(1.0f, sgn * eta.y, refracting);
+        let gl_s: float3 = c_w / d2 * (a_s - wo_p * dot(wo_p, a_s));
+        let gl_t: float3 = c_w / d2 * (a_t - wo_p * dot(wo_p, a_t));
+        r.b_next = float4(dot(gl_s, ndu), dot(gl_s, ndv), dot(gl_t, ndu), dot(gl_t, ndv));
     }
-    return r;
+    return true;
 }
 
 // Trace past every surface a path may cross straight to reach a manifold caster
@@ -2561,37 +2564,47 @@ func manifoldPoint<S: IScene>(scene: S, hit: ManifoldPoint) -> float3 {
 [noinline] func manifoldChainEval<S: IScene>(scene: S, x: float3, L_vec: float3, is_distant: bool, ref: float3, HELD c: ManifoldChain,
     inout steps: ManifoldStep[MANIFOLD_CHAIN], out err2: float, out facing: bool) -> bool {
     err2 = 0.0f; facing = true;
+    var tri: float3x3 = scene.worldTriangle(c.hits[0].instance_index, c.hits[0].triangle_index);
     for (var i: uint = 0u; i < c.k; i++) {
         let last: bool = i + 1u == c.k;
-        var prev: float3 = x; if (i > 0u) prev = steps[i - 1u].p;
-        var next: float3 = L_vec; if (!last) next = manifoldPoint(scene, c.hits[i + 1u]);
-        let st: ManifoldStep = manifoldEval(scene, prev, manifoldHit(c, i), next, is_distant && last, manifoldRefracts(c, i), c.ior[i],
-            manifoldOutward(c, i), ref, float3(c.m[i], 0.0f));
-        if (!((c.k == 1u && st.ok) || (c.k > 1u && st.area > 0.0f))) return false;
-        err2 += dot(st.C, st.C); facing = facing && st.facing;
-        steps[i] = st;
+        var prev: float3 = x; var pdu: float3 = float3(0.0f); var pdv: float3 = float3(0.0f);
+        if (i > 0u) { prev = steps[i - 1u].p; pdu = steps[i - 1u].dp_du; pdv = steps[i - 1u].dp_dv; }
+        var next: float3 = L_vec; var ndu: float3 = float3(0.0f); var ndv: float3 = float3(0.0f);
+        var next_tri: float3x3 = {};
+        if (!last) {
+            let nh: ManifoldPoint = c.hits[i + 1u];
+            next_tri = scene.worldTriangle(nh.instance_index, nh.triangle_index);
+            ndu = next_tri[1] - next_tri[0]; ndv = next_tri[2] - next_tri[0];
+            next = next_tri[0] + nh.uv.x * ndu + nh.uv.y * ndv;
+        }
+        var st: ManifoldStep; var face: bool;
+        if (!manifoldEval(scene, prev, c.hits[i], tri, next, is_distant && last, manifoldRefracts(c, i), c.ior[i],
+            ref, c.m[i], i > 0u, pdu, pdv, !last, ndu, ndv, st, face)) return false;
+        err2 += dot(st.C, st.C); facing = facing && face;
+        steps[i] = st; tri = next_tri;
     }
     return true;
 }
 
-// dC_i / d(u, v)_j = (gs, gt) . (dp_j/du, dp_j/dv): (gl_i) j = i + 1, (gx_i) j = i - 1
-func manifoldBlock(gs: float3, gt: float3, HELD s: ManifoldStep) -> float4 {
-    return float4(dot(gs, s.dp_du), dot(gs, s.dp_dv), dot(gt, s.dp_du), dot(gt, s.dp_dv));
-}
-
 // J duv = -C, J block-tridiagonal (C_i in p_i-1, p_i, p_i+1), by block LU; |det dC/dA| = prod |det pivot_i| / area_i
-func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out duv: float2[MANIFOLD_CHAIN],
+func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out duv: float2[MANIFOLD_CHAIN],
     out solvable: bool) -> float {
     duv = {}; solvable = true;
-    if (k == 1u) { duv[0] = steps[0].duv; solvable = steps[0].ok; return steps[0].det_area; }
+    if (k == 1u) {
+        let piv: float4 = float4(steps[0].dC_du.x, steps[0].dC_dv.x, steps[0].dC_du.y, steps[0].dC_dv.y);
+        let d: float = m2Det(piv);
+        solvable = d != 0.0f;
+        if (solvable) duv[0] = m2Apply(m2Inverse(piv), -steps[0].C);
+        return abs(d) / steps[0].area;
+    }
     var pivots: float4[MANIFOLD_CHAIN] = {}; var rhs: float2[MANIFOLD_CHAIN] = {};
     var det: float = 1.0f;
     for (var i: uint = 0u; i < k; i++) {
         var pivot: float4 = float4(steps[i].dC_du.x, steps[i].dC_dv.x, steps[i].dC_du.y, steps[i].dC_dv.y);
         var r: float2 = -steps[i].C;
         if (i > 0u) {
-            let ratio: float4 = m2Mul(manifoldBlock(steps[i].gx_s, steps[i].gx_t, steps[i - 1u]), m2Inverse(pivots[i - 1u]));
-            pivot -= m2Mul(ratio, manifoldBlock(steps[i - 1u].gl_s, steps[i - 1u].gl_t, steps[i]));
+            let ratio: float4 = m2Mul(steps[i].b_prev, m2Inverse(pivots[i - 1u]));
+            pivot -= m2Mul(ratio, steps[i - 1u].b_next);
             r -= m2Apply(ratio, rhs[i - 1u]);
         }
         let d: float = m2Det(pivot);
@@ -2602,7 +2615,7 @@ func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out d
     if (!solvable) return abs(det);
     for (var j: uint = k; j > 0u; j--) {
         var r: float2 = rhs[j - 1u];
-        if (j < k) r -= m2Apply(manifoldBlock(steps[j - 1u].gl_s, steps[j - 1u].gl_t, steps[j]), duv[j]);
+        if (j < k) r -= m2Apply(steps[j - 1u].b_next, duv[j]);
         duv[j - 1u] = m2Apply(m2Inverse(pivots[j - 1u]), r);
     }
     return abs(det);
@@ -2895,7 +2908,10 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     for (var i: uint = 0u; i < k; i++) {
         var scale: float = steps[i].d1;
         // Under a mapped normal solutions lie as near as C turns there: by 1 over |dp| = 1 / sqrt(|det dC/dA|)
-        if (scene.manifoldNormalUsed()) scale = min(scale, rsqrt(max(steps[i].det_area, LEAST_NORMAL)));
+        if (scene.manifoldNormalUsed()) {
+            let det_area: float = abs(steps[i].dC_du.x * steps[i].dC_dv.y - steps[i].dC_dv.x * steps[i].dC_du.y) / steps[i].area;
+            scale = min(scale, rsqrt(max(det_area, LEAST_NORMAL)));
+        }
         let dup_tol: float = max(MANIFOLD_SAME * scale, MANIFOLD_ULPS * manifoldRadius(steps[i]));
         star[i] = steps[i].p;
         dup_tol2[i] = dup_tol * dup_tol;
