@@ -2507,6 +2507,11 @@ struct Toward {
 }
 
 [CudaDeviceExport] public func drawFacets(in_dir: float3, n: float3, HELD_MAT material: Material, random_state: uint) -> Facets {
+    return pathFacets(in_dir, n, material, random_state, 0.0f);
+}
+// Of a path at a wavelength: what layers pass by its index there, as all else at the face
+[CudaDeviceExport] public func pathFacets(in_dir: float3, n: float3, HELD_MAT material: Material, random_state: uint,
+    wavelength: float) -> Facets {
     let v: float3 = negate(in_dir);
     let n_i: float3 = facing(n, v);
     var state: uint = random_state;
@@ -2516,7 +2521,8 @@ struct Toward {
     // The gloss between material.ior and 1, as vertexEta's; a metal whole has none
     let whole: bool = material.metallic >= 1.0f;
     if (layeredBy(material, coat_frame) && (whole || material.transmission < 1.0f))
-        facets.mean = layersMean(select(glossR(material, 1.0f, material.ior), 0.0f, whole), n_i, coldCopy(material), coat_frame);
+        facets.mean = layersMean(select(glossR(material, 1.0f, wavelengthIor(material, wavelength)), 0.0f, whole), n_i,
+            coldCopy(material), coat_frame);
     return facets;
 }
 
@@ -2644,11 +2650,13 @@ TABLED() [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float)
 }
 
 // Indices at the path's wavelength past its first dispersive hit, at the material's IOR before (wavelength 0)
+func wavelengthIor(HELD_MAT material: Material, wavelength: float) -> float {
+    if (wavelength > 0.0f) return dispersedIor(material.ior, material.dispersion, wavelength);
+    return material.ior;
+}
 [CudaDeviceExport] public func wavelengthEta(material: Material, n_dot_v: float, wavelength: float) -> float2 {
     var refractive: Material = material;
-    if (wavelength > 0.0f) {
-        refractive.ior = dispersedIor(material.ior, material.dispersion, wavelength);
-    }
+    refractive.ior = wavelengthIor(material, wavelength);
     return vertexEta(refractive, n_dot_v);
 }
 
@@ -2955,8 +2963,8 @@ public func closureWeight(offset: uint, k: uint) -> float {
         let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
         float3 throughputs[6];
         float lp[6];
-        BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state),
-            random_state, throughputs, lp);
+        BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted,
+            pathFacets(in_dir, n, material, random_state, wavelength), random_state, throughputs, lp);
         if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
         let weight: float = closureWeight(offset, k);
         [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) {
@@ -3031,7 +3039,7 @@ struct ClosurePick {
 #endif
     picked.material = closureMaterial(offset, pick);
     picked.eta = wavelengthEta(picked.material, dot(smooth_n, negate(in_dir)), wavelength);
-    picked.facets = drawFacets(in_dir, smooth_n, picked.material, random_state);
+    picked.facets = pathFacets(in_dir, smooth_n, picked.material, random_state, wavelength);
     return picked;
 }
 
