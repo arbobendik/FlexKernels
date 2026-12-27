@@ -2380,7 +2380,7 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
     r.C = float2(dot(s, h) - m_local.x, dot(t, h) - m_local.y);
     r.dC_du = float2(dot(ds_du, h) + dot(s, dh_du), dot(dt_du, h) + dot(t, dh_du));
     r.dC_dv = float2(dot(ds_dv, h) + dot(s, dh_dv), dot(dt_dv, h) + dot(t, dh_dv));
-    r.area = area_scale;
+    r.area = select(area_scale, -area_scale, dot(ng_raw, n_i) < 0.0f); // Its sign frees det J's from the facet's winding
     r.turn = inv_nl * (length(dn_raw_du) * length(r.dp_dv) + length(dn_raw_dv) * length(r.dp_du)) / area_scale;
     facing = dot(n_i, h) > 0.0f;
     let det_uv: float = r.dC_du.x * r.dC_dv.y - r.dC_dv.x * r.dC_du.y;
@@ -2569,12 +2569,12 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
     var from: float3[MANIFOLD_CHAIN] = {}; var step: float4[MANIFOLD_CHAIN] = {};
     var saved: ManifoldPoint[MANIFOLD_CHAIN]; var saved_dist: float[MANIFOLD_CHAIN];
     var tol2: float = 0.0f; var thin: bool = false; var step_ok: bool = false; var chain_scale: float = 1.0f;
-    var turned: float = 1.0f; var unsure: bool = false; // Whether rounding alone may take c's solution out of its ball
+    var unsure: bool = false; // Whether rounding alone may take c's solution out of its ball
     for (var iter: uint = 0u; iter <= MANIFOLD_MAX_ITER; iter++) {
         var solvable: bool = true;
         if (moved) {
             let det: float = manifoldChainStep(c.k, steps, duv, sway, solvable);
-            det_area = abs(det); turned = select(1.0f, -1.0f, det < 0.0f);
+            det_area = det;
             tol2 = 0.0f; thin = false; step_ok = solvable; unsure = false; chain_scale = 1.0f;
             let min_d1: float = 0.25f * steps[0].d1;
             var dist: float = 0.0f; var flat: bool = true; var close: bool = solvable;
@@ -2604,20 +2604,20 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
                 inside = inside && nuv.x >= 0.0f && nuv.y >= 0.0f && nuv.x + nuv.y <= 1.0f;
             }
             // Evaluated in place into steps, restored from saved where not taken
-            if (inside) {
+            if (inside || unmet) {
                 for (var i: uint = 0u; i < c.k; i++) c.hits[i].uv += duv[i];
                 var det_next: float = 0.0f;
                 let whole: bool = manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, next_err2, next_facing);
                 if (whole && (unmet || (next_err2 < err2 && next_facing))) det_next = manifoldChainStep(c.k, steps, duv, sway, solvable);
                 // Past a fold, C = t^2 + d without a root, a whole step takes more than half of J = 2 t, before it none
-                if (unmet && turned * det_next < 0.5f * det_area) return false;
-                if (whole && next_err2 < err2 && next_facing) det_area = abs(det_next);
+                if (unmet && det_next * sign(det_area) < 0.5f * abs(det_area)) return false;
+                if (inside && whole && next_err2 < err2 && next_facing) det_area = det_next;
                 else {
                     for (var i: uint = 0u; i < c.k; i++) c.hits[i] = saved[i];
                     manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing);
                 }
             }
-            return det_area > 0.0f;
+            return det_area != 0.0f;
         }
         if (iter == MANIFOLD_MAX_ITER || (thin && iter >= MANIFOLD_THIN_ITER) || !solvable) return false;
         for (var i: uint = 0u; i < c.k; i++) { saved[i] = c.hits[i]; saved_dist[i] = c.dist[i]; }
@@ -2853,8 +2853,8 @@ func manifoldPlane<S: IScene>(scene: S, a: ManifoldPoint, b: ManifoldPoint) -> b
 }
 // Whether a fresh trial of c's casters and facets ends at the solution star again; reuses caller's steps scratch
 [noinline] func manifoldFinds<S: IScene>(scene: S, HELD solve: ManifoldAim, HELD c: ManifoldChain, HELD star: float3[MANIFOLD_CHAIN],
-    HELD dup_tol2: float[MANIFOLD_CHAIN], inout steps: ManifoldStep[MANIFOLD_CHAIN], inout rng: uint) -> bool {
-    var trial: ManifoldChain = c; var det_area: float;
+    HELD dup_tol2: float[MANIFOLD_CHAIN], star_det: float, inout steps: ManifoldStep[MANIFOLD_CHAIN], inout rng: uint) -> bool {
+    var trial: ManifoldChain = c; var det_area: float = 0.0f;
     manifoldSetHit(trial, 0u, manifoldSeed(scene, solve, rng));
     var found: bool = trial.hits[0].instance_index == c.hits[0].instance_index
         && manifoldContinue(scene, solve.x, solve.ref, solve.L_hit, false, solve.most, trial, rng)
@@ -2863,7 +2863,8 @@ func manifoldPlane<S: IScene>(scene: S, a: ManifoldPoint, b: ManifoldPoint) -> b
     var sway: float[MANIFOLD_CHAIN] = {}; var duv: float2[MANIFOLD_CHAIN]; var solvable: bool;
     if (found && solve.unmet) manifoldChainStep(c.k, steps, duv, sway, solvable);
     // Flat facets alone have one solution each, which they name, else its place does, within both points' balls
-    var flat: bool = true; var alike: bool = true; var near: bool = true; var dist: float = 0.0f;
+    // The two solutions either side of a fold, however near, by det J's sign
+    var flat: bool = true; var alike: bool = true; var near: bool = det_area * sign(star_det) > 0.0f; var dist: float = 0.0f;
     for (var i: uint = 0u; i < c.k && found; i++) {
         let diff: float3 = steps[i].p - star[i]; dist += steps[i].d1; let ball: float = manifoldBall(steps[i], dist);
         let radius: float = min(ball, sqrt(abs(dup_tol2[i])))
@@ -2948,9 +2949,10 @@ func manifoldStar(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out star: f
     for (var i: uint = 0u; i < c.k && unmet && scene.manifoldNormalUsed(); i++) {
         if (any(scene.manifoldNormal(manifoldHit(c, i), 1.0f)[0].xyz != float3(0.0f))) mapped = true;
     }
-    var det_area: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN];
-    if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, unmet, solve.ref, c, det_area, steps)
-        || !(det_area > MANIFOLD_FOLD)) return float3(0.0f);
+    var star_det: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN];
+    if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, unmet, solve.ref, c, star_det, steps)
+        || !(abs(star_det) > MANIFOLD_FOLD)) return float3(0.0f);
+    let det_area: float = abs(star_det);
     for (var i: uint = 0u; i < c.k; i++) {
         if (scene.manifoldMaterial(manifoldHit(c, i)) != c.material[i]) return float3(0.0f);
     }
@@ -3050,7 +3052,7 @@ func manifoldStar(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out star: f
     let sure: uint = select(MANIFOLD_SURE_TRIALS, MANIFOLD_TRIALS, mapped);
     var counted: uint = 0u;
     for (var t: uint = 1u; unmet || t <= MANIFOLD_TRIALS; t++) {
-        if (manifoldFinds(scene, solve, c, star, dup_tol2, steps, rng)) break;
+        if (manifoldFinds(scene, solve, c, star, dup_tol2, star_det, steps, rng)) break;
         if (t > sure) {
             rng = hash(rng);
             while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
@@ -3098,8 +3100,9 @@ func manifoldStar(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out star: f
     let solve: ManifoldAim = manifoldAim(trail.x, is_surface, L_vec, is_distant, lit);
     var steps: ManifoldStep[MANIFOLD_CHAIN]; var err2: float; var facing: bool;
     var duv: float2[MANIFOLD_CHAIN]; var sway: float[MANIFOLD_CHAIN]; var solvable: bool;
-    if (!manifoldChainEval(scene, solve.x, L_vec, is_distant, solve.ref, c, steps, err2, facing) || !facing
-        || !(abs(manifoldChainStep(c.k, steps, duv, sway, solvable)) > MANIFOLD_FOLD)) return false;
+    if (!manifoldChainEval(scene, solve.x, L_vec, is_distant, solve.ref, c, steps, err2, facing) || !facing) return false;
+    let star_det: float = manifoldChainStep(c.k, steps, duv, sway, solvable);
+    if (!(abs(star_det) > MANIFOLD_FOLD)) return false;
     for (var i: uint = 0u; i < c.k; i++) c.m[i] = steps[i].C;
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
     manifoldStar(c.k, steps, star, dup_tol2);
@@ -3107,7 +3110,7 @@ func manifoldStar(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out star: f
     // frames OptiX keeps each, 40 KB of a thread's stack
     let trials: uint = select(MANIFOLD_TRIALS, 0u, c.k > MANIFOLD_CHAIN);
     for (var t: uint = 0u; t <= trials; t++) {
-        if (manifoldFinds(scene, solve, c, star, dup_tol2, steps, rng)) return true;
+        if (manifoldFinds(scene, solve, c, star, dup_tol2, star_det, steps, rng)) return true;
     }
     return false;
 }
