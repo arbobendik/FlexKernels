@@ -54,7 +54,10 @@ public static const uint PATH_LOBE_PREV = 15u;
 public static const uint PATH_LOBE = 18u;
 public static const uint PATH_NEE = 21u;
 public static const uint PATH_INSIDE = 22u;
-// Of a stored path 2 bits past dispersive glass: 1 of one wavelength at x_k, 3 of one past x_k alone
+// Of a stored path 2 bits past dispersive glass: 1 up to x_k alone, 2 before and past it, 3 past it alone. Past x_k its
+// light is stored as its wavelength made it, which it then keeps, one more coordinate of the path, alike in every pixel;
+// else it takes that of the pixel and frame it is shifted to. Which one hangs on the stored path alone, so that both sides
+// of a shift tell the same, and a replay that meets such glass otherwise than the path did fails both ways (strays)
 public static const uint PATH_SPECTRAL = 23u;
 // Last vertex transparent passes push the bounces to: K = b + 1 within PATH_K's 5 bits
 public static const uint LAST_VERTEX = 30u;
@@ -3212,6 +3215,11 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
         prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u), spectral, PATH_SPECTRAL, 2u);
 }
 
+// A path replayed without a face that parts light, where it met one, is none of its kind: refused, as one is that meets one
+// anew, so that a shift goes both ways
+[ForceInline] func strays<S: IScene>(scene: S, r: Reservoir, wavelength: float) -> bool {
+    return scene.dispersionUsed() && wavelength == 0.0f && extractBits(r.path, PATH_SPECTRAL, 2u) == 1u;
+}
 [ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
     chain: Reservoir, chain_throughput: float3, is_inside: bool, inout filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
@@ -3315,7 +3323,7 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
         }
         if (replay && b == stop) {
             f = pathColor(f, spectral_weight, wavelength);
-            if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
+            if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f && !strays(scene, r, wavelength)) ended = Shift(f, 1.0f);
             return true;
         }
         let manifolds: bool = !subsurface && b < last_b && withinLimits(taken(counts, BOUNCE_VOLUME), limits);
@@ -3486,7 +3494,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
         if (b == stop && rc == RC_ENV) {
             return Shift(f * weight / r.jac, density / r.jac);
         }
-        if (rc == RC_NONE && end_type == END_ENV && b == end && !(prev.pdf > 0.0f)) {
+        if (rc == RC_NONE && end_type == END_ENV && b == end && !(prev.pdf > 0.0f) && !strays(scene, r, wavelength)) {
             return Shift(f * weight, 1.0f);
         }
         return fail;
@@ -3579,9 +3587,12 @@ public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool
     chain_throughput = float3(0.0f);
 }
 
-// The λ a path takes past dispersive glass, from its seed, which every replay draws again:
-// f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ) => (λ, p(λ))
-func pathWavelength(r: Reservoir) -> float2 { return sampleWavelength(wavelengthU(r.seed)); }
+// The λ a path takes past dispersive glass: by its seed, or by u where r.w is - u, that of the pixel and frame it is
+// replayed in: f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ) => (λ, p(λ))
+func pathWavelength(r: Reservoir) -> float2 {
+    return sampleWavelength(select(wavelengthU(r.seed), - r.w,
+        r.w < 0.0f && extractBits(r.path, PATH_SPECTRAL, 2u) < 2u));
+}
 
 // Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1).
 // Replaying, the hybrid shift maps r into dom (Sec. 2.3) and returns f * |J| (Eq. 2), 0 outside its image.
@@ -3845,17 +3856,25 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // The normal its light samples' rays set out along, a groove's sides the mesh's
         let lit_n: float3 = select(surface.smooth_n, surfaceRelief(surface), scene.reliefUsed());
         let n_dot_v: float = dot(lit_n, - ray.unit_direction);
+        if (RESAMPLE && scene.dispersionUsed() && scatter && dispersive(surface.material)) {
+            var spectral: uint = extractBits(chain.path, PATH_SPECTRAL, 2u);
+            if (extractBits(chain.path, PATH_RC, 2u) != RC_SURFACE) spectral = 1u;
+            else spectral = select(2u, 3u, spectral == 0u || spectral == 3u);
+            chain.path = insertBits(chain.path, spectral, PATH_SPECTRAL, 2u);
+        }
         // First dispersive hit: λ drawn there
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && dispersive(surface.material)) {
+            // Past x_k, where one that ends at a glowing face is replayed too, it met this one
+            let kind: uint = extractBits(r.path, PATH_SPECTRAL, 2u);
+            if (replay && (kind == 0u || (kind == 3u && b <= k))) return fail;
             let drawn: float2 = pathWavelength(r);
             wavelength = drawn.x;
             spectral_weight = spectrumAlone(wavelengthWeights(drawn.x) / drawn.y);
             if (surface.material.roughness > ROUGH_FROM && !replay && (!RESAMPLE || sel.sums) && !scene.manifoldUsed()
                 && !scene.shadowlessUsed() && !scene.veiledUsed() && !scene.worldReadsPath())
                 spectral_weight = SPECTRUM_WHOLE;
-            if (RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE)
-                chain.path = insertBits(chain.path, 3u, PATH_SPECTRAL, 2u);
         }
+        if (replay && b == stop && rc != RC_SURFACE && strays(scene, r, wavelength)) return fail;
         var material: Material = surface.material;
         let hair: bool = scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces
@@ -4140,7 +4159,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // The stored path takes over at the reconnection vertex
             if (!footprint) return fail;
             // The stored path goes on as it did only from the same spectral state at x_k
-            if (scene.dispersionUsed() && extractBits(r.path, PATH_SPECTRAL, 2u) % 3u != spectral) return fail;
+            if (scene.dispersionUsed() && select(0u, 1u, extractBits(r.path, PATH_SPECTRAL, 2u) % 3u != 0u) != spectral)
+                return fail;
             throughput *= geometry_density; density *= geometry_density;
             if (k == end && end_type == END_EMIT)
                 return Shift(pathColor(throughput * emission, spectral_weight, wavelength) / r.jac, density / r.jac);
@@ -4371,7 +4391,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     if (k == end && end_type == END_ENV) weight = escapeWeight(scene, select(0.0f, mis_pdf, nee), r.dir);
                     if ((k < end || scene.passesSeen()) && !suffixWithin(counts, r.bounces, limits)) return fail;
                     var f: float3 = throughput * (lobe.throughput * lobe.pdf) * r.radiance * weight;
-                    if (scene.dispersionUsed() && extractBits(r.path, PATH_SPECTRAL, 1u) == 1u) {
+                    if (scene.dispersionUsed() && extractBits(r.path, PATH_SPECTRAL, 2u) != 0u) {
                         let drawn: float2 = pathWavelength(r);
                         f = pathColor(f, wavelengthWeights(drawn.x) / drawn.y, drawn.x);
                     }
@@ -4620,7 +4640,8 @@ func pixelNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
 func storedNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
     __target_switch {
     case wgsl: return pixelNeighbor(scene, p);
-    default: return scene.loadTemporalNeighbor(p);
+    default: if (scene.sceneUnchanged()) return pixelNeighbor(scene, p);
+        return scene.loadTemporalNeighbor(p);
     }
 }
 
@@ -4654,7 +4675,7 @@ func passWalk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Re
 }
 func passShift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
     var sel: Selection = emptySelection();
-    if (r.w <= 0.0f) return Shift(float3(0.0f), 0.0f);
+    if (r.w == 0.0f) return Shift(float3(0.0f), 0.0f);
     return passWalk(scene, dom, r, true, 0.0f, sel);
 }
 
@@ -4664,25 +4685,51 @@ public func sameDomain(a: Domain, b: Domain) -> bool {
 
 EMPTY(, ShiftJob, emptyShiftJob, "ShiftJob{}")
 
+// A pixel's paths of one frame take one wavelength past dispersive glass, by its first sample's seed, and so do those
+// shifted to it: its light is estimated at that wavelength alone, which the frames then even out as without reuse. Whether
+// a sample is one that takes it, whose target at another pixel or frame a shift alone tells
+[ForceInline] func takesWavelength<S: IScene>(scene: S, path: uint) -> bool {
+    return scene.dispersionUsed() && extractBits(path, PATH_SPECTRAL, 2u) == 1u;
+}
+// Whether a sample moves between frames and pixels: not where its own wavelength, which it keeps, isn't its seed's, as a pixel
+// of several samples a frame took one for all; refused both ways, or its own pixel would count on a share that none brings
+[ForceInline] func moves<S: IScene>(scene: S, path: uint) -> bool {
+    return !scene.dispersionUsed() || scene.samples() == 1u || extractBits(path, PATH_SPECTRAL, 2u) < 2u;
+}
+// r to be replayed at p in a frame; false where it doesn't move
+func atWavelength<S: IScene>(scene: S, p: int2, frame: uint, inout r: Reservoir) -> bool {
+    if (!scene.dispersionUsed()) return true;
+    // By the frames, one after another: at every nth sample alone the order's bits, reversed, leave out part of the spectrum
+    r.w = - max(wavelengthU(noiseOrigin(uint2(p), frame)), 0x1p-24f);
+    return moves(scene, r.path);
+}
+
 // Temporal round job t of p: previous sample into its current domain (t = 0), current into its previous (t = 1);
-// none in an unchanged view, where both keep their domains, or off the image
+// in an unchanged view, where both keep their domains, those that take the frame's wavelength alone; none off the image.
+// In a view's frame 0 nobody knows the wavelengths of the frame before, and none of those is reused
 public func temporalJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job: ShiftJob, target: bool) -> bool {
-    if (t > 1u || any(p >= int2(scene.renderSize())) || scene.sceneUnchanged() || q.x < 0) return false;
+    if (t > 1u || any(p >= int2(scene.renderSize())) || q.x < 0) return false;
+    let still: bool = scene.sceneUnchanged();
+    if (still && !scene.dispersionUsed()) return false;
     if (t == 0u) {
         if (!target) {
             let head: uint4 = scene.reservoirPrevious(q, 0u);
             job.r.path = head.y; job.r.w = asfloat(head.z);
-            return job.r.w > 0.0f;
-        }
-        job.r = scene.loadReservoirPrevious(q);
-        return job.r.w > 0.0f && scene.storedDomainInitial(p, job.r.seed, job.dom);
+        } else job.r = scene.loadReservoirPrevious(q);
+        let takes: bool = takesWavelength(scene, job.r.path);
+        if (!(job.r.w > 0.0f) || (still && !takes) || (takes && scene.frame() == 0u)) return false;
+        return !target || (scene.storedDomainInitial(p, job.r.seed, job.dom)
+            && atWavelength(scene, p, scene.frame(), job.r));
     }
     job.r = scene.loadReservoirInitial(p);
-    if (!target && scene.previousScenes()) return job.r.w > 0.0f;
+    let takes: bool = takesWavelength(scene, job.r.path);
+    if (!(job.r.w > 0.0f) || (still && !takes) || (takes && scene.frame() == 0u)) return false;
+    if (!target && (takes || scene.previousScenes())) return true;
     job.dom = scene.previousDomain(q, job.r.seed);
     var own: Domain = {};
-    return job.r.w > 0.0f && (scene.previousScenes()
-        || !(scene.storedDomainInitial(p, job.r.seed, own) && sameDomain(job.dom, own)));
+    return (takes || scene.previousScenes()
+        || !(scene.storedDomainInitial(p, job.r.seed, own) && sameDomain(job.dom, own)))
+        && atWavelength(scene, q, scene.frame() - 1u, job.r);
 }
 func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
     var job: ShiftJob = emptyShiftJob();
@@ -4708,7 +4755,7 @@ public func spatialJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job
     let rc: uint = extractBits(head.y, PATH_RC, 2u);
     if (rc == RC_SURFACE || rc == RC_ENV) job.r = scene.loadReservoirTemporal(p);
     else { job.r.seed = head.x; job.r.path = head.y; job.r.w = asfloat(head.z); }
-    return true;
+    return atWavelength(scene, q, scene.frame(), job.r);
 }
 
 public func shiftBin(r: Reservoir) -> uint {
@@ -4816,6 +4863,7 @@ func beginPath<S: IScene>(scene: S, p: int2, k: uint, dom: Domain, scale: float,
     out path: Domain, inout seen: float3) -> bool {
     r = emptyReservoir();
     r.seed = noiseOrigin(uint2(p), k);
+    if (scene.restirUsed()) atWavelength(scene, p, k / scene.samples(), r);
     path = dom;
     if (seedDomain(scene, p, r.seed, path)) {
         return true;
@@ -4933,13 +4981,14 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
             let duplicated: float = asfloat(scene.duplication(q).x);
             c_t = min(temporal.c, interpolate(RESTIR_CAP, RESTIR_CAP_MIN, pow(duplicated, RESTIR_DUPLICATION_ALPHA)));
         }
-        // Unchanged view: both samples keep their domains; else the round's shifts, zero where none ran
+        // Unchanged view: both samples keep their domains, and but for those that take the frame's their wavelengths; else
+        // the round's shifts, zero where none ran
         let unchanged: bool = scene.sceneUnchanged();
         var to_current: float4 = float4(temporal.f, 1.0f);
-        if (!unchanged) to_current = roundShift(scene, p, q, 0u, queued);
+        if (!unchanged || takesWavelength(scene, temporal.path)) to_current = roundShift(scene, p, q, 0u, queued);
         var own: Domain = {};
-        let previous_identity: bool = unchanged || (!scene.previousScenes() && r.w > 0.0f
-            && scene.storedDomainInitial(p, r.seed, own) && sameDomain(scene.previousDomain(q, r.seed), own));
+        let previous_identity: bool = !takesWavelength(scene, r.path) && (unchanged || (!scene.previousScenes()
+            && moves(scene, r.path) && r.w > 0.0f && scene.storedDomainInitial(p, r.seed, own) && sameDomain(scene.previousDomain(q, r.seed), own)));
         var to_previous: float4 = float4(r.f, 1.0f);
         if (!previous_identity) to_previous = roundShift(scene, p, q, 1u, queued);
         let p_c: float = resamplingTarget(r.f);
@@ -5183,6 +5232,7 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
             sel.w_sum = wave.x.sel_w_sum; sel.random_state = wave.x.sel_random_state;
             sel.r = waveReservoir(wave.x.sel_r, select(stream(pixel_seed, 0u), r.seed, sel.w_sum > 0.0f));
             sel.r.f = wave.x.sel_f; sel.r.radiance = wave.x.sel_radiance;
+            atWavelength(scene, p, scene.frame(), r);
         }
     } else {
         if (!scene.currentDomain(p, dom)) {
