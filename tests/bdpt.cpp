@@ -1,6 +1,6 @@
 // Bidirectional path tracing against the unidirectional walk on a small Cornell box of triangles, on the CPU
 // build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8]
-//     [rows=all|default] [lightpaths=N] [lightbounces=N] [at=X] [wide=X] [out=DIR]
+//     [rows=all|default] [lightpaths=N] [lightbounces=N] [at=X] [wide=X] [spread=X] [out=DIR]
 // Scenes: a the empty box, b a brushed metal block in it, c a smooth glass block, d the light 10 times smaller across at
 // 100 times the emission, e a smooth glass ball of flat triangles, f..i a block of smooth glass, mirror, rough glass
 // and glass of IOR 1.0001; j the ceiling open to a mapped sky alone, bright above; k lamps besides the ceiling's light:
@@ -1067,12 +1067,15 @@ Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
 static bool lightReaches(uint32_t depth) { return !limited || limit == NONE || (depth & 0xFFFFu) <= limit + 1; }
 bool fcptPassesSeen() { return by_path || limited; }
 uint32_t HookScene_lampLimit_0(uint32_t k) { return limited && k == 0 ? limit : NONE; }
+static float spread = 1; // spread=X: flat lamps shine within an angle of sin^2 X about their normal alone
+float HookScene_lightSpread_0(uint32_t) { return spread; }
 V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t depth, uint32_t lobe, float) {
     const Lamp& l = lamps[k];
     mistold += passed_seen && lobe == 3 && depth != 2u << 16;
     if (k == 0 && !lightReaches(depth)) return ZERO;
     if (l.shape == 0 || l.shape == 3) return dotv(scaled(dir, -1), l.axis) >= l.cone ? l.L : ZERO;
-    return dotv(dir, crossv(l.a, l.b)) > 0 ? l.L : ZERO;
+    const V n = crossv(l.a, l.b), across = crossv(dir, scaled(n, 1 / lengthv(n)));
+    return dotv(dir, n) > 0 && dotv(across, across) <= spread ? l.L : ZERO;
 }
 // Lamps' points asked of: off their lamp (none may be: a sphere's off its sphere, a soft lamp's farther than r from c and
 // a start's off the disk across its direction), and light subpaths' starts (startsLight) and those
@@ -1721,6 +1724,7 @@ int main(int argc, char** argv) {
         else if (key == "size") W = H = uint32_t(atoi(value.c_str()));
         else if (key == "lightpaths") light_paths = uint32_t(atoi(value.c_str()));
         else if (key == "wide") wide = float(atof(value.c_str()));
+        else if (key == "spread") spread = float(atof(value.c_str()));
         else if (key == "wh") W = uint32_t(atoi(value.c_str())), H = uint32_t(atoi(value.c_str() + value.find('x') + 1));
         else if (key == "cam") camera = value == "blender" ? BLEND_CAMERA : BOX_CAMERA;
         else if (key == "at") at = float(atof(value.c_str()));
@@ -1731,7 +1735,7 @@ int main(int argc, char** argv) {
         else if (key == "rows") rows = value;
         else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
             "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] "
-            "[lightbounces=N] [at=X] [wide=X] [out=DIR]\n", argv[0]); return 1; }
+            "[lightbounces=N] [at=X] [wide=X] [spread=X] [out=DIR]\n", argv[0]); return 1; }
     }
     camera.origin = camera.origin + V(at, at, at);
     if (!out.empty()) mkdir(out.c_str(), 0755);
