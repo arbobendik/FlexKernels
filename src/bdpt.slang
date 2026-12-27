@@ -1107,13 +1107,20 @@ func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir
     return true;
 }
 
+// What the light subpath and the camera sample take, alike in their functions, CUDA callables and hooks, and as given on
+#define BDPT_LIGHT_TAKES seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float, \
+    spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES], \
+    out start: BdptStart
+#define BDPT_LIGHT_GIVEN seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start
+#define BDPT_SAMPLE_TAKES dom: Domain, seed: uint, last: uint, share: float, count: uint, \
+    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint, inout color: float3
+#define BDPT_SAMPLE_GIVEN dom, seed, last, share, count, lights, start, hero, parts, color
+
 // The light subpath of a camera sample: its vertices y_1 .. into lights, then each traced to the camera; their count,
 // up to last - 1 past y_0 (paths of k = s + t - 1 <= last edges, t >= 1) and up to y_(L + 1) of the scene's most light
 // bounces L. Its throughput in three colours, its
 // indices those of the wavelength hero, 0 the d line's; parts from 1 on where it met glass that parts light
-func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float,
-    spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
-    out start: BdptStart) -> uint {
+func bdptLightPath<S: IScene>(scene: S, BDPT_LIGHT_TAKES) -> uint {
     let address: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS);
     var dir: float3;
     var pdf_area: float;
@@ -2245,34 +2252,26 @@ func bdptRank(index: uint, n: uint, seed: uint) -> uint {
 }
 
 // On CUDA, each phase of a sample runs in its own OptiX direct callable so their stacks don't sum in one frame
-func bdptLightCuda(seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float,
-    spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
-    out start: BdptStart) -> uint {
+func bdptLightCuda(BDPT_LIGHT_TAKES) -> uint {
     __target_switch {
     case cuda: __intrinsic_asm "fcptBdptLight($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
     }
 }
-func bdptSampleCuda(dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
-    inout color: float3) {
+func bdptSampleCuda(BDPT_SAMPLE_TAKES) {
     __target_switch {
     case cuda: __intrinsic_asm "fcptBdptSample($0, $1, $2, $3, $4, $5, $6, $7, $8, $9)";
     }
 }
-func bdptLightCall<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float,
-    spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
-    out start: BdptStart) -> uint {
+func bdptLightCall<S: IScene>(scene: S, BDPT_LIGHT_TAKES) -> uint {
     __target_switch {
-    case cuda: return bdptLightCuda(seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start);
-    default: return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start);
+    case cuda: return bdptLightCuda(BDPT_LIGHT_GIVEN);
+    default: return bdptLightPath(scene, BDPT_LIGHT_GIVEN);
     }
 }
-func bdptSampleCall<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
-    inout color: float3) {
+func bdptSampleCall<S: IScene>(scene: S, BDPT_SAMPLE_TAKES) {
     __target_switch {
-    case cuda: bdptSampleCuda(dom, seed, last, share, count, lights, start, hero, parts, color);
-    default: bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color);
+    case cuda: bdptSampleCuda(BDPT_SAMPLE_GIVEN);
+    default: bdptSample(scene, BDPT_SAMPLE_GIVEN);
     }
 }
 
@@ -2357,11 +2356,9 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     return bdptRank(p.x / 8u + tiles_x * (p.y / 8u), tiles_x * ((scene.renderSize().y + 7u) / 8u),
         pcg(k ^ 0x9E3779B9u).state);
 }
-[CudaDeviceExport] public func bdpt_light_hook(seed: uint, bundle: uint2, last: uint, scale: float, share: float,
-    hero: float, spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
-    out start: BdptStart) -> uint {
+[CudaDeviceExport] public func bdpt_light_hook(BDPT_LIGHT_TAKES) -> uint {
     HookScene scene;
-    return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start);
+    return bdptLightPath(scene, BDPT_LIGHT_GIVEN);
 }
 [CudaDeviceExport] public func bdpt_lit_hook(HELD joining: BdptJoining, dvc: float, hero: float, share: float, passing: bool,
     last: uint) -> float3 {
@@ -2373,11 +2370,9 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     HookScene scene;
     return bdptJoined(scene, joining, y, y_index, start, dvcm, dvc, hero, limits);
 }
-[CudaDeviceExport] public func bdpt_sample_hook(dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
-    inout color: float3) {
+[CudaDeviceExport] public func bdpt_sample_hook(BDPT_SAMPLE_TAKES) {
     HookScene scene;
-    bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color);
+    bdptSample(scene, BDPT_SAMPLE_GIVEN);
 }
 [CudaDeviceExport] public func bdpt_hook(global_invocation_id: uint3) { HookScene scene; bdpt(scene, global_invocation_id); }
 #endif
