@@ -728,12 +728,6 @@ bool HookScene_restirUsed_0() { return regen_restir; }
 bool fcptRegenerates() { return regen; }
 uint32_t HookScene_takeItem_0() { return next_item < RP * RS ? next_item++ : 0xFFFFFFFFu; }
 void HookScene_storePathColor_0(uint32_t item, Vector<float, 4> color) { item_colors[item] = color, item_stores[item]++; }
-bool fcptPartsApart() { return false; }
-uint32_t HookScene_partingTurn_0(uint32_t) { return 0xFFFFFFFFu; }
-void HookScene_addParting_0(Vector<int32_t, 2>, Vector<float, 4>) {}
-void HookScene_storeParting_0(uint32_t, Vector<float, 4>) {}
-bool fcptForesees(uint32_t) { return false; }
-void HookScene_foretell_0(uint32_t, bool) {}
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
     if (filming) { film_light = film_light + V(color.x, color.y, color.z); return; }
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
