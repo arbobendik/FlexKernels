@@ -1314,7 +1314,13 @@ static void panes(int& failed) {
         {"a wall, by a bumped pane", 0.05f, 0, 0.05f, 0, 1, 4},
         {"the side of a highlight on metal of roughness 0.2", 0.0035f, 0, 0, 0, 3, 1.5},
         {"a wall lit by the sun through it, SMS", 0.05f, 0, 0, 0, 4, 5, true},
-        {"a wall lit through clear glass, SMS", 0.05f, 0, 0, 0, 5, 2}};
+        {"a wall lit through clear glass, SMS", 0.05f, 0, 0, 0, 5, 2},
+        {"a wall, by a wide pane", 0.05f, 0, 0, 0, 1, 5, true},
+        {"a wall, a pixel of 17 degrees, by a strong prism", 0.05f, -0.25f, 0, 0, 1, 5, true, 0.3f, 0.1f},
+        {"a ball there", 0.05f, -0.25f, 0, 0, 2, 5, true, 0.3f, 0.1f},
+        {"a wall there, some leaving flat", 0.05f, -0.35f, 0, 0, 1, 6, true, 0.3f, 0.1f},
+        {"the sky, by a wedge met at 60 degrees", 0.15f, -0.57f, 0, 0, 0, 0, true, 0.06f, 0.05f, -0.77f},
+        {"a highlight on that metal, by a prism", 0.05f, 0.05f, 0, 0, 3, 0, false, 0.03f, 0.1f}};
     const int only = getenv("ROW") ? atoi(getenv("ROW")) : -1;
     for (const Row& row : rows) if (only < 0 || only == &row - rows) {
         mesh.clear(), mesh_lo = V(1e9f, 1e9f, 1e9f), mesh_hi = V(-1e9f, -1e9f, -1e9f), mesh_mat = dielectric(1.5f);
@@ -4679,6 +4685,7 @@ int main(int argc, char** argv) {
     hiddenKinds(failed);
     widelyScattered(failed);
     companions(failed);
+    panes(failed);
     clearFilm(failed);
     pastShadowless(failed);
     anyCount(failed);
