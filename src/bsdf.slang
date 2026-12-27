@@ -14,7 +14,7 @@ __exported import noise;
 #else
 #define HELD
 #define HELD_MAT
-#define coldCopy(x) (x)
+[ForceInline] func coldCopy(x: Material) -> Material { return x; }
 #endif
 
 public static const float PI = 3.141592653589793;
