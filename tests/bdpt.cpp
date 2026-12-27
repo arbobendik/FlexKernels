@@ -115,6 +115,9 @@ static bool covered = true;         // Whether D and E have their pane
 static bool skipped = false;        // Whether instances 2 and 3 are no surface to their shader (T)
 static bool hairy = false;          // Whether instance 2 is hair scattering alike all round (I)
 static bool relief = false;         // Whether the normals painted are a relief's, a groove (0)
+static bool aiming = false;         // Whether opaque surfaces aim toward refracted sun (7)
+static V aim_dir = V(0, 0, 1);
+static float aim_width = 0;
 static bool by_path = false;        // Whether the world reads Light Path (H)
 static bool passed_seen = false;     // Whether the world is dimmer by the straight passes to it, its camera's rays told apart (5)
 static bool limited = false;        // Whether the first lamp or the sky has a limit of bounces of its own (W, X)
@@ -264,7 +267,7 @@ static void buildScene(char id) {
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     deepening = id == 'Q' || id == 'U', volumes = strchr("pqGQU", id), dispersion_on = strchr("rRSJU", id);
     deepened_scatter = id == 'U' ? V(0.2f, 0.7f, 2) : ZERO, deepened_extinction = id == 'U' ? deepened_scatter : ONE;
-    backfacing_black = id == 't', apart = strchr("BDENJ", id), by_path = strchr("HN5", id), passed_seen = id == '5', limited = strchr("WX", id), hairy = id == 'I', relief = id == '0', skipped = id == 'T';
+    backfacing_black = id == 't', apart = strchr("BDENJ", id), by_path = strchr("HN5", id), passed_seen = id == '5', limited = strchr("WX", id), hairy = id == 'I', relief = id == '0', skipped = id == 'T', aiming = id == '7';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -662,6 +665,22 @@ static void buildScene(char id) {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
             addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
                 V(0, -1, 0));
+        }
+        if (id == '7') {
+            // Matte floor under a refractive sheet lit by a 0.5 deg sun with surface aim, camera seeing both the floor
+            // directly and its TIR SDS reflection in the sheet
+            tris.clear(), offsets.clear(), lamps.clear();
+            const float inc = 35.0f * PI_F / 180.0f, rad = 0.5f * PI_F / 180.0f, n = 1.333f;
+            const V sun_dir = unit(V(0, sinf(inc), cosf(inc)));
+            sky_w = 512, sky_h = 256, sky_texels.assign(sky_w * sky_h, ZERO), p_sky = 1.0f;
+            for (uint32_t y = 0; y < sky_h; y++) for (uint32_t x = 0; x < sky_w; x++)
+                if (dotv(skyCell(float(x), float(y)), sun_dir) > cosf(rad)) sky_texels[y * sky_w + x] = V(1e4f, 1e4f, 1e4f);
+            aim_dir = unit(V(sun_dir.x / n, sun_dir.y / n, sqrtf(1.0f - (1.0f - sun_dir.z * sun_dir.z) / (n * n))));
+            aim_width = rad * rad;
+            addQuad(0, V(-60, -60, 0.01f), V(60, -60, 0.01f), V(60, 60, 0.01f), V(-60, 60, 0.01f), glass(n, ONE), V(0, 0, 1));
+            addQuad(1, V(-60, -60, -2.0f), V(60, -60, -2.0f), V(60, 60, -2.0f), V(-60, 60, -2.0f), lambert(V(0.8f, 0.8f, 0.8f)), V(0, 0, 1));
+            const float rx = 1.2f, half = tanf(0.5f);
+            camera = Camera{V(0, -1.5f, -0.8f), scaled(V(1, 0, 0), half), scaled(V(0, cosf(rx), sinf(rx)), half), V(0, sinf(rx), -cosf(rx))};
         }
         if (id == 'G') {
             // In p's fog a plate over the floor, under it a clear volume, whose face is the first the light's rays meet
@@ -1179,6 +1198,12 @@ uint32_t HookScene_shadowless_0(Hit hit, Hit) { return apart && !hit.is_point_li
 bool fcptWorldReadsPath() { return by_path || limited; }
 bool fcptHairUsed() { return hairy; }
 bool fcptReliefUsed() { return relief; }
+bool fcptAimUsed() { return aiming; }
+float HookScene_aimShare_0() { return aiming ? 0.5f : 0.0f; }
+Vector<float, 4> HookScene_aim_0(Vector<float, 3> p) {
+    if (!aiming || p.z >= 0.01f) return Vector<float, 4>(0, 0, 0, 0);
+    return Vector<float, 4>(aim_dir.x, aim_dir.y, aim_dir.z, aim_width);
+}
 // I's hair, alike all round: f cos = albedo / (4 PI), white under a sky of 1 as bright as it
 SampleBSDF HookScene_connectHair_0(V, V albedo, V, V, V out) {
     return SampleBSDF{out, albedo, 0, false, 2, 0.25f / PI_F};
@@ -1656,7 +1681,7 @@ static int densities() {
         BSDF(in, out, n, m, 1, 1.5f, refracted, Facets{h, ZERO, over, ZERO}, 0, &throughputs, &pdfs);
         double due = 0;
         for (int i = 0; i < 6; i++) if (pdfs[i] > 0) due += pdfs[i];
-        const V got = bdptLobesDensity_0(in, out, n, &m, V2(1, 1.5f), refracted);
+        const V got = bdptLobesDensity_0(in, out, n, &m, V2(1, 1.5f), refracted, Vector<float, 4>(0, 0, 0, 0));
         const double sum = double(got.x) + got.y + got.z;
         failed += line(refracted ? "density through glass" : "density under a leaning coat", sum, 0, due,
             fabs(sum - due) <= 1e-4 * due);
@@ -1717,7 +1742,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("012345689ABCDEFGHIJKLMNOPQRSTUVWXYZ", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
