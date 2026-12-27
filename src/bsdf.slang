@@ -2530,6 +2530,11 @@ __extern_cpp public struct Spectrum {
     }
     return color;
 }
+[ForceInline] func pathColor(f: float3, spectrum: Spectrum, wavelength: float) -> float3 { return spectrumColor(f, spectrum, wavelength); }
+// One wavelength's, or of no wavelength: no companions
+[ForceInline] func spectrumAlone(weight: float3) -> Spectrum {
+    return Spectrum(weight, float2(0.0f), float2(0.0f), float2(0.0f));
+}
 // Whether companions follow a lobe: a refraction, a reflection or a coat whose light differs by λ in one factor of all three
 // colours, as g_j is one. At any other they end, whichever the hero is
 [ForceInline] func follows(HELD_MAT material: Material, lobe: uint) -> bool {
