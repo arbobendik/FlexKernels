@@ -37,6 +37,9 @@ public static const uint NOISE_LENS_X = 15u;
 public static const uint NOISE_SELECT = 16u;
 // Texels per vertex, the stride of noiseAddress's steps
 public static const uint NOISE_VARIABLES = 17u;
+// 2D directional pairs (polar/elevation ch0, periodic azimuth ch1) whose fixed-tensor pairs stall on narrow targets
+static const uint NOISE_DIRECTIONAL_MASK = (1u << NOISE_HALF_1) | (1u << NOISE_COAT_1) | (1u << NOISE_DIR_1)
+    | (1u << NOISE_SKY_ROW) | (1u << NOISE_PHASE_1);
 
 __extern_cpp public struct Random {
     __extern_cpp public uint state;
@@ -285,45 +288,63 @@ public func noiseSize() -> uint {
 // layers in order within each epoch e = f / NOISE_LAYERS, and each epoch shifts the texel by O(4096 + e) and the layers
 // by L(e) = floor(fract(e / golden ratio) * NOISE_LAYERS). Out of line: its ~30 call sites inlined fault Vulkan shaders
 // Each epoch also shifts each pair's texel by the halves of its own stream, so that no two variables keep one epoch's
-// correlation: a shift, unlike a rotation of the ranks, keeps each layer's rank order, its blue noise. The stream takes
-// the position's bits past S too, or an image's light paths, which cover the tensor, would repeat every 1024 samples
+// correlation, and permutes directional pairs' ranks past epoch 0 (see noiseTexel; ~0.45% floor at 0.5 deg).
+// The stream takes the position's bits past S too, or an image's light paths would repeat every 1024 samples
 [noinline] [CudaDeviceExport] public func draw(address: uint, variable: uint) -> Random {
-    let texel: uint = noiseTexel(address, variable);
+    let ranks: uint2 = noiseTexel(address, variable);
     let second: bool = (variable & NOISE_SECOND) != 0u;
     // White numbers only without a tensor, a pair's second member only where asked
     // An if: NVIDIA's Vulkan driver (620.70.06) miscompiles this choice as a select, the white numbers run eagerly
-    if (texel == NOISE_UNBOUND) {
+    if (ranks.x == NOISE_UNBOUND) {
         let white: Random = pcg(stream(address, variable & ~NOISE_SECOND));
         if (second) {
             return Random(address, pcg(white.state).value);
         }
         return Random(address, white.value);
     }
-    let shift: uint = select(0u, 16u, second);
-    return Random(address, noiseValue(texel >> shift));
+    return Random(address, noiseValue(select(ranks.x, ranks.y, second)));
 }
 
 // Both members of the pair of first member v at a vertex's address, each what draw gives it, from one texel
 [noinline] [CudaDeviceExport] public func drawPair(address: uint, variable: uint) -> float2 {
-    let texel: uint = noiseTexel(address, variable);
-    if (texel == NOISE_UNBOUND) {
+    let ranks: uint2 = noiseTexel(address, variable);
+    if (ranks.x == NOISE_UNBOUND) {
         let white: Random = pcg(stream(address, variable));
         return float2(white.value, pcg(white.state).value);
     }
-    return float2(noiseValue(texel), noiseValue(texel >> 16u));
+    return float2(noiseValue(ranks.x), noiseValue(ranks.y));
 }
 
-// The texel of v's pair at a vertex's address, draw's, NOISE_UNBOUND without a tensor
-func noiseTexel(address: uint, variable: uint) -> uint {
+// Two 16-bit ranks of v's pair at a vertex's address, or (NOISE_UNBOUND, 0) without a tensor; valid ranks.x <= 0xFFFF
+// so permuted ranks can never collide with NOISE_UNBOUND
+func noiseTexel(address: uint, variable: uint) -> uint2 {
     let f: uint = address >> 22u;
     let e: uint = f / NOISE_LAYERS;
     let size: uint = noiseSize();
+    let v: uint = variable & ~NOISE_SECOND;
     // e and the position's bits past the tensor's side
-    let moved: uint = stream(address & ~((size - 1u) * 2049u | (NOISE_LAYERS - 1u) << 22u), variable & ~NOISE_SECOND);
-    let at: uint2 = (uint2(address & 2047u, address >> 11u & 2047u) + noiseOffset(variable & ~NOISE_SECOND, size)
+    let moved: uint = stream(address & ~((size - 1u) * 2049u | (NOISE_LAYERS - 1u) << 22u), v);
+    let at: uint2 = (uint2(address & 2047u, address >> 11u & 2047u) + noiseOffset(v, size)
         + noiseOffset(4096u + e, size) + uint2(moved, moved >> 16u)) & (size - 1u);
     // L(e) in 32-bit fixed point, NOISE_LAYERS = 2^5
-    return noiseRank(at.x, at.y, (f + (e * 2654435769u >> 27u)) % NOISE_LAYERS);
+    let texel: uint = noiseRank(at.x, at.y, (f + (e * 2654435769u >> 27u)) % NOISE_LAYERS);
+    if (texel == NOISE_UNBOUND) {
+        return uint2(NOISE_UNBOUND, 0u);
+    }
+    var r: uint2 = uint2(texel & 0xFFFFu, texel >> 16u);
+    // Directional pairs only: e = 0 untouched, e = 1..7 symmetric 11-bit XOR preserves low-spp 2D blue noise, e >= 8
+    // 12-bit XOR on ch0 and 16-bit CP shift on periodic ch1 trades ch1 order for convergence (~0.45% floor at 0.5 deg)
+    if (e != 0u && v < 32u && ((NOISE_DIRECTIONAL_MASK >> v) & 1u) != 0u) {
+        let shift: uint = hash(moved);
+        if (e < 8u) {
+            r.x ^= shift & 0x07FFu;
+            r.y ^= (shift >> 16u) & 0x07FFu;
+        } else {
+            r.x ^= shift & 0x0FFFu;
+            r.y = (r.y + (shift >> 16u)) & 0xFFFFu;
+        }
+    }
+    return r;
 }
 
 // A channel's rank, its low 16 bits, as a number in (0, 1)
