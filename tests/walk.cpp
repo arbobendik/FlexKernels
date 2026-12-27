@@ -1409,11 +1409,11 @@ static void anyCount(int& failed) {
 static void evenWavelengths(int& failed) {
     const Medium none = {ZERO, ZERO};
     Material glass = dielectric(1.5f);
-    glass.dispersion = 0.0169f;
-    scene = {{V(0, 0, -20), 22, false, glass, 1, false, none}};
     bounces = 30, sky = 1, sun = false, cdf = true, camera_fog = none, fkBounceLimits = 0x1F7DF7DFu, regen_restir = false;
     const unsigned N = 64;
-    for (const bool regenerates : {false, true}) {
+    // Of Abbe numbers 59 and 10: its lobe picked by the path's own wavelength, no path weighs more than another
+    for (const float parting : {0.0169f, 0.1f}) for (const bool regenerates : {false, true}) {
+        glass.dispersion = parting, scene = {{V(0, 0, -20), 22, false, glass, 1, false, none}};
         double sums[RP][3] = {}, light2 = 0, color2 = 0, mean = 0;
         for (regen_frame = 0; regen_frame < N; regen_frame += regenerates ? RS : 1) {
             regen = regenerates, next_item = RP;
@@ -1434,8 +1434,8 @@ static void evenWavelengths(int& failed) {
         }
         const bool wrong = !(sqrt(light2 + color2) < 0.005);
         failed += wrong;
-        printf("a clear ball before an even world, 64 samples%s: %.5f of 1, light off by %.5f, colour by %.5f%s\n",
-            regenerates ? " regenerated" : "", mean, sqrt(light2), sqrt(color2), wrong ? "  FAILED" : "");
+        printf("a clear ball of Abbe number %.0f before an even world, 64 samples%s: %.5f of 1, light off by %.5f, colour by %.5f%s\n",
+            1 / parting, regenerates ? " regenerated" : "", mean, sqrt(light2), sqrt(color2), wrong ? "  FAILED" : "");
     }
     regen_frame = 0;
 }

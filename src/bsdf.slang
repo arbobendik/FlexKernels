@@ -144,6 +144,8 @@ struct HalfTerms {
     float G1_l;
     // What the layers above pass of the reflection, 1 without
     float3 over;
+    // F_dielectric at the d line, by which clear glass that parts light picks its lobe
+    float3 chance;
 }
 
 // The coat at one microfacet coat_h: its own weight, and what it leaves each lobe under it
@@ -956,21 +958,40 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return 1.0f / max(1.0f - r * (1.0f - o), float3(BIAS));
 }
 
-// One half vector ggx_n's dielectric terms
-[ForceInline] func halfTerms(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, frame: AnisotropicFrame,
-    material: Material, eta_i: float, eta_o: float, f0: float, eta_level: float, over: float3, layered: bool) -> HalfTerms {
-    // Calculate shared half vector dot products
-    let v_dot_h: float = dot(ggx_n, v);
-    // F_dielectric = specular_tint * F0 + (1 - specular_tint * F0) * (F(eta_level) - F0) / (1 - F0)
-    // F_dielectric = 1 past total internal reflection: eta_i^2 * (1 - v_dot_h^2) >= eta_o^2
-    let total: bool = eta_i * eta_i * (1.0f - v_dot_h * v_dot_h) >= eta_o * eta_o;
+// F_dielectric = specular_tint * F0 + (1 - specular_tint * F0) * (F(eta_level) - F0) / (1 - F0)
+// F_dielectric = 1 past total internal reflection: eta_i^2 * (1 - v_dot_h^2) >= eta_o^2
+[ForceInline] func dielectricF(HELD_MAT material: Material, v_dot_h: float, eta_i: float, eta_o: float, f0: float,
+    eta_level: float, out total: bool) -> float3 {
+    total = eta_i * eta_i * (1.0f - v_dot_h * v_dot_h) >= eta_o * eta_o;
     // From the denser side by the angle the light has outside, as F is the same both ways along a path:
     // cos_outside = sqrt(1 - (eta_i / eta_o)^2 * (1 - v_dot_h^2))
     var cosine: float = abs(v_dot_h);
     if (eta_i > eta_o) cosine = sqrt(max(1.0f - eta_i * eta_i / (eta_o * eta_o) * (1.0f - v_dot_h * v_dot_h), 0.0f));
     let F_level: float = fresnel(cosine, 1.0f, eta_level);
-    let F_dielectric: float3 = select(material.specular_tint * f0 + (1.0f - material.specular_tint * f0)
-        * (F_level - f0) / (1.0f - f0), float3(1.0f), total);
+    return select(material.specular_tint * f0 + (1.0f - material.specular_tint * f0) * (F_level - f0) / (1.0f - f0),
+        float3(1.0f), total);
+}
+
+// One half vector ggx_n's dielectric terms
+[ForceInline] func halfTerms(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, frame: AnisotropicFrame,
+    material: Material, eta_i: float, eta_o: float, f0: float, eta_level: float, over: float3, layered: bool) -> HalfTerms {
+    // Calculate shared half vector dot products
+    let v_dot_h: float = dot(ggx_n, v);
+    var total: bool;
+    let F_dielectric: float3 = dielectricF(material, v_dot_h, eta_i, eta_o, f0, eta_level, total);
+    // One choice for every wavelength, so that a path replayed at another goes on as it did, its light by the ratio of
+    // both; but where that would weigh much, toward total internal reflection
+    var chance: float3 = F_dielectric;
+#ifdef FK_RESTIR_PASSES
+    if (dispersive(material) && !isThin(material) && !total) {
+        let d_line: float2 = select(float2(material.ior, 1.0f), float2(1.0f, material.ior), eta_i == 1.0f);
+        let r: float = glossR(material, d_line.x, d_line.y);
+        var stays: bool;
+        let F: float3 = dielectricF(material, v_dot_h, d_line.x, d_line.y, r * r, (1.0f + r) / (1.0f - r), stays);
+        if (!stays && all(F_dielectric < 2.0f * F) && all(F < 2.0f * F_dielectric)
+            && all(1.0f - F_dielectric < 2.0f * (1.0f - F)) && all(1.0f - F < 2.0f * (1.0f - F_dielectric))) chance = F;
+    }
+#endif
     // Try refraction through the properly oriented half vector, where the material transmits short of total internal
     // reflection
     var refracted: float3 = float3(0.0f);
@@ -986,9 +1007,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     // A thin sheet's reflection is a closure of its own beside it
     if (isThin(material)) {
-        return HalfTerms(v_dot_h, thinned(reflect(in_dir, ggx_n), n_i), float3(0.0f), G1_l, over);
+        return HalfTerms(v_dot_h, thinned(reflect(in_dir, ggx_n), n_i), float3(0.0f), G1_l, over, float3(0.0f));
     }
-    return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l, over);
+    return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l, over, chance);
 }
 
 // The coat at one microfacet coat_h
@@ -1091,7 +1112,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let round: bool = material.metallic > 0.0f && !(material.transmission * (1.0f - material.metallic) > 0.0f)
         && !brushedMetal(material);
     // Add fresnel term for improved sampling performance
-    let reflect_component: float = max(reflect_weight * F_greyscale * select(1.0f, half.G1_l, round), 0.0f);
+    var reflect_component: float = max(reflect_weight * F_greyscale * select(1.0f, half.G1_l, round), 0.0f);
     var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
     var share: float = select(0.0f, translucentShare(material), translucencyUsed());
     if (share > 0.0f) {
@@ -1102,7 +1123,14 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             + back;
         share = select(1.0f, back / diffuse_component, diffuse_component > 0.0f);
     }
-    let refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
+    var refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
+#ifdef FK_RESTIR_PASSES
+    if (dispersive(material) && !layered && material.transmission == 1.0f && material.metallic == 0.0f
+        && refract_component > 0.0f) {
+        reflect_component = rgb_to_greyscale(half.chance * scale);
+        refract_component = rgb_to_greyscale((1.0f - half.chance) * scale);
+    }
+#endif
     // p_sheen_velvet = min(sheen_component, 1), 1 without base lobes
     // p_lobe = lobe_component / base_component * (1 - p_sheen_velvet)
 #ifdef FK_TOON
