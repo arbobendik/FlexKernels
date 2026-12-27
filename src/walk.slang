@@ -98,10 +98,11 @@ static const uint MANIFOLD_SURE_TRIALS = 1024u;
 static const uint MANIFOLD_TRIALS = 8u;
 // |det dC/dA| down to which a solution counts, SMS's and a path's alike: at a fold its light has no bound
 static const float MANIFOLD_FOLD = 1e-20f;
-// Same solution: |p_i - p_i*| < max(MANIFOLD_SAME path_i, MANIFOLD_ULPS r_i), path_i = sum_{j<=i} |p_j - p_j-1|,
-// r_i = |p_i| + |dp/du| + |dp/dv| >= |corners|; converged: sum |C_i|^2 < sum (MANIFOLD_EPS + MANIFOLD_ULPS r_i / d_i)^2
-// and each Newton step |along_i| < 0.25 dup_tol_i, as near a fold, where C falls with the square of the way to p*, small C
-// alone leaves points outside the same-solution ball: a solution not known again is counted twice
+// Same solution: |p_i - p_i*| < max(MANIFOLD_SAME min(path_i, 1 / turn_i), MANIFOLD_ULPS r_i), path_i = sum_{j<=i} |p_j - p_j-1|,
+// turn_i >= |dn/dp|, as solutions lie as near as the normal turns, r_i = |p_i| + |dp/du| + |dp/dv| >= |corners|
+// Converged: sum |C_i|^2 < sum (MANIFOLD_EPS + MANIFOLD_ULPS r_i / d_i)^2 and each Newton step |along_i| < 0.25 dup_tol_i, as
+// near a fold, where C falls with the square of the way to p*, small C alone leaves points outside the same-solution ball:
+// a solution not known again is counted twice
 static const float MANIFOLD_SAME = 1e-4f;
 static const float MANIFOLD_ULPS = 9.5367432e-7f;
 // 2^-20, a ray's ends off a face (offFace)
@@ -2291,10 +2292,10 @@ func lastVertex<S: IScene>(scene: S, counts: uint, resampled: bool) -> uint {
     return - log(1.0f - (u - float(c))) / select(select(scatter.x, scatter.y, c == 1u), scatter.z, c == 2u);
 }
 
-// Compact walk/Jacobian step: 100 B (shading vectors recomputed once on converged hits in manifoldShade)
+// Compact walk/Jacobian step: 104 B (shading vectors recomputed once on converged hits in manifoldShade)
 struct ManifoldStep {
     float2 C, dC_du, dC_dv;
-    float d1, area;
+    float d1, area, turn;
     float3 p, dp_du, dp_dv;
     float4 b_prev, b_next;
 }
@@ -2376,6 +2377,7 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
     r.dC_du = float2(dot(ds_du, h) + dot(s, dh_du), dot(dt_du, h) + dot(t, dh_du));
     r.dC_dv = float2(dot(ds_dv, h) + dot(s, dh_dv), dot(dt_dv, h) + dot(t, dh_dv));
     r.area = area_scale;
+    r.turn = inv_nl * (length(dn_raw_du) * length(r.dp_dv) + length(dn_raw_dv) * length(r.dp_du)) / area_scale;
     facing = dot(n_i, h) > 0.0f;
     let det_uv: float = r.dC_du.x * r.dC_dv.y - r.dC_dv.x * r.dC_du.y;
     if (!(has_prev || has_next) && det_uv == 0.0f) return false;
@@ -2565,7 +2567,7 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
                 let along: float3 = duv[i].x * steps[i].dp_du + duv[i].y * steps[i].dp_dv; let step_len: float = length(along);
                 step[i] = float4(along, select(1.0f, steps[i].d1 / step_len, step_len > steps[i].d1));
                 chain_scale = min(chain_scale, select(1.0f, dist / step_len, step_len > dist));
-                step_ok = step_ok && step_len < 0.25f * manifoldBall(scene, c.k, steps[i], dist);
+                step_ok = step_ok && step_len < 0.25f * manifoldBall(steps[i], dist);
                 if (i > 0u && steps[i].d1 < min_d1) thin = true;
             }
         }
@@ -2831,24 +2833,17 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
 }
 
 // The same-solution ball's radius about p_i, dist the chain's way to it
-func manifoldBall<S: IScene>(scene: S, k: uint, HELD st: ManifoldStep, dist: float) -> float {
-    var scale: float = dist;
-    // Under a mapped normal solutions lie as near as C turns there: by 1 over |dp| = 1 / sqrt(|det dC/dA|);
-    // for k > 1 |det dC_i/dA_i| holds p_{i+1} fixed (O(1/d2^2) on thin walls), not the chain Jacobian
-    if (scene.manifoldNormalUsed() && k == 1u) {
-        let det_area: float = abs(st.dC_du.x * st.dC_dv.y - st.dC_dv.x * st.dC_du.y) / st.area;
-        scale = min(scale, rsqrt(max(det_area, LEAST_NORMAL)));
-    }
-    return max(MANIFOLD_SAME * scale, MANIFOLD_ULPS * manifoldRadius(st));
+func manifoldBall(HELD st: ManifoldStep, dist: float) -> float {
+    return max(MANIFOLD_SAME * min(dist, 1.0f / max(st.turn, LEAST_NORMAL)), MANIFOLD_ULPS * manifoldRadius(st));
 }
 
-func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out star: float3[MANIFOLD_CHAIN],
+func manifoldStar(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out star: float3[MANIFOLD_CHAIN],
     out dup_tol2: float[MANIFOLD_CHAIN]) {
     star = {}; dup_tol2 = {};
     var dist: float = 0.0f;
     for (var i: uint = 0u; i < k; i++) {
         dist += steps[i].d1;
-        let dup_tol: float = manifoldBall(scene, k, steps[i], dist);
+        let dup_tol: float = manifoldBall(steps[i], dist);
         star[i] = steps[i].p;
         dup_tol2[i] = dup_tol * dup_tol;
     }
@@ -3004,7 +2999,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     let mag: float = resamplingTarget(contrib);
     if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
-    manifoldStar(scene, c.k, steps, star, dup_tol2);
+    manifoldStar(c.k, steps, star, dup_tol2);
     let sure: uint = select(MANIFOLD_SURE_TRIALS, MANIFOLD_TRIALS, mapped);
     var counted: uint = 0u;
     for (var t: uint = 1u; unmet || t <= MANIFOLD_TRIALS; t++) {
@@ -3060,7 +3055,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         || !(manifoldChainStep(c.k, steps, duv, solvable) > MANIFOLD_FOLD)) return false;
     for (var i: uint = 0u; i < c.k; i++) c.m[i] = steps[i].C;
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
-    manifoldStar(scene, c.k, steps, star, dup_tol2);
+    manifoldStar(c.k, steps, star, dup_tol2);
     // MANIFOLD_TRIALS, as no chain is longer, but no constant: by one NVIDIA's compiler writes all nine out, whose
     // frames OptiX keeps each, 40 KB of a thread's stack
     let trials: uint = select(MANIFOLD_TRIALS, 0u, c.k > MANIFOLD_CHAIN);
