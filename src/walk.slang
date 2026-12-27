@@ -3666,7 +3666,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         spectral_weight = spectrumAlone(wave_weight);
         if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight = spectrumAlone(float3(1.0f)); }
         else if ((asuint(wavelength) >> 31u) != 0u) {
-            spectral_weight = float4(abs(wavelength), wave_weight);
+            spectral_weight = float4(wave_weight.x, abs(wavelength), wave_weight.yz);
             wavelength = pathWavelength(r).x;
         }
     } else
@@ -3774,11 +3774,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #ifdef FK_WAVE
         if (b >= wave.stop) {
             // With companions, whose wavelengths and its own its seed tells, their r and g in place of both, a sign on the
-            // first, 0 too
+            // second r, 0 too
             wave_weight = spectral_weight.xyz;
             if (scene.dispersionUsed() && companied(spectral_weight)) {
-                wavelength = asfloat(asuint(spectral_weight.x) | 0x80000000u);
-                wave_weight = spectral_weight.yzw;
+                wavelength = asfloat(asuint(spectral_weight.y) | 0x80000000u);
+                wave_weight = spectral_weight.xzw;
             }
 #define WAVE_SAVE(T, n) wave.s.n = n;
             WAVE_LOCALS(WAVE_SAVE)

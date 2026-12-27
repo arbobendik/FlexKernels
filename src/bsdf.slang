@@ -2549,11 +2549,13 @@ func wavelengthIor(HELD_MAT material: Material, wavelength: float) -> float {
 // f_c = sum_j w_c(λ_j) / p(λ_j) * upsample(f, λ_j) * g_j / sum_j r_j
 // => a way's three heroes give each λ_j the shares p_h / sum_j p_j, whose sum is 1: unbiased. r_j = g_j = 0 of a companion the
 // way has parted from; of both, one wavelength's path
-// A path keeps (r, g) of both across its rays, all else by λ_h; of one wavelength or none, its weight and w = -1 in their place
+// A path keeps (r, g) of both across its rays, all else by λ_h; of one wavelength or none, its weight and w = ALONE in
+// their place. Past a pane (pastPane), r = (-1, 1 / a_h), g = a_j / a_h of shares a, any of either sign but a_h > 0
 public typealias Spectrum = float4;
 public static const float4 SPECTRUM_WHOLE = float4(1.0f);
-[ForceInline] public func spectrumAlone(weight: float3) -> Spectrum { return float4(weight, -1.0f); }
-[ForceInline] public func companied(spectrum: Spectrum) -> bool { return spectrum.w >= 0.0f; }
+static const float ALONE = -0x1p100f;
+[ForceInline] public func spectrumAlone(weight: float3) -> Spectrum { return float4(weight, ALONE); }
+[ForceInline] public func companied(spectrum: Spectrum) -> bool { return spectrum.w != ALONE; }
 func wavelengthBin(wavelength: float) -> uint {
     return min(uint(max((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f)), 79u);
 }
