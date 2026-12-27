@@ -2565,7 +2565,7 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
                 let along: float3 = duv[i].x * steps[i].dp_du + duv[i].y * steps[i].dp_dv; let step_len: float = length(along);
                 step[i] = float4(along, select(1.0f, steps[i].d1 / step_len, step_len > steps[i].d1));
                 chain_scale = min(chain_scale, select(1.0f, dist / step_len, step_len > dist));
-                step_ok = step_ok && step_len < 0.25f * max(MANIFOLD_SAME * dist, MANIFOLD_ULPS * r);
+                step_ok = step_ok && step_len < 0.25f * manifoldBall(scene, c.k, steps[i], dist);
                 if (i > 0u && steps[i].d1 < min_d1) thin = true;
             }
         }
@@ -2830,20 +2830,25 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     return found;
 }
 
+// The same-solution ball's radius about p_i, dist the chain's way to it
+func manifoldBall<S: IScene>(scene: S, k: uint, HELD st: ManifoldStep, dist: float) -> float {
+    var scale: float = dist;
+    // Under a mapped normal solutions lie as near as C turns there: by 1 over |dp| = 1 / sqrt(|det dC/dA|);
+    // for k > 1 |det dC_i/dA_i| holds p_{i+1} fixed (O(1/d2^2) on thin walls), not the chain Jacobian
+    if (scene.manifoldNormalUsed() && k == 1u) {
+        let det_area: float = abs(st.dC_du.x * st.dC_dv.y - st.dC_dv.x * st.dC_du.y) / st.area;
+        scale = min(scale, rsqrt(max(det_area, LEAST_NORMAL)));
+    }
+    return max(MANIFOLD_SAME * scale, MANIFOLD_ULPS * manifoldRadius(st));
+}
+
 func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out star: float3[MANIFOLD_CHAIN],
     out dup_tol2: float[MANIFOLD_CHAIN]) {
     star = {}; dup_tol2 = {};
     var dist: float = 0.0f;
     for (var i: uint = 0u; i < k; i++) {
         dist += steps[i].d1;
-        var scale: float = dist;
-        // Under a mapped normal solutions lie as near as C turns there: by 1 over |dp| = 1 / sqrt(|det dC/dA|);
-        // for k > 1 |det dC_i/dA_i| holds p_{i+1} fixed (O(1/d2^2) on thin walls), not the chain Jacobian
-        if (scene.manifoldNormalUsed() && k == 1u) {
-            let det_area: float = abs(steps[0].dC_du.x * steps[0].dC_dv.y - steps[0].dC_dv.x * steps[0].dC_du.y) / steps[0].area;
-            scale = min(scale, rsqrt(max(det_area, LEAST_NORMAL)));
-        }
-        let dup_tol: float = max(MANIFOLD_SAME * scale, MANIFOLD_ULPS * manifoldRadius(steps[i]));
+        let dup_tol: float = manifoldBall(scene, k, steps[i], dist);
         star[i] = steps[i].p;
         dup_tol2[i] = dup_tol * dup_tol;
     }
