@@ -73,6 +73,8 @@ public static const uint NO_BOUNCE_LIMITS = 0x1F7DF7DFu;
 
 public static const uint STREAM_SELECT = 193u;
 public static const uint STREAM_MEDIUM = 320u;
+// Whether a pane's companions are looked for by rays
+public static const uint STREAM_PANE = 352u;
 // Tracking from the camera
 public static const uint STREAM_CAMERA = 384u;
 // Specular manifold sampling
@@ -3674,6 +3676,77 @@ func beamThrough(inout beam: Beam, tri: float3x3, ior: float, enters: bool, mirr
     beam.da = eta * beam.da + (eta * eta * c / bent - eta) * dot(beam.da, n) * n;
     beam.db = eta * beam.db + (eta * eta * c / bent - eta) * dot(beam.db, n) * n;
     return k > 0.0f && select(bent, c, enters) > GRAZING;
+}
+func withinTriangle(p: float3, tri: float3x3) -> bool {
+    let n: float3 = cross(tri[1] - tri[0], tri[2] - tri[0]);
+    return dot(cross(tri[1] - tri[0], p - tri[0]), n) >= 0.0f && dot(cross(tri[2] - tri[1], p - tri[1]), n) >= 0.0f
+        && dot(cross(tri[0] - tri[2], p - tri[2]), n) >= 0.0f;
+}
+// A wavelength's way through the pane: p_j(x), 0 for none, the camera ray and where it meets the faces, and how it
+// reaches x
+struct PaneWay { float density; float3 dir; float3 at[PANE_FACES]; float3 last; }
+// By Newton's steps from the hero's direction: x on its surface of normal m, or the direction x = m toward the sky
+func paneWay<S: IScene>(scene: S, camera: CameraRay, toward: float3, faces: float3x3[PANE_FACES], count: uint,
+    ior: float, x: float3, m: float3, sky: bool) -> PaneWay {
+    let u: float3 = normalize(cross(toward, select(float3(0.0f, 1.0f, 0.0f), float3(1.0f, 0.0f, 0.0f),
+        abs(toward.x) < 0.7f)));
+    let v: float3 = cross(toward, u);
+    var D: float3 = toward;
+    var way: PaneWay = {};
+    for (var step: uint = 0u; step < 6u; step++) {
+        let l: float = length(D);
+        let d: float3 = D / l;
+        var beam: Beam = Beam(camera.origin, d, float3(0.0f), float3(0.0f), (u - dot(d, u) * d) / l,
+            (v - dot(d, v) * d) / l);
+        var T: float = 1.0f;
+        var within: bool = true;
+        for (var k: uint = 0u; k < count; k++) {
+            within = beamThrough(beam, faces[k], ior, k == 0u, k > 0u && k + 1u < count, T) && within;
+            way.at[k] = beam.p;
+            within = within && withinTriangle(beam.p, faces[k]);
+        }
+        way.dir = d; way.last = beam.d;
+        var off: float3 = beam.d - x;
+        var a: float3 = beam.da;
+        var b: float3 = beam.db;
+        var reach: float = 1.0f;
+        if (!sky) {
+            let c: float = dot(beam.d, m);
+            reach = dot(x - beam.p, m) / c;
+            off = beam.p + reach * beam.d - x;
+            a = beam.pa + reach * a; a -= dot(a, m) / c * beam.d;
+            b = beam.pb + reach * b; b -= dot(b, m) / c * beam.d;
+        }
+        let area: float = dot(cross(a, b), m);
+        if (step < 5u) {
+            D -= (dot(cross(off, b), m) * u + dot(cross(a, off), m) * v) / area;
+            continue;
+        }
+        // p(s) d omega = p(s) |D|^-3 da db, dx = |area| da db
+        let seen: CameraRay = scene.cameraRay(camera.origin, d);
+        if (dot(off, off) < 1e-8f * reach * reach && reach > 0.0f && all(floor(seen.raster) == floor(camera.raster))
+            && within)
+            way.density = seen.density * T / (l * l * l * abs(area));
+    }
+    return way;
+}
+// Whether a wavelength's way meets the pane's faces, then x's triangle, or the sky, and nothing else
+[noinline] func paneSeen<S: IScene>(scene: S, pane: Pane, way: PaneWay, camera: CameraRay, x: Hit, kind: uint) -> bool {
+    var from: Hit = noHit();
+    var ray: Ray = Ray(camera.origin + camera.start * way.dir, way.dir);
+    for (var k: uint = 0u; k <= pane.count; k++) {
+        let hit: Hit = scene.traverseInstanceBVH(ray, true, POW32, true, from, k == 0u,
+            select(kind, KIND_CAMERA, k == 0u), 0.0f);
+        var face: uint2 = uint2(x.instance_index, x.triangle_index);
+        if (k < pane.count) face = pane.faces[k];
+        if (hit.instance_index != face.x || (face.x != UINT_MAX
+            && (hit.triangle_index != face.y || hit.is_point_light != 0u))) return false;
+        from = hit;
+        if (k < pane.count) ray.origin = way.at[k];
+        if (k + 1u < pane.count) ray.unit_direction = normalize(way.at[k + 1u] - way.at[k]);
+        else ray.unit_direction = way.last;
+    }
+    return true;
 }
 // The λ a path takes past dispersive glass: by its seed, or by u where r.w is - u, that of the pixel and frame it is
 // replayed in: f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ) => (λ, p(λ))
