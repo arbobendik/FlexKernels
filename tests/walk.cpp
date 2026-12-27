@@ -1294,6 +1294,104 @@ static void companions(int& failed) {
     sky = before[0], sun = false, sun_pos = sun_before, sun_intensity = before[1], cdf = true;
 }
 
+// One pixel through a flat pane that parts light: what a path's hero and its companions, each by its own way through
+// the pane, bring of what stands behind it is what glass of one index a path does, by channel; and how much less noise
+// that takes
+static void panes(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    const float before[] = {sky, sun_intensity};
+    const V sun_before = sun_pos;
+    const uint32_t limits = fkBounceLimits;
+    bounces = 8, fkBounceLimits = 0x1F7DF7DFu, camera_fog = none, unit_normals = true;
+    Material wall = lambert(0.8f, 0), ball = lambert(0.8f, 0), gloss = lambert(0.8f, 0);
+    ball.albedo = V(0.8f, 0.3f, 0.1f), gloss.metallic = 1, gloss.roughness = 0.2f;
+    // tilt: of the back face, a prism, front: of the front; most: of its noise squared by clear glass's, where not 0
+    struct Row { const char* name; float thick, tilt, bump, squares; int behind; double most; bool wide;
+        float pixel, parting, front; } rows[] = {
+        {"the sky", 0.0035f, 0, 0, 0, 0, 0}, {"a wall", 0.0035f, 0, 0, 0, 1, 1.5},
+        {"squares", 0.05f, 0, 0, 0.0031f, 1, 1.6}, {"a ball close behind", 0.05f, 0, 0, 0, 2, 1.8},
+        {"squares, by a prism", 0.05f, 0.02f, 0, 0.0031f, 1, 2},
+        {"a wall, by a bumped pane", 0.05f, 0, 0.05f, 0, 1, 4},
+        {"the side of a highlight on metal of roughness 0.2", 0.0035f, 0, 0, 0, 3, 1.5},
+        {"a wall lit by the sun through it, SMS", 0.05f, 0, 0, 0, 4, 5, true},
+        {"a wall lit through clear glass, SMS", 0.05f, 0, 0, 0, 5, 2}};
+    const int only = getenv("ROW") ? atoi(getenv("ROW")) : -1;
+    for (const Row& row : rows) if (only < 0 || only == &row - rows) {
+        mesh.clear(), mesh_lo = V(1e9f, 1e9f, 1e9f), mesh_hi = V(-1e9f, -1e9f, -1e9f), mesh_mat = dielectric(1.5f);
+        const float parting = row.parting > 0 ? row.parting : 0.05f;
+        pane_pixel = row.pixel > 0 ? row.pixel : 0.004f;
+        mesh_parting = 0xFFFFFFFFu, mesh_lift = 0;
+        const auto quad = [&](float x0, float x1, float z, float tilt, float up) {
+            const float y = row.wide ? 1 : 0.3f;
+            const V p[4] = {V(x0, 0.2f - y, z + x0 * tilt), V(x1, 0.2f - y, z + x1 * tilt), 
+                V(x1, 0.2f + y, z + x1 * tilt), V(x0, 0.2f + y, z + x0 * tilt)};
+            const V n = normv(V(-tilt * up + row.bump, 0, up));
+            for (int k = 0; k < 2; k++) {
+                Tri tr = {{p[0], up > 0 ? p[1 + k] : p[2 + k], up > 0 ? p[2 + k] : p[1 + k]}, {n, n, n}};
+                mesh.push_back(tr);
+                for (const V& c : tr.p) for (int a = 0; a < 3; a++) mesh_lo[a] = fminf(mesh_lo[a], c[a] - 1e-4f),
+                    mesh_hi[a] = fmaxf(mesh_hi[a], c[a] + 1e-4f);
+            }
+        };
+        const float left = row.wide ? -0.4f : 0.3f, right = row.wide ? 1 : 0.55f;
+        quad(left, right, -1, row.front, 1), quad(left, right, -1 - row.thick, row.tilt, -1);
+        const bool caustic = row.behind == 4 || row.behind == 5;
+        if (row.behind == 5) mesh_parting = 4, quad(-2, -0.5f, -1, 0, 1), quad(-2, -0.5f, -1.05f, 0, -1);
+        const V dir_mid = V(0.4f, 0.2f, -1);
+        scene.clear();
+        if (row.behind) scene.push_back({V(0, 0, -1002), 1000, false, row.behind == 3 ? gloss : wall, 1, false, none});
+        const V mid = row.pixel > 0 ? scaled(dir_mid, 1.4f) : scaled(dir_mid, 1.09f) + V(0.02f, 0, 0);
+        if (row.behind == 2) scene.push_back({mid, row.pixel > 0 ? 0.1f : 0.02f, false, ball, 1, false, none});
+        squares = row.squares, sky = 0.5f, sun = row.behind > 0, sun_pos = row.behind == 5 ? V(-3, 1, 0)
+            : row.behind == 3 ? V(2.2f, 1, 1) : caustic ? V(0.5f, 1, 3) : V(-3, 5, 1);
+        sun_intensity = 2, cdf = true, manifold_on = caustic;
+        const int EACH = 64, M = (row.pixel > 0 ? 1 << 20 : 1 << 18) / EACH, MOST = 4 * M;
+        double sums[3][3] = {}, squared[3][3] = {}, noise[3] = {};
+        // By pixels of 64 samples, whose wavelengths come in their even order
+        for (int m = 0; m < MOST; m++) for (const uint32_t alone : {0u, 1u, 2u}) {
+          if (m >= M && alone != 1) continue;
+          double pixel[3] = {};
+          for (int k = 0; k < EACH; k++) {
+            const int i = m * EACH + k;
+            const Random u = pcg(hash(5 * i + 1 + alone)), v = pcg(u.state);
+            const V dir = normv(V((floorf(0.4f / pane_pixel) + u.value) * pane_pixel, 
+                (floorf(0.2f / pane_pixel) + v.value) * pane_pixel, -1));
+            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{ZERO, dir}, true, 1e30f, true, NO_HIT, true);
+            Reservoir r = {};
+            r.seed = noiseOrigin(Vector<uint32_t, 2>(m % 2048, m / 2048 + 512 * alone), k);
+            Selection sel = {};
+            sel.sums = true;
+            const Domain dom = {ZERO, scaled(dir, hit.distance), hit};
+            // Last glass that parts none, in three colours
+            mesh_mat.dispersion = alone < 2 ? parting : 0;
+            if (alone != 1) walk_hook(dom, r, false, 1, &sel);
+            const V y = alone == 1 ? oneIndex(dom, r) : sel.color + sel.glow;
+            for (int c = 0; c < 3; c++) pixel[c] += double(y[c]) / EACH;
+          }
+          const int count = alone == 1 ? MOST : M;
+          for (int c = 0; c < 3; c++) sums[alone][c] += pixel[c] / count,
+              squared[alone][c] += pixel[c] * pixel[c] / count;
+        }
+        bool wrong = false;
+        printf("behind a pane, %s:", row.name);
+        for (int c = 0; c < 3; c++) {
+            double error[3];
+            for (int k = 0; k < 3; k++) error[k] = sqrt(fmax(squared[k][c] - sums[k][c] * sums[k][c], 0)
+                / (k == 1 ? MOST : M)), noise[k] += error[k] * error[k];
+            const double both = hypot(error[0], error[1]);
+            wrong |= !(fabs(sums[0][c] - sums[1][c]) < 3.5 * both && both < 0.02 * sums[1][c]);
+            printf(" %.5f of %.5f, off %+.1f errors;", sums[0][c], sums[1][c], (sums[0][c] - sums[1][c]) / both);
+        }
+        wrong |= !(row.most == 0 || noise[0] < row.most * noise[2]);
+        failed += wrong;
+        printf(" %.3f of one wavelength's noise squared, %.2f of clear glass's, %.4f a pixel%s\n",
+            noise[0] / noise[1] / 4, noise[0] / noise[2], sqrt(noise[0] * M / 3), wrong ? "  FAILED" : "");
+    }
+    mesh.clear(), mesh_parting = 0xFFFFFFFFu, squares = pane_pixel = 0, manifold_on = sun = false,
+        fkBounceLimits = limits;
+    sky = before[0], sun_pos = sun_before, sun_intensity = before[1], cdf = true;
+}
+
 // A light past a shape that shadow rays pass by reaches a surface by its light samples alone, whole, however strong another
 // light is, by which the tree picks it seldom and a path's weight took its place
 static void pastShadowless(int& failed) {
@@ -1991,6 +2089,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "past")) return widelyScattered(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "film")) return clearFilm(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "companions")) return companions(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "panes")) return panes(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "shades")) return pastShadowless(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
