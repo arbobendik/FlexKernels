@@ -3885,6 +3885,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let flat: float2 = wavelengthEta(material, n_dot_v, 0.0f);
             nee = neeDecision(material, n_dot_v, flat.x, flat.y);
         }
+        // Never replayed at another, a path of one wavelength is glass of its index, its lobe picked by its own chance, not the
+        // d line's: before an even sky all then weigh alike
+        if (scene.dispersionUsed() && !reservoirs && !parts && scatter && dispersive(material)) {
+            surface.material.ior = wavelengthIor(surface.material, wavelength);
+            surface.material.dispersion = 0.0f;
+            material = surface.material;
+        }
         let at_caster: bool = scene.manifoldUsed() && !point_light_lighting && scatter && scene.isManifoldCaster(hit);
         // manifold_state low nibble s > 0: chain left x s - 1 casters back; bit 4: volume x without fogSkyUsed
         let m_count: uint = manifold_state & 15u;
@@ -4482,6 +4489,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 survival_probability = survivalProbability(abs(throughput), density);
                 // An aimed ray carries little until it meets the sun
                 if (scene.aimUsed() && (manifold_state & AIMED) != 0u) survival_probability = 1.0f;
+                // Nor what a lobe picked at the d line leaves a wavelength under 1, a few per cent: a clear pane's path
+                // that it ended would leave its colour out of the pixel's even ones
+                if (scene.dispersionUsed() && wavelength > 0.0f) survival_probability = min(1.125f * survival_probability, 1.0f);
             }
             if (last || (survival_probability < 1.0f && survival_probability <= draw(noiseAddress(r.seed, b), NOISE_RR).value)) {
                 if (!REGEN) {
