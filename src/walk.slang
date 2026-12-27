@@ -4697,7 +4697,8 @@ EMPTY(, ShiftJob, emptyShiftJob, "ShiftJob{}")
 // r to be replayed at p in a frame; false where it doesn't move
 func atWavelength<S: IScene>(scene: S, p: int2, frame: uint, inout r: Reservoir) -> bool {
     if (!scene.dispersionUsed()) return true;
-    r.w = - max(wavelengthU(noiseOrigin(uint2(p), frame * scene.samples())), 0x1p-24f);
+    // By the frames, one after another: at every nth sample alone the order's bits, reversed, leave out part of the spectrum
+    r.w = - max(wavelengthU(noiseOrigin(uint2(p), frame)), 0x1p-24f);
     return moves(scene, r.path);
 }
 

@@ -1506,15 +1506,16 @@ static void reused(int& failed) {
         for (auto& r : reservoirs) for (Reservoir& x : r) x = {};
         for (V& x : reused_light) x = ZERO;
     };
-    for (const float parting : {0.0169f, 0.05f}) {
-        glass.dispersion = parting, scene = {{V(0, 0, -20), 22, false, glass, 1, false, none}};
+    struct Ball { float parting; unsigned samples; };
+    for (const Ball ball : {Ball{0.0169f, 1}, Ball{0.05f, 1}, Ball{0.0169f, 2}, Ball{0.0169f, 4}}) {
+        film_samples = ball.samples, glass.dispersion = ball.parting, scene = {{V(0, 0, -20), 22, false, glass, 1, false, none}};
         begun();
         for (uint32_t k = 0; k < 64; k++) frame(k, k > 0);
         double farthest = 0;
         for (const V& x : reused_light) for (int c = 0; c < 3; c++) farthest = fmax(farthest, fabs(x[c] / 64 - 1));
         failed += !(farthest < 0.02);
-        printf("reused behind a clear ball of Abbe number %.0f: the farthest pixel %.4f off white after 64 frames%s\n", 1 / parting,
-            farthest, farthest < 0.02 ? "" : "  FAILED");
+        printf("reused behind a clear ball of Abbe number %.0f, %u a pixel: the farthest pixel %.4f off white after 64 frames%s\n",
+            1 / ball.parting, ball.samples, farthest, farthest < 0.02 ? "" : "  FAILED");
     }
     Material wall = dielectric(1.2f), prism = dielectric(1.5f);
     wall.dispersion = prism.dispersion = 0.4f, prism.roughness = 0.1f, bounces = 12, sky = 0.1f;
