@@ -107,8 +107,8 @@ int main() {
         const uint32_t layer = (f + (e * 2654435769u >> 27)) % T;
         return tensor[(layer * S + ay) * S + ax];
     };
-    // Verify draw == drawPair, exact raw tensor on e == 0 and excluded vars, and per-var stages on all 5 masked vars
-    const uint32_t DIR_MASK = 0x084Bu;
+    // Verify draw == drawPair, exact raw tensor on e == 0 and excluded vars (incl. DoF 15), and stages on 6 masked vars
+    const uint32_t DIR_MASK = 0x284Bu;
     bool consistent = true;
     for (uint32_t v = 0; v < 17; v++) {
         const bool is_dir = ((DIR_MASK >> v) & 1u) != 0;
@@ -172,14 +172,16 @@ int main() {
         "512 %.3f %.3f %.3f %.3f | 1k %.3f %.3f %.3f %.3f%s\n",
         b64[0], b64[1], b64[2], b64[3], b256[0], b256[1], b256[2], b256[3],
         b512[0], b512[1], b512[2], b512[3], b1k[0], b1k[1], b1k[2], b1k[3], bn_ok ? "" : "  FAILED");
-    // High-spp convergence on narrow directional targets (dir 0.5/10 deg, skyCDF 0.5 deg, phase1 sphere 0.5 deg)
+    // High-spp convergence on narrow directional targets (dir, skyCDF, phase1, bdptEmitStart, bdptCone)
+    auto fold = [](double x) { const double f = x - 2.0 * floor(0.5 * x); return f > 1.0 ? 2.0 - f : f; };
     auto targetSE = [&](int kind, double deg, uint32_t spp, double& out_mean) {
-        const double n_ior = 1.333, cos_r = cos(deg * M_PI / 180.0);
+        const double n_ior = kind == 3 ? 1.0 : 1.333, cos_r = cos(deg * M_PI / 180.0);
         const double sin_el = sin(30.0 * M_PI / 180.0), cos_el = cos(30.0 * M_PI / 180.0);
+        const double cos_o = cos(70.0 * M_PI / 180.0);
         const int SW = 2048, SH = 1024, W = 16, NA = 16;
         std::vector<double> marginal;
-        double exact = 0.5 * (1.0 - cos_r);
-        if (kind == 0) {
+        double exact = kind == 4 ? (1.0 - cos_r) / (1.0 - cos_o) : 0.5 * (1.0 - cos_r);
+        if (kind == 0 || kind == 3) {
             exact = 0.0;
             const double dcos = (1.0 - cos_r) / 80, dphi = 2.0 * M_PI / 80;
             for (int ir = 0; ir < 80; ir++) {
@@ -217,11 +219,36 @@ int main() {
                 const double th = (row + double(ruv.y)) / SH * M_PI;
                 const double dx = sin(th) * cos(phi), dy = sin(th) * sin(phi), dz = cos(th);
                 for (int ia = 0; ia < NA; ia++) if (dx * sx[ia] + dy * sy[ia] + dz * sin_el >= cos_r) sums[ia] += 1.0;
-            } else {
+            } else if (kind == 2) {
                 const Vector<float, 2> u = drawPair(addr, 11u);
                 const double z = 1.0 - 2.0 * double(u.x), r = sqrt(std::max(0.0, 1.0 - z * z));
                 const double phi = 2.0 * M_PI * double(u.y), dx = r * cos(phi), dy = r * sin(phi);
                 for (int ia = 0; ia < NA; ia++) if (dx * sx[ia] + dy * sy[ia] + z * sin_el >= cos_r) sums[ia] += 1.0;
+            } else {
+                const uint32_t sh = noiseAddress(noiseOrigin(Vector<uint32_t, 2>(px & ~7, py & ~7), k), 128u);
+                const uint32_t la = noiseAddress(noiseOrigin(Vector<uint32_t, 2>(px, py), k), 128u);
+                const uint32_t cell = uint32_t((px & 7) | ((py & 7) << 3));
+                const Vector<float, 2> org = drawPair(sh, 13u), jit = drawPair(la, 3u);
+                const double w = kind == 3 ? 0.02 : std::min(0.0875 / (2.0 * acos(cos_o)), 1.0);
+                const double qx = fold(2.0 * double(org.x) + w * ((cell % 8u) + double(jit.x)) / 8.0);
+                const double qy = fold(2.0 * double(org.y) + w * ((cell / 8u) + double(jit.y)) / 8.0);
+                double dz, sr, phi;
+                if (kind == 3) {
+                    dz = sqrt(std::max(0.0, 1.0 - qx)); sr = sqrt(std::max(0.0, qx)); phi = 2.0 * M_PI * qy;
+                } else {
+                    const double ax = 2.0 * qx - 1.0, ay = 2.0 * qy - 1.0;
+                    const bool wide = fabs(ax) > fabs(ay);
+                    const double r = wide ? ax : ay;
+                    const double p = wide ? 0.25 * M_PI * ay / ax : 0.5 * M_PI - 0.25 * M_PI * ax / ay;
+                    const double dx0 = r == 0.0 ? 0.0 : r * cos(p), dy0 = r == 0.0 ? 0.0 : r * sin(p);
+                    const double tx = dx0 * dx0 + dy0 * dy0;
+                    double ty = atan2(dy0, dx0) * 0.5 / M_PI; ty -= floor(ty);
+                    const double rise = tx * (1.0 - cos_o);
+                    dz = 1.0 - rise; sr = sqrt(std::max(0.0, rise * (2.0 - rise)));
+                    phi = 2.0 * M_PI * (ty + double(draw(sh, 16u).value));
+                }
+                const double dx = sr * cos(phi), dy = sr * sin(phi);
+                for (int ia = 0; ia < NA; ia++) if (dx * sx[ia] + dy * sy[ia] + dz * sin_el >= cos_r) sums[ia] += 1.0;
             }
         }
         double mean = 0.0, var = 0.0;
@@ -232,10 +259,11 @@ int main() {
         return sqrt(var / (NA * (NA - 1)));
     };
     bool converged = true;
-    const struct { const char* name; int kind; double deg; } targets[4] = {
+    const struct { const char* name; int kind; double deg; } targets[6] = {
         {"dir 0.5deg el=30", 0, 0.5}, {"dir 10deg el=30", 0, 10.0},
-        {"skyCDF 0.5deg el=30", 1, 0.5}, {"phase1 sphere 0.5deg el=30", 2, 0.5}};
-    for (int i = 0; i < 4; i++) {
+        {"skyCDF 0.5deg el=30", 1, 0.5}, {"phase1 sphere 0.5deg el=30", 2, 0.5},
+        {"bdpt emit 0.5deg el=30", 3, 0.5}, {"bdpt cone 0.5deg el=30", 4, 0.5}};
+    for (int i = 0; i < 6; i++) {
         double m_lo = 0, m_hi = 0;
         const double se_lo = targetSE(targets[i].kind, targets[i].deg, 2048, m_lo);
         const double se_hi = targetSE(targets[i].kind, targets[i].deg, 32768, m_hi);
