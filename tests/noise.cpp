@@ -97,5 +97,154 @@ int main() {
     const std::set<std::array<float, 4>> earlier = paths(33);
     for (const std::array<float, 4>& path : paths(1024 + 33)) repeated += earlier.count(path);
     printf("paths of an image repeated 1024 samples later: %u of %u%s\n", repeated, S * S, repeated ? "  FAILED" : "");
-    return !ok || repeated;
+    // Exact raw tensor lookup matching noiseTexel's address & layer mapping (without rank permutation)
+    auto rawTexel = [&](uint32_t addr, uint32_t v) {
+        const uint32_t f = addr >> 22, e = f / T;
+        const uint32_t moved = stream(addr & ~((S - 1u) * 2049u | (T - 1u) << 22), v);
+        const Vector<uint32_t, 2> ov = noiseOffset(v, S), oe = noiseOffset(4096u + e, S);
+        const uint32_t ax = ((addr & 2047u) + ov.x + oe.x + moved) & (S - 1u);
+        const uint32_t ay = (((addr >> 11) & 2047u) + ov.y + oe.y + (moved >> 16)) & (S - 1u);
+        const uint32_t layer = (f + (e * 2654435769u >> 27)) % T;
+        return tensor[(layer * S + ay) * S + ax];
+    };
+    // Verify draw == drawPair, exact raw tensor on e == 0 and excluded vars, and per-var stages on all 5 masked vars
+    const uint32_t DIR_MASK = 0x084Bu;
+    bool consistent = true;
+    for (uint32_t v = 0; v < 17; v++) {
+        const bool is_dir = ((DIR_MASK >> v) & 1u) != 0;
+        bool mid_diff = false, hi_wrap = false;
+        for (uint32_t k : {0u, 15u, 31u, 32u, 99u, 255u, 256u, 387u, 513u, 769u, 1023u}) {
+            const uint32_t addr = noiseAddress(noiseOrigin(Vector<uint32_t, 2>(k % S, (k * 7 + v) % S), k), 1);
+            const Vector<float, 2> p = drawPair(addr, v);
+            consistent &= draw(addr, v).value == p.x && draw(addr, v | 0x80000000u).value == p.y;
+            const uint32_t raw = rawTexel(addr, v), raw0 = raw & 0xFFFFu, raw1 = raw >> 16;
+            const uint32_t r0 = uint32_t(p.x * 65536.0f), r1 = uint32_t(p.y * 65536.0f), e = (addr >> 22) / T;
+            if (e == 0 || !is_dir) {
+                consistent &= r0 == raw0 && r1 == raw1;
+            } else if (e < 8) {
+                consistent &= (r0 >> 11) == (raw0 >> 11) && (r1 >> 11) == (raw1 >> 11);
+                mid_diff |= (r0 != raw0 || r1 != raw1);
+            } else {
+                consistent &= (r0 >> 12) == (raw0 >> 12);
+                hi_wrap |= (r1 >> 12) != (raw1 >> 12);
+            }
+        }
+        if (is_dir) consistent &= mid_diff && hi_wrap;
+    }
+    // Blue-noise retention at 64..1024 spp on dir var 3 (u.x, u.y, x+y<1, phi<.5)
+    auto sppBlur = [&](uint32_t spp, double out[4]) {
+        double img[4][S * S] = {}, w[13], ws = 0;
+        for (int d = -6; d <= 6; d++) ws += w[d + 6] = exp(-d * d / 8.0);
+        for (uint32_t y = 0; y < S; y++) for (uint32_t x = 0; x < S; x++) {
+            double a[4] = {};
+            for (uint32_t k = 0; k < spp; k++) {
+                const Vector<float, 2> u = drawPair(noiseAddress(noiseOrigin(Vector<uint32_t, 2>(x, y), k), 0), 3u);
+                a[0] += u.x; a[1] += u.y; a[2] += (u.x + u.y < 1.0f ? 1.0 : 0.0); a[3] += (u.y < 0.5f ? 1.0 : 0.0);
+            }
+            for (int m = 0; m < 4; m++) img[m][y * S + x] = a[m] / spp;
+        }
+        double w2 = 0; for (int d = -6; d <= 6; d++) w2 += (w[d + 6] / ws) * (w[d + 6] / ws);
+        const double s = w2 * w2 / spp;
+        const double wv[4] = {s / 12.0, s / 12.0, 0.25 * s, 0.25 * s};
+        for (int m = 0; m < 4; m++) {
+            double mean = 0, var = 0;
+            for (uint32_t i = 0; i < S * S; i++) mean += img[m][i];
+            mean /= S * S;
+            for (uint32_t y = 0; y < S; y++) for (uint32_t x = 0; x < S; x++) {
+                double b = 0;
+                for (int dy = -6; dy <= 6; dy++) for (int dx = -6; dx <= 6; dx++)
+                    b += w[dx + 6] * w[dy + 6] * img[m][((y + dy + S) % S) * S + (x + dx + S) % S];
+                const double d = b / (ws * ws) - mean;
+                var += d * d;
+            }
+            out[m] = (var / (S * S)) / wv[m];
+        }
+    };
+    double b64[4], b256[4], b512[4], b1k[4];
+    sppBlur(64u, b64); sppBlur(256u, b256); sppBlur(512u, b512); sppBlur(1024u, b1k);
+    // Tight bounds past 256 spp reject premature e>=1 ch1 wrap (~0.305+ at 512 only; at 1024 the refused form gives
+    // 0.257, 0.361, 0.272 and only u.y crosses its limit)
+    const bool bn_ok = b64[1] < 0.15 && b64[2] < 0.30 && b64[3] < 0.25
+        && b256[1] < 0.15 && b256[2] < 0.30 && b256[3] < 0.25
+        && b512[0] < 0.12 && b512[1] < 0.28 && b512[2] < 0.27 && b512[3] < 0.27
+        && b1k[0] < 0.12 && b1k[1] < 0.35 && b1k[2] < 0.30 && b1k[3] < 0.29;
+    printf("blue noise dir (u.x,u.y,x+y<1,phi<.5): 64 %.3f %.3f %.3f %.3f | 256 %.3f %.3f %.3f %.3f | "
+        "512 %.3f %.3f %.3f %.3f | 1k %.3f %.3f %.3f %.3f%s\n",
+        b64[0], b64[1], b64[2], b64[3], b256[0], b256[1], b256[2], b256[3],
+        b512[0], b512[1], b512[2], b512[3], b1k[0], b1k[1], b1k[2], b1k[3], bn_ok ? "" : "  FAILED");
+    // High-spp convergence on narrow directional targets (dir 0.5/10 deg, skyCDF 0.5 deg, phase1 sphere 0.5 deg)
+    auto targetSE = [&](int kind, double deg, uint32_t spp, double& out_mean) {
+        const double n_ior = 1.333, cos_r = cos(deg * M_PI / 180.0);
+        const double sin_el = sin(30.0 * M_PI / 180.0), cos_el = cos(30.0 * M_PI / 180.0);
+        const int SW = 2048, SH = 1024, W = 16, NA = 16;
+        std::vector<double> marginal;
+        double exact = 0.5 * (1.0 - cos_r);
+        if (kind == 0) {
+            exact = 0.0;
+            const double dcos = (1.0 - cos_r) / 80, dphi = 2.0 * M_PI / 80;
+            for (int ir = 0; ir < 80; ir++) {
+                const double c = cos_r + (ir + 0.5) * dcos, s = sqrt(std::max(0.0, 1.0 - c * c));
+                for (int ip = 0; ip < 80; ip++) {
+                    const double oz = c * sin_el + s * cos((ip + 0.5) * dphi) * cos_el;
+                    if (oz > 0.0) exact += (oz / (M_PI * n_ior * n_ior)) * dcos * dphi;
+                }
+            }
+        } else if (kind == 1) {
+            marginal.resize(SH); double tot = 0.0;
+            for (int r = 0; r < SH; r++) { tot += sin((r + 0.5) * M_PI / SH); marginal[r] = tot; }
+            for (int r = 0; r < SH; r++) marginal[r] /= tot;
+        }
+        double sx[NA], sy[NA], sums[NA] = {};
+        for (int ia = 0; ia < NA; ia++) {
+            const double az = 2.0 * M_PI * ia / NA;
+            sx[ia] = cos_el * cos(az); sy[ia] = cos_el * sin(az);
+        }
+        for (uint32_t k = 0; k < spp; k++) for (int py = 0; py < W; py++) for (int px = 0; px < W; px++) {
+            const uint32_t addr = noiseAddress(noiseOrigin(Vector<uint32_t, 2>(px, py), k), 0);
+            if (kind == 0) {
+                const Vector<float, 2> u = drawPair(addr, 3u);
+                const double sw = sqrt(std::max(0.0, 1.0 - double(u.x))), s2 = (n_ior * n_ior) * (1.0 - double(u.x));
+                if (s2 >= 1.0) continue;
+                const double ca = sqrt(1.0 - s2), phi = 2.0 * M_PI * double(u.y);
+                const double ax = n_ior * sw * cos(phi), ay = n_ior * sw * sin(phi), azc = ca * sin_el;
+                for (int ia = 0; ia < NA; ia++) if (ax * sx[ia] + ay * sy[ia] + azc >= cos_r) sums[ia] += 1.0;
+            } else if (kind == 1) {
+                const Vector<float, 2> rc = drawPair(addr, 6u), ruv = drawPair(addr, 7u);
+                const auto it = std::lower_bound(marginal.begin(), marginal.end(), double(rc.x));
+                const int row = std::min(int(it - marginal.begin()), SH - 1);
+                const int col = std::min(int(double(rc.y) * SW), SW - 1);
+                const double phi = (col + double(ruv.x)) / SW * (2.0 * M_PI);
+                const double th = (row + double(ruv.y)) / SH * M_PI;
+                const double dx = sin(th) * cos(phi), dy = sin(th) * sin(phi), dz = cos(th);
+                for (int ia = 0; ia < NA; ia++) if (dx * sx[ia] + dy * sy[ia] + dz * sin_el >= cos_r) sums[ia] += 1.0;
+            } else {
+                const Vector<float, 2> u = drawPair(addr, 11u);
+                const double z = 1.0 - 2.0 * double(u.x), r = sqrt(std::max(0.0, 1.0 - z * z));
+                const double phi = 2.0 * M_PI * double(u.y), dx = r * cos(phi), dy = r * sin(phi);
+                for (int ia = 0; ia < NA; ia++) if (dx * sx[ia] + dy * sy[ia] + z * sin_el >= cos_r) sums[ia] += 1.0;
+            }
+        }
+        double mean = 0.0, var = 0.0;
+        for (int ia = 0; ia < NA; ia++) { sums[ia] = (sums[ia] / (double(spp) * W * W)) / exact; mean += sums[ia]; }
+        mean /= NA;
+        for (int ia = 0; ia < NA; ia++) var += (sums[ia] - mean) * (sums[ia] - mean);
+        out_mean = mean;
+        return sqrt(var / (NA * (NA - 1)));
+    };
+    bool converged = true;
+    const struct { const char* name; int kind; double deg; } targets[4] = {
+        {"dir 0.5deg el=30", 0, 0.5}, {"dir 10deg el=30", 0, 10.0},
+        {"skyCDF 0.5deg el=30", 1, 0.5}, {"phase1 sphere 0.5deg el=30", 2, 0.5}};
+    for (int i = 0; i < 4; i++) {
+        double m_lo = 0, m_hi = 0;
+        const double se_lo = targetSE(targets[i].kind, targets[i].deg, 2048, m_lo);
+        const double se_hi = targetSE(targets[i].kind, targets[i].deg, 32768, m_hi);
+        const double drop = se_lo / se_hi;
+        const bool pass = fabs(m_hi - 1.0) < std::max(3.5 * se_hi, 0.03) && drop > 2.0;
+        converged &= pass;
+        printf("convergence %s: 2k %.4f+-%.4f -> 32k %.4f+-%.4f (drop %.2fx)%s\n",
+            targets[i].name, m_lo, se_lo, m_hi, se_hi, drop, pass ? "" : "  FAILED");
+    }
+    printf("pair consistency & stages across epochs: %s\n", consistent ? "yes" : "NO  FAILED");
+    return !ok || repeated || !consistent || !bn_ok || !converged;
 }
