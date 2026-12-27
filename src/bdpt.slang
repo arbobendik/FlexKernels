@@ -775,7 +775,7 @@ static const float BDPT_ARC = 0.0875f;
 // phi = 2 PI v) and a uniform twist about it, a uniformly random rotation: any pattern about +z it turns lands uniform
 // on the sphere
 func bdptTurn(address: uint) -> float3x3 {
-    let random_c: float2 = drawPair(address, NOISE_SKY_U);
+    let random_c: float2 = drawPair(address, NOISE_PHASE_1);
     let z: float = 1.0f - 2.0f * random_c.x;
     let r: float = sqrt(max(1.0f - z * z, 0.0f));
     let c: float3 = float3(r * cos(2.0f * PI * random_c.y), r * sin(2.0f * PI * random_c.y), z);
@@ -925,6 +925,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         random_uv = bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y, random_uv, BDPT_PATCH);
         if (lamp && shape >= 2u) random_uv = bdptConcentric(random_uv);
     }
+    // NOISE_LENS_X stays untouched for DoF, so triangles, rectangles, and ellipses keep main's ~1.35% 0.5-deg floor
     if (!lamp || shape != 3u) {
         random_dir = bundlePoint(2.0f * drawPair(shared, NOISE_LENS_X), bundle.y, random_dir, BDPT_SPREAD);
     }
