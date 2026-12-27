@@ -416,6 +416,15 @@ __extern_cpp public struct CameraPdf {
 }
 #endif
 
+// The camera's ray through a point: its lens point and how far along it starts, its raster point and its density over
+// solid angle, 0 where the camera has none or tells none
+__extern_cpp public struct CameraRay {
+    __extern_cpp public float3 origin;
+    __extern_cpp public float start;
+    __extern_cpp public float2 raster;
+    __extern_cpp public float density;
+}
+
 #ifdef FK_RESTIR_PASSES
 __extern_cpp public struct ShiftJob {
     __extern_cpp public Domain dom;
@@ -1047,6 +1056,7 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
     X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
         "fcptWorldTriangle($0, $1)") \
+    X(CameraRay, cameraRay, (float3 p, float3 dir), "CameraRay()", "fcptCameraRay($0, $1)") \
     X(LightBounds, lightBounds, (uint n), "lightBounds($0)", "fcptLightBounds($0)") \
     X(uint4, lightNode, (uint n), "access_light_tree(4u + 4u * $0)", "fcptLightNode($0)") \
     X(uint, lightSecond, (uint n), "access_light_tree(3u + 4u * $0).w", "fcptLightSecond($0)") \
