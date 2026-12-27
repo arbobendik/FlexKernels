@@ -59,7 +59,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i 's|^#include ".*/slang-cuda-prelude.h"|#pragma once\n#define Matrix SlangMatrix\n#include "slang-cuda-prelude.h"|' $@
 	sed -i -E 's/^__device__ (float3  (reflected|refracted|coat)Half)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (Weights lobeWeights)\(/__device__ __forceinline__ \1(/' $@
-	sed -i -E 's/^__device__ (Facets drawFacets)\(/__device__ __forceinline__ \1(/' $@
+	sed -i -E 's/^__device__ (Facets (draw|path)Facets)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (ToonProfile toonProfile|SheenProfile sheenProfile)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (CoatFrame coatFrame)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float (toonP|toonIntegral|coatFresnel))\(/__device__ __forceinline__ \1(/' $@
