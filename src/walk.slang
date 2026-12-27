@@ -100,7 +100,8 @@ static const uint MANIFOLD_TRIALS = 8u;
 static const float MANIFOLD_FOLD = 1e-20f;
 // Same solution: |p_i - p_i*| < max(MANIFOLD_SAME path_i, MANIFOLD_ULPS r_i), path_i = sum_{j<=i} |p_j - p_j-1|,
 // r_i = |p_i| + |dp/du| + |dp/dv| >= |corners|; converged: sum |C_i|^2 < sum (MANIFOLD_EPS + MANIFOLD_ULPS r_i / d_i)^2
-// and on thin chains each Newton step |along_i| < 0.25 dup_tol_i so every accepted point lies inside the same-solution ball
+// and each Newton step |along_i| < 0.25 dup_tol_i, as near a fold, where C falls with the square of the way to p*, small C
+// alone leaves points outside the same-solution ball: a solution not known again is counted twice
 static const float MANIFOLD_SAME = 1e-4f;
 static const float MANIFOLD_ULPS = 9.5367432e-7f;
 // 2^-20, a ray's ends off a face (offFace)
@@ -2568,7 +2569,7 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
                 if (i > 0u && steps[i].d1 < min_d1) thin = true;
             }
         }
-        if (err2 < tol2 && facing && (!thin || step_ok)) {
+        if (err2 < tol2 && facing && step_ok) {
             // Converged: one more full step, |p - p*| << MANIFOLD_SAME d1
             var inside: bool = solvable; var next_err2: float; var next_facing: bool;
             for (var i: uint = 0u; i < c.k; i++) {
@@ -2612,7 +2613,7 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
         }
         var next_err2: float; var next_facing: bool;
         moved = projected && manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, next_err2, next_facing)
-            && (next_err2 < err2 || (thin && err2 < tol2 && next_err2 < tol2 && next_facing && beta == 1.0f));
+            && (next_err2 < err2 || (err2 < tol2 && next_err2 < tol2 && next_facing && beta == 1.0f));
         if (moved) { err2 = next_err2; facing = next_facing; beta = min(1.0f, 2.0f * beta); }
         else {
             for (var i: uint = 0u; i < c.k; i++) { c.hits[i] = saved[i]; c.dist[i] = saved_dist[i]; }
