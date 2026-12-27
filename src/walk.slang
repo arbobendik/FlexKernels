@@ -1896,7 +1896,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         let chance: float = bouncesAsked(material, at.x, at.y, dot(surface.smooth_n, in_dir));
         if (chance < 1.0f && !(pcg(stream(surface.random_state, STREAM_ASKED + k)).value < chance)) continue;
         var drawn: Facets = facets;
-        if (mixed) drawn = drawFacets(in_dir, surface.smooth_n, material, surface.random_state);
+        if (mixed) drawn = pathFacets(in_dir, surface.smooth_n, material, surface.random_state, wavelength);
         f += select(weight, total, sky) / chance * glassToward(in_dir, dir, surface.smooth_n, material, at.x, at.y, refracted,
             drawn, surface.random_state, density * total / weight, competing, sky);
     }
@@ -1968,7 +1968,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
             facets = picked.facets;
             eta = wavelengthEta(material, - out_side * dot(m, ray.unit_direction), wavelength);
             throughput *= picked.total;
-        } else facets = drawFacets(ray.unit_direction, m, material, state);
+        } else facets = pathFacets(ray.unit_direction, m, material, state, wavelength);
         let beyond: bool = glass && dot(m, toward.l) < 0.0f;
         let side: float = select(1.0f, -1.0f, beyond);
         if (toward.density > 0.0f && !(reliefAhead(side * m, side * G, select(height, 1.0f - height, beyond), toward.l) > 0.0f)) {
@@ -4230,7 +4230,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 at_eta = wavelengthEta(surface.material, - out_side * dot(surface.smooth_n, in_dir), wavelength);
                 carried *= picked.total;
             } else if ((draws && !mixed) || (replay && hair && sky_on)) {
-                at_facets = drawFacets(in_dir, surface.smooth_n, surface.material, surface.random_state);
+                at_facets = pathFacets(in_dir, surface.smooth_n, surface.material, surface.random_state, wavelength);
             }
             if (turn == 0u) facets = at_facets;
             for (var place: uint = 0u; place < 2u; place++) {
