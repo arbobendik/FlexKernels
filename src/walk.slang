@@ -3748,6 +3748,46 @@ func paneWay<S: IScene>(scene: S, camera: CameraRay, toward: float3, faces: floa
     }
     return true;
 }
+// The companions of a path of one wavelength that a ray brought through a pane to x, on a surface of normal m, or to
+// the sky
+[noinline] func pastPane<S: IScene>(scene: S, pane: Pane, ray: Ray, hit: Hit, x: float3, m: float3, apart: float,
+    seed: uint, kind: uint, wavelength: float, alone: Spectrum) -> Spectrum {
+    let sky: bool = hit.instance_index == UINT_MAX;
+    var faces: float3x3[PANE_FACES];
+    for (var k: uint = 0u; k < pane.count; k++) faces[k] = scene.worldTriangle(pane.faces[k].x, pane.faces[k].y);
+    // The hero's way back to the camera
+    var back: Beam = Beam(select(x, ray.origin, sky), negate(ray.unit_direction), float3(0.0f), float3(0.0f),
+        float3(0.0f), float3(0.0f));
+    let ior: float = dispersedIor(pane.ior, pane.dispersion, wavelength);
+    var T: float = 1.0f;
+    for (var k: uint = pane.count; k > 0u; k--)
+        if (!beamThrough(back, faces[k - 1u], ior, k == pane.count, k > 1u && k < pane.count, T)) return alone;
+    let camera: CameraRay = scene.cameraRay(back.p, negate(back.d));
+    if (!(camera.density > 0.0f)) return alone;
+    let others: float2 = companions(wavelength);
+    let at: float3 = select(x, ray.unit_direction, sky);
+    let normal: float3 = select(m, ray.unit_direction, sky);
+    var ways: PaneWay[3];
+    for (var j: uint = 0u; j < 3u; j++) ways[j] = paneWay(scene, camera, negate(back.d), faces, pane.count,
+        dispersedIor(pane.ior, pane.dispersion, select(select(others.y, others.x, j == 1u), wavelength, j == 0u)),
+        at, normal, sky);
+    var r: float2 = float2(ways[1].density, ways[2].density) / ways[0].density;
+    if (!(ways[0].density > 0.0f) || !(r.x + r.y > 0.0f)) return alone;
+    for (var j: uint = 0u; j < 3u; j++) {
+        let k: uint = (j + 1u) % 3u;
+        if (ways[j].density > 0.0f && ways[k].density > 0.0f
+            && distance(ways[j].last, ways[k].last) > apart) return alone;
+    }
+    var a: float3 = float3(1.0f, r) / (1.0f + r.x + r.y);
+    var state: uint = stream(seed, STREAM_PANE);
+    if (random(state) < PANE_SIGHT) {
+        if (r.x > 0.0f && !paneSeen(scene, pane, ways[1], camera, hit, kind)) r.x = 0.0f;
+        if (r.y > 0.0f && !paneSeen(scene, pane, ways[2], camera, hit, kind)) r.y = 0.0f;
+        a += (float3(1.0f, r) / (1.0f + r.x + r.y) - a) / PANE_SIGHT;
+    }
+    return float4(-1.0f, 1.0f / a.x, a.y / a.x, a.z / a.x);
+}
+
 // The λ a path takes past dispersive glass: by its seed, or by u where r.w is - u, that of the pixel and frame it is
 // replayed in: f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ) => (λ, p(λ))
 func pathWavelength(r: Reservoir) -> float2 {
@@ -3838,6 +3878,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             chain_throughput);
     }
     var camera_b: uint = UINT_MAX;
+    var pane: Pane = {};
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
     var counts: uint = 0u;
@@ -3893,6 +3934,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             manifold_state = 0u;
             spared = 0u;
             path_done = false;
+            pane = {};
 #else
             break;
 #endif
@@ -3933,7 +3975,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             b++;
         }
 #ifdef FK_WAVE
-        if (b >= wave.stop) {
+        // Within a pane on to past it, whose faces are not stored
+        if (b >= wave.stop && !(paneUsed(scene) && pane.count > 0u)) {
             // With companions, whose wavelengths and its own its seed tells, their r and g in place of both, a sign on the
             // second r, 0 too
             wave_weight = spectral_weight.xyz;
@@ -4036,6 +4079,26 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 spectral_weight = SPECTRUM_WHOLE;
         }
         if (replay && b == stop && rc != RC_SURFACE && strays(scene, r, wavelength)) return fail;
+        var in_pane: bool = false;
+        if (paneUsed(scene) && !reservoirs) {
+            let m: Material = surface.material;
+            if (scene.mediaUsed() && (any(extinction_in > float3(0.0f)) || any(filling != uint2(UINT_MAX)))) pane = {};
+            // Past a pane's companions the next face that parts light leaves the hero alone
+            if (companied(spectral_weight) && spectral_weight.x < 0.0f && scatter && dispersive(m))
+                spectral_weight = spectrumAlone(companionColor(float3(1.0f), wavelength));
+            if (pane.past && scatter && !dispersive(m) && surfaceClosureCount(surface) < 2u && paneApart(m) > 0.0f
+                && !(scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f))
+                spectral_weight = pastPane(scene, pane, ray, hit, ray.origin, surface.geometry_n, paneApart(m), r.seed,
+                    nee_vertex.kind(), wavelength, spectral_weight);
+            in_pane = !replay && (pane.count > 0u || b == camera_b + 1u) && !surfaceEncloses(surface)
+                && !scene.shadowlessUsed() && !scene.veiledUsed() && !scene.worldReadsPath()
+                && paneFace(scene, pane, surface, hit, is_inside);
+            if (!in_pane) pane = {};
+            else {
+                pane.faces[pane.count] = uint2(hit.instance_index, hit.triangle_index);
+                pane.ior = m.ior; pane.dispersion = m.dispersion;
+            }
+        }
         var material: Material = surface.material;
         let hair: bool = scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces
@@ -4380,8 +4443,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 mv.mixed = mixed; mv.wavelength = wavelength; mv.surface = surface; mv.material = material;
                 mv.eta = eta; mv.facets = facets; mv.context = context; mv.b = b; mv.last_b = last_b;
                 mv.counts = counts; mv.limits = limits;
+                // Its light the hero's alone, whole: what casters that part none leave to paths is alike for each hero
+                var own: float3 = spectral_weight.xyz;
+                if (paneUsed(scene) && companied(spectral_weight)) own = companionColor(float3(1.0f), wavelength);
                 offerManifold<S, RESAMPLE>(scene, sel, chain_found, chain, footprint, b, counts, chain_throughput, mv,
-                    stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight.xyz);
+                    stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, own);
             }
         }
         if (replay && skyward) {
@@ -4499,6 +4565,20 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let delta: bool = select(!hair && !spread_out && (roughness == 0.0f
                 || (lobe_index == LOBE_REFRACT && eta.x == eta.y)), !(bounced > 0.0f), grooved);
             straight = !hair && !grooved && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
+            if (paneUsed(scene) && in_pane) {
+                // Off its first face every wavelength goes the same way: r_j = F_j / F_h
+                if (pane.count == 0u && lobe_index == LOBE_REFLECT && !wrong_side) {
+                    let others: float2 = companions(wavelength);
+                    let mu: float = abs(dot(surface.smooth_n, ray.unit_direction));
+                    let F: float3 = float3(fresnel(mu, 1.0f, dispersedIor(pane.ior, pane.dispersion, wavelength)),
+                        fresnel(mu, 1.0f, dispersedIor(pane.ior, pane.dispersion, others.x)),
+                        fresnel(mu, 1.0f, dispersedIor(pane.ior, pane.dispersion, others.y)));
+                    spectral_weight = float4(-1.0f, (F.x + F.y + F.z) / F.x, F.yz / F.x);
+                }
+                pane.past = pane.count > 0u && lobe_index == LOBE_REFRACT;
+                pane.count = select(0u, pane.count + 1u, !wrong_side
+                    && (lobe_index == LOBE_REFRACT || (lobe_index == LOBE_REFLECT && pane.count > 0u)));
+            }
             unsampled = delta || wrong_side;
             let unbent: bool = !hair && !grooved && lobe_index == LOBE_REFRACT && eta.x == eta.y;
             if (!live && !straight) {
@@ -4710,6 +4790,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
         }
         if (hit.instance_index == UINT_MAX) {
+            if (paneUsed(scene) && pane.past) spectral_weight = pastPane(scene, pane, ray, hit, ray.origin,
+                ray.unit_direction, 4.0f, r.seed, nee_vertex.kind(), wavelength, spectral_weight);
             var escaped: Shift = fail;
             var dark: bool = false;
             let m_esc: uint = manifold_state & 15u;
