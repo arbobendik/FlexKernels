@@ -982,6 +982,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // One choice for every wavelength, so that a path replayed at another goes on as it did, its light by the ratio of
     // both; but where that would weigh much, toward total internal reflection
     var chance: float3 = F_dielectric;
+#ifdef FK_RESTIR_PASSES
     if (dispersive(material) && !isThin(material) && !total) {
         let d_line: float2 = select(float2(material.ior, 1.0f), float2(1.0f, material.ior), eta_i == 1.0f);
         let r: float = glossR(material, d_line.x, d_line.y);
@@ -990,6 +991,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         if (!stays && all(F_dielectric < 2.0f * F) && all(F < 2.0f * F_dielectric)
             && all(1.0f - F_dielectric < 2.0f * (1.0f - F)) && all(1.0f - F < 2.0f * (1.0f - F_dielectric))) chance = F;
     }
+#endif
     // Try refraction through the properly oriented half vector, where the material transmits short of total internal
     // reflection
     var refracted: float3 = float3(0.0f);
