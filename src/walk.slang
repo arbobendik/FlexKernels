@@ -156,10 +156,15 @@ public static const uint KIND_PASSING = 36u;
 // at its first dispersive facet, before any diffuse or volume bounce, and walks as P_l alone, no path thrown away. As
 // unbiased where that hangs on earlier samples only and holds for a turn and all the samples it stands for, turns weighing
 // as many as they stand for: such a turn's parting is 0, its samples' light whole, and any mix of the two kinds is right.
+// A path whose first dispersive facet is rougher than ROUGH_FROM, before any diffuse or volume bounce, takes l there and goes on
+// as P_l alone, without parts, as what they tell apart is noise where rough facets part the colours. As unbiased, for the path
+// meets that facet before l is drawn.
 // Every 4th: from 1 to 8 at walls of 3.5 mm each less noise by the rays traced, but 8 leaves five times 4's colored specks
 public static const uint DISPERSION_EVERY = 4u;
 // The sun's diameter is 0.0093: past it P_d and P_l seldom meet one light, and their difference is noise
 static const float DISPERSION_APART = 0.0078125f;
+// Below 0 of smooth facets too
+static const float ROUGH_FROM = 0.0f;
 
 public static const uint SHIFT_DEPTHS = 8u;
 public static const uint SHIFT_BINS = 40u;
@@ -3935,13 +3940,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // The normal its light samples' rays set out along, a groove's sides the mesh's
         let lit_n: float3 = select(surface.smooth_n, surfaceRelief(surface), scene.reliefUsed());
         let n_dot_v: float = dot(lit_n, - ray.unit_direction);
-        // First dispersive hit: P_d keeps the d line's indices, but where the path scattered widely before: λ drawn there
+        // First dispersive hit: P_d keeps the d line's indices, but where the path scattered widely before, or met no diffuse
+        // surface or volume and now a rough facet: λ drawn there
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && dispersive(surface.material)) {
             let past_k: bool = select(RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE,
                 rc == RC_SURFACE && b > k, replay);
+            let direct: bool = !any(parting != float3(0.0f))
+                && (counts & (31u << BOUNCE_VOLUME | 31u << BOUNCE_DIFFUSE)) == 0u;
             var alone: bool = !any(parting != float3(0.0f)) && past_k;
-            if (REGEN && !replay && !any(parting != float3(0.0f))
-                && (counts & (31u << BOUNCE_VOLUME | 31u << BOUNCE_DIFFUSE)) == 0u) {
+            if (direct && surface.material.roughness > ROUGH_FROM) alone = true;
+            else if (REGEN && !replay && direct) {
                 scene.foretell(sel.random_state, false);
                 alone = scene.foresees(sel.random_state);
                 // Its parting followed beside it, so that it tells of it as P_d does
