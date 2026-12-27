@@ -14,7 +14,7 @@ __exported import noise;
 #else
 #define HELD
 #define HELD_MAT
-#define coldCopy(x) (x)
+[ForceInline] func coldCopy(x: Material) -> Material { return x; }
 #endif
 
 public static const float PI = 3.141592653589793;
@@ -2508,27 +2508,33 @@ TABLED() [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float)
 // f_c = sum_j w_c(λ_j) / p(λ_j) * upsample(f, λ_j) * g_j / sum_j r_j
 // => a way's three heroes give each λ_j the shares p_h / sum_j p_j, whose sum is 1: unbiased. r_j = g_j = 0 of a companion the
 // way has parted from; of both, one wavelength's path
-__extern_cpp public struct Spectrum {
-    __extern_cpp public float3 weight; // w(λ_h) / p(λ_h)
-    __extern_cpp public float2 companions;
-    __extern_cpp public float2 r;
-    __extern_cpp public float2 g;
+// A path keeps (r, g) of both across its rays, all else by λ_h; of one wavelength or none, its weight and w = -1 in their place
+public typealias Spectrum = float4;
+public static const float4 SPECTRUM_WHOLE = float4(1.0f);
+[ForceInline] public func spectrumAlone(weight: float3) -> Spectrum { return float4(weight, -1.0f); }
+[ForceInline] public func companied(spectrum: Spectrum) -> bool { return spectrum.w >= 0.0f; }
+func wavelengthBin(wavelength: float) -> uint {
+    return min(uint(max((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f)), 79u);
 }
-[CudaDeviceExport] public func spectrumOf(u: float, drawn: float2) -> Spectrum {
-    return Spectrum(wavelengthWeights(drawn.x) / drawn.y, float2(sampleWavelength(frac(u + 1.0f / 3.0f)).x,
-        sampleWavelength(frac(u + 2.0f / 3.0f)).x), float2(1.0f), float2(1.0f));
+// The companions of λ_h, u = CDF(λ_h)
+[CudaDeviceExport] public func companions(wavelength: float) -> float2 {
+    let i: uint = wavelengthBin(wavelength);
+    let u: float = WAVELENGTH_CDF[i] + (WAVELENGTH_CDF[i + 1u] - WAVELENGTH_CDF[i])
+        * ((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP - float(i));
+    return float2(sampleWavelength(frac(u + 1.0f / 3.0f)).x, sampleWavelength(frac(u + 2.0f / 3.0f)).x);
 }
 [ForceInline] func companionColor(f: float3, wavelength: float) -> float3 {
-    let i: uint = min(uint(max((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f)), 79u);
+    let i: uint = wavelengthBin(wavelength);
     return wavelengthWeights(wavelength) * (upsample(f, wavelength) * WAVELENGTH_STEP / (WAVELENGTH_CDF[i + 1u] - WAVELENGTH_CDF[i]));
 }
-[CudaDeviceExport] public func spectrumColor(f: float3, spectrum: Spectrum, wavelength: float) -> float3 {
-    var color: float3 = pathColor(f, spectrum.weight, wavelength);
-    if (any(spectrum.r > float2(0.0f))) {
-        color += companionColor(f, spectrum.companions.x) * spectrum.g.x + companionColor(f, spectrum.companions.y) * spectrum.g.y;
-        color /= 1.0f + spectrum.r.x + spectrum.r.y;
-    }
-    return color;
+[noinline] [CudaDeviceExport] public func spectrumColor(f: float3, spectrum: Spectrum, wavelength: float) -> float3 {
+    let others: float2 = companions(wavelength);
+    return (companionColor(f, wavelength) + companionColor(f, others.x) * spectrum.z + companionColor(f, others.y) * spectrum.w)
+        / (1.0f + spectrum.x + spectrum.y);
+}
+[ForceInline] func pathColor(f: float3, spectrum: Spectrum, wavelength: float) -> float3 {
+    if (companied(spectrum)) return spectrumColor(f, spectrum, wavelength);
+    return pathColor(f, spectrum.xyz, wavelength);
 }
 // Whether companions follow a lobe: a refraction, a reflection or a coat whose light differs by λ in one factor of all three
 // colours, as g_j is one. At any other they end, whichever the hero is
@@ -2557,23 +2563,28 @@ __extern_cpp public struct Spectrum {
     if (lobe == LOBE_COAT) return float2(rgb_to_greyscale(w.coat), w.p_coat);
     return select(float2(rgb_to_greyscale(w.F), w.p_reflect), float2(0.0f), lobe == LOBE_REFRACT);
 }
-// The companions past a face that the hero left along dir by lobe, and in place of its density the mean of all three's there,
-// sum_j r_j p_j / sum_j r_j, by which its light is weighed against a light sample
-[CudaDeviceExport] public func followed(spectrum: Spectrum, wavelength: float, in_dir: float3, dir: float3, n: float3,
-    n_dot_v: float, HELD_MAT material: Material, facets: Facets, random_state: uint, lobe: uint, inout density: float) -> Spectrum {
-    var past: Spectrum = spectrum;
-    past.r = float2(0.0f);
-    past.g = float2(0.0f);
+// The companions past a face that the hero left along dir by lobe with throughput, and in place of its density the mean of all
+// three's there, sum_j r_j p_j / sum_j r_j, by which its light is weighed against a light sample; without any one wavelength's
+[noinline] [CudaDeviceExport] public func followed(spectrum: Spectrum, wavelength: float, in_dir: float3, dir: float3, n: float3,
+    n_dot_v: float, HELD_MAT material: Material, facets: Facets, random_state: uint, lobe: uint, throughput: float3,
+    inout density: float) -> Spectrum {
+    var past: Spectrum = float4(0.0f);
     if (follows(material, lobe)) {
-        let own: float2 = lobeAt(in_dir, dir, n, n_dot_v, material, facets, random_state, lobe, wavelength);
-        let first: float2 = lobeAt(in_dir, dir, n, n_dot_v, material, facets, random_state, lobe, spectrum.companions.x);
-        let second: float2 = lobeAt(in_dir, dir, n, n_dot_v, material, facets, random_state, lobe, spectrum.companions.y);
-        if (all(own > float2(0.0f))) {
-            past.r = spectrum.r * float2(first.y, second.y) / own.y;
-            past.g = spectrum.g * float2(first.x, second.x) / own.x;
+        let others: float2 = companions(wavelength);
+        // The hero's own is known but of a smooth face
+        var own: float2 = float2(rgb_to_greyscale(throughput) * density, density);
+        for (var j: uint = select(1u, 0u, density > 0.0f); j < 3u; j++) {
+            let at: float2 = lobeAt(in_dir, dir, n, n_dot_v, material, facets, random_state, lobe,
+                select(select(others.y, others.x, j == 1u), wavelength, j == 0u));
+            if (j == 0u) own = at;
+            else if (j == 1u) past = float4(at.y, 0.0f, at.x, 0.0f);
+            else past = float4(past.x, at.y, past.z, at.x);
         }
-        density *= (1.0f + past.r.x + past.r.y) / (1.0f + spectrum.r.x + spectrum.r.y);
+        past *= spectrum / float4(own.yy, own.xx);
+        if (!all(own > float2(0.0f))) past = float4(0.0f);
+        density *= (1.0f + past.x + past.y) / (1.0f + spectrum.x + spectrum.y);
     }
+    if (!(past.x + past.y > 0.0f)) past = spectrumAlone(companionColor(float3(1.0f), wavelength));
     return past;
 }
 // What a face sends of light toward a light sample's dir of PDF density, each wavelength's by its own indices, in the colours
@@ -2583,10 +2594,11 @@ __extern_cpp public struct Spectrum {
     density: float, competing: bool, sky: bool) -> float3 {
     var colors: float3[6] = {};
     var means: float[6] = {};
+    let others: float2 = companions(wavelength);
     for (var j: uint = 0u; j < 3u; j++) {
-        let at: float = select(select(spectrum.companions.y, spectrum.companions.x, j == 1u), wavelength, j == 0u);
-        let r: float = select(select(spectrum.r.y, spectrum.r.x, j == 1u), 1.0f, j == 0u);
-        let g: float = select(select(spectrum.g.y, spectrum.g.x, j == 1u), 1.0f, j == 0u);
+        let at: float = select(select(others.y, others.x, j == 1u), wavelength, j == 0u);
+        let r: float = select(select(spectrum.y, spectrum.x, j == 1u), 1.0f, j == 0u);
+        let g: float = select(select(spectrum.w, spectrum.z, j == 1u), 1.0f, j == 0u);
         if (!(r > 0.0f)) continue;
         let eta: float2 = wavelengthEta(material, n_dot_v, at);
         var throughputs: float3[6]; var pdfs: float[6];
@@ -2594,7 +2606,7 @@ __extern_cpp public struct Spectrum {
         [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) {
             let all_three: bool = follows(material, i);
             if (!(pdfs[i] > 0.0f) || (j > 0u && !all_three)) continue;
-            let share: float = select(1.0f, 1.0f / (1.0f + spectrum.r.x + spectrum.r.y), all_three);
+            let share: float = select(1.0f, 1.0f / (1.0f + spectrum.x + spectrum.y), all_three);
             colors[i] += companionColor(light * throughputs[i] * pdfs[i], at) * (g * share);
             means[i] += pdfs[i] * r * share;
         }
