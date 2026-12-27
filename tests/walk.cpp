@@ -1230,7 +1230,7 @@ static void companions(int& failed) {
     bounces = 12, fkBounceLimits = 0x1F7DF7DFu, camera_fog = none, sky = 0.5f, sun = true, sun_pos = V(3, 5, -4), sun_intensity = 2;
     Material glass = dielectric(1.5f), wall = lambert(0.8f, 0), ball = lambert(0.8f, 0);
     glass.albedo = V(0.9f, 0.7f, 0.5f), glass.dispersion = 0.05f, wall.albedo = V(0.2f, 0.5f, 0.8f), ball.albedo = V(0.8f, 0.3f, 0.1f);
-    for (const float rough : {0.05f, 0.15f, 0.4f}) for (const bool sampled : {true, false}) {
+    for (const float rough : {0.12f, 0.2f, 0.4f}) for (const bool sampled : {true, false}) {
         glass.roughness = rough, cdf = sampled;
         scene = {{ZERO, 1, false, glass, 1, false, none}, {V(0.5f, 0.3f, -2.5f), 0.8f, false, ball, 1, false, none},
             {V(0, 0, -106), 100, false, wall, 1, false, none}};
@@ -2879,7 +2879,7 @@ int main(int argc, char** argv) {
     failed += waved(center, none, " past dispersive glass, its parting apart", &parted);
     // and one whose wall is rough, past which a path goes on at one wavelength (ROUGH_FROM)
     std::vector<Shape> frosted = parted;
-    frosted[0].material.roughness = frosted[1].material.roughness = 0.1f;
+    frosted[0].material.roughness = frosted[1].material.roughness = 0.15f;
     failed += waved(center, none, " past rough dispersive glass, its parting apart", &frosted);
     parts_apart = false, turns_from = 0;
     failed += regenerated(center, none, " past rough dispersive glass", &frosted);

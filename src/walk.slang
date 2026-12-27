@@ -159,7 +159,7 @@ public static const uint DISPERSION_EVERY = 4u;
 // The sun's diameter is 0.0093: past it P_d and P_l seldom meet one light, and their difference is noise
 static const float DISPERSION_APART = 0.0078125f;
 // Below 0 of smooth facets too
-static const float ROUGH_FROM = 0.0f;
+static const float ROUGH_FROM = 0.1f;
 
 public static const uint SHIFT_DEPTHS = 8u;
 public static const uint SHIFT_BINS = 40u;
@@ -3382,7 +3382,7 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
                 mv.x = ray.origin; mv.in_dir = ray.unit_direction; mv.g_in = g_in; mv.wavelength = wavelength;
                 mv.b = b; mv.last_b = last_b; mv.counts = counts; mv.limits = limits; mv.context = ctx;
                 offerManifold<S, RESAMPLE>(scene, sel, has_rc, chain, false, b, counts, chain_throughput, mv,
-                    stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight.weight);
+                    stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight.xyz);
             }
             let survival_probability: float = survivalProbability(abs(throughput), density);
             if (survival_probability < 1.0f && survival_probability <= draw(noiseAddress(r.seed, b), NOISE_RR).value) return true;
@@ -3654,11 +3654,9 @@ func partingPast(parting: float3, d: float3, dir: float3, refracted: bool, eta: 
 // The λ a path takes past dispersive glass, from its seed and its sample's stratum, which every replay draws again:
 // f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ), u = (stratum + jitter) / 128, jitter uniform: u is uniform, its
 // strata spread over the pixel's samples => (λ, p(λ))
-func pathWavelengthU(r: Reservoir) -> float {
-    return (float(extractBits(r.path, PATH_STRATUM, 7u)) + pcg(stream(r.seed, STREAM_WAVELENGTH)).value) / 128.0f;
-}
 func pathWavelength(r: Reservoir) -> float2 {
-    return sampleWavelength(pathWavelengthU(r));
+    return sampleWavelength((float(extractBits(r.path, PATH_STRATUM, 7u))
+        + pcg(stream(r.seed, STREAM_WAVELENGTH)).value) / 128.0f);
 }
 
 // A sample's part of one wavelength takes it from the camera on
@@ -3667,7 +3665,7 @@ func pathWavelength(r: Reservoir) -> float2 {
     if (scene.dispersionUsed() && !replay && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u) {
         let drawn: float2 = pathWavelength(r);
         wavelength = drawn.x;
-        spectral_weight.weight = wavelengthWeights(drawn.x) / drawn.y;
+        spectral_weight = spectrumAlone(wavelengthWeights(drawn.x) / drawn.y);
     }
 }
 
@@ -3748,13 +3746,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (!scene.mediaUsed()) { scatter_in = float3(0.0f); extinction_in = float3(0.0f); g_in = 0.0f; }
         if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
         spectral_weight = spectrumAlone(wave_weight);
-        if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight.weight = float3(1.0f); }
+        if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight = spectrumAlone(float3(1.0f)); }
         else if ((asuint(wavelength) >> 31u) != 0u) {
-            let drawn: float2 = pathWavelength(r);
-            spectral_weight = spectrumOf(pathWavelengthU(r), drawn);
-            spectral_weight.r = float2(abs(wavelength), wave_weight.x);
-            spectral_weight.g = wave_weight.yz;
-            wavelength = drawn.x;
+            spectral_weight = float4(abs(wavelength), wave_weight);
+            wavelength = pathWavelength(r).x;
         } else if (wavelength == 0.0f) { parting = wave_weight; fail.jac = select(0.0f, 1.0f, any(parting != float3(0.0f))); }
     } else
 #endif
@@ -3868,11 +3863,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (b >= wave.stop) {
             // No wavelength, no weight of it: in its place what the path knows of its parting; with companions, whose wavelengths
             // and its own its seed tells, their r and g in place of both, a sign on the first, 0 too
-            wave_weight = spectral_weight.weight;
+            wave_weight = spectral_weight.xyz;
             if (scene.dispersionUsed() && wavelength == 0.0f) wave_weight = parting;
-            if (scene.dispersionUsed() && any(spectral_weight.r > float2(0.0f))) {
-                wavelength = asfloat(asuint(spectral_weight.r.x) | 0x80000000u);
-                wave_weight = float3(spectral_weight.r.y, spectral_weight.g);
+            if (scene.dispersionUsed() && companied(spectral_weight)) {
+                wavelength = asfloat(asuint(spectral_weight.x) | 0x80000000u);
+                wave_weight = spectral_weight.yzw;
             }
 #define WAVE_SAVE(T, n) wave.s.n = n;
             WAVE_LOCALS(WAVE_SAVE)
@@ -3890,6 +3885,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             return fail;
         }
 #endif
+        // Told anew at each vertex, or a compiler carries both and their code through a scene that parts no light
+        if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight = spectrumAlone(float3(1.0f)); }
         let at_raster: float2 = raster; raster = float2(-1.0f);
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
         if (replay && b == end && !withinSubsurface(scene, g_in)
@@ -3967,9 +3964,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (alone) {
                 let drawn: float2 = pathWavelength(r);
                 wavelength = drawn.x;
-                spectral_weight.weight = wavelengthWeights(drawn.x) / drawn.y;
+                spectral_weight = spectrumAlone(wavelengthWeights(drawn.x) / drawn.y);
                 if (rough && !replay && (!RESAMPLE || sel.sums) && !scene.manifoldUsed() && !scene.shadowlessUsed()
-                    && !scene.veiledUsed() && !scene.worldReadsPath()) spectral_weight = spectrumOf(pathWavelengthU(r), drawn);
+                    && !scene.veiledUsed() && !scene.worldReadsPath()) spectral_weight = SPECTRUM_WHOLE;
                 if (RESAMPLE && past_k) chain.path = insertBits(chain.path, 3u, PATH_SPECTRAL, 2u);
             } else {
                 if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
@@ -3997,10 +3994,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         // A face that parts the companions from their hero: whether it samples light is one answer for all three, by the d line,
         // and their light through its lobes theirs, lit_apart; past it, what facets bounce on is the hero's alone
-        let parts: bool = scene.dispersionUsed() && any(spectral_weight.r > float2(0.0f)) && scatter && dispersive(material);
-        let lone: Spectrum = spectrumAlone(spectral_weight.weight);
+        let parts: bool = scene.dispersionUsed() && companied(spectral_weight) && scatter && dispersive(material);
         var seen_by: Spectrum = spectral_weight;
-        if (parts) seen_by = lone;
+        if (parts) seen_by = spectrumAlone(companionColor(float3(1.0f), wavelength));
         var lit_apart: float3 = float3(0.0f);
         if (parts && live && !mixed) {
             let flat: float2 = wavelengthEta(material, n_dot_v, 0.0f);
@@ -4182,7 +4178,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     further, crossed != refracted, !parts || mixed || further);
                 if (parts && !mixed && !further && !(scene.reliefUsed() && reliefStops(surface, dir)))
                     lit_apart += spectrumToward(spectral_weight, wavelength, in_dir, dir, surface.smooth_n, n_dot_v,
-                        surface.material, refracted, at_facets, surface.random_state,
+                        coldCopy(surface.material), refracted, at_facets, surface.random_state,
                         throughput * select(light.radiance, sky.radiance, upward), select(light.density, sky_pdf, upward),
                         b < last_b, upward);
                 if (further) {
@@ -4314,7 +4310,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 mv.eta = eta; mv.facets = facets; mv.context = context; mv.b = b; mv.last_b = last_b;
                 mv.counts = counts; mv.limits = limits;
                 offerManifold<S, RESAMPLE>(scene, sel, chain_found, chain, footprint, b, counts, chain_throughput, mv,
-                    stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight.weight);
+                    stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight.xyz);
             }
         }
         if (replay && skyward) {
@@ -4456,9 +4452,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var mis_pdf: float = lobe.pdf;
             if (scene.aimUsed() && aim.w > 0.0f && lobe.pdf > 0.0f) mis_pdf = unaimed;
             if ((roughGlassUsed() || scene.reliefUsed()) && bounced > 0.0f) mis_pdf = bounced;
-            if (parts && (mixed || grooved || wrong_side || bounced > 0.0f)) spectral_weight = lone;
+            if (parts && (mixed || grooved || wrong_side || bounced > 0.0f)) spectral_weight = seen_by;
             else if (parts) spectral_weight = followed(spectral_weight, wavelength, ray.unit_direction, dir, surface.smooth_n,
-                n_dot_v, material, facets, surface.random_state, lobe_index, mis_pdf);
+                n_dot_v, coldCopy(material), facets, surface.random_state, lobe_index, lobe.throughput, mis_pdf);
             if (mixed && !hair && mis_live) {
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
