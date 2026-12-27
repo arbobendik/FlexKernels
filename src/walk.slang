@@ -73,6 +73,8 @@ public static const uint NO_BOUNCE_LIMITS = 0x1F7DF7DFu;
 
 public static const uint STREAM_SELECT = 193u;
 public static const uint STREAM_MEDIUM = 320u;
+// Whether a pane's companions are looked for by rays
+public static const uint STREAM_PANE = 352u;
 // Tracking from the camera
 public static const uint STREAM_CAMERA = 384u;
 // Specular manifold sampling
@@ -415,6 +417,15 @@ __extern_cpp public struct CameraPdf {
     __extern_cpp public float pdf_dir;
 }
 #endif
+
+// The camera's ray through a point: its lens point and how far along it starts, its raster point and its density over
+// solid angle, 0 where the camera has none or tells none
+__extern_cpp public struct CameraRay {
+    __extern_cpp public float3 origin;
+    __extern_cpp public float start;
+    __extern_cpp public float2 raster;
+    __extern_cpp public float density;
+}
 
 #ifdef FK_RESTIR_PASSES
 __extern_cpp public struct ShiftJob {
@@ -1047,6 +1058,7 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
     X(float3x3, worldTriangle, (uint instance_index, uint triangle_index), "worldTriangle($0, $1)", \
         "fcptWorldTriangle($0, $1)") \
+    X(CameraRay, cameraRay, (float3 p, float3 dir), "CameraRay()", "fcptCameraRay($0, $1)") \
     X(LightBounds, lightBounds, (uint n), "lightBounds($0)", "fcptLightBounds($0)") \
     X(uint4, lightNode, (uint n), "access_light_tree(4u + 4u * $0)", "fcptLightNode($0)") \
     X(uint, lightSecond, (uint n), "access_light_tree(3u + 4u * $0).w", "fcptLightSecond($0)") \
@@ -3587,6 +3599,155 @@ public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool
     chain_throughput = float3(0.0f);
 }
 
+// Companions behind a pane, two flat smooth faces of clear glass that parts light, the camera's first two, or more, to
+// PANE_FACES, where they mirror within: without those of three mirrorings, 1 in 600, an even sky's pixels are 1 %
+// coloured at 64 samples: each λ_j reaches the point x past it, or leaves for the sky along the same way, from a raster
+// point s_j of its own. Of the densities
+//   p_j(x) = p(s_j) |ds_j / dx| T_j, T_j what its faces pass or mirror, the chance of the path's way,
+// r_j = g_j = p_j / p_h. None where s_j is off the pixel, a way misses its triangle or λ_j is reflected whole: the same
+// set for each hero, whose shares then sum to 1
+// Whether nothing stands in λ_j's own way takes rays; a = shares with all seen, b with those unseen left out,
+//   a + (b - a) / q with chance q, else a => the mean is b's, unbiased. Light past x is linear in the shares while no
+// face parts it: at the next that does, the hero goes on alone
+// x is seen along the hero's way for all three: exact for a matte x, else none where two of the ways differ by more
+// than PANE_APART of its narrowest lobe's width, by which a highlight's flank is up to 0.2 % off in colour
+static const float PANE_SIGHT = 0.125f;
+static const float PANE_APART = 0x1p-10f;
+// How far apart the ways may reach a surface, 0 for none: 4, past any two directions' distance, where its light is the
+// same to every eye
+func paneApart(m: Material) -> float {
+    var matte: bool = !(m.metallic > 0.0f) && (m.ior == 1.0f || m.specular_level == 0.0f) && !(m.transmission > 0.0f)
+        && !(m.coat > 0.0f) && all(m.sheen == float3(0.0f));
+#ifdef FK_TOON
+    matte = matte && m.diffuse_roughness == 0.0f && all(m.toon == float3(0.0f));
+#endif
+    let least: float = select(m.roughness, min(m.roughness, m.coat_roughness), m.coat > 0.0f);
+    return select(select(0.0f, PANE_APART * least * least, least >= RESTIR_ROUGHNESS), 4.0f, matte);
+}
+// Not on wgsl, whose host tells no camera rays, so that its text holds none of it
+[ForceInline] func paneUsed<S: IScene>(scene: S) -> bool {
+    __target_switch {
+    case wgsl: case glsl: return false;
+    default: return scene.dispersionUsed();
+    }
+}
+static const uint PANE_FACES = 5u;
+struct Pane { uint2 faces[PANE_FACES]; float ior; float dispersion; uint count; bool past; }
+// Whether a vertex is a pane's next face
+func paneFace<S: IScene>(scene: S, pane: Pane, HELD surface: Surface, hit: Hit, is_inside: bool) -> bool {
+    let m: Material = surface.material;
+    if (pane.past || pane.count >= PANE_FACES || hit.is_point_light != 0u || surface.skip || !dispersive(m)
+        || is_inside != (pane.count > 0u)
+        || (pane.count > 0u && (m.ior != pane.ior || m.dispersion != pane.dispersion))) return false;
+    if (m.roughness > 0.0f || m.metallic > 0.0f || m.transmission < 1.0f || m.coat > 0.0f || m.specular_level != 1.0f
+        || any(m.specular_tint != float3(1.0f)) || any(m.sheen != float3(0.0f)) || any(m.absorption != float3(1.0f))
+        || surfaceClosureCount(surface) >= 2u || dot(surface.smooth_n, surface.geometry_n) < 0.999999f) return false;
+    let n: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
+    return abs(dot(n[0], n[1])) > 0.999999f && abs(dot(n[0], n[2])) > 0.999999f;
+}
+// A ray and its derivatives by the camera direction's two coordinates
+static const float GRAZING = 0.5f;
+struct Beam { float3 p; float3 d; float3 pa; float3 pb; float3 da; float3 db; }
+// On to a triangle's plane and through it into glass of index ior or out of it, or mirrored within, T multiplied; false
+// where its cosine outside is under GRAZING or it can't pass, near which Newton's steps from another wavelength don't
+// end: asked of each wavelength's own way at each face, the camera's side too, by which a hero that goes alone is in no
+// other's shares
+func beamThrough(inout beam: Beam, tri: float3x3, ior: float, enters: bool, mirrors: bool, inout T: float) -> bool {
+    var n: float3 = normalize(cross(tri[1] - tri[0], tri[2] - tri[0]));
+    if (dot(n, beam.d) < 0.0f) n = negate(n);
+    let c: float = dot(n, beam.d);
+    let t: float = dot(tri[0] - beam.p, n) / c;
+    beam.p += t * beam.d;
+    beam.pa += t * beam.da; beam.pa -= dot(beam.pa, n) / c * beam.d;
+    beam.pb += t * beam.db; beam.pb -= dot(beam.pb, n) / c * beam.d;
+    // d' = eta d + (c' - eta c) n, c' = sqrt(1 - eta^2 (1 - c^2)) => dc' = eta^2 c / c' dc
+    let eta: float = select(ior, 1.0f / ior, enters);
+    let k: float = 1.0f - eta * eta * (1.0f - c * c);
+    let bent: float = sqrt(max(k, select(0.01f, 0.0f, mirrors)));
+    let F: float = select(1.0f, fresnel(select(bent, c, enters), 1.0f, ior), k > 0.0f);
+    T *= select(1.0f - F, F, mirrors);
+    if (mirrors) {
+        beam.d -= 2.0f * c * n;
+        beam.da -= 2.0f * dot(beam.da, n) * n;
+        beam.db -= 2.0f * dot(beam.db, n) * n;
+        return true;
+    }
+    beam.d = normalize(eta * beam.d + (bent - eta * c) * n);
+    beam.da = eta * beam.da + (eta * eta * c / bent - eta) * dot(beam.da, n) * n;
+    beam.db = eta * beam.db + (eta * eta * c / bent - eta) * dot(beam.db, n) * n;
+    return k > 0.0f && select(bent, c, enters) > GRAZING;
+}
+func withinTriangle(p: float3, tri: float3x3) -> bool {
+    let n: float3 = cross(tri[1] - tri[0], tri[2] - tri[0]);
+    return dot(cross(tri[1] - tri[0], p - tri[0]), n) >= 0.0f && dot(cross(tri[2] - tri[1], p - tri[1]), n) >= 0.0f
+        && dot(cross(tri[0] - tri[2], p - tri[2]), n) >= 0.0f;
+}
+// A wavelength's way through the pane: p_j(x), 0 for none, the camera ray and where it meets the faces, and how it
+// reaches x
+struct PaneWay { float density; float3 dir; float3 at[PANE_FACES]; float3 last; }
+// By Newton's steps from the hero's direction: x on its surface of normal m, or the direction x = m toward the sky
+func paneWay<S: IScene>(scene: S, camera: CameraRay, toward: float3, faces: float3x3[PANE_FACES], count: uint,
+    ior: float, x: float3, m: float3, sky: bool) -> PaneWay {
+    let u: float3 = normalize(cross(toward, select(float3(0.0f, 1.0f, 0.0f), float3(1.0f, 0.0f, 0.0f),
+        abs(toward.x) < 0.7f)));
+    let v: float3 = cross(toward, u);
+    var D: float3 = toward;
+    var way: PaneWay = {};
+    for (var step: uint = 0u; step < 6u; step++) {
+        let l: float = length(D);
+        let d: float3 = D / l;
+        var beam: Beam = Beam(camera.origin, d, float3(0.0f), float3(0.0f), (u - dot(d, u) * d) / l,
+            (v - dot(d, v) * d) / l);
+        var T: float = 1.0f;
+        var within: bool = true;
+        for (var k: uint = 0u; k < count; k++) {
+            within = beamThrough(beam, faces[k], ior, k == 0u, k > 0u && k + 1u < count, T) && within;
+            way.at[k] = beam.p;
+            within = within && withinTriangle(beam.p, faces[k]);
+        }
+        way.dir = d; way.last = beam.d;
+        var off: float3 = beam.d - x;
+        var a: float3 = beam.da;
+        var b: float3 = beam.db;
+        var reach: float = 1.0f;
+        if (!sky) {
+            let c: float = dot(beam.d, m);
+            reach = dot(x - beam.p, m) / c;
+            off = beam.p + reach * beam.d - x;
+            a = beam.pa + reach * a; a -= dot(a, m) / c * beam.d;
+            b = beam.pb + reach * b; b -= dot(b, m) / c * beam.d;
+        }
+        let area: float = dot(cross(a, b), m);
+        if (step < 5u) {
+            D -= (dot(cross(off, b), m) * u + dot(cross(a, off), m) * v) / area;
+            continue;
+        }
+        // p(s) d omega = p(s) |D|^-3 da db, dx = |area| da db
+        let seen: CameraRay = scene.cameraRay(camera.origin, d);
+        if (dot(off, off) < 1e-8f * reach * reach && reach > 0.0f && all(floor(seen.raster) == floor(camera.raster))
+            && within)
+            way.density = seen.density * T / (l * l * l * abs(area));
+    }
+    return way;
+}
+// Whether a wavelength's way meets the pane's faces, then x's triangle, or the sky, and nothing else
+[noinline] func paneSeen<S: IScene>(scene: S, pane: Pane, way: PaneWay, camera: CameraRay, x: Hit, kind: uint) -> bool {
+    var from: Hit = noHit();
+    var ray: Ray = Ray(camera.origin + camera.start * way.dir, way.dir);
+    for (var k: uint = 0u; k <= pane.count; k++) {
+        let hit: Hit = scene.traverseInstanceBVH(ray, true, POW32, true, from, k == 0u,
+            select(kind, KIND_CAMERA, k == 0u), 0.0f);
+        var face: uint2 = uint2(x.instance_index, x.triangle_index);
+        if (k < pane.count) face = pane.faces[k];
+        if (hit.instance_index != face.x || (face.x != UINT_MAX
+            && (hit.triangle_index != face.y || hit.is_point_light != 0u))) return false;
+        from = hit;
+        if (k < pane.count) ray.origin = way.at[k];
+        if (k + 1u < pane.count) ray.unit_direction = normalize(way.at[k + 1u] - way.at[k]);
+        else ray.unit_direction = way.last;
+    }
+    return true;
+}
 // The λ a path takes past dispersive glass: by its seed, or by u where r.w is - u, that of the pixel and frame it is
 // replayed in: f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ) => (λ, p(λ))
 func pathWavelength(r: Reservoir) -> float2 {
@@ -3666,7 +3827,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         spectral_weight = spectrumAlone(wave_weight);
         if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight = spectrumAlone(float3(1.0f)); }
         else if ((asuint(wavelength) >> 31u) != 0u) {
-            spectral_weight = float4(abs(wavelength), wave_weight);
+            spectral_weight = float4(wave_weight.x, abs(wavelength), wave_weight.yz);
             wavelength = pathWavelength(r).x;
         }
     } else
@@ -3774,11 +3935,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #ifdef FK_WAVE
         if (b >= wave.stop) {
             // With companions, whose wavelengths and its own its seed tells, their r and g in place of both, a sign on the
-            // first, 0 too
+            // second r, 0 too
             wave_weight = spectral_weight.xyz;
             if (scene.dispersionUsed() && companied(spectral_weight)) {
-                wavelength = asfloat(asuint(spectral_weight.x) | 0x80000000u);
-                wave_weight = spectral_weight.yzw;
+                wavelength = asfloat(asuint(spectral_weight.y) | 0x80000000u);
+                wave_weight = spectral_weight.xzw;
             }
 #define WAVE_SAVE(T, n) wave.s.n = n;
             WAVE_LOCALS(WAVE_SAVE)
