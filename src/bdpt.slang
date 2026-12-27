@@ -2002,6 +2002,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let saved_gr: float = surfaceGroove(joining.surface);
         let saved_off: float = joining.surface.geometry_offset;
         if (bdptRelief()) reliefMet(joining.surface, in_dir, true);
+        // SMS solves a caster by the side its bump paints alone (reliefLeaving)
+        let mirrored: bool = scene.manifoldUsed() && bdptRelief() && any(joining.surface.smooth_n != saved_sn);
         var eta: float2 = wavelengthEta(joining.surface.material, dot(joining.surface.smooth_n, - in_dir), hero);
         var material: Material = joining.surface.material;
         var total: float = 1.0f;
@@ -2183,7 +2185,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             let refracting: bool = material.transmission > 0.0f && material.ior != 1.0f;
             if (unsolved || bounced > 0.0f) manifold_state = 0u;
             else if (at_caster) {
-                if (manifold_state >= 1u && manifold_state <= MANIFOLD_CHAIN && material.roughness == 0.0f
+                if (manifold_state >= 1u && manifold_state <= MANIFOLD_CHAIN && !mirrored && material.roughness == 0.0f
                     && sampled.lobe == select(LOBE_REFLECT, LOBE_REFRACT, refracting)) {
                     trail.at[manifold_state - 1u] = ManifoldPoint(hit.uv, hit.instance_index, hit.triangle_index);
                     manifold_state++;

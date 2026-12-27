@@ -29,7 +29,8 @@
 // its lamp, past a clear body, its image known; F a flat matte sheet of 1 along no axis, 1e-4 below a tinted pane under
 // an even sky, lifted by its corners; Y a matte plate below a rectangle lying in a tilted black ceiling of edge 100,
 // met in single precision; Z a plate below a clear pane and right above that a soft lamp, its image known; 0 a's walls
-// with bumps of 35 degrees, one glossy, one clear coated, and a lamp without size; 5 a's box open to a sky
+// with bumps of 35 degrees, one glossy, one clear coated, and a lamp without size, and beside it a matte floor under
+// smooth glass of a normal leaning by 30 degrees, by High Fidelity Caustics against rays alone; 5 a's box open to a sky
 // dimmer by the clear panes on the way to it, two of them before the camera; 6 two spot lamps and a soft one.
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
@@ -262,6 +263,14 @@ static Camera camera = BOX_CAMERA;
 static double margin = 1e-4;
 static bool single = false;  // Whether rays meet triangles in single precision, as a graphics card's
 static float lift = 1e-4f;  // Of a ray's start off its surface, below 0 the kernels' by its corners (geometryOffset)
+static void endScene() {
+    offsets.push_back(uint32_t(tris.size()));
+    boxes.clear();
+    for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+    offsets.pop_back();
+    if (sky_w) buildSkyCdf();
+    buildLightTree();
+}
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f, single = strchr("LMPY", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
@@ -703,12 +712,7 @@ static void buildScene(char id) {
         }
     }
     for (Tri& t : tris) for (V* p : {&t.a, &t.b, &t.c}) *p = *p + V(at, at, at);
-    offsets.push_back(uint32_t(tris.size()));
-    boxes.clear();
-    for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
-    offsets.pop_back();
-    if (sky_w) buildSkyCdf();
-    buildLightTree();
+    endScene();
 }
 
 // ---- Light tree over the emitters, emissive triangles and lamps, depth first: first child n + 1, second
@@ -1711,6 +1715,54 @@ static int heard(uint32_t spp) {
     }
     return failed;
 }
+// Smooth glass whose normals lean, a groove, over a matte floor in it, lit from above: the floor's light by High Fidelity
+// Caustics, which solve the side painted alone, and by the camera's rays for the other, as by those rays alone
+static bool caustics = false;
+bool fcptManifoldUsed() { return caustics; }
+bool fcptManifoldNormalUsed() { return caustics; }
+bool HookScene_isManifoldCaster_0(Hit hit) { return caustics && hit.is_point_light == 0 && tris[hit.triangle_index].instance == 0; }
+Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t, uint32_t triangle) {
+    const V n = tris[triangle].n;
+    return Matrix<float, 3, 3>(n.x, n.y, n.z, n.x, n.y, n.z, n.x, n.y, n.z);
+}
+Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit hit, float) {
+    const V n = tris[hit.triangle_index].na;
+    return Matrix<float, 4, 4>(n.x, n.y, n.z, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+Surface HookScene_manifoldSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, float) {
+    return HookScene_surfaceAtPath_0(hit, point, state, 0, 0, 0, dir, V2(-1, -1));
+}
+Hit HookScene_sampleManifoldCaster_0(V, V, V u) {
+    const float r = sqrtf(u.y);
+    return Hit{V2(r * (1 - u.z), r * u.z), 0, u.x < 0.5f ? 0u : 1u, 0, 1};
+}
+V HookScene_manifoldSegment_0(Ray ray, float l, V*, U2*, uint32_t, uint32_t, uint32_t, bool surface, float, float, Hit left, Hit) {
+    return intersect(ray, l, surface, left).instance_index == NONE ? ONE : ZERO;
+}
+V HookScene_manifoldCallable_0(ManifoldVertex_0 v, uint32_t seed, V throughput, V spectral_weight) {
+    return manifold_hook(v, seed, throughput, spectral_weight);
+}
+bool HookScene_manifoldRefound_0(ManifoldTrail_0 trail, V light, Hit lit, uint32_t seed) {
+    return manifold_refound_hook(trail, light, lit, seed);
+}
+static int groovedGlass() {
+    const uint32_t spp = 256;
+    buildScene('a');
+    tris.clear(), offsets.clear(), relief = true;
+    const auto level = [&](uint32_t instance, float half, float z, const Material& m, float up) {
+        addQuad(instance, V(-half, -half, z), V(half, -half, z), V(half, half, z), V(-half, half, z), m, V(0, 0, up));
+    };
+    level(0, 6, 0, glass(1.5f), 1), level(1, 6, -1, lambert(V(0.8f, 0.8f, 0.8f)), 1), level(2, 6, 5, lambert(ZERO, 1), -1);
+    for (Tri& t : tris) if (t.instance == 0) t.na = t.nb = t.nc = V(0.5f, 0, 0.8660254f);
+    endScene();
+    const Image due = render(1, spp);
+    caustics = true;
+    const Image image = render(1, spp);
+    caustics = relief = false;
+    const double error = sqrt(due.whole[0].se() * due.whole[0].se() + image.whole[0].se() * image.whole[0].se());
+    return line("bdpt grooved glass, caustics", image.whole[0].mean(), error, due.whole[0].mean(),
+        due.whole[0].mean() > 0 && fabs(image.whole[0].mean() - due.whole[0].mean()) < 3 * error);
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -1744,7 +1796,8 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
+    int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0)
+        + (mode == "compare" && BDPT_STRATEGY == 0 && scenes.find('0') != std::string::npos ? groovedGlass() : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
         if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", scene) == nullptr) {
