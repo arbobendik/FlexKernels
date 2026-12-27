@@ -75,7 +75,8 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (float3  manifold_hook|bool manifold_refound_hook)\(/static __device__ \1(/' $@
 	sed -i -E 's/^__device__ (__noinline__ float3  glassToward)\(/static __device__ \1(/' $@
 	case $@ in *-restir/*) sed -i -E 's/^__device__ (float childShare|uint pickChild|float importance)\(/__device__ __forceinline__ \1(/' $@;; esac
-	case $@ in */pathtracer.cuh|*/regen.cuh) sed -i -E 's/^static __device__ (Shift walkPaths_0)\(/static __device__ __forceinline__ \1(/; s/^__device__ (Shift walk(_regen)?_hook)\(/__device__ __forceinline__ \1(/' $@;; \
+	case $@ in */pathtracer.cuh|*/regen.cuh) sed -i -E 's/^static __device__ (Shift walkPaths_0)\(/static __device__ __forceinline__ \1(/; s/^__device__ (Shift walk(_regen)?_hook)\(/__device__ __forceinline__ \1(/' $@; \
+		case $@ in */pathtracer.cuh) sed -i -E 's/^static __device__ __noinline__ (void mixLobes_0)\(/static __device__ __forceinline__ \1(/' $@;; esac;; \
 		*/wave.cuh) sed -i -E 's/^static __device__ (__noinline__ )?(void wave_[0-9]+)\(/static __device__ __forceinline__ \2(/; s/^__device__ (void wave_hook)\(/__device__ __forceinline__ \1(/; s/^static __device__ (__noinline__ )?((float3  (facetsToward_0|glassToward)|SampleBSDF bounceOn_[01]|void mixLobes_0)\()/static __device__ __forceinline__ \2/' $@;; esac
 	echo '#undef Matrix' >> $@
 	case '$(SLANGFLAGS)' in *-DFK_WAVE=1*) sed -i '1i #define FK_WAVE 1' $@; \
