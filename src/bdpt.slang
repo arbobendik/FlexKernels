@@ -211,7 +211,8 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
             wavelength, refracted, faced.random_state, terms, pdfs, density, rough);
     } else {
         BSDF(in_dir, out_dir, faced.smooth_n, faced.material, eta.x, eta.y, refracted,
-            drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state), faced.random_state, terms, pdfs);
+            pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength), faced.random_state,
+            terms, pdfs);
         for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
         metalGlossy(faced.material, terms, pdfs);
     }
@@ -271,7 +272,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     if (bdptRelief() && reliefStops(faced, out_dir)) return float3(0.0f);
     let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
     return facetsToward(in_dir, out_dir, faced, wavelength, eta, refracted,
-        drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state),
+        pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength),
         select(1.0f, direct, direct > 0.0f), direct > 0.0f, false);
 }
 
@@ -282,7 +283,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
     if (surfaceGroove(faced) == 0.0f) return float3(0.0f);
-    let facets: Facets = drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state);
+    let facets: Facets = pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength);
     return reliefToward(in_dir, out_dir, faced, wavelength, eta, facets, select(1.0f, density, density > 0.0f),
         density > 0.0f, false, hidden);
 }
@@ -1070,7 +1071,8 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     var throughputs: float3[6];
     var pdfs: float[6];
     BSDF(- o, y.l, camera.smooth_n, material, eta.x, eta.y, refracted,
-        drawFacets(- o, camera.smooth_n, material, camera.random_state), camera.random_state, throughputs, pdfs);
+        pathFacets(- o, camera.smooth_n, material, camera.random_state, wavelength), camera.random_state,
+        throughputs, pdfs);
     return select(float3(0.0f), throughputs[slot] * pdfs[slot], pdfs[slot] > 0.0f) * total * reweigh / sampled.pdf
         * cos_out / cos_l;
 }
@@ -1322,7 +1324,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             picked = pick.index;
             picked_weight = closureWeight(surfaceClosureOffset(surface), pick.index);
         } else {
-            facets = drawFacets(in_dir, surface.smooth_n, material, state);
+            facets = pathFacets(in_dir, surface.smooth_n, material, state, hero);
             picked = 0u;
             picked_weight = 1.0f;
         }
@@ -1446,7 +1448,7 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
     if (bdptHairy(scene, surface)) return hairLight(scene, surface, in_dir, light, competing);
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    let facets: Facets = drawFacets(in_dir, faced.smooth_n, faced.material, faced.random_state);
+    let facets: Facets = pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength);
     var terms: float3[6];
     var pdfs: float[6];
     return towardLobes(false, bdptRelief(), bdptRelief(), false, in_dir, light.dir, faced, wavelength, eta,
@@ -1457,8 +1459,8 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
     is_inside: bool, competing: bool, depth: uint) -> float3 {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    return skySeen(scene, in_dir, dir, faced, wavelength, eta, is_inside, drawFacets(in_dir, faced.smooth_n,
-        faced.material, faced.random_state), pdf, competing, depth, 6u);
+    return skySeen(scene, in_dir, dir, faced, wavelength, eta, is_inside, pathFacets(in_dir, faced.smooth_n,
+        faced.material, faced.random_state, wavelength), pdf, competing, depth, 6u);
 }
 
 // s = 1 at the camera vertex z_t, the last scattering vertex: the light tree's sample and the sky's, each kind of
@@ -2023,7 +2025,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             facets = picked.facets;
             eta = picked.eta;  // The picked closure's own IOR's
         } else {
-            facets = drawFacets(in_dir, joining.surface.smooth_n, material, joining.surface.random_state);
+            facets = pathFacets(in_dir, joining.surface.smooth_n, material, joining.surface.random_state, hero);
         }
         var sampled: SampleBSDF = SampleBSDF();
         if (total > 0.0f) sampled = sampleBSDF(in_dir, joining.surface.smooth_n, material, eta.x, eta.y, facets,
