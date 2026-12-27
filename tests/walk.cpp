@@ -1133,11 +1133,9 @@ static void behindParting(int& failed) {
     fkBounceLimits = limits, cdf = subsurface = seen = summing = false;
 }
 
-// Two saturated balls of glass that parts light in line before a lamp, met past fog or a diffuse wall: the three colours of
-// a path from there on and their parts bring what every path's parts bring, summed and by the resampled sample, whose light
-// past its reconnection is of one wavelength; parting next to none, what plain glass brings, path by path, but for as little
-// as the parting itself. Then kept paths moved to a pixel that
-// sees another colour first, a wall's or thin glass's: they bring there what its own path of the same seed does, whether
+// Two saturated balls of glass that parts light in line before a lamp, met past fog or a diffuse wall: a path's one
+// wavelength from there on brings what three colours and their parts brought, summed and by the resampled sample, and what
+// glass of each wavelength's index does. Then kept paths moved to a pixel that sees another colour first, a wall's or thin glass's: they bring there what its own path of the same seed does, whether
 // it meets the glass before its reconnection, at it or past it
 static void widelyScattered(int& failed) {
     const V camera(0, 0, 3);
@@ -1156,12 +1154,10 @@ static void widelyScattered(int& failed) {
         r.seed = hash(5 * i + 2), r.path = stratumOf(i);
         Selection sel = {};
         sel.random_state = hash(5 * i + 3), sel.sums = !chosen;
-        const float end = walk_hook(dom, r, false, 1, &sel).jac;
+        walk_hook(dom, r, false, 1, &sel);
         kept = finalize(sel, 1);
         color = sel.glow + (chosen ? kept.w > 0 ? scaled(kept.f, kept.w) : ZERO : sel.color);
-        const Parts parts = partsPast(dom, r, end, i, sel);
-        color = color + parts.color + parts.glow;
-        return end;
+        return r;
     };
     const float before[] = {sky, sun_intensity};
     const V sun_before = sun_pos;
@@ -1173,32 +1169,31 @@ static void widelyScattered(int& failed) {
     Domain dom;
     for (const int past_wall : {0, 1}) {
         camera_fog = past_wall ? none : fog;
-        for (const char* way : {"summed", "resampled", "parting 1e-5 less plain"}) {
-            const bool chosen = way[0] == 'r', least = way[0] == 'p';
+        for (const char* way : {"summed", "resampled", "less one index a path"}) {
+            const bool chosen = way[0] == 'r', least = way[0] == 'l';
             const int N = least ? 1 << 19 : 1 << 20;
             double sums[3] = {}, squares[3] = {};
-            int with_parts = 0;
             for (int i = 0; i < N; i++) {
                 const Random u = pcg(hash(5 * i + 1)), v = pcg(u.state);
                 const V dir = normv(V((u.value - 0.5f) * 0.4f, (v.value - 0.5f) * 0.4f, -1));
                 Reservoir kept;
                 V y, plain = ZERO;
-                room(least ? 1e-5f : 0.1f, 0);
-                with_parts += walked(i, dir, chosen, dom, kept, y) > 0;
-                if (least) room(0, 0), walked(i, dir, chosen, dom, kept, plain);
+                room(0.1f, 0);
+                const Reservoir r = walked(i, dir, chosen, dom, kept, y);
+                if (least) plain = oneIndex(dom, r);
                 for (int c = 0; c < 3; c++) sums[c] += double(y[c] - plain[c]) / N,
                     squares[c] += double(y[c] - plain[c]) * (y[c] - plain[c]) / N;
             }
-            bool wrong = !with_parts;
+            bool wrong = false;
             printf("glass past %s, %s:", past_wall ? "a wall" : "fog", way);
             for (int c = 0; c < 3; c++) {
                 const double se = sqrt((squares[c] - sums[c] * sums[c]) / N), due = least ? 0 : dues[past_wall][c];
-                wrong |= !(fabs(sums[c] - due) < 4 * hypot(se, least ? 1e-5 * dues[past_wall][c] : errors[past_wall][c])
+                wrong |= !(fabs(sums[c] - due) < 4 * hypot(se, least ? 0 : errors[past_wall][c])
                     && se < 0.02 * dues[past_wall][c]);
                 printf(least ? " %.1e +- %.1e of %.0f," : " %.5f +- %.5f of %.5f,", sums[c], se, due);
             }
             failed += wrong;
-            printf(" %d with parts%s\n", with_parts, wrong ? "  FAILED" : "");
+            printf("%s\n", wrong ? "  FAILED" : "");
         }
     }
     long alike[4] = {}, differ[4] = {}, lost = 0;
@@ -1224,11 +1219,11 @@ static void widelyScattered(int& failed) {
             differ[x.path >> 23 & 3] += moved.jac > 0 && !(off <= 2e-3f * (fabsf(y.f[0]) + fabsf(y.f[1]) + fabsf(y.f[2])));
         }
     }
-    // But few that meet the first ball again, whose colour was another; none of one wavelength before its reconnection
-    bool wrong = lost > 0 || alike[1];
-    for (const int k : {0, 2, 3}) wrong |= alike[k] < 1000 || differ[k] > 2e-4 * alike[k];
+    // But few that meet the first ball again, whose colour was another
+    bool wrong = lost > 0 || alike[2];
+    for (const int k : {0, 1, 3}) wrong |= alike[k] < 1000 || differ[k] > 2e-4 * alike[k];
     failed += wrong;
-    printf("moved to another first colour: %ld by no parting glass, %ld of one wavelength, %ld of none past such glass, %ld with it "
+    printf("moved to another first colour: %ld by no parting glass, %ld of one wavelength, %ld of none past such glass, %ld of one "
         "past the reconnection; %ld not moved, %ld %ld %ld %ld differ%s\n", alike[0], alike[1], alike[2], alike[3], lost,
         differ[0], differ[1], differ[2], differ[3], wrong ? "  FAILED" : "");
     sky = before[0], sun = false, sun_pos = sun_before, sun_intensity = before[1];
@@ -1256,7 +1251,7 @@ static void companions(int& failed) {
             const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
             for (const uint32_t alone : {0u, 1u}) {
                 Reservoir r = {};
-                r.seed = hash(5 * i + 2 + alone), r.path = stratumOf(i);
+                r.seed = hash(5 * i + 2 + alone);
                 Selection sel = {};
                 sel.sums = true;
                 const Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
@@ -1337,7 +1332,7 @@ static void pastShadowless(int& failed) {
 }
 
 // A clear film behind a shell of glass that parts light, half covering or half a clear closure's: a quarter of the paths pass
-// both its sides straight, each told once, not again by its part of one wavelength
+// both its sides straight, each told once
 static void clearFilm(int& failed) {
     const V camera(0, 0, 3);
     Material glass = dielectric(1.5f);
@@ -1349,8 +1344,6 @@ static void clearFilm(int& failed) {
         scene = {{ZERO, 1, false, glass, mixed ? 1 : 0.5f, false, {ZERO, ZERO}}};
         closure_count = mixed ? 2 : 0, film_share = 0;
         const int N = 1 << 16;
-        double again = 0;
-        int parts = 0;
         for (int i = 0; i < N; i++) {
             const V dir = normv(V(0.05f, 0.1f, -3));
             const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
@@ -1359,16 +1352,13 @@ static void clearFilm(int& failed) {
             path.seed = hash(3 * i + 1), path.path = stratumOf(i);
             Selection sel = {};
             sel.sums = true;
-            const float end = walk_hook(dom, path, false, 1, &sel).jac;
-            const double before = film_share;
-            partsPast(dom, path, end, i, sel);
-            again += film_share - before, parts += end > 0;
+            walk_hook(dom, path, false, 1, &sel);
         }
         const double share = film_share / N;
-        const bool wrong = !(fabs(share - 0.25) < 4 * sqrt(0.25 * 0.75 / N)) || again != 0 || parts == 0;
+        const bool wrong = !(fabs(share - 0.25) < 4 * sqrt(0.25 * 0.75 / N));
         failed += wrong;
-        printf("clear film past a shell that parts light, half %s: %.4f of 0.25, %.4f of it by parts, %d of %d with parts%s\n",
-            mixed ? "clear by a mix" : "covering", share, again / N, parts, N, wrong ? "  FAILED" : "");
+        printf("clear film past a shell that parts light, half %s: %.4f of 0.25%s\n",
+            mixed ? "clear by a mix" : "covering", share, wrong ? "  FAILED" : "");
     }
     film = false, closure_count = 0;
 }
@@ -2874,17 +2864,14 @@ int main(int argc, char** argv) {
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on", &mixed);
     regen_restir = false;
-    // A sample past dispersive glass goes on by parts (DISPERSION_EVERY): the same ones by each of the three, a hollow
-    // smooth sphere whose wall the colours leave side by side, before a solid one they part in
+    // Past dispersive glass a path takes one wavelength, the same by each of the three: a hollow smooth sphere whose wall the
+    // colours leave side by side, before a solid one they part in
     Material wall = dielectric(1.2f), prism = dielectric(1.5f);
     wall.dispersion = prism.dispersion = 0.1f, prism.roughness = 0.1f;
     const std::vector<Shape> parted = {{center, 1, false, wall, 1, false, none}, {center, 0.95f, true, wall, 1, false, none},
         {V(0, -0.2f, -2.5f), 1.2f, false, prism, 1, false, none}, {V(0, 0, -6), 2.5f, false, lambert(0.7f, 0), 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
     failed += regenerated(center, none, " past dispersive glass", &parted);
-    parts_apart = true, turns_from = RF;
-    failed += regenerated(center, none, " past dispersive glass, its parting apart", &parted);
-    parts_apart = false;
     failed += waved(center, none, " past dispersive glass", &parted);
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on past dispersive glass", &parted);
@@ -2902,62 +2889,41 @@ int main(int argc, char** argv) {
     failed += waved(center, none, " with ReSTIR on past rough dispersive glass", &frosted);
     regen_restir = false;
     {
-        // and in the mean what one path at each sample's wavelength brings, by channel, over grey surfaces
-        double sums[2][3] = {}, squares[3] = {};
-        int kinds[3] = {}, bad = 0;
+        // and in the mean what glass of each path's one index brings, by channel, over grey surfaces, also along the axis of
+        // a smooth wall, which leaves the colors side by side, and through a rough one
+        int bad = 0;
         bounces = 12;
         const int N = 1 << 17;
-        // Then along the axis of a smooth wall, which leaves the colors exactly side by side, into glass they part in, and
-        // through a rough wall, past which no sample has parts but the few that met something diffuse first
         for (const int way : {0, 1, 2}) {
             const bool along = way == 1, rough = way == 2;
             scene = rough ? frosted : parted;
             if (along) scene[2].center = V(0.6f, -0.5f, -2.5f);
-            memset(sums, 0, sizeof sums), memset(squares, 0, sizeof squares), memset(kinds, 0, sizeof kinds);
+            double sums[2][3] = {}, squares[3] = {};
             for (int i = 0; i < N; i++) {
                 Domain dom;
                 if (along) {
                     const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, V(0, 0, -1)}, true, 1e30f, true, NO_HIT, true);
                     dom = {camera, camera + V(0, 0, -hit.distance), hit};
-                } else HookScene_storedDomainInitial_0(Vector<int32_t, 2>(i % (RW - 1), i / RW % (RH - 1)), hash(2 * i), &dom);
-                const auto part = [&](uint32_t bits, V& color) {
-                    Reservoir r = {};
-                    r.seed = hash(2 * i + 1), r.path = bits << 23 | stratumOf(i);
-                    Selection sel = {};
-                    sel.sums = true;
-                    const float end = dom.hit.instance_index == 0xFFFFFFFFu ? 0 : walk_hook(dom, r, false, 1, &sel).jac;
-                    color = sel.color + sel.glow;
-                    return int(end);
-                };
-                V plain, at;
-                const int end = part(0, plain);
-                part(2, at);
-                kinds[end]++;
-                const float n = end == 2 ? 1 : end == 1 && i / 128 % 4 == 0 ? 4 : 0;
+                } else if (!HookScene_storedDomainInitial_0(Vector<int32_t, 2>(i % (RW - 1), i / RW % (RH - 1)), hash(2 * i), &dom))
+                    continue;
                 Reservoir r = {};
-                r.seed = hash(2 * i + 1), r.path = stratumOf(i);
-                const Vector<float, 2> drawn = pathWavelength_0(&r);
-                const V flat = pathColor(plain, scaled(wavelengthWeights(drawn.x), 1 / drawn.y), drawn.x);
-                for (int c = 0; c < 3; c++) {
-                    const double y = plain[c] + n * (at[c] - flat[c]);
-                    sums[0][c] += y, sums[1][c] += at[c], squares[c] += (y - at[c]) * (y - at[c]);
-                }
+                r.seed = hash(2 * i + 1);
+                Selection sel = {};
+                sel.sums = true;
+                walk_hook(dom, r, false, 1, &sel);
+                const V y = sel.color + sel.glow, at = oneIndex(dom, r);
+                for (int c = 0; c < 3; c++) sums[0][c] += y[c], sums[1][c] += at[c], squares[c] += (y[c] - at[c]) * (y[c] - at[c]);
             }
             for (int c = 0; c < 3; c++) {
                 const double off = (sums[0][c] - sums[1][c]) / N, se = sqrt(squares[c] / N - off * off) / sqrt(N);
-                const bool ok = fabs(off) < 4 * se && se < 0.01 * sums[1][c] / N;
+                const bool ok = fabs(off) <= 4 * se && se < 0.01 * sums[1][c] / N;
                 bad += !ok;
-                printf("dispersion apart%s, channel %d: %.5f, at each wavelength %.5f, off %.5f +- %.5f%s\n",
+                printf("dispersion%s, channel %d: %.5f, by glass of one index %.5f, off %.5f +- %.5f%s\n",
                     along ? " along a wall's normal" : rough ? " past a rough wall" : "", c, sums[0][c] / N,
                     sums[1][c] / N, off, se, ok ? "" : "  FAILED");
             }
-            const bool wrong = rough ? kinds[0] < 0.99 * N : kinds[1] == 0 || kinds[2] == 0;
-            bad += wrong;
-            printf("paths by no dispersive glass or one wavelength %d, side by side %d, parted %d%s\n", kinds[0], kinds[1], kinds[2],
-                wrong ? "  FAILED" : "");
         }
-        // Paths kept in three colors replayed onto their own domains: the same f, reconnected or not
-        // and those of one wavelength from a rough wall on
+        // Kept paths replayed onto their own domains: the same f, reconnected or not
         int replayed[4] = {}, differ = 0, of_one = 0;
         for (int i = 0; i < 1 << 16; i++) {
             const bool rough = i >> 15;
@@ -2968,7 +2934,8 @@ int main(int argc, char** argv) {
             r.seed = hash(2 * i + 1), r.path = stratumOf(i);
             Selection sel = {}, none_kept = {};
             sel.random_state = hash(3 * i + 7);
-            if ((walk_hook(dom, r, false, 1, &sel).jac > 0) == rough || !(sel.w_sum > 0)) continue;
+            walk_hook(dom, r, false, 1, &sel);
+            if (!(sel.w_sum > 0)) continue;
             const Reservoir kept = finalize(sel, 1);
             const Shift shift = walk_hook(dom, kept, true, 1, &none_kept);
             replayed[kept.path >> 10 & 3]++, of_one += (kept.path >> 23 & 3) == 1;
