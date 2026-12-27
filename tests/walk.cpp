@@ -584,23 +584,6 @@ Vector<float, 4> HookScene_majorantCells_0(uint32_t filling, V p) {
 }
 float HookScene_majorantCell_0(uint32_t, uint32_t cell) { return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2)); }
 
-// The stratum of sample i's wavelength in its path, as beginPath sets it, without which all would draw in the first
-static uint32_t stratumOf(uint32_t i) { return (i * 79u % 128) << 25; }
-// Past dispersive glass what nextPart adds to the light of sample i's path of three colours, sel's, once that ended as end
-// tells: n times its path of one wavelength less the first one's light at that wavelength, the glow apart
-struct Parts { V color = ZERO, glow = ZERO; };
-static Parts partsPast(const Domain& dom, Reservoir path, float end, int i, const Selection& sel) {
-    if (!(end == 2 || (end == 1 && i / 128 % 4 == 0))) return {};
-    path.path = 2u << 23 | stratumOf(i);
-    Selection at = {};
-    at.sums = true;
-    walk_hook(dom, path, false, 1, &at);
-    const Vector<float, 2> drawn = pathWavelength_0(&path);
-    const V weight = scaled(wavelengthWeights(drawn.x), 1 / drawn.y);
-    const float n = end == 2 ? 1 : 4;
-    return {scaled(at.color - pathColor(sel.color, weight, drawn.x), n), scaled(at.glow - pathColor(sel.glow, weight, drawn.x), n)};
-}
-
 // What a path of r's seed brings by glass that parts nothing, of the index that seed's wavelength has: the light at that
 // wavelength, whose mean is the scene's
 static V oneIndex(const Domain& dom, const Reservoir& r) {
@@ -661,22 +644,21 @@ static double furnace(const char* name, V camera, V aim, float angle, double tru
         const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
         Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
         Reservoir path = {};
-        path.seed = hash(3 * i + 2), path.path = stratumOf(i);
+        path.seed = hash(3 * i + 2);
         Selection sel = {};
         sel.random_state = hash(3 * i + 3);
         sel.sums = summing;
         segment_start = camera;
-        const float end = walk_hook(dom, path, false, 1, &sel).jac;
+        walk_hook(dom, path, false, 1, &sel);
         misfits += dotv(handed_direction, dir) < 1 - 1e-6f
             || fabsf(handed_distance - hit.distance) > 1e-5f * hit.distance;
-        const Parts parts = partsPast(dom, path, end, i, sel);
         const Reservoir kept = finalize(sel, 1);
         if (keeping) keeping->push_back({dom, kept});
         for (int k = 0; k < 3; k++) digested(sel.color[k]), digested(kept.f[k]), digested(sel.r.radiance[k]);
         digested(kept.w);
         through += exp(-absorbs * hit.distance);
         for (int k = 0; k < 3; k++) {
-            const double y = parts.color[k] + parts.glow[k] + (resampled ? kept.f[k] * kept.w : sel.color[k])
+            const double y = (resampled ? kept.f[k] * kept.w : sel.color[k])
                 + (seen ? sel.glow[k] : 0);
             sum[k] += y, sum2[k] += y * y;
             if (furnace_ys && k == furnace_channel) furnace_ys->push_back(y);
@@ -745,20 +727,10 @@ bool HookScene_restirUsed_0() { return regen_restir; }
 bool fcptRegenerates() { return regen; }
 uint32_t HookScene_takeItem_0() { return next_item < RP * RS ? next_item++ : 0xFFFFFFFFu; }
 void HookScene_storePathColor_0(uint32_t item, Vector<float, 4> color) { item_colors[item] = color, item_stores[item]++; }
-// Light's parting in a sum of the host's own, every fourth sample of the view that began at sample turns_from a turn
-static bool parts_apart = false;
-static uint32_t turns_from = 0;
-static Vector<float, 4> item_partings[RP * RS];
-static V film_parting = ZERO;
-static float film_turns = 0;
-bool fcptPartsApart() { return parts_apart; }
-uint32_t HookScene_partingTurn_0(uint32_t k) { return (k - turns_from) % 4 ? 0xFFFFFFFFu : (k - turns_from) / 4; }
-void HookScene_addParting_0(Vector<int32_t, 2> p, Vector<float, 4> parting) {
-    if (filming) { film_parting = film_parting + V(parting.x, parting.y, parting.z), film_turns += parting.w; return; }
-    auto& sum = item_partings[(regen_frame - RF) * RP + p.y * RW + p.x];
-    sum = Vector<float, 4>(sum.x + parting.x, sum.y + parting.y, sum.z + parting.z, sum.w + parting.w);
-}
-void HookScene_storeParting_0(uint32_t item, Vector<float, 4> parting) { item_partings[item] = parting; }
+bool fcptPartsApart() { return false; }
+uint32_t HookScene_partingTurn_0(uint32_t) { return 0xFFFFFFFFu; }
+void HookScene_addParting_0(Vector<int32_t, 2>, Vector<float, 4>) {}
+void HookScene_storeParting_0(uint32_t, Vector<float, 4>) {}
 bool fcptForesees(uint32_t) { return false; }
 void HookScene_foretell_0(uint32_t, bool) {}
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
@@ -819,13 +791,12 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
     if (shapes) scene = *shapes;
     bounces = 6;
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
-    memset(item_reservoirs, 0, sizeof item_reservoirs), memset(item_partings, 0, sizeof item_partings);
+    memset(item_reservoirs, 0, sizeof item_reservoirs);
     for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
         for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
-    Vector<float, 4> own[RP * RS], own_partings[RP * RS];
+    Vector<float, 4> own[RP * RS];
     Reservoir own_r[RP * RS];
     memcpy(own, item_colors, sizeof own), memcpy(own_r, item_reservoirs, sizeof own_r);
-    memcpy(own_partings, item_partings, sizeof own_partings), memset(item_partings, 0, sizeof item_partings);
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
     memset(item_reservoirs, 0, sizeof item_reservoirs);
     int launches = 0, suspended = 0;
@@ -840,7 +811,6 @@ static int waved(V center, const Medium& clear, const char* what, const std::vec
     int unequal = 0, stores = 0;
     for (unsigned i = 0; i < RP * RS; i++)
         unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0
-            || memcmp(&own_partings[i], &item_partings[i], sizeof own_partings[i]) != 0
             || (regen_restir && memcmp(&own_r[i], &item_reservoirs[i], sizeof own_r[i]) != 0), stores += item_stores[i] > 1;
     const bool ok = unequal == 0 && stores == 0 && suspended > 0;  // Paths resumed, else nothing was tested
     printf("wavefront%s: %d of %u pixels' colours unequal to restir_initial's, %d stored twice, %d resumptions%s\n", what,
@@ -856,15 +826,10 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     if (shapes) scene = *shapes;
     bounces = most, walk_calls = 0;
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);  // Of a row before
-    memset(item_partings, 0, sizeof item_partings);
     for (regen_frame = RF; regen_frame < RF + RS; regen_frame++)
         for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
-    Vector<float, 4> own[RP * RS], own_partings[RP * RS];
-    memcpy(own, item_colors, sizeof own), memcpy(own_partings, item_partings, sizeof own_partings);
-    // A turn weighs 1 in every pixel within the image, where nothing parts as well; all were parted where none is asked
-    float turns = 0;
-    int partings = 0;
-    for (const auto& parting : own_partings) turns += parting.w, partings += parting.x != 0;
+    Vector<float, 4> own[RP * RS];
+    memcpy(own, item_colors, sizeof own);
     const int walked = walk_calls;
     int stores = 0, unequal = 0;
     for (unsigned i = 0; i < RP * RS; i++) stores += item_stores[i] > 1;
@@ -874,9 +839,8 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     for (unsigned i = 0; i < 64; i++) restir_initial_regen_hook(Vector<uint32_t, 3>(i % 8, i / 8, 0));
     regen = false;
     for (unsigned i = 0; i < RP * RS; i++)
-        unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0
-            || memcmp(&own_partings[i], &item_partings[i], sizeof own_partings[i]) != 0, stores += item_stores[i] != 1;
-    const bool ok = turns == (parts_apart ? RP - 1 : 0) && (partings > 0) == parts_apart && unequal == 0 && stores == 0 && next_item == RP * RS && walk_calls < walked && walked > int(RP);
+        unequal += memcmp(&own[i], &item_colors[i], sizeof own[i]) != 0, stores += item_stores[i] != 1;
+    const bool ok = unequal == 0 && stores == 0 && next_item == RP * RS && walk_calls < walked && walked > int(RP);
     printf("regenerated paths%s: %d of %u items unequal to their own launch's, %d not stored once, %d paths walked by"
         " %d walks%s\n", what, unequal, RP * RS, stores, walked, walk_calls, ok ? "" : "  FAILED");
     return !ok;
@@ -1133,11 +1097,9 @@ static void behindParting(int& failed) {
     fkBounceLimits = limits, cdf = subsurface = seen = summing = false;
 }
 
-// Two saturated balls of glass that parts light in line before a lamp, met past fog or a diffuse wall: the three colours of
-// a path from there on and their parts bring what every path's parts bring, summed and by the resampled sample, whose light
-// past its reconnection is of one wavelength; parting next to none, what plain glass brings, path by path, but for as little
-// as the parting itself. Then kept paths moved to a pixel that
-// sees another colour first, a wall's or thin glass's: they bring there what its own path of the same seed does, whether
+// Two saturated balls of glass that parts light in line before a lamp, met past fog or a diffuse wall: a path's one
+// wavelength from there on brings what three colours and their parts brought, summed and by the resampled sample, and what
+// glass of each wavelength's index does. Then kept paths moved to a pixel that sees another colour first, a wall's or thin glass's: they bring there what its own path of the same seed does, whether
 // it meets the glass before its reconnection, at it or past it
 static void widelyScattered(int& failed) {
     const V camera(0, 0, 3);
@@ -1153,15 +1115,13 @@ static void widelyScattered(int& failed) {
         const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
         dom = {camera, camera + scaled(dir, hit.distance), hit};
         Reservoir r = {};
-        r.seed = hash(5 * i + 2), r.path = stratumOf(i);
+        r.seed = hash(5 * i + 2);
         Selection sel = {};
         sel.random_state = hash(5 * i + 3), sel.sums = !chosen;
-        const float end = walk_hook(dom, r, false, 1, &sel).jac;
+        walk_hook(dom, r, false, 1, &sel);
         kept = finalize(sel, 1);
         color = sel.glow + (chosen ? kept.w > 0 ? scaled(kept.f, kept.w) : ZERO : sel.color);
-        const Parts parts = partsPast(dom, r, end, i, sel);
-        color = color + parts.color + parts.glow;
-        return end;
+        return r;
     };
     const float before[] = {sky, sun_intensity};
     const V sun_before = sun_pos;
@@ -1173,32 +1133,31 @@ static void widelyScattered(int& failed) {
     Domain dom;
     for (const int past_wall : {0, 1}) {
         camera_fog = past_wall ? none : fog;
-        for (const char* way : {"summed", "resampled", "parting 1e-5 less plain"}) {
-            const bool chosen = way[0] == 'r', least = way[0] == 'p';
+        for (const char* way : {"summed", "resampled", "less one index a path"}) {
+            const bool chosen = way[0] == 'r', least = way[0] == 'l';
             const int N = least ? 1 << 19 : 1 << 20;
             double sums[3] = {}, squares[3] = {};
-            int with_parts = 0;
             for (int i = 0; i < N; i++) {
                 const Random u = pcg(hash(5 * i + 1)), v = pcg(u.state);
                 const V dir = normv(V((u.value - 0.5f) * 0.4f, (v.value - 0.5f) * 0.4f, -1));
                 Reservoir kept;
                 V y, plain = ZERO;
-                room(least ? 1e-5f : 0.1f, 0);
-                with_parts += walked(i, dir, chosen, dom, kept, y) > 0;
-                if (least) room(0, 0), walked(i, dir, chosen, dom, kept, plain);
+                room(0.1f, 0);
+                const Reservoir r = walked(i, dir, chosen, dom, kept, y);
+                if (least) plain = oneIndex(dom, r);
                 for (int c = 0; c < 3; c++) sums[c] += double(y[c] - plain[c]) / N,
                     squares[c] += double(y[c] - plain[c]) * (y[c] - plain[c]) / N;
             }
-            bool wrong = !with_parts;
+            bool wrong = false;
             printf("glass past %s, %s:", past_wall ? "a wall" : "fog", way);
             for (int c = 0; c < 3; c++) {
                 const double se = sqrt((squares[c] - sums[c] * sums[c]) / N), due = least ? 0 : dues[past_wall][c];
-                wrong |= !(fabs(sums[c] - due) < 4 * hypot(se, least ? 1e-5 * dues[past_wall][c] : errors[past_wall][c])
+                wrong |= !(fabs(sums[c] - due) < 4 * hypot(se, least ? 0 : errors[past_wall][c])
                     && se < 0.02 * dues[past_wall][c]);
                 printf(least ? " %.1e +- %.1e of %.0f," : " %.5f +- %.5f of %.5f,", sums[c], se, due);
             }
             failed += wrong;
-            printf(" %d with parts%s\n", with_parts, wrong ? "  FAILED" : "");
+            printf("%s\n", wrong ? "  FAILED" : "");
         }
     }
     long alike[4] = {}, differ[4] = {}, lost = 0;
@@ -1224,11 +1183,11 @@ static void widelyScattered(int& failed) {
             differ[x.path >> 23 & 3] += moved.jac > 0 && !(off <= 2e-3f * (fabsf(y.f[0]) + fabsf(y.f[1]) + fabsf(y.f[2])));
         }
     }
-    // But few that meet the first ball again, whose colour was another; none of one wavelength before its reconnection
-    bool wrong = lost > 0 || alike[1];
-    for (const int k : {0, 2, 3}) wrong |= alike[k] < 1000 || differ[k] > 2e-4 * alike[k];
+    // But few that meet the first ball again, whose colour was another
+    bool wrong = lost > 0 || alike[2];
+    for (const int k : {0, 1, 3}) wrong |= alike[k] < 1000 || differ[k] > 2e-4 * alike[k];
     failed += wrong;
-    printf("moved to another first colour: %ld by no parting glass, %ld of one wavelength, %ld of none past such glass, %ld with it "
+    printf("moved to another first colour: %ld by no parting glass, %ld of one wavelength, %ld of none past such glass, %ld of one "
         "past the reconnection; %ld not moved, %ld %ld %ld %ld differ%s\n", alike[0], alike[1], alike[2], alike[3], lost,
         differ[0], differ[1], differ[2], differ[3], wrong ? "  FAILED" : "");
     sky = before[0], sun = false, sun_pos = sun_before, sun_intensity = before[1];
@@ -1256,7 +1215,7 @@ static void companions(int& failed) {
             const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
             for (const uint32_t alone : {0u, 1u}) {
                 Reservoir r = {};
-                r.seed = hash(5 * i + 2 + alone), r.path = stratumOf(i);
+                r.seed = hash(5 * i + 2 + alone);
                 Selection sel = {};
                 sel.sums = true;
                 const Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
@@ -1337,7 +1296,7 @@ static void pastShadowless(int& failed) {
 }
 
 // A clear film behind a shell of glass that parts light, half covering or half a clear closure's: a quarter of the paths pass
-// both its sides straight, each told once, not again by its part of one wavelength
+// both its sides straight, each told once
 static void clearFilm(int& failed) {
     const V camera(0, 0, 3);
     Material glass = dielectric(1.5f);
@@ -1349,31 +1308,26 @@ static void clearFilm(int& failed) {
         scene = {{ZERO, 1, false, glass, mixed ? 1 : 0.5f, false, {ZERO, ZERO}}};
         closure_count = mixed ? 2 : 0, film_share = 0;
         const int N = 1 << 16;
-        double again = 0;
-        int parts = 0;
         for (int i = 0; i < N; i++) {
             const V dir = normv(V(0.05f, 0.1f, -3));
             const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
             const Domain dom = {camera, camera + scaled(dir, hit.distance), hit};
             Reservoir path = {};
-            path.seed = hash(3 * i + 1), path.path = stratumOf(i);
+            path.seed = hash(3 * i + 1);
             Selection sel = {};
             sel.sums = true;
-            const float end = walk_hook(dom, path, false, 1, &sel).jac;
-            const double before = film_share;
-            partsPast(dom, path, end, i, sel);
-            again += film_share - before, parts += end > 0;
+            walk_hook(dom, path, false, 1, &sel);
         }
         const double share = film_share / N;
-        const bool wrong = !(fabs(share - 0.25) < 4 * sqrt(0.25 * 0.75 / N)) || again != 0 || parts == 0;
+        const bool wrong = !(fabs(share - 0.25) < 4 * sqrt(0.25 * 0.75 / N));
         failed += wrong;
-        printf("clear film past a shell that parts light, half %s: %.4f of 0.25, %.4f of it by parts, %d of %d with parts%s\n",
-            mixed ? "clear by a mix" : "covering", share, again / N, parts, N, wrong ? "  FAILED" : "");
+        printf("clear film past a shell that parts light, half %s: %.4f of 0.25%s\n",
+            mixed ? "clear by a mix" : "covering", share, wrong ? "  FAILED" : "");
     }
     film = false, closure_count = 0;
 }
 
-// The mean over an image is right at any count of samples, as each pixel takes its parts at samples of its own: N = 1, 2, 3,
+// The mean over an image is right at any count of samples, as each path takes its wavelength by its seed: N = 1, 2, 3,
 // 5 and 7, by launches of one sample and by one of N, and frames 0 to 2 joined with 5 more counted on or from 0 again as
 // another view's, against N = 4096. A ball bends the pixels' one ray, by its d line beside a lamp that 0.45 um meets, so
 // that all the lamp's light comes by the parts, where the colours leave side by side and where they part
@@ -1381,7 +1335,6 @@ static void anyCount(int& failed) {
     const Medium none = {ZERO, ZERO};
     bounces = 6, sky = 0.05f, sun = false, cdf = true, camera_fog = none, fkBounceLimits = 0x1F7DF7DFu, filming = true;
     film_ray = V(0, 0, -1);
-    int uncounted = 0;
     for (const float parting : {0.008f, 0.1f}) {
         Material glass = dielectric(1.5f);
         glass.dispersion = parting;
@@ -1405,16 +1358,15 @@ static void anyCount(int& failed) {
             double sums[3] = {}, squares[3] = {};
             film_samples = each;
             for (unsigned i = 0; i < pixels; i++) {
-                film_light = film_parting = ZERO, film_turns = 0;
-                unsigned all = 0, turns = 0;
+                film_light = ZERO;
+                unsigned all = 0;
                 for (const View view : views) {
                     for (regen_frame = view.first; regen_frame < view.first + view.frames; regen_frame++)
                         restir_initial_hook(Vector<uint32_t, 3>(i % FILM, i / FILM, 0));
-                    all += view.frames, turns += (view.first + view.frames * each + 3) / 4 - (view.first + 3) / 4;
+                    all += view.frames;
                 }
-                uncounted += film_turns != (parts_apart ? turns : 0);
                 for (int c = 0; c < 3; c++) {
-                    const double light = film_light[c] / all + (parts_apart ? film_parting[c] / film_turns : 0);
+                    const double light = film_light[c] / all;
                     sums[c] += light, squares[c] += light * light;
                 }
             }
@@ -1422,7 +1374,6 @@ static void anyCount(int& failed) {
         };
         double due[3], due_se[3];
         regen_restir = false;
-        parts_apart = false, turns_from = 0;
         render(512, {{0, 4096}}, 1, due, due_se);
         printf("ball of dispersion %.4f before a lamp, N = 4096: %.5f +- %.5f, %.5f +- %.5f, %.5f +- %.5f\n", parting, due[0],
             due_se[0], due[1], due_se[1], due[2], due_se[2]);
@@ -1437,9 +1388,9 @@ static void anyCount(int& failed) {
             failed += wrong;
             printf("%s\n", wrong ? "  FAILED" : "");
         };
-        for (const bool apart : {false, true}) for (const bool restir : {false, true}) {
-            regen_restir = restir, parts_apart = apart;
-            const char* told = restir ? apart ? ", ReSTIR, apart" : ", ReSTIR" : apart ? ", apart" : "";
+        for (const bool restir : {false, true}) {
+            regen_restir = restir;
+            const char* told = restir ? ", ReSTIR" : "";
             double mean[3], se[3];
             char what[64];
             for (const unsigned n : {1u, 2u, 3u, 5u, 7u}) for (const bool together : {false, true}) {
@@ -1455,8 +1406,6 @@ static void anyCount(int& failed) {
             }
         }
     }
-    parts_apart = false, failed += uncounted > 0;
-    if (uncounted) printf("%d pixels' turns not all counted  FAILED\n", uncounted);
     filming = false, film_samples = 1, regen_restir = false, regen_frame = 0;
 }
 
@@ -1725,13 +1674,13 @@ static void thinGlass(int& failed) {
         double sum = 0, sum2 = 0;
         for (int i = 0; i < N; i++) {
             const uint32_t k = uint32_t(i) + off;
-            Reservoir path = {}; path.seed = hash(3 * k + 101), path.path = stratumOf(i);
+            Reservoir path = {}; path.seed = hash(3 * k + 101);
             Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = true;
             const long drawn = caster_draws;
-            const float end = walk_hook(dom, path, false, 1, &sel).jac;
+            walk_hook(dom, path, false, 1, &sel);
             caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
             sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
-            const double y = double(sel.color.x) + partsPast(dom, path, end, i, sel).color.x;
+            const double y = sel.color.x;
             sum += y, sum2 += y * y;
         }
         mean = sum / N;
@@ -2874,90 +2823,62 @@ int main(int argc, char** argv) {
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on", &mixed);
     regen_restir = false;
-    // A sample past dispersive glass goes on by parts (DISPERSION_EVERY): the same ones by each of the three, a hollow
-    // smooth sphere whose wall the colours leave side by side, before a solid one they part in
+    // Past dispersive glass a path takes one wavelength, the same by each of the three: a hollow smooth sphere whose wall the
+    // colours leave side by side, before a solid one they part in
     Material wall = dielectric(1.2f), prism = dielectric(1.5f);
     wall.dispersion = prism.dispersion = 0.1f, prism.roughness = 0.1f;
     const std::vector<Shape> parted = {{center, 1, false, wall, 1, false, none}, {center, 0.95f, true, wall, 1, false, none},
         {V(0, -0.2f, -2.5f), 1.2f, false, prism, 1, false, none}, {V(0, 0, -6), 2.5f, false, lambert(0.7f, 0), 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
     failed += regenerated(center, none, " past dispersive glass", &parted);
-    parts_apart = true, turns_from = RF;
-    failed += regenerated(center, none, " past dispersive glass, its parting apart", &parted);
-    parts_apart = false;
     failed += waved(center, none, " past dispersive glass", &parted);
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on past dispersive glass", &parted);
-    parts_apart = true, turns_from = RF;
-    failed += waved(center, none, " with ReSTIR on past dispersive glass, its parting apart", &parted);
     regen_restir = false;
-    failed += waved(center, none, " past dispersive glass, its parting apart", &parted);
-    // and one whose wall is rough, past which a path goes on at one wavelength (ROUGH_FROM)
+    // and one whose wall is rough, past which it has companions (ROUGH_FROM)
     std::vector<Shape> frosted = parted;
     frosted[0].material.roughness = frosted[1].material.roughness = 0.15f;
-    failed += waved(center, none, " past rough dispersive glass, its parting apart", &frosted);
-    parts_apart = false, turns_from = 0;
+    failed += waved(center, none, " past rough dispersive glass", &frosted);
     failed += regenerated(center, none, " past rough dispersive glass", &frosted);
     regen_restir = true;
     failed += waved(center, none, " with ReSTIR on past rough dispersive glass", &frosted);
     regen_restir = false;
     {
-        // and in the mean what one path at each sample's wavelength brings, by channel, over grey surfaces
-        double sums[2][3] = {}, squares[3] = {};
-        int kinds[3] = {}, bad = 0;
+        // and in the mean what glass of each path's one index brings, by channel, over grey surfaces, also along the axis of
+        // a smooth wall, which leaves the colors side by side, and through a rough one
+        int bad = 0;
         bounces = 12;
         const int N = 1 << 17;
-        // Then along the axis of a smooth wall, which leaves the colors exactly side by side, into glass they part in, and
-        // through a rough wall, past which no sample has parts but the few that met something diffuse first
         for (const int way : {0, 1, 2}) {
             const bool along = way == 1, rough = way == 2;
             scene = rough ? frosted : parted;
             if (along) scene[2].center = V(0.6f, -0.5f, -2.5f);
-            memset(sums, 0, sizeof sums), memset(squares, 0, sizeof squares), memset(kinds, 0, sizeof kinds);
+            double sums[2][3] = {}, squares[3] = {};
             for (int i = 0; i < N; i++) {
                 Domain dom;
                 if (along) {
                     const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, V(0, 0, -1)}, true, 1e30f, true, NO_HIT, true);
                     dom = {camera, camera + V(0, 0, -hit.distance), hit};
-                } else HookScene_storedDomainInitial_0(Vector<int32_t, 2>(i % (RW - 1), i / RW % (RH - 1)), hash(2 * i), &dom);
-                const auto part = [&](uint32_t bits, V& color) {
-                    Reservoir r = {};
-                    r.seed = hash(2 * i + 1), r.path = bits << 23 | stratumOf(i);
-                    Selection sel = {};
-                    sel.sums = true;
-                    const float end = dom.hit.instance_index == 0xFFFFFFFFu ? 0 : walk_hook(dom, r, false, 1, &sel).jac;
-                    color = sel.color + sel.glow;
-                    return int(end);
-                };
-                V plain, at;
-                const int end = part(0, plain);
-                part(2, at);
-                kinds[end]++;
-                const float n = end == 2 ? 1 : end == 1 && i / 128 % 4 == 0 ? 4 : 0;
+                } else if (!HookScene_storedDomainInitial_0(Vector<int32_t, 2>(i % (RW - 1), i / RW % (RH - 1)), hash(2 * i), &dom))
+                    continue;
                 Reservoir r = {};
-                r.seed = hash(2 * i + 1), r.path = stratumOf(i);
-                const Vector<float, 2> drawn = pathWavelength_0(&r);
-                const V flat = pathColor(plain, scaled(wavelengthWeights(drawn.x), 1 / drawn.y), drawn.x);
-                for (int c = 0; c < 3; c++) {
-                    const double y = plain[c] + n * (at[c] - flat[c]);
-                    sums[0][c] += y, sums[1][c] += at[c], squares[c] += (y - at[c]) * (y - at[c]);
-                }
+                r.seed = hash(2 * i + 1);
+                Selection sel = {};
+                sel.sums = true;
+                walk_hook(dom, r, false, 1, &sel);
+                const V y = sel.color + sel.glow, at = oneIndex(dom, r);
+                for (int c = 0; c < 3; c++) sums[0][c] += y[c], sums[1][c] += at[c], squares[c] += (y[c] - at[c]) * (y[c] - at[c]);
             }
             for (int c = 0; c < 3; c++) {
                 const double off = (sums[0][c] - sums[1][c]) / N, se = sqrt(squares[c] / N - off * off) / sqrt(N);
-                const bool ok = fabs(off) < 4 * se && se < 0.01 * sums[1][c] / N;
+                const bool ok = fabs(off) <= 4 * se && se < 0.01 * sums[1][c] / N;
                 bad += !ok;
-                printf("dispersion apart%s, channel %d: %.5f, at each wavelength %.5f, off %.5f +- %.5f%s\n",
+                printf("dispersion%s, channel %d: %.5f, by glass of one index %.5f, off %.5f +- %.5f%s\n",
                     along ? " along a wall's normal" : rough ? " past a rough wall" : "", c, sums[0][c] / N,
                     sums[1][c] / N, off, se, ok ? "" : "  FAILED");
             }
-            const bool wrong = rough ? kinds[0] < 0.99 * N : kinds[1] == 0 || kinds[2] == 0;
-            bad += wrong;
-            printf("paths by no dispersive glass or one wavelength %d, side by side %d, parted %d%s\n", kinds[0], kinds[1], kinds[2],
-                wrong ? "  FAILED" : "");
         }
-        // Paths kept in three colors replayed onto their own domains: the same f, reconnected or not
-        // and those of one wavelength from a rough wall on
+        // Kept paths replayed onto their own domains: the same f, reconnected or not
         int replayed[4] = {}, differ = 0, of_one = 0;
         for (int i = 0; i < 1 << 16; i++) {
             const bool rough = i >> 15;
@@ -2965,10 +2886,11 @@ int main(int argc, char** argv) {
             Domain dom;
             if (!HookScene_storedDomainInitial_0(Vector<int32_t, 2>(i % (RW - 1), i / RW % (RH - 1)), hash(2 * i), &dom)) continue;
             Reservoir r = {};
-            r.seed = hash(2 * i + 1), r.path = stratumOf(i);
+            r.seed = hash(2 * i + 1);
             Selection sel = {}, none_kept = {};
             sel.random_state = hash(3 * i + 7);
-            if ((walk_hook(dom, r, false, 1, &sel).jac > 0) == rough || !(sel.w_sum > 0)) continue;
+            walk_hook(dom, r, false, 1, &sel);
+            if (!(sel.w_sum > 0)) continue;
             const Reservoir kept = finalize(sel, 1);
             const Shift shift = walk_hook(dom, kept, true, 1, &none_kept);
             replayed[kept.path >> 10 & 3]++, of_one += (kept.path >> 23 & 3) == 1;
@@ -3214,10 +3136,10 @@ int main(int argc, char** argv) {
             Domain dom = {cam, cam + scaled(dir, h.distance), h};
             double sum = 0, sum2 = 0;
             for (int i = 0; i < N; i++) {
-                Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101)), path.path = stratumOf(i);
+                Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101));
                 Selection sel = {}; sel.random_state = hash(uint32_t(3 * i + 103)); sel.sums = true;
-                const float end = walk_hook(dom, path, false, 1, &sel).jac;
-                const double y = sel.color.x + partsPast(dom, path, end, i, sel).color.x;
+                walk_hook(dom, path, false, 1, &sel);
+                const double y = sel.color.x;
                 sum += y; sum2 += y * y;
             }
             const double mean = sum / N, var = fmax(sum2 / N - mean * mean, 0.0);
@@ -3368,11 +3290,11 @@ int main(int argc, char** argv) {
             double sum[3] = {0, 0, 0}, sum2[3] = {0, 0, 0};
             for (int i = 0; i < N; i++) {
                 const uint32_t k = uint32_t(i) + off;
-                Reservoir path = {}; path.seed = hash(3 * k + 101), path.path = stratumOf(i);
+                Reservoir path = {}; path.seed = hash(3 * k + 101);
                 Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = mode == 0;
                 const long drawn = caster_draws;
                 path_draws = 0;
-                const float end = walk_hook(dom, path, false, 1, &sel).jac;
+                walk_hook(dom, path, false, 1, &sel);
                 caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
                 sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
                 const Reservoir kept = finalize(sel, 1);
@@ -3381,10 +3303,9 @@ int main(int argc, char** argv) {
                     const Shift shift = walk_hook(dom, kept, true, 1, &again);
                     ++*replayed, *differ += !(fabsf(shift.f[0] - kept.f[0]) <= 1e-3f * kept.f[0]);
                 }
-                const Parts parts = partsPast(dom, path, end, i, sel);
                 for (int c = 0; c < 3; c++) {
-                    const double y = parts.color[c] + (mode == 0 ? sel.color[c]
-                        : (mode == 1 ? double(kept.f[c]) * kept.w : double(sel.color[c])) + sel.glow[c] + parts.glow[c]);
+                    const double y = mode == 0 ? sel.color[c]
+                        : (mode == 1 ? double(kept.f[c]) * kept.w : double(sel.color[c])) + sel.glow[c];
                     sum[c] += y, sum2[c] += y * y;
                 }
             }
