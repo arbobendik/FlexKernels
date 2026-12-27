@@ -384,7 +384,7 @@ public static const float WAVELENGTH_WEIGHTS[243] = {
     0.0032828f, -0.00035666f, -2.2046e-5f, 0.0019601f, -0.00021296f, -1.3163e-5f, 0.0016894f, -0.00018354f, -1.1345e-5f,
     0.0014105f, -0.00015325f, -9.4725e-6f, 0.00097124f, -0.00010552f, -6.5224e-6f, 0.00066868f, -7.2649e-5f, -4.4906e-6f
 };
-// CDF of p(λ) at the nodes, p constant per bin with mass the mean of |w_r| + |w_g| + |w_b| at the bin's ends
+// CDF of p(λ) at the nodes, each bin's mass the mean of |w_r| + |w_g| + |w_b| at the bin's ends
 public static const float WAVELENGTH_CDF[81] = {
     0.0f, 6.5109e-5f, 0.00018773f, 0.00045414f, 0.0010561f, 0.0021851f, 0.0043017f, 0.0082413f, 0.015215f,
     0.026492f, 0.042028f, 0.061835f, 0.085811f, 0.11225f, 0.1396f, 0.16643f, 0.1913f, 0.21376f,
@@ -2447,7 +2447,14 @@ struct Toward {
     return a + (b - a) * (x - float(i));
 }
 
-// u in bin i, CDF_i <= u < CDF_i+1: λ = λ_i + Δ (u - CDF_i) / (CDF_i+1 - CDF_i), p(λ) = (CDF_i+1 - CDF_i) / Δ
+// |w_r| + |w_g| + |w_b| at node i
+func wavelengthSum(i: uint) -> float {
+    return abs(WAVELENGTH_WEIGHTS[3u * i]) + abs(WAVELENGTH_WEIGHTS[3u * i + 1u]) + abs(WAVELENGTH_WEIGHTS[3u * i + 2u]);
+}
+
+// u in bin i, CDF_i <= u < CDF_i+1, whose density goes from a to b as wavelengthSum does, that w / p has no steps:
+// v = (u - CDF_i) / (CDF_i+1 - CDF_i) = (2 a x + (b - a) x^2) / (a + b), λ = λ_i + Δ x
+// => x = v (a + b) / (a + sqrt(a^2 + v (b^2 - a^2))), p(λ) = 2 (a + (b - a) x) / (a + b) * (CDF_i+1 - CDF_i) / Δ
 // => (λ, p(λ))
 [CudaDeviceExport] public func sampleWavelength(u: float) -> float2 {
     var low: uint = 0u;
@@ -2461,8 +2468,12 @@ struct Toward {
         }
     }
     let mass: float = WAVELENGTH_CDF[low + 1u] - WAVELENGTH_CDF[low];
-    return float2(WAVELENGTH_LEAST + WAVELENGTH_STEP * (float(low) + (u - WAVELENGTH_CDF[low]) / mass),
-        mass / WAVELENGTH_STEP);
+    let v: float = (u - WAVELENGTH_CDF[low]) / mass;
+    let a: float = wavelengthSum(low);
+    let b: float = wavelengthSum(low + 1u);
+    let x: float = v * (a + b) / (a + sqrt(a * a + v * (b * b - a * a)));
+    return float2(WAVELENGTH_LEAST + WAVELENGTH_STEP * (float(low) + x),
+        2.0f * (a + (b - a) * x) / (a + b) * mass / WAVELENGTH_STEP);
 }
 
 // Wavelength at the first dispersive hit
@@ -2474,9 +2485,14 @@ public static const uint STREAM_WAVELENGTH = 512u;
     return (stream(pixel, STREAM_WAVELENGTH) + n * 2654435769u) >> 25u;
 }
 
-// u within that stratum: (stratum + u) / 128
-[CudaDeviceExport] public func stratifiedWavelengthU(pixel: uint, n: uint, u: float) -> float {
-    return (float(wavelengthStratum(pixel, n)) + u) / 128.0f;
+// u of a path's wavelength by its seed alone, sample k of texel (x, y) (noiseOrigin): the bits of k reversed, so that every
+// 2^m samples in a row are even, from a start of the texel's by which its neighbours are too, folded so that both ends
+// meet: under a clear pane before an even sky 64 samples leave 0.1 % of its colour, golden ratio steps of 128 strata 3.7 %
+[CudaDeviceExport] public func wavelengthU(seed: uint) -> float {
+    var at: uint = (seed & 2047u) * 3242174889u + (seed >> 11u & 2047u) * 2447445414u;
+    // reversebits(seed >> 22), which GLSL ES 3.00 doesn't have
+    for (var i: uint = 0u; i < 10u; i++) at += (seed >> (22u + i) & 1u) << (31u - i);
+    return 1.0f - abs(float(at >> 8u) * 0x1p-23f - 1.0f);
 }
 
 // integral w_c(λ) r(λ) dλ = rgb_c, 0 <= r(λ) <= max(rgb) for rgb >= 0
@@ -2524,16 +2540,23 @@ public static const float4 SPECTRUM_WHOLE = float4(1.0f);
 func wavelengthBin(wavelength: float) -> uint {
     return min(uint(max((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f)), 79u);
 }
+// (p(λ), CDF(λ)) of sampleWavelength
+[CudaDeviceExport] public func wavelengthDensity(wavelength: float) -> float2 {
+    let i: uint = wavelengthBin(wavelength);
+    let x: float = (wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP - float(i);
+    let ends: float2 = float2(wavelengthSum(i), wavelengthSum(i + 1u));
+    let mass: float2 = float2(1.0f / WAVELENGTH_STEP, x)
+        * ((WAVELENGTH_CDF[i + 1u] - WAVELENGTH_CDF[i]) / (ends.x + ends.y));
+    return float2(0.0f, WAVELENGTH_CDF[i])
+        + mass * float2(2.0f * (ends.x + (ends.y - ends.x) * x), 2.0f * ends.x + (ends.y - ends.x) * x);
+}
 // The companions of λ_h, u = CDF(λ_h)
 [CudaDeviceExport] public func companions(wavelength: float) -> float2 {
-    let i: uint = wavelengthBin(wavelength);
-    let u: float = WAVELENGTH_CDF[i] + (WAVELENGTH_CDF[i + 1u] - WAVELENGTH_CDF[i])
-        * ((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP - float(i));
+    let u: float = wavelengthDensity(wavelength).y;
     return float2(sampleWavelength(frac(u + 1.0f / 3.0f)).x, sampleWavelength(frac(u + 2.0f / 3.0f)).x);
 }
 [ForceInline] func companionColor(f: float3, wavelength: float) -> float3 {
-    let i: uint = wavelengthBin(wavelength);
-    return wavelengthWeights(wavelength) * (upsample(f, wavelength) * WAVELENGTH_STEP / (WAVELENGTH_CDF[i + 1u] - WAVELENGTH_CDF[i]));
+    return wavelengthWeights(wavelength) * (upsample(f, wavelength) / wavelengthDensity(wavelength).x);
 }
 [noinline] [CudaDeviceExport] public func spectrumColor(f: float3, spectrum: Spectrum, wavelength: float) -> float3 {
     let others: float2 = companions(wavelength);
