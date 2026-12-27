@@ -3597,6 +3597,84 @@ public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool
     chain_throughput = float3(0.0f);
 }
 
+// Companions behind a pane, two flat smooth faces of clear glass that parts light, the camera's first two, or more, to
+// PANE_FACES, where they mirror within: without those of three mirrorings, 1 in 600, an even sky's pixels are 1 %
+// coloured at 64 samples: each λ_j reaches the point x past it, or leaves for the sky along the same way, from a raster
+// point s_j of its own. Of the densities
+//   p_j(x) = p(s_j) |ds_j / dx| T_j, T_j what its faces pass or mirror, the chance of the path's way,
+// r_j = g_j = p_j / p_h. None where s_j is off the pixel, a way misses its triangle or λ_j is reflected whole: the same
+// set for each hero, whose shares then sum to 1
+// Whether nothing stands in λ_j's own way takes rays; a = shares with all seen, b with those unseen left out,
+//   a + (b - a) / q with chance q, else a => the mean is b's, unbiased. Light past x is linear in the shares while no
+// face parts it: at the next that does, the hero goes on alone
+// x is seen along the hero's way for all three: exact for a matte x, else none where two of the ways differ by more
+// than PANE_APART of its narrowest lobe's width, by which a highlight's flank is up to 0.2 % off in colour
+static const float PANE_SIGHT = 0.125f;
+static const float PANE_APART = 0x1p-10f;
+// How far apart the ways may reach a surface, 0 for none: 4, past any two directions' distance, where its light is the
+// same to every eye
+func paneApart(m: Material) -> float {
+    var matte: bool = !(m.metallic > 0.0f) && (m.ior == 1.0f || m.specular_level == 0.0f) && !(m.transmission > 0.0f)
+        && !(m.coat > 0.0f) && all(m.sheen == float3(0.0f));
+#ifdef FK_TOON
+    matte = matte && m.diffuse_roughness == 0.0f && all(m.toon == float3(0.0f));
+#endif
+    let least: float = select(m.roughness, min(m.roughness, m.coat_roughness), m.coat > 0.0f);
+    return select(select(0.0f, PANE_APART * least * least, least >= RESTIR_ROUGHNESS), 4.0f, matte);
+}
+// Not on wgsl, whose host tells no camera rays, so that its text holds none of it
+[ForceInline] func paneUsed<S: IScene>(scene: S) -> bool {
+    __target_switch {
+    case wgsl: case glsl: return false;
+    default: return scene.dispersionUsed();
+    }
+}
+static const uint PANE_FACES = 5u;
+struct Pane { uint2 faces[PANE_FACES]; float ior; float dispersion; uint count; bool past; }
+// Whether a vertex is a pane's next face
+func paneFace<S: IScene>(scene: S, pane: Pane, HELD surface: Surface, hit: Hit, is_inside: bool) -> bool {
+    let m: Material = surface.material;
+    if (pane.past || pane.count >= PANE_FACES || hit.is_point_light != 0u || surface.skip || !dispersive(m)
+        || is_inside != (pane.count > 0u)
+        || (pane.count > 0u && (m.ior != pane.ior || m.dispersion != pane.dispersion))) return false;
+    if (m.roughness > 0.0f || m.metallic > 0.0f || m.transmission < 1.0f || m.coat > 0.0f || m.specular_level != 1.0f
+        || any(m.specular_tint != float3(1.0f)) || any(m.sheen != float3(0.0f)) || any(m.absorption != float3(1.0f))
+        || surfaceClosureCount(surface) >= 2u || dot(surface.smooth_n, surface.geometry_n) < 0.999999f) return false;
+    let n: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
+    return abs(dot(n[0], n[1])) > 0.999999f && abs(dot(n[0], n[2])) > 0.999999f;
+}
+// A ray and its derivatives by the camera direction's two coordinates
+static const float GRAZING = 0.5f;
+struct Beam { float3 p; float3 d; float3 pa; float3 pb; float3 da; float3 db; }
+// On to a triangle's plane and through it into glass of index ior or out of it, or mirrored within, T multiplied; false
+// where its cosine outside is under GRAZING or it can't pass, near which Newton's steps from another wavelength don't
+// end: asked of each wavelength's own way at each face, the camera's side too, by which a hero that goes alone is in no
+// other's shares
+func beamThrough(inout beam: Beam, tri: float3x3, ior: float, enters: bool, mirrors: bool, inout T: float) -> bool {
+    var n: float3 = normalize(cross(tri[1] - tri[0], tri[2] - tri[0]));
+    if (dot(n, beam.d) < 0.0f) n = negate(n);
+    let c: float = dot(n, beam.d);
+    let t: float = dot(tri[0] - beam.p, n) / c;
+    beam.p += t * beam.d;
+    beam.pa += t * beam.da; beam.pa -= dot(beam.pa, n) / c * beam.d;
+    beam.pb += t * beam.db; beam.pb -= dot(beam.pb, n) / c * beam.d;
+    // d' = eta d + (c' - eta c) n, c' = sqrt(1 - eta^2 (1 - c^2)) => dc' = eta^2 c / c' dc
+    let eta: float = select(ior, 1.0f / ior, enters);
+    let k: float = 1.0f - eta * eta * (1.0f - c * c);
+    let bent: float = sqrt(max(k, select(0.01f, 0.0f, mirrors)));
+    let F: float = select(1.0f, fresnel(select(bent, c, enters), 1.0f, ior), k > 0.0f);
+    T *= select(1.0f - F, F, mirrors);
+    if (mirrors) {
+        beam.d -= 2.0f * c * n;
+        beam.da -= 2.0f * dot(beam.da, n) * n;
+        beam.db -= 2.0f * dot(beam.db, n) * n;
+        return true;
+    }
+    beam.d = normalize(eta * beam.d + (bent - eta * c) * n);
+    beam.da = eta * beam.da + (eta * eta * c / bent - eta) * dot(beam.da, n) * n;
+    beam.db = eta * beam.db + (eta * eta * c / bent - eta) * dot(beam.db, n) * n;
+    return k > 0.0f && select(bent, c, enters) > GRAZING;
+}
 // The λ a path takes past dispersive glass: by its seed, or by u where r.w is - u, that of the pixel and frame it is
 // replayed in: f_c = integral w_c(λ) f(λ) dλ ≈ w_c(λ) / p(λ) * f(λ) => (λ, p(λ))
 func pathWavelength(r: Reservoir) -> float2 {
