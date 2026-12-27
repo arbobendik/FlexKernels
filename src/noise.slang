@@ -16,7 +16,7 @@ public static const uint NOISE_LAYERS = 32u;
 public static const uint NOISE_UNBOUND = 0xFFFFFFFFu;
 
 // Random variables of a vertex, each its own texel offset, a pair's second member channel 1 of its first's texel,
-// named by the first alone; 13 is free
+// named by the first alone
 public static const uint NOISE_SECOND = 0x80000000u;
 public static const uint NOISE_HALF_1 = 0u;
 public static const uint NOISE_COAT_1 = 1u;
@@ -31,15 +31,17 @@ public static const uint NOISE_COVERAGE = 9u;
 public static const uint NOISE_FLIGHT = 10u;
 public static const uint NOISE_PHASE_1 = 11u;
 public static const uint NOISE_AIM = 12u;
+public static const uint NOISE_BDPT_DIR = 13u;
 // Random variables of a path, read at bounce 0 past the vertex's
 public static const uint NOISE_CAMERA_X = 14u;
 public static const uint NOISE_LENS_X = 15u;
 public static const uint NOISE_SELECT = 16u;
 // Texels per vertex, the stride of noiseAddress's steps
 public static const uint NOISE_VARIABLES = 17u;
-// 2D directional pairs (polar/elevation ch0, periodic azimuth ch1) whose fixed-tensor pairs stall on narrow targets
+// 2D pairs whose fixed-tensor ranks stall on narrow targets: directional (polar ch0, periodic azimuth ch1) and
+// NOISE_BDPT_DIR (folded square corner, ch0 mirrored, ch1 periodic across the bundle's fold)
 static const uint NOISE_DIRECTIONAL_MASK = (1u << NOISE_HALF_1) | (1u << NOISE_COAT_1) | (1u << NOISE_DIR_1)
-    | (1u << NOISE_SKY_ROW) | (1u << NOISE_PHASE_1);
+    | (1u << NOISE_SKY_ROW) | (1u << NOISE_PHASE_1) | (1u << NOISE_BDPT_DIR);
 
 __extern_cpp public struct Random {
     __extern_cpp public uint state;
