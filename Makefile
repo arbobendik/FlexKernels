@@ -240,6 +240,8 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/closures-cpu
 	build/bundles-cpu
 	build/bdpt-cpu scene=fhjkm4 spp=128 out=
+	# Flat lamps shining within 10 degrees of their normal, where their light paths then all start
+	build/bdpt-cpu scene=k rows=default spread=0.03 spp=512 out=
 	# Light rays in bundles of 64 seldom light a pixel, but then by many at once: at 128 samples its error is misjudged at 15
 	# to 22 of 576 pixels, at 512 at 7, at 2048 at 4 but for 8 of one row
 	build/bdpt-cpu scene=acnosuvW7 spp=512 out=
