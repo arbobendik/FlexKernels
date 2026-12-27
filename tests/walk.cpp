@@ -18,7 +18,8 @@ static V crossv(V a, V b) { return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.
 static V normv(V a) { return scaled(a, 1.0f / sqrtf(dotv(a, a))); }
 struct Tri { V p[3], n[3]; }; static const uint32_t MESH_INST = 1000u;
 static std::vector<Tri> mesh; static V mesh_lo, mesh_hi; static Material mesh_mat; static Medium mesh_vol;
-static bool mesh_encloses = false, manifold_on = false, subsurface = false;
+static bool mesh_encloses = false, manifold_on = false, subsurface = false, host_skip = false;
+static long host_skip_checks = 0, host_skip_drops = 0;
 static bool mesh_mirrored = false;  // The mesh's faces against its corners' order, as an object's mirrored by its transform
 static bool mesh_halved = false;  // The mesh of IOR 1.2 where its first corner lies at x < 0, a material of its own
 static bool mesh_tinted = false;  // The mesh coloured by exp(-length) of the ray arriving, by half of that from behind
@@ -151,8 +152,9 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
             const float inv = 1.0f / ray.unit_direction[a], t0 = (mesh_lo[a] - ray.origin[a]) * inv, t1 = (mesh_hi[a] - ray.origin[a]) * inv;
             tmin = fmaxf(tmin, fminf(t0, t1)); tmax = fminf(tmax, fmaxf(t0, t1));
         }
+        if (host_skip && surface && left.instance_index == MESH_INST) { host_skip_checks++; host_skip_drops += !(left.distance >= 1e-4f); }
         if (tmin <= tmax) for (uint32_t i = 0; i < mesh.size(); i++) {
-            if (left.instance_index == MESH_INST && left.triangle_index == i) continue;
+            if (left.instance_index == MESH_INST && left.triangle_index == i && (!host_skip || !surface || left.distance >= 1e-4f)) continue;
             const Tri& tr = mesh[i]; const V e1 = tr.p[1] - tr.p[0], e2 = tr.p[2] - tr.p[0], h = crossv(ray.unit_direction, e2);
             const float det = dotv(e1, h); if (fabsf(det) < 1e-12f) continue;
             const float inv = 1.0f / det; const V s = ray.origin - tr.p[0]; const float u = inv * dotv(s, h);
@@ -1630,8 +1632,173 @@ static void bumped(int& failed) {
     bumps = 0, veils = resampled = summing = false, cdf = true, seen = false;
 }
 
+static void thinGlass(int& failed) {
+    // 5l. Thin glass walls (2, 4, and 6 faces) separated by air gaps: flat analytic, ultra-thin det stability,
+    // curved smooth, and rippled (mapped-normal) walls
+    const Medium none = {ZERO, ZERO};
+    auto buildWalls = [](int nw, int nx, int ny, float half, float thick, float gap, float curve, float offx = 0.0f) {
+        mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+        for (int w = 0; w < nw; w++) {
+            const float z0 = 0.12f + w * (thick + gap);
+            for (int side = 0; side < 2; side++) {
+                const float zb = z0 + (side ? thick : 0.0f);
+                auto vtx = [&](int ix, int iy, V& p, V& n) {
+                    const float x = -half + 2.0f * half * ix / nx, y = -half + 2.0f * half * iy / ny;
+                    p = V(offx + x, y, zb - curve * (x * x + y * y));
+                    const float gx = -2.0f * curve * x, gy = -2.0f * curve * y;
+                    n = side ? normv(V(-gx, -gy, 1.0f)) : normv(V(gx, gy, -1.0f));
+                    for (int a = 0; a < 3; a++) mesh_lo[a] = fminf(mesh_lo[a], p[a] - 1e-4f), mesh_hi[a] = fmaxf(mesh_hi[a], p[a] + 1e-4f);
+                };
+                for (int iy = 0; iy < ny; iy++) for (int ix = 0; ix < nx; ix++) {
+                    V p00, n00, p10, n10, p01, n01, p11, n11;
+                    vtx(ix, iy, p00, n00); vtx(ix + 1, iy, p10, n10); vtx(ix, iy + 1, p01, n01); vtx(ix + 1, iy + 1, p11, n11);
+                    if (side) mesh.push_back({{p00, p10, p11}, {n00, n10, n11}}), mesh.push_back({{p00, p11, p01}, {n00, n11, n01}});
+                    else mesh.push_back({{p00, p11, p10}, {n00, n11, n10}}), mesh.push_back({{p00, p01, p11}, {n00, n01, n11}});
+                }
+            }
+        }
+    };
+    auto runRay = [](V cam, V dir, int N, double& mean, double& se, double& sd, uint32_t off) {
+        const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
+        const Domain dom = {cam, cam + scaled(dir, h.distance), h};
+        double sum = 0, sum2 = 0;
+        for (int i = 0; i < N; i++) {
+            const uint32_t k = uint32_t(i) + off;
+            Reservoir path = {}; path.seed = hash(3 * k + 101), path.path = stratumOf(i);
+            Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = true;
+            const long drawn = caster_draws;
+            const float end = walk_hook(dom, path, false, 1, &sel).jac;
+            caster_draws_max = std::max(caster_draws_max, caster_draws - drawn);
+            sms_lit += manifold_on && sel.color.x + sel.glow.x > 0;
+            const double y = double(sel.color.x) + partsPast(dom, path, end, i, sel).color.x;
+            sum += y, sum2 += y * y;
+        }
+        mean = sum / N;
+        const double var = fmax(sum2 / N - mean * mean, 0.0);
+        sd = sqrt(var), se = sqrt(var / N);
+    };
+    auto nowMs = []() {
+        timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
+    };
+    const float gap = 0.08f, thin = 1.1e-3f;
+    camera_fog = world = none; mesh_encloses = false; mesh_vol = none;
+    mesh_mat = dielectric(1.5f); scene = {{V(0, 0, -0.01f), 0.01f, false, lambert(0.8f, 0), 1, false, none}};
+    // (a) Flat thin glass walls: 2 m & 16 m wide, 0.25..5 mm, 2/4/6 faces, 100 m off origin (independent seeds, 16k/case)
+    cdf = false, sun_rad = 0, sky = 0, sun = true, sun_intensity = 10.0f;
+    map_amp = map_freq = 0;
+    struct WallCase { int nw; float half, thick, offx; const char* tag; };
+    uint32_t seed_off = 1u << 22;
+    for (const WallCase wc : std::initializer_list<WallCase>{
+            {1, 1.0f, 2.5e-4f, 0.0f, "flat 2m 0.25mm 2f"}, {2, 1.0f, 2.5e-4f, 0.0f, "flat 2m 0.25mm 4f"},
+            {3, 1.0f, 2.5e-4f, 0.0f, "flat 2m 0.25mm 6f"}, {1, 1.0f, 5.0e-4f, 0.0f, "flat 2m 0.5mm 2f"},
+            {2, 1.0f, 5.0e-4f, 0.0f, "flat 2m 0.5mm 4f"}, {1, 1.0f, thin, 0.0f, "flat 2m 1.1mm 2f"},
+            {2, 1.0f, thin, 0.0f, "flat 2m 1.1mm 4f"}, {3, 1.0f, thin, 0.0f, "flat 2m 1.1mm 6f"},
+            {1, 1.0f, 5.0e-3f, 0.0f, "flat 2m 5mm 2f"}, {3, 1.0f, 5.0e-3f, 0.0f, "flat 2m 5mm 6f"},
+            {1, 8.0f, 4.0e-3f, 0.0f, "flat 16m 4mm 2f"}, {3, 8.0f, 4.0e-3f, 0.0f, "flat 16m 4mm 6f"},
+            {3, 1.0f, 2.5e-4f, 100.0f, "flat 100m 2m 0.25mm 6f"}}) {
+        buildWalls(wc.nw, 3, 3, wc.half, wc.thick, gap, 0.0f, wc.offx);
+        scene = {{V(wc.offx, 0, -0.01f), 0.01f, false, lambert(0.8f, 0), 1, false, none}};
+        sun_pos = V(wc.offx, 0, 0.7f);
+        bounces = uint32_t(2 * wc.nw), caster_draws = caster_draws_max = sms_lit = 0;
+        const double deff = (0.7 - wc.nw * wc.thick) + wc.nw * wc.thick / 1.5;
+        const double truth = (0.8 / 3.141592653589793) * pow(0.96, 2 * wc.nw) * 10.0 / (deff * deff);
+        double m, se, sd;
+        const double t0 = nowMs();
+        manifold_on = true; runRay(V(wc.offx, 0, 0.05f), V(0, 0, -1), 1 << 14, m, se, sd, seed_off);
+        seed_off += 1000003u;
+        const double ms = nowMs() - t0;
+        const bool ok = fabs(m - truth) <= fmax(3.5 * se, 2e-3 * truth) && sms_lit > 10000 && caster_draws_max < 64;
+        failed += !ok;
+        printf("manifold thin glass %s: analytic %.5f, SMS %.5f +- %.5f, lit %ld, draws %.2f/p (max %ld), %.1f ms%s\n",
+            wc.tag, truth, m, se, sms_lit, double(caster_draws) / (1 << 14), caster_draws_max, ms, ok ? "" : "  FAILED");
+    }
+    // Extreme lever-arm thin glass: point 5 mm from 1 mm pane, 2nd/3rd panes 5 m on, 16 m wide (bounds step on every face)
+    // Whose solves need more steps than thin chains are given: one path in eight is lit, where main lights next to none
+    for (const int nw : {2, 3}) {
+        mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+        auto addPane = [](float z0, float th, float half) {
+            for (int side = 0; side < 2; side++) {
+                const float z = side ? z0 + th : z0;
+                const V n = side ? V(0, 0, 1) : V(0, 0, -1);
+                const V p00(-half, -half, z), p10(half, -half, z), p01(-half, half, z), p11(half, half, z);
+                if (side) mesh.push_back({{p00, p10, p11}, {n, n, n}}), mesh.push_back({{p00, p11, p01}, {n, n, n}});
+                else mesh.push_back({{p00, p11, p10}, {n, n, n}}), mesh.push_back({{p00, p01, p11}, {n, n, n}});
+                for (const V p : {p00, p10, p01, p11}) for (int a = 0; a < 3; a++)
+                    mesh_lo[a] = fminf(mesh_lo[a], p[a] - 1e-4f), mesh_hi[a] = fmaxf(mesh_hi[a], p[a] + 1e-4f);
+            }
+        };
+        addPane(0.005f, 0.001f, 8.0f); addPane(5.006f, 0.001f, 8.0f); if (nw == 3) addPane(5.106f, 0.001f, 8.0f);
+        const float zL = nw == 2 ? 5.5f : 5.6f;
+        scene = {{V(0.1f, 0, -0.01f), 0.01f, false, lambert(0.8f, 0), 1, false, none}};
+        sun_pos = V(0.1f, 0, zL); bounces = uint32_t(2 * nw); caster_draws = caster_draws_max = sms_lit = 0;
+        const double deff = (zL - nw * 0.001) + nw * 0.001 / 1.5;
+        const double truth = (0.8 / 3.141592653589793) * pow(0.96, 2 * nw) * 10.0 / (deff * deff);
+        double m, se, sd; const double t0 = nowMs();
+        manifold_on = true; runRay(V(0.1f, 0, 0.004f), V(0, 0, -1), 1 << 14, m, se, sd, seed_off); seed_off += 1000003u;
+        const double ms = nowMs() - t0;
+        const bool ok = fabs(m - truth) <= fmax(3.5 * se, 2e-3 * truth) && sms_lit > 1000 && caster_draws_max < 64;
+        failed += !ok;
+        printf("manifold thin glass lever 5mm->5m 16m %df: analytic %.5f, SMS %.5f +- %.5f, lit %ld, draws %.2f/p (max %ld), %.1f ms%s\n",
+            2 * nw, truth, m, se, sms_lit, double(caster_draws) / (1 << 14), caster_draws_max, ms, ok ? "" : "  FAILED");
+    }
+    // Wide-floor room case: SMS matches analytic caustic + non-SMS reflection off glass underside from outer floor
+    scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+    sun_pos = V(0, 0, 0.7f);
+    {
+        buildWalls(1, 3, 3, 0.40f, thin, gap, 0.0f);
+        bounces = 2;
+        const double deff = (0.7 - thin) + thin / 1.5;
+        const double caustic = (0.8 / 3.141592653589793) * 0.96 * 0.96 * 10.0 / (deff * deff);
+        double ind_m, ind_se, ind_sd, m, se, sd;
+        manifold_on = false; runRay(V(0, 0, 0.05f), V(0, 0, -1), 1 << 15, ind_m, ind_se, ind_sd, seed_off);
+        caster_draws = caster_draws_max = sms_lit = 0;
+        manifold_on = true; runRay(V(0, 0, 0.05f), V(0, 0, -1), 1 << 14, m, se, sd, seed_off + 1000003u);
+        const double truth = caustic + ind_m;
+        const bool ok = fabs(m - truth) <= 3.5 * hypot(se, ind_se) && sms_lit > 10000 && caster_draws_max < 64;
+        failed += !ok;
+        printf("manifold thin glass wide-floor 1.1mm 2f: truth %.5f (caustic %.5f + ind %.5f), SMS %.5f +- %.5f%s\n",
+            truth, caustic, ind_m, m, se, ok ? "" : "  FAILED");
+    }
+    // (b) Curved smooth & (c) rippled thin glass walls (2, 4, 6 faces): sphere lamp, PT vs SMS
+    sun = false, lamp_pos = V(0.03f, 0.01f, 0.7f), lamp_radius = 0.10f, lamp_glow = 20.0f, lamp_sampled = true;
+    for (const bool rippled : {false, true}) {
+        map_amp = rippled ? 0.06f : 0.0f; map_freq = rippled ? 60.0f : 0.0f;
+        for (const int nw : {1, 2, 3}) {
+            buildWalls(nw, rippled ? 4 : 8, 4, 0.12f, thin, gap, rippled ? 0.0f : 2.5f);
+            bounces = uint32_t(2 * nw + 1);
+            double pm, pse, psd, sm, sse, ssd;
+            manifold_on = false; runRay(V(0, 0, 0.05f), V(0, 0, -1), 1 << 16, pm, pse, psd, 1u << 23);
+            caster_draws = caster_draws_max = sms_lit = 0;
+            const double t0 = nowMs();
+            manifold_on = true; runRay(V(0, 0, 0.05f), V(0, 0, -1), 1 << 13, sm, sse, ssd, 1u << 24);
+            const double ms = nowMs() - t0;
+            const double z = fabs(sm - pm) / sqrt(sse * sse + pse * pse);
+            const bool ok = pm > 0.05 && z <= 3.0 && sms_lit > 1000;
+            failed += !ok;
+            printf("manifold thin glass %s %df: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f), lit %ld, draws %.2f/p, %.1f ms%s\n",
+                rippled ? "rippled" : "curved", 2 * nw, pm, pse, sm, sse, z, sms_lit,
+                double(caster_draws) / (1 << 13), ms, ok ? "" : "  FAILED");
+        }
+    }
+    // Host-matching left.distance >= MARGIN (1e-4) skip check: caster hits met from >= 1e-4 must preserve distance
+    {
+        host_skip = true, host_skip_checks = host_skip_drops = 0, map_amp = map_freq = 0;
+        buildWalls(2, 4, 4, 0.12f, thin, gap, 0.0f); bounces = 5;
+        double sm, sse, ssd; manifold_on = true;
+        runRay(V(0, 0, 0.05f), V(0, 0, -1), 1 << 12, sm, sse, ssd, 1u << 25);
+        const bool ok = host_skip_checks > 1000 && host_skip_drops == 0;
+        failed += !ok;
+        printf("manifold host left.distance >= 1e-4 skip: %ld drops / %ld checks%s\n", host_skip_drops, host_skip_checks, ok ? "" : "  FAILED");
+        host_skip = false;
+    }
+    lamp_pos = LAMP, lamp_radius = lamp_glow = 0, lamp_sampled = false, map_amp = map_freq = 0;
+    sun_pos = SUN, sun_intensity = 1e8f, sun_rad = 50, cdf = true, bounces = 8;
+    scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+}
 int main(int argc, char** argv) {
     int failed = 0;
+    if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "crossed")) return crossedKinds(failed), failed;
@@ -3844,6 +4011,7 @@ int main(int argc, char** argv) {
             mesh_mat.roughness = 0, camera_fog = none, fog_sky = true, bounces = 8;
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
+        thinGlass(failed);
         // A clear ball of 320 faces with the round ball's normals gives each ray that meets it, by its outline too, all of
         // an even sky, but for what circles within past a path's last vertex
         {
