@@ -1221,6 +1221,52 @@ static void widelyScattered(int& failed) {
     sky = before[0], sun = false, sun_pos = sun_before, sun_intensity = before[1];
 }
 
+// A coloured ball of rough glass that parts light, under a sun and the sky, sampled or not, before a coloured ball and wall: a
+// path's hero and its companions bring what one wavelength a path from the camera on brings, by channel, with less noise
+static void companions(int& failed) {
+    const V camera(0, 0, 3);
+    const Medium none = {ZERO, ZERO};
+    const float before[] = {sky, sun_intensity};
+    const V sun_before = sun_pos;
+    bounces = 12, fkBounceLimits = 0x1F7DF7DFu, camera_fog = none, sky = 0.5f, sun = true, sun_pos = V(3, 5, -4), sun_intensity = 2;
+    Material glass = dielectric(1.5f), wall = lambert(0.8f, 0), ball = lambert(0.8f, 0);
+    glass.albedo = V(0.9f, 0.7f, 0.5f), glass.dispersion = 0.05f, wall.albedo = V(0.2f, 0.5f, 0.8f), ball.albedo = V(0.8f, 0.3f, 0.1f);
+    for (const float rough : {0.12f, 0.2f, 0.4f}) for (const bool sampled : {true, false}) {
+        glass.roughness = rough, cdf = sampled;
+        scene = {{ZERO, 1, false, glass, 1, false, none}, {V(0.5f, 0.3f, -2.5f), 0.8f, false, ball, 1, false, none},
+            {V(0, 0, -106), 100, false, wall, 1, false, none}};
+        const int N = 1 << 19;
+        double sums[2][3] = {}, squares[2][3] = {}, noise[2] = {};
+        for (int i = 0; i < N; i++) {
+            const Random u = pcg(hash(5 * i + 1)), v = pcg(u.state);
+            const V dir = normv(V((u.value - 0.5f) * 0.5f, (v.value - 0.5f) * 0.5f, -1));
+            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{camera, dir}, true, 1e30f, true, NO_HIT, true);
+            for (const uint32_t alone : {0u, 1u}) {
+                Reservoir r = {};
+                r.seed = hash(5 * i + 2 + alone), r.path = alone << 24 | stratumOf(i);
+                Selection sel = {};
+                sel.sums = true;
+                walk_hook({camera, camera + scaled(dir, hit.distance), hit}, r, false, 1, &sel);
+                const V y = sel.color + sel.glow;
+                for (int c = 0; c < 3; c++) sums[alone][c] += double(y[c]) / N, squares[alone][c] += double(y[c]) * y[c] / N;
+            }
+        }
+        bool wrong = false;
+        printf("companions through glass of roughness %.2f, sky %ssampled:", rough, sampled ? "" : "un");
+        for (int c = 0; c < 3; c++) {
+            double error[2];
+            for (int k = 0; k < 2; k++) error[k] = sqrt((squares[k][c] - sums[k][c] * sums[k][c]) / N), noise[k] += error[k] * error[k];
+            const double both = hypot(error[0], error[1]);
+            wrong |= !(fabs(sums[0][c] - sums[1][c]) < 4 * both && both < 0.02 * sums[1][c]);
+            printf(" %.5f +- %.5f of %.5f +- %.5f,", sums[0][c], error[0], sums[1][c], error[1]);
+        }
+        wrong |= !(noise[0] < noise[1]);
+        failed += wrong;
+        printf(" %.2f of the noise squared%s\n", noise[0] / noise[1], wrong ? "  FAILED" : "");
+    }
+    sky = before[0], sun = false, sun_pos = sun_before, sun_intensity = before[1], cdf = true;
+}
+
 // A light past a shape that shadow rays pass by reaches a surface by its light samples alone, whole, however strong another
 // light is, by which the tree picks it seldom and a path's weight took its place
 static void pastShadowless(int& failed) {
@@ -1845,6 +1891,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "long")) return longPaths(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "past")) return widelyScattered(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "film")) return clearFilm(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "companions")) return companions(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "shades")) return pastShadowless(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
@@ -2869,7 +2916,7 @@ int main(int argc, char** argv) {
     failed += waved(center, none, " past dispersive glass, its parting apart", &parted);
     // and one whose wall is rough, past which a path goes on at one wavelength (ROUGH_FROM)
     std::vector<Shape> frosted = parted;
-    frosted[0].material.roughness = frosted[1].material.roughness = 0.1f;
+    frosted[0].material.roughness = frosted[1].material.roughness = 0.15f;
     failed += waved(center, none, " past rough dispersive glass, its parting apart", &frosted);
     parts_apart = false, turns_from = 0;
     failed += regenerated(center, none, " past rough dispersive glass", &frosted);
@@ -4461,6 +4508,7 @@ int main(int argc, char** argv) {
     behindParting(failed);
     hiddenKinds(failed);
     widelyScattered(failed);
+    companions(failed);
     clearFilm(failed);
     pastShadowless(failed);
     anyCount(failed);

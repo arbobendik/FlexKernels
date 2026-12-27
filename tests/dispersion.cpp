@@ -117,6 +117,7 @@ int main() {
     // bounces weighed by the three's mean density, against one wavelength a path, by channel, and with less noise where rough. A
     // light sample's light the way of a bounce, by a density as high as the mean, is half that bounce's: both weights' sum is 1
     using V = Vector<float, 3>;
+    using Spectrum = Vector<float, 4>;
     const auto light = [](V d) { return V(expf(4 * d.x - 3), 0.5f + 0.5f * d.y * d.y, expf(-3 * d.x)); };
     for (const float roughness : {0.0f, 0.1f, 0.3f}) for (const float coat : {0.0f, 0.5f}) {
         Material glass = {V(0.9f, 0.7f, 0.5f), V(0, 0, 0), roughness, 0, 1, 1.5f, V(1, 1, 1), V(1, 1, 1), 1, V(0, 0, 0),
@@ -128,8 +129,10 @@ int main() {
             const float u = (i % 128 + pcg(hash(7 * i)).value) / 128;
             const Vector<float, 2> drawn = sampleWavelength(u);
             for (const bool alone : {true, false}) {
-                Spectrum spectrum = spectrumOf(u, drawn);
-                if (alone) spectrum.r = spectrum.g = Vector<float, 2>(0, 0);
+                const V weight = wavelengthWeights(drawn.x) * splat(1 / drawn.y);
+                const Spectrum one(weight.x, weight.y, weight.z, -1);
+                const auto coloured = [&](V f, Spectrum s) { return s.w < 0 ? pathColor(f, weight, drawn.x) : spectrumColor(f, s, drawn.x); };
+                Spectrum spectrum = alone ? one : Spectrum(1, 1, 1, 1);
                 V d(0.9396926f, 0, 0.3420201f), throughput(1, 1, 1), color(0, 0, 0);
                 float density = 0;
                 for (int face = 0; face < 2; face++) {
@@ -139,6 +142,7 @@ int main() {
                     const Vector<float, 2> eta = wavelengthEta(glass, n_dot_v, drawn.x);
                     const Facets facets = drawFacets(d, n, glass, state);
                     const bool lit = face && roughness > 0;
+                    if (lit && spectrum.w < 0) spectrum = Spectrum(0, 0, 0, 0);  // No companions to light, one wavelength's share whole
                     if (lit) {
                         const float z = 2 * pcg(hash(7 * i + 3)).value - 1, a = 6.2831853f * pcg(hash(7 * i + 4)).value;
                         const V l(sqrtf(1 - z * z) * cosf(a), sqrtf(1 - z * z) * sinf(a), z);
@@ -149,17 +153,18 @@ int main() {
                     // What facets bounce on no light sample brings here
                     density = s.pdf;
                     const Spectrum met = spectrum;
-                    if (s.pdf < 0) spectrum.r = spectrum.g = Vector<float, 2>(0, 0), density = 0;
-                    else spectrum = followed(spectrum, drawn.x, d, s.unit_direction, n, n_dot_v, glass, facets, state, s.lobe, &density);
+                    if (s.pdf < 0) spectrum = one, density = 0;
+                    else if (spectrum.w >= 0)
+                        spectrum = followed(spectrum, drawn.x, d, s.unit_direction, n, n_dot_v, glass, facets, state, s.lobe, s.throughput, &density);
                     if (lit && density > 0 && s.lobe == 1) {
                         const V half = spectrumToward(met, drawn.x, d, s.unit_direction, n, n_dot_v, glass, true, facets, state,
-                            throughput, density, true, true), whole = spectrumColor(throughput * s.throughput, spectrum, drawn.x);
+                            throughput, density, true, true), whole = coloured(throughput * s.throughput, spectrum);
                         off += fmin(fabsf(2 * half.y / whole.y - 1), 1) / N;
                     }
                     if (!lit) density = 0;
                     throughput = throughput * s.throughput, d = s.unit_direction;
                 }
-                color = color + spectrumColor(light(d) * throughput, spectrum, drawn.x) * splat(density > 0 ? density / (density + 1 / 12.566371f) : 1);
+                color = color + coloured(light(d) * throughput, spectrum) * splat(density > 0 ? density / (density + 1 / 12.566371f) : 1);
                 for (int c = 0; c < 3; c++) sums[alone][c] += color[c] / N, squares[alone][c] += double(color[c]) * color[c] / N;
             }
         }
