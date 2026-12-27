@@ -720,32 +720,66 @@ static const unsigned FILM = 512;
 static bool filming = false;
 static unsigned film_samples = 1;
 static V film_ray(0, 0, -1), film_light = ZERO;
-Vector<uint32_t, 2> HookScene_renderSize_0() { return filming ? Vector<uint32_t, 2>(FILM, FILM) : Vector<uint32_t, 2>(RW, RH); }
+// Or one of QW x QH pixels whose samples are reused in time and space (reused)
+static const unsigned QW = 16, QH = 8;
+static bool reusing = false;
+Vector<uint32_t, 2> HookScene_renderSize_0() { return reusing ? Vector<uint32_t, 2>(QW, QH) : filming ? Vector<uint32_t, 2>(FILM, FILM) : Vector<uint32_t, 2>(RW, RH); }
 uint32_t HookScene_frame_0() { return regen_frame; }
 uint32_t HookScene_samples_0() { return film_samples; }
 bool HookScene_restirUsed_0() { return regen_restir; }
 bool fcptRegenerates() { return regen; }
 uint32_t HookScene_takeItem_0() { return next_item < RP * RS ? next_item++ : 0xFFFFFFFFu; }
 void HookScene_storePathColor_0(uint32_t item, Vector<float, 4> color) { item_colors[item] = color, item_stores[item]++; }
+static V reused_light[QW * QH];
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) {
     if (filming) { film_light = film_light + V(color.x, color.y, color.z); return; }
+    if (reusing) { reused_light[p.y * QW + p.x] = reused_light[p.y * QW + p.x] + V(color.x, color.y, color.z); return; }
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
     item_colors[item] = color, item_stores[item]++;
 }
+// Initial, temporal and last frame's reservoirs, and the spatial round's shifts
+static Reservoir reservoirs[3][QW * QH];
+static Shift reused_shifts[3][QW * QH];
+static bool still = false;
+static Vector<uint32_t, 4> layerOf(const Reservoir& r, uint32_t layer) {
+    Vector<float, 4> x = layer ? Vector<float, 4>(r.f.x, r.f.y, r.f.z, r.jac) : Vector<float, 4>(0, 0, r.w, r.c);
+    Vector<uint32_t, 4> y; memcpy(&y, &x, sizeof y);
+    if (!layer) y.x = r.seed, y.y = r.path;
+    return y;
+}
+Reservoir HookScene_loadReservoirInitial_0(Vector<int32_t, 2> p) { return reservoirs[0][p.y * QW + p.x]; }
+Reservoir HookScene_loadReservoirTemporal_0(Vector<int32_t, 2> p) { return reservoirs[1][p.y * QW + p.x]; }
+Reservoir HookScene_loadReservoirPrevious_0(Vector<int32_t, 2> p) { return reservoirs[2][p.y * QW + p.x]; }
+Vector<uint32_t, 4> HookScene_reservoirTemporal_0(Vector<int32_t, 2> p, uint32_t layer) { return layerOf(reservoirs[1][p.y * QW + p.x], layer); }
+Vector<uint32_t, 4> HookScene_reservoirPrevious_0(Vector<int32_t, 2> p, uint32_t layer) { return layerOf(reservoirs[2][p.y * QW + p.x], layer); }
+void HookScene_storeReservoirTemporal_0(Vector<int32_t, 2> p, Reservoir r, Hit) { reservoirs[1][p.y * QW + p.x] = r; }
+void HookScene_storeReservoirPrevious_0(Vector<int32_t, 2> p, Reservoir r, Hit) { reservoirs[2][p.y * QW + p.x] = r; }
+Vector<uint32_t, 4> HookScene_shiftData_0(Vector<int32_t, 2> p, uint32_t t) {
+    Vector<uint32_t, 4> y; memcpy(&y, &reused_shifts[t][p.y * QW + p.x], sizeof y); return y;
+}
+Vector<int32_t, 4> HookScene_pairing_0(Vector<int32_t, 2> texel, uint32_t) { return Vector<int32_t, 4>(texel.x % 2 ? -1 : 1, 0, 0, 0); }
+uint32_t HookScene_restirNeighbours_0() { return 3; }
+bool fcptSceneUnchanged() { return still; }
+// Whether the frame before's scene is kept: not by a host that replays into it in this frame's
+static bool scenes_kept = true;
+bool fcptPreviousScenes() { return scenes_kept; }
 void HookScene_storeReservoirInitial_0(Vector<int32_t, 2> p, Reservoir r, Hit) {
     if (filming) { if (r.w > 0) film_light = film_light + scaled(r.f, r.w); return; }
+    if (reusing) { reservoirs[0][p.y * QW + p.x] = r; return; }
     const unsigned item = (regen_frame - RF) * RP + p.y * RW + p.x;
     item_reservoirs[item] = r;
 }
 // The last pixel is outside the image
 bool HookScene_currentDomain_0(Vector<int32_t, 2> p, Domain* dom) {
     *dom = {};
+    if (reusing) return p.x >= 0 && p.y >= 0 && p.x < int(QW) && p.y < int(QH);
     return filming || p.x != int(RW) - 1 || p.y != int(RH) - 1;
 }
 // The sample of seed at p: a ray through the pixel at a point of the seed, false where it misses
 bool HookScene_storedDomainInitial_0(Vector<int32_t, 2> p, uint32_t seed, Domain* dom) {
     const Random u = pcg(seed), v = pcg(u.state);
-    const V d((p.x + u.value) / RW - 0.5f, 0.5f - (p.y + v.value) / RH, -1);
+    V d((p.x + u.value) / RW - 0.5f, 0.5f - (p.y + v.value) / RH, -1);
+    if (reusing) d = V(0.4f * (p.x + u.value) / QW - 0.2f, 0.2f - 0.4f * (p.y + v.value) / QH, -1);
     const V dir = filming ? film_ray : scaled(d, 1 / sqrtf(dotv(d, d)));
     const Hit hit = HookScene_traverseInstanceBVH_0(Ray{regen_camera, dir}, true, 1e30f, true, NO_HIT, true);
     *dom = {};
@@ -753,6 +787,13 @@ bool HookScene_storedDomainInitial_0(Vector<int32_t, 2> p, uint32_t seed, Domain
     // Its distance the camera's segment measures again
     dom->hit.distance = 0.5f * hit.distance;
     return hit.instance_index != 0xFFFFFFFFu;
+}
+bool HookScene_storedDomainTemporal_0(Vector<int32_t, 2> p, uint32_t seed, Domain* dom) { return HookScene_storedDomainInitial_0(p, seed, dom); }
+Domain HookScene_previousDomain_0(Vector<int32_t, 2> p, uint32_t seed) { Domain dom; HookScene_storedDomainInitial_0(p, seed, &dom); return dom; }
+Domain HookScene_centerDomain_0(Vector<int32_t, 2> p, bool) { return HookScene_previousDomain_0(p, 0); }
+Vector<float, 2> HookScene_pixelOf_0(V x, bool) {
+    const V d = scaled(x - regen_camera, 1 / (regen_camera.z - x.z));
+    return Vector<float, 2>((d.x + 0.2f) / 0.4f * QW, (0.2f - d.y) / 0.4f * QH);
 }
 V HookScene_missed_0(Vector<int32_t, 2> p, Domain, float scale) { return V(0.25f * p.x * scale, 0.5f * p.y * scale, scale); }
 static int walk_calls = 0;
@@ -762,6 +803,7 @@ Shift HookScene_walkCallable_0(Domain dom, Reservoir r, bool replay, float scale
 Shift HookScene_walkRegenCallable_0(Domain dom, Reservoir r, float scale, Selection* sel) {
     return walk_calls++, walk_regen_hook(dom, r, scale, sel);
 }
+Shift HookScene_shiftPrevious_0(Domain dom, Reservoir r) { Selection sel = {}; return walk_hook(dom, r, true, 1, &sel); }
 // Wavefront: a path kept at the walk loop's head between launches, by path, with its next hit's key
 static WaveState_0 wave_states[RP];
 static uint32_t wave_keys[RP];
@@ -1440,6 +1482,86 @@ static void evenWavelengths(int& failed) {
     regen_frame = 0;
 }
 
+// Samples reused in time and space over a still view's frames: before an even white world behind a clear ball that parts light, each pixel white after 64 frames as without reuse; and
+// where which ways a path can go hangs on its wavelength, by total reflection and glass met again past x_k, the light that
+// glass of each path's one index brings, by channel
+static void reused(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    Material glass = dielectric(1.5f);
+    sky = 1, sun = false, cdf = true, camera_fog = none, fkBounceLimits = 0x1F7DF7DFu, regen_restir = reusing = true, bounces = 30;
+    const auto frame = [&](uint32_t number, bool unchanged) {
+        regen_frame = number, still = unchanged;
+        for (unsigned i = 0; i < QW * QH; i++) restir_initial_hook(Vector<uint32_t, 3>(i % QW, i / QW, 0));
+        for (unsigned i = 0; i < QW * QH; i++) restir_temporal_hook(Vector<uint32_t, 3>(i % QW, i / QW, 0));
+        for (unsigned i = 0; i < QW * QH; i++) for (uint32_t t = 0; t < 3; t++) {
+            const Vector<int32_t, 2> p(i % QW, i / QW);
+            ShiftJob job = {};
+            Selection sel = {};
+            reused_shifts[t][i] = {};
+            if (spatialJob_0(p, partner_0(p, t), t, &job, true)) reused_shifts[t][i] = walk_hook(job.dom, job.r, true, 1, &sel);
+        }
+        for (unsigned i = 0; i < QW * QH; i++) restir_spatial_hook(Vector<uint32_t, 3>(i % QW, i / QW, 0));
+    };
+    const auto begun = [&] {
+        for (auto& r : reservoirs) for (Reservoir& x : r) x = {};
+        for (V& x : reused_light) x = ZERO;
+    };
+    struct Ball { float parting; unsigned samples; };
+    for (const Ball ball : {Ball{0.0169f, 1}, Ball{0.05f, 1}, Ball{0.0169f, 2}, Ball{0.0169f, 4}}) {
+        film_samples = ball.samples, glass.dispersion = ball.parting, scene = {{V(0, 0, -20), 22, false, glass, 1, false, none}};
+        begun();
+        for (uint32_t k = 0; k < 64; k++) frame(k, k > 0);
+        double farthest = 0;
+        for (const V& x : reused_light) for (int c = 0; c < 3; c++) farthest = fmax(farthest, fabs(x[c] / 64 - 1));
+        failed += !(farthest < 0.02);
+        printf("reused behind a clear ball of Abbe number %.0f, %u a pixel: the farthest pixel %.4f off white after 64 frames%s\n",
+            1 / ball.parting, ball.samples, farthest, farthest < 0.02 ? "" : "  FAILED");
+    }
+    Material wall = dielectric(1.2f), prism = dielectric(1.5f);
+    wall.dispersion = prism.dispersion = 0.4f, prism.roughness = 0.1f, bounces = 12, sky = 0.1f;
+    const V center(0, 0, 0);
+    // The last as a host of two samples a pixel that keeps no scene before and tells no view unchanged
+    for (const int arm : {0, 1, 2}) {
+        const bool rough = arm == 1, web = arm == 2;
+        scenes_kept = !web, film_samples = web ? 2 : 1;
+        wall.roughness = rough ? 0.15f : 0;
+        scene = {{center, 1, false, wall, 1, false, none}, {center, 0.95f, true, wall, 1, false, none},
+            {V(0, -0.2f, -2.5f), 1.2f, false, prism, 1, false, none}, {V(0, 0, -6), 2.5f, false, lambert(0.7f, 1), 1, false, none},
+            {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
+        const int VIEWS = 96, FRAMES = 16;
+        double sums[2][3] = {}, squares[2][3] = {};
+        for (int view = 0; view < VIEWS; view++) {
+            begun();
+            for (int k = 0; k < FRAMES; k++) frame(hash(view) % (1u << 20) + k, k > 0 && !web);
+            for (int c = 0; c < 3; c++) {
+                double light = 0;
+                for (const V& x : reused_light) light += x[c] / (QW * QH * FRAMES);
+                sums[0][c] += light / VIEWS, squares[0][c] += light * light / VIEWS;
+            }
+        }
+        const int N = 1 << 20;
+        for (int i = 0; i < N; i++) {
+            Domain dom;
+            Reservoir r = {};
+            r.seed = hash(i);
+            V y = scaled(ONE, sky);
+            if (HookScene_storedDomainInitial_0(Vector<int32_t, 2>(i % QW, i / QW % QH), r.seed, &dom)) y = oneIndex(dom, r);
+            for (int c = 0; c < 3; c++) sums[1][c] += double(y[c]) / N, squares[1][c] += double(y[c]) * y[c] / N;
+        }
+        bool wrong = false;
+        printf("reused past dispersive glass%s:", rough ? ", rough" : web ? ", two samples a pixel" : "");
+        for (int c = 0; c < 3; c++) {
+            const double own = sqrt(fmax(squares[0][c] - sums[0][c] * sums[0][c], 0) / (VIEWS - 1)), due = sqrt((squares[1][c] - sums[1][c] * sums[1][c]) / N);
+            const double off = sums[0][c] - sums[1][c], both = hypot(own, due);
+            wrong |= !(fabs(off) < 3 * both && both < 0.015 * sums[1][c]);
+            printf(" %.5f of %.5f, off %+.5f +- %.5f%s", sums[0][c], sums[1][c], off, both, c < 2 ? ";" : "");
+        }
+        failed += wrong;
+        printf("%s\n", wrong ? "  FAILED" : "");
+    }
+    regen_restir = reusing = still = false, regen_frame = 0, film_samples = 1, scenes_kept = true;
+}
+
 // ReSTIR's paths end by vertex 30, at 40 bounces allowed too, and with them the parts of those past dispersive glass: seen
 // through a ball of it within a room of white glowing walls, each bounce of which adds as much, the light of 30 bounces
 // with ReSTIR off, by launches and by waves
@@ -1847,6 +1969,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "counts")) return anyCount(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "even")) return evenWavelengths(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "reused")) return reused(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "long")) return longPaths(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "past")) return widelyScattered(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "film")) return clearFilm(failed), failed;
@@ -4444,6 +4567,7 @@ int main(int argc, char** argv) {
     pastShadowless(failed);
     anyCount(failed);
     evenWavelengths(failed);
+    reused(failed);
     longPaths(failed);
     bumped(failed);
     return failed;
