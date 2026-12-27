@@ -278,6 +278,13 @@ LightBounds HookScene_lightBounds_0(uint32_t) {
     return lamp_sampled ? LightBounds{lamp_pos, lamp_pos, V(1, 0, 0), 1, -1}
         : sun ? LightBounds{sun_pos, sun_pos, V(1, 0, 0), 1, -1} : LightBounds{ZERO, ZERO, V(0, 0, 1), 0, 1};
 }
+// A pinhole at the origin looking down -z, raster points a pixel's width of pane_pixel apart at depth 1; none where 0
+static float pane_pixel = 0;
+CameraRay HookScene_cameraRay_0(V, V d) {
+    if (!(pane_pixel > 0 && d.z < 0)) return CameraRay{};
+    return CameraRay{ZERO, 0.01f / -d.z, Vector<float, 2>(d.x / -d.z / pane_pixel, d.y / -d.z / pane_pixel),
+        1 / (-d.z * d.z * d.z)};
+}
 uint32_t HookScene_lightSlot_0(Hit hit) {
     return mesh_light == 0xFFFFFFFFu || (hit.instance_index == MESH_INST && hit.triangle_index == mesh_light) ? 0 : 0xFFFFFFFFu;
 }
