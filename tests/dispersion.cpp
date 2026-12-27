@@ -113,5 +113,67 @@ int main() {
     ok = ok && kept;
     printf("energy per wavelength: smooth glass off 1 by %.1e, rough glass at most %+.4f over 1%s\n", smooth, rough,
         kept ? "" : "  FAILED");
+    // Through two faces of a prism into a coloured light: a hero and its companions, lit at the second face by light samples and
+    // bounces weighed by the three's mean density, against one wavelength a path, by channel, and with less noise where rough. A
+    // light sample's light the way of a bounce, by a density as high as the mean, is half that bounce's: both weights' sum is 1
+    using V = Vector<float, 3>;
+    const auto light = [](V d) { return V(expf(4 * d.x - 3), 0.5f + 0.5f * d.y * d.y, expf(-3 * d.x)); };
+    for (const float roughness : {0.0f, 0.1f, 0.3f}) for (const float coat : {0.0f, 0.5f}) {
+        Material glass = {V(0.9f, 0.7f, 0.5f), V(0, 0, 0), roughness, 0, 1, 1.5f, V(1, 1, 1), V(1, 1, 1), 1, V(0, 0, 0),
+            V(0, 0, 0), 0.5f, 0, 0, V(0, 0, 0)};
+        glass.dispersion = roughness > 0.2f ? 0.4f : 0.1f, glass.coat = coat, glass.coat_roughness = roughness, glass.coat_ior = 1.5f, glass.coat_tint = V(1, 1, 1);
+        const int N = 1 << 20;
+        double sums[2][3] = {}, squares[2][3] = {}, off = 0;
+        for (int i = 0; i < N; i++) {
+            const float u = (i % 128 + pcg(hash(7 * i)).value) / 128;
+            const Vector<float, 2> drawn = sampleWavelength(u);
+            for (const bool alone : {true, false}) {
+                Spectrum spectrum = spectrumOf(u, drawn);
+                if (alone) spectrum.r = spectrum.g = Vector<float, 2>(0, 0);
+                V d(0.9396926f, 0, 0.3420201f), throughput(1, 1, 1), color(0, 0, 0);
+                float density = 0;
+                for (int face = 0; face < 2; face++) {
+                    const V n = face ? n2 : n1;
+                    const uint32_t state = hash(7 * i + 1 + face);
+                    const float n_dot_v = -dot_0(n, d);
+                    const Vector<float, 2> eta = wavelengthEta(glass, n_dot_v, drawn.x);
+                    const Facets facets = drawFacets(d, n, glass, state);
+                    const bool lit = face && roughness > 0;
+                    if (lit) {
+                        const float z = 2 * pcg(hash(7 * i + 3)).value - 1, a = 6.2831853f * pcg(hash(7 * i + 4)).value;
+                        const V l(sqrtf(1 - z * z) * cosf(a), sqrtf(1 - z * z) * sinf(a), z);
+                        color = color + spectrumToward(spectrum, drawn.x, d, l, n, n_dot_v, glass, dot_0(n, l) * n_dot_v < 0,
+                            facets, state, light(l) * throughput, 1 / 12.566371f, true, true);
+                    }
+                    const SampleBSDF s = sampleBSDF(d, n, glass, eta.x, eta.y, facets, state, Vector<float, 2>(0, 0));
+                    // What facets bounce on no light sample brings here
+                    density = s.pdf;
+                    const Spectrum met = spectrum;
+                    if (s.pdf < 0) spectrum.r = spectrum.g = Vector<float, 2>(0, 0), density = 0;
+                    else spectrum = followed(spectrum, drawn.x, d, s.unit_direction, n, n_dot_v, glass, facets, state, s.lobe, &density);
+                    if (lit && density > 0 && s.lobe == 1) {
+                        const V half = spectrumToward(met, drawn.x, d, s.unit_direction, n, n_dot_v, glass, true, facets, state,
+                            throughput, density, true, true), whole = spectrumColor(throughput * s.throughput, spectrum, drawn.x);
+                        off += fmin(fabsf(2 * half.y / whole.y - 1), 1) / N;
+                    }
+                    if (!lit) density = 0;
+                    throughput = throughput * s.throughput, d = s.unit_direction;
+                }
+                color = color + spectrumColor(light(d) * throughput, spectrum, drawn.x) * splat(density > 0 ? density / (density + 1 / 12.566371f) : 1);
+                for (int c = 0; c < 3; c++) sums[alone][c] += color[c] / N, squares[alone][c] += double(color[c]) * color[c] / N;
+            }
+        }
+        double errors[2][3];
+        for (int k = 0; k < 2; k++) for (int c = 0; c < 3; c++) errors[k][c] = sqrt((squares[k][c] - sums[k][c] * sums[k][c]) / N);
+        bool right = off < 1e-3;
+        printf("companions at roughness %.1f, coat %.1f:", roughness, coat);
+        for (int c = 0; c < 3; c++) {
+            const double error = hypot(errors[0][c], errors[1][c]);
+            right &= fabs(sums[0][c] - sums[1][c]) < 4 * error && error < 0.01 * sums[1][c] && (roughness == 0 || errors[0][c] < errors[1][c]);
+            printf(" %.4f +- %.4f of %.4f +- %.4f%s", sums[0][c], errors[0][c], sums[1][c], errors[1][c], c < 2 ? "," : "");
+        }
+        ok &= right;
+        printf("; a light sample's share off %.1e%s\n", off, right ? "" : "  FAILED");
+    }
     return !ok;
 }
