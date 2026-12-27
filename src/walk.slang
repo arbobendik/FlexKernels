@@ -104,7 +104,8 @@ static const float MANIFOLD_FOLD = 1e-20f;
 // rounding e = MANIFOLD_NOISE k r_i / path_i sways it by, |along_i| + e sway_i < 0.25 dup_tol_i, as near a fold, where C
 // falls with the square of the way to p*, small C alone leaves points outside the same-solution ball: a solution not known again
 // is counted twice. At a fold s away sway ~ 1 / 2 s: s > 2 e / ball lets no two of its solutions, s < ball / 2, nor a false
-// one past it in; trials refuse the same ones as the solver, which paths then bring whole, none of a lamp of no size
+// one past it in; trials refuse the same ones as the solver, which paths then bring whole. Of a lamp of no size none does:
+// there e sway_i is let through, and no more than half of the light of a fold's two solutions is lost at s < sqrt(e)
 static const float MANIFOLD_NOISE = 2.3841858e-7f;
 static const float MANIFOLD_SAME = 6e-4f;
 static const float MANIFOLD_ULPS = 9.5367432e-7f;
@@ -2513,8 +2514,8 @@ func manifoldTriangle<S: IScene>(scene: S, x: float3, hit: ManifoldPoint) -> flo
 func manifoldSway(X: float4, HELD st: ManifoldStep) -> float {
     return length(float2(length(X.x * st.dp_du + X.z * st.dp_dv), length(X.y * st.dp_du + X.w * st.dp_dv)));
 }
-// J duv = -C, J block-tridiagonal (C_i in p_i-1, p_i, p_i+1), by block LU; |det dC/dA| prod d1_i^2 =
-// prod |det pivot_i| d1_i^2 / area_i (dimensionless solid-angle Jacobian, free of float32 overflow/underflow)
+// J duv = -C, J block-tridiagonal (C_i in p_i-1, p_i, p_i+1), by block LU; det dC/dA prod d1_i^2 =
+// prod det pivot_i d1_i^2 / area_i (dimensionless solid-angle Jacobian, free of float32 overflow/underflow)
 // sway_i: |dp_i| by an error of 1 in the last C, whose pivot is what a fold takes to 0; the other rows' errors go through it
 func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out duv: float2[MANIFOLD_CHAIN],
     out sway: float[MANIFOLD_CHAIN], out solvable: bool) -> float {
@@ -2525,7 +2526,7 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
         solvable = d != 0.0f;
         if (solvable) duv[0] = m2Apply(m2Inverse(piv), -steps[0].C);
         sway[0] = manifoldSway(m2Inverse(piv), steps[0]);
-        return (abs(d) * steps[0].d1 / steps[0].area) * steps[0].d1;
+        return (d * steps[0].d1 / steps[0].area) * steps[0].d1;
     }
     var pivots: float4[MANIFOLD_CHAIN] = {}; var rhs: float2[MANIFOLD_CHAIN] = {};
     var det: float = 1.0f;
@@ -2543,7 +2544,7 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
         pivots[i] = pivot; rhs[i] = r;
         det *= (d * steps[i].d1 / steps[i].area) * steps[i].d1;
     }
-    if (!solvable) return abs(det);
+    if (!solvable) return det;
     var X: float4 = float4(0.0f);
     for (var j: uint = k; j > 0u; j--) {
         var r: float2 = rhs[j - 1u];
@@ -2552,14 +2553,14 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
         else X = inverse;
         duv[j - 1u] = m2Apply(inverse, r); sway[j - 1u] = manifoldSway(X, steps[j - 1u]);
     }
-    return abs(det);
+    return det;
 }
 
 // Newton manifold walk across a curved triangle mesh with backtracking and BVH reprojection across triangle edges
 // k > 1: p_i' off its triangle => trace p_i-1' -> p_i' (p_-1' = x), same instance
 [noinline] func manifoldWalk<S: IScene>(scene: S, x: float3, x_is_surface: bool, L_vec: float3,
-    is_distant: bool, ref: float3, inout c: ManifoldChain, out det_area: float, inout steps: ManifoldStep[MANIFOLD_CHAIN])
-    -> bool {
+    is_distant: bool, unmet: bool, ref: float3, inout c: ManifoldChain, out det_area: float,
+    inout steps: ManifoldStep[MANIFOLD_CHAIN]) -> bool {
     det_area = 0.0f;
     var err2: float; var facing: bool;
     if (!manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing)) return false;
@@ -2568,11 +2569,12 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
     var from: float3[MANIFOLD_CHAIN] = {}; var step: float4[MANIFOLD_CHAIN] = {};
     var saved: ManifoldPoint[MANIFOLD_CHAIN]; var saved_dist: float[MANIFOLD_CHAIN];
     var tol2: float = 0.0f; var thin: bool = false; var step_ok: bool = false; var chain_scale: float = 1.0f;
-    var unsure: bool = false; // Whether rounding alone may take c's solution out of its ball
+    var turned: float = 1.0f; var unsure: bool = false; // Whether rounding alone may take c's solution out of its ball
     for (var iter: uint = 0u; iter <= MANIFOLD_MAX_ITER; iter++) {
         var solvable: bool = true;
         if (moved) {
-            det_area = manifoldChainStep(c.k, steps, duv, sway, solvable);
+            let det: float = manifoldChainStep(c.k, steps, duv, sway, solvable);
+            det_area = abs(det); turned = select(1.0f, -1.0f, det < 0.0f);
             tol2 = 0.0f; thin = false; step_ok = solvable; unsure = false; chain_scale = 1.0f;
             let min_d1: float = 0.25f * steps[0].d1;
             var dist: float = 0.0f; var flat: bool = true; var close: bool = solvable;
@@ -2585,7 +2587,8 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
                 step[i] = float4(along, select(1.0f, steps[i].d1 / step_len, step_len > steps[i].d1));
                 chain_scale = min(chain_scale, select(1.0f, dist / step_len, step_len > dist));
                 let ball: float = 0.25f * manifoldBall(steps[i], dist);
-                let room: float = ball - MANIFOLD_NOISE * float(c.k) * r / dist * sway[i];
+                let swayed: float = MANIFOLD_NOISE * float(c.k) * r / dist * sway[i];
+                let room: float = ball + select(-swayed, swayed, unmet);
                 close = close && step_len < ball; step_ok = step_ok && step_len < room; unsure = unsure || !(room > 0.0f);
                 if (i > 0u && steps[i].d1 < min_d1) thin = true;
             }
@@ -2603,10 +2606,13 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
             // Evaluated in place into steps, restored from saved where not taken
             if (inside) {
                 for (var i: uint = 0u; i < c.k; i++) c.hits[i].uv += duv[i];
-                if (manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, next_err2, next_facing)
-                    && next_err2 < err2 && next_facing) {
-                    det_area = manifoldChainStep(c.k, steps, duv, sway, solvable);
-                } else {
+                var det_next: float = 0.0f;
+                let whole: bool = manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, next_err2, next_facing);
+                if (whole && (unmet || (next_err2 < err2 && next_facing))) det_next = manifoldChainStep(c.k, steps, duv, sway, solvable);
+                // Past a fold, C = t^2 + d without a root, a whole step takes more than half of J = 2 t, before it none
+                if (unmet && turned * det_next < 0.5f * det_area) return false;
+                if (whole && next_err2 < err2 && next_facing) det_area = abs(det_next);
+                else {
                     for (var i: uint = 0u; i < c.k; i++) c.hits[i] = saved[i];
                     manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing);
                 }
@@ -2826,12 +2832,13 @@ func manifoldLive(HELD v: ManifoldVertex, HELD c: ManifoldChain, kind: uint) -> 
 }
 
 // What the trials of one solve share, x where its rays set out
-struct ManifoldAim { float3 x; bool is_surface; float3 axis, ref; float3 L_vec; bool is_distant; Hit L_hit; uint most; }
+// unmet: a lamp of no size, which no path meets and SMS alone brings
+struct ManifoldAim { float3 x; bool is_surface; float3 axis, ref; float3 L_vec; bool is_distant, unmet; Hit L_hit; uint most; }
 func manifoldAim(x: float3, is_surface: bool, L_vec: float3, is_distant: bool, L_hit: Hit) -> ManifoldAim {
     let axis: float3 = select(normalize(L_vec - x), L_vec, is_distant);
     let ref: float3 = select(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), abs(axis.x) > 0.7f);
     // Sky past two or more casters: the path tracer's; distant sun lamps solve full chains
-    return ManifoldAim(x, is_surface, axis, ref, L_vec, is_distant, L_hit,
+    return ManifoldAim(x, is_surface, axis, ref, L_vec, is_distant, !is_distant && L_hit.instance_index == UINT_MAX, L_hit,
         select(MANIFOLD_CHAIN, 1u, is_distant && L_hit.instance_index == UINT_MAX));
 }
 func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint) -> Hit {
@@ -2851,12 +2858,17 @@ func manifoldPlane<S: IScene>(scene: S, a: ManifoldPoint, b: ManifoldPoint) -> b
     manifoldSetHit(trial, 0u, manifoldSeed(scene, solve, rng));
     var found: bool = trial.hits[0].instance_index == c.hits[0].instance_index
         && manifoldContinue(scene, solve.x, solve.ref, solve.L_hit, false, solve.most, trial, rng)
-        && manifoldWalk(scene, solve.x, solve.is_surface, solve.L_vec, solve.is_distant, solve.ref, trial, det_area, steps);
+        && manifoldWalk(scene, solve.x, solve.is_surface, solve.L_vec, solve.is_distant, solve.unmet, solve.ref, trial, det_area, steps);
+    // A lamp of no size takes solutions nearer to a fold than rounding tells apart: known again as far as it sways them
+    var sway: float[MANIFOLD_CHAIN] = {}; var duv: float2[MANIFOLD_CHAIN]; var solvable: bool;
+    if (found && solve.unmet) manifoldChainStep(c.k, steps, duv, sway, solvable);
     // Flat facets alone have one solution each, which they name, else its place does, within both points' balls
     var flat: bool = true; var alike: bool = true; var near: bool = true; var dist: float = 0.0f;
     for (var i: uint = 0u; i < c.k && found; i++) {
         let diff: float3 = steps[i].p - star[i]; dist += steps[i].d1; let ball: float = manifoldBall(steps[i], dist);
-        let within: bool = dot(diff, diff) < min(ball * ball, abs(dup_tol2[i]));
+        let radius: float = min(ball, sqrt(abs(dup_tol2[i])))
+            + 4.0f * MANIFOLD_NOISE * float(c.k) * manifoldRadius(steps[i]) / dist * sway[i];
+        let within: bool = dot(diff, diff) < radius * radius;
         let own: bool = trial.hits[i].triangle_index == c.hits[i].triangle_index
             && trial.hits[i].instance_index == c.hits[i].instance_index;
         let even: bool = !(steps[i].turn > 0.0f) || dup_tol2[i] < 0.0f;
@@ -2931,13 +2943,13 @@ func manifoldStar(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out star: f
     }
     // A light no path meets, a lamp of no size, is SMS's whole, trials without a bound; under a mapped normal, roulette
     // starts at MANIFOLD_TRIALS so E[trials] <= 2 M + 1 stays small while keeping E[N] = 1 / p exact
-    let unmet: bool = !is_distant && L_hit.instance_index == UINT_MAX;
+    let unmet: bool = solve.unmet;
     var mapped: bool = false;
     for (var i: uint = 0u; i < c.k && unmet && scene.manifoldNormalUsed(); i++) {
         if (any(scene.manifoldNormal(manifoldHit(c, i), 1.0f)[0].xyz != float3(0.0f))) mapped = true;
     }
     var det_area: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN];
-    if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, det_area, steps)
+    if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, unmet, solve.ref, c, det_area, steps)
         || !(det_area > MANIFOLD_FOLD)) return float3(0.0f);
     for (var i: uint = 0u; i < c.k; i++) {
         if (scene.manifoldMaterial(manifoldHit(c, i)) != c.material[i]) return float3(0.0f);
@@ -3087,7 +3099,7 @@ func manifoldStar(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out star: f
     var steps: ManifoldStep[MANIFOLD_CHAIN]; var err2: float; var facing: bool;
     var duv: float2[MANIFOLD_CHAIN]; var sway: float[MANIFOLD_CHAIN]; var solvable: bool;
     if (!manifoldChainEval(scene, solve.x, L_vec, is_distant, solve.ref, c, steps, err2, facing) || !facing
-        || !(manifoldChainStep(c.k, steps, duv, sway, solvable) > MANIFOLD_FOLD)) return false;
+        || !(abs(manifoldChainStep(c.k, steps, duv, sway, solvable)) > MANIFOLD_FOLD)) return false;
     for (var i: uint = 0u; i < c.k; i++) c.m[i] = steps[i].C;
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
     manifoldStar(c.k, steps, star, dup_tol2);
