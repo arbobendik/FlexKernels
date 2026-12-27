@@ -2813,9 +2813,9 @@ int main(int argc, char** argv) {
     failed += waved(center, none, " with ReSTIR on", &mixed);
     regen_restir = false;
     // A sample past dispersive glass goes on by parts (DISPERSION_EVERY): the same ones by each of the three, a hollow
-    // rough sphere whose wall the colours leave side by side, before a solid one they part in
+    // smooth sphere whose wall the colours leave side by side, before a solid one they part in
     Material wall = dielectric(1.2f), prism = dielectric(1.5f);
-    wall.dispersion = prism.dispersion = 0.1f, wall.roughness = prism.roughness = 0.1f;
+    wall.dispersion = prism.dispersion = 0.1f, prism.roughness = 0.1f;
     const std::vector<Shape> parted = {{center, 1, false, wall, 1, false, none}, {center, 0.95f, true, wall, 1, false, none},
         {V(0, -0.2f, -2.5f), 1.2f, false, prism, 1, false, none}, {V(0, 0, -6), 2.5f, false, lambert(0.7f, 0), 1, false, none},
         {V(1.2f, 0.8f, 0.5f), 0.4f, false, lambert(0.5f, 2), 1, false, none}};
@@ -2830,17 +2830,27 @@ int main(int argc, char** argv) {
     failed += waved(center, none, " with ReSTIR on past dispersive glass, its parting apart", &parted);
     regen_restir = false;
     failed += waved(center, none, " past dispersive glass, its parting apart", &parted);
+    // and one whose wall is rough, past which a path goes on at one wavelength (ROUGH_FROM)
+    std::vector<Shape> frosted = parted;
+    frosted[0].material.roughness = frosted[1].material.roughness = 0.1f;
+    failed += waved(center, none, " past rough dispersive glass, its parting apart", &frosted);
     parts_apart = false, turns_from = 0;
+    failed += regenerated(center, none, " past rough dispersive glass", &frosted);
+    regen_restir = true;
+    failed += waved(center, none, " with ReSTIR on past rough dispersive glass", &frosted);
+    regen_restir = false;
     {
         // and in the mean what one path at each sample's wavelength brings, by channel, over grey surfaces
         double sums[2][3] = {}, squares[3] = {};
         int kinds[3] = {}, bad = 0;
         bounces = 12;
         const int N = 1 << 17;
-        // Then along the axis of a smooth wall, which leaves the colors exactly side by side, into glass they part in
-        for (const bool along : {false, true}) {
-            scene = parted;
-            if (along) scene[0].material.roughness = scene[1].material.roughness = 0, scene[2].center = V(0.6f, -0.5f, -2.5f);
+        // Then along the axis of a smooth wall, which leaves the colors exactly side by side, into glass they part in, and
+        // through a rough wall, past which no sample has parts but the few that met something diffuse first
+        for (const int way : {0, 1, 2}) {
+            const bool along = way == 1, rough = way == 2;
+            scene = rough ? frosted : parted;
+            if (along) scene[2].center = V(0.6f, -0.5f, -2.5f);
             memset(sums, 0, sizeof sums), memset(squares, 0, sizeof squares), memset(kinds, 0, sizeof kinds);
             for (int i = 0; i < N; i++) {
                 Domain dom;
@@ -2876,33 +2886,37 @@ int main(int argc, char** argv) {
                 const bool ok = fabs(off) < 4 * se && se < 0.01 * sums[1][c] / N;
                 bad += !ok;
                 printf("dispersion apart%s, channel %d: %.5f, at each wavelength %.5f, off %.5f +- %.5f%s\n",
-                    along ? " along a wall's normal" : "", c, sums[0][c] / N,
+                    along ? " along a wall's normal" : rough ? " past a rough wall" : "", c, sums[0][c] / N,
                     sums[1][c] / N, off, se, ok ? "" : "  FAILED");
             }
-            bad += kinds[1] == 0 || kinds[2] == 0;
-            printf("paths by no dispersive glass %d, side by side %d, parted %d%s\n", kinds[0], kinds[1], kinds[2],
-                kinds[1] == 0 || kinds[2] == 0 ? "  FAILED" : "");
+            const bool wrong = rough ? kinds[0] < 0.99 * N : kinds[1] == 0 || kinds[2] == 0;
+            bad += wrong;
+            printf("paths by no dispersive glass or one wavelength %d, side by side %d, parted %d%s\n", kinds[0], kinds[1], kinds[2],
+                wrong ? "  FAILED" : "");
         }
         // Paths kept in three colors replayed onto their own domains: the same f, reconnected or not
-        scene = parted;
-        int replayed[4] = {}, differ = 0;
-        for (int i = 0; i < 1 << 15; i++) {
+        // and those of one wavelength from a rough wall on
+        int replayed[4] = {}, differ = 0, of_one = 0;
+        for (int i = 0; i < 1 << 16; i++) {
+            const bool rough = i >> 15;
+            scene = rough ? frosted : parted;
             Domain dom;
             if (!HookScene_storedDomainInitial_0(Vector<int32_t, 2>(i % (RW - 1), i / RW % (RH - 1)), hash(2 * i), &dom)) continue;
             Reservoir r = {};
             r.seed = hash(2 * i + 1), r.path = stratumOf(i);
             Selection sel = {}, none_kept = {};
             sel.random_state = hash(3 * i + 7);
-            if (!(walk_hook(dom, r, false, 1, &sel).jac > 0) || !(sel.w_sum > 0)) continue;
+            if ((walk_hook(dom, r, false, 1, &sel).jac > 0) == rough || !(sel.w_sum > 0)) continue;
             const Reservoir kept = finalize(sel, 1);
             const Shift shift = walk_hook(dom, kept, true, 1, &none_kept);
-            replayed[kept.path >> 10 & 3]++;
+            replayed[kept.path >> 10 & 3]++, of_one += (kept.path >> 23 & 3) == 1;
             for (int c = 0; c < 3; c++)
                 if (!(shift.jac > 0 && fabsf(shift.f[c] / shift.jac - kept.f[c]) <= 1e-3f * fmaxf(kept.f[0] + kept.f[1] + kept.f[2], 1e-6f))) { differ++; break; }
         }
-        bad += differ > 0 || replayed[0] == 0 || replayed[1] == 0 || replayed[3] == 0;
+        bad += of_one == 0 || differ > 0 || replayed[0] == 0 || replayed[1] == 0 || replayed[3] == 0;
         printf("paths past dispersive glass replayed: %d without a reconnection, %d at a surface, %d at a light,"
-            " %d at the sky, %d differ%s\n", replayed[0], replayed[1], replayed[2], replayed[3], differ, differ > 0 || replayed[0] == 0 || replayed[1] == 0 || replayed[3] == 0 ? "  FAILED" : "");
+            " %d at the sky, %d of one wavelength there, %d differ%s\n", replayed[0], replayed[1], replayed[2], replayed[3], of_one,
+            differ, of_one == 0 || differ > 0 || replayed[0] == 0 || replayed[1] == 0 || replayed[3] == 0 ? "  FAILED" : "");
         failed += bad;
     }
     {
