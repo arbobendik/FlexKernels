@@ -2470,15 +2470,6 @@ func wavelengthSum(i: uint) -> float {
         2.0f * (a + (b - a) * x) / (a + b) * mass / WAVELENGTH_STEP);
 }
 
-// Wavelength at the first dispersive hit
-public static const uint STREAM_WAVELENGTH = 512u;
-
-// Wavelength stratum of a pixel's sample n of 128 over all frames: n * 2^32 / golden ratio from a fixed offset per
-// pixel, its top 7 bits
-[CudaDeviceExport] public func wavelengthStratum(pixel: uint, n: uint) -> uint {
-    return (stream(pixel, STREAM_WAVELENGTH) + n * 2654435769u) >> 25u;
-}
-
 // u of a path's wavelength by its seed alone, sample k of texel (x, y) (noiseOrigin): the bits of k reversed, so that every
 // 2^m samples in a row are even, from a start of the texel's by which its neighbours are too, folded so that both ends
 // meet: under a clear pane before an even sky 64 samples leave 0.1 % of its colour, golden ratio steps of 128 strata 3.7 %

@@ -130,10 +130,6 @@ public static const uint KIND_PASSING = 36u;
 // Where facets are rough two companions (Spectrum) go with it as far as they allow, where its light is summed and neither
 // casters nor kinds of rays split it. Smooth ones let them follow reflections alone, whose share of three colors would
 // leave gaps among the others' wavelengths.
-// Every 4th: from 1 to 8 at walls of 3.5 mm each less noise by the rays traced, but 8 leaves five times 4's colored specks
-public static const uint DISPERSION_EVERY = 4u;
-// The sun's diameter is 0.0093: past it P_d and P_l seldom meet one light, and their difference is noise
-static const float DISPERSION_APART = 0.0078125f;
 // A facet rougher than this has companions
 static const float ROUGH_FROM = 0.1f;
 
@@ -1156,8 +1152,6 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(void, splat, (float2 raster, float3 value), "splat($0, $1)", "fcptSplat($0, $1)") \
     /* A flat lamp's share of its half-sphere's cosines, sin^2 of the angle about its normal it shines within */ \
     X(float, lightSpread, (uint index), "1.0", "fcptLightSpread($0)") \
-    /* Into the host's second sum, light's parting (partsApart) */ \
-    X(void, splatParting, (float2 raster, float3 value), "_ = $1", "fcptSplatParting($0, $1)") \
     X(CameraSample, sampleCamera, (float3 p, float2 u), "sampleCamera($0, $1)", "fcptSampleCamera($0, $1)") \
     X(CameraPdf, cameraPdf, (float3 x0, float3 dir), "cameraPdf($0, $1)", "fcptCameraPdf($0, $1)") \
     X(float3, sceneExtent, (), "uniforms_float.scene_extent", "fcptSceneExtent()") \
@@ -1185,22 +1179,11 @@ public interface IScene {
         return SampleBSDF();
 #endif
     }
-    // Of a regenerating launch: whether item's pixel's paths part too wide past dispersive glass, by its samples of earlier
-    // launches; what a path of it tells: that it met such glass, then that it parted too wide
-    public bool foresees(uint item) { return false; }
-    public void foretell(uint item, bool wide) {}
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_DECL, SCENE_DECL_CUDA, SCENE_DECL)
     public bool regenerates() { return false; }
     public uint takeItem() { return UINT_MAX; }
     public void storePathColor(uint item, float4 color) {}
-    // The sum of light's parting past dispersive glass (DISPERSION_EVERY), a host's own beside its picture's: whether it keeps
-    // one; sample k's number among a pixel's turns, the same in every pixel, UINT_MAX where k is none; what a turn adds,
-    // its weight in w, and a regenerating launch's by its item, 0 where that is none
-    public bool partsApart() { return false; }
-    public uint partingTurn(uint k) { return UINT_MAX; }
-    public void addParting(int2 p, float4 parting) {}
-    public void storeParting(uint item, float4 parting) {}
     public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel) {
         return Shift(float3(0.0f), 0.0f);
     }
@@ -1242,12 +1225,6 @@ public struct HookScene : IScene {
     SCENE_BOOL(bool, regenerates, (), false, "fcptRegenerates()", override)
     SCENE_HOOK(uint, takeItem, (), "0xFFFFFFFFu", "fcptTakeItem()", override)
     SCENE_HOOK(void, storePathColor, (uint item, float4 color), "_ = $1", "fcptStorePathColor($0, $1)", override)
-    SCENE_BOOL(bool, partsApart, (), false, "fcptPartsApart()", override)
-    SCENE_HOOK(uint, partingTurn, (uint k), "0xFFFFFFFFu", "fcptPartingTurn($0)", override)
-    SCENE_HOOK(void, addParting, (int2 p, float4 parting), "_ = $1", "fcptAddParting($0, $1)", override)
-    SCENE_HOOK(void, storeParting, (uint item, float4 parting), "_ = $1", "fcptStoreParting($0, $1)", override)
-    SCENE_BOOL(bool, foresees, (uint item), false, "fcptForesees($0)", override)
-    SCENE_HOOK(void, foretell, (uint item, bool wide), "", "fcptForetell($0, $1)", override)
     SCENE_CUDA(Shift, walkRegenCallable, (Domain dom, Reservoir r, float scale, inout Selection sel), "fcptWalkRegen($0, $1, $2, $3)", override)
 #ifdef FK_WAVE
     SCENE_WAVE(SCENE_CUDA)
@@ -3600,28 +3577,6 @@ public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool
     chain = emptyReservoir();
     chain.seed = r.seed;
     chain_throughput = float3(0.0f);
-}
-
-// The direction the F line leaves by, come along d + parting to the facet that sends the d line from d to dir, less dir;
-// where it doesn't pass, wide apart
-func partingPast(parting: float3, d: float3, dir: float3, refracted: bool, eta: float2, HELD material: Material) -> float3 {
-    let ior: float = dispersedIor(material.ior, material.dispersion, LINE_F);
-    let at_f: float2 = select(eta, float2(select(eta.x, ior, eta.x == material.ior), select(eta.y, ior,
-        eta.y == material.ior)), refracted);
-    // A facet's normal against d: eta_i d - eta_o dir refracted, d - dir mirrored
-    var h: float3 = normalize(select(d - dir, eta.x * d - eta.y * dir, refracted));
-    h *= - sign(dot(h, d));
-    let v: float3 = normalize(d + parting);
-    let c: float = - dot(v, h);
-    if (!refracted) {
-        return v + 2.0f * c * h - dir;
-    }
-    let ratio: float = at_f.x / at_f.y;
-    let k: float = 1.0f - ratio * ratio * (1.0f - c * c);
-    if (!(k > 0.0f)) {
-        return float3(1.0f);
-    }
-    return ratio * v + (ratio * c - sqrt(k)) * h - dir;
 }
 
 // The λ a path takes past dispersive glass, from its seed, which every replay draws again:
