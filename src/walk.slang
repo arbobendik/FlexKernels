@@ -3000,9 +3000,9 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     var star: float3[MANIFOLD_CHAIN]; var dup_tol2: float[MANIFOLD_CHAIN];
     manifoldStar(scene, c.k, steps, star, dup_tol2);
     let sure: uint = select(MANIFOLD_SURE_TRIALS, MANIFOLD_TRIALS, mapped);
-    var counted: uint = 0u;
+    var counted: uint = 0u; let probe: uint = hash(rng ^ 0x2545f491u) & 3u;
     for (var t: uint = 1u; unmet || t <= MANIFOLD_TRIALS; t++) {
-        if (manifoldFinds(scene, solve, c, star, dup_tol2, steps, rng)) break;
+        if (manifoldFinds(scene, solve, c, star, dup_tol2, steps, rng)) { counted = t; break; }
         if (t > sure) {
             rng = hash(rng);
             while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
@@ -3010,10 +3010,13 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         }
         counted = t;
     }
-    // sum_{s=1..n} w_s = min(n, M) + max(n (n^2 - 1) - M (M^2 - 1), 0) / (3 M (M - 1)), as sum_{s=1..n} s (s - 1) =
-    // n (n^2 - 1) / 3
-    let m: float = float(sure); let n: float = float(counted);
-    return contrib * (1.0f + min(n, m) + max(n * (n * n - 1.0f) - m * (m * m - 1.0f), 0.0f) / (3.0f * m * (m - 1.0f)));
+    // PROBE, never to land: red says which of four kinds a sample tells, 0 where it found no way. Lengths in micrometres + 100
+    // 1: x of the way found on both faces. 2: the ball it is known again by on both. 3: its light by 100, negative of an
+    // endless loop's lamp (unmet), and the trials until found again. 4: x of the trial that found it again, on both
+    if (probe == 0u) return float3(1.0f, 100.0f + 1e6f * star[0].x, 100.0f + 1e6f * star[1].x);
+    if (probe == 1u) return float3(2.0f, 1e6f * sqrt(dup_tol2[0]), 1e6f * sqrt(dup_tol2[1]));
+    if (probe == 2u) return float3(3.0f, 100.0f * contrib.x * select(1.0f, -1.0f, unmet), float(counted));
+    return float3(4.0f, 100.0f + 1e6f * steps[0].p.x, 100.0f + 1e6f * steps[1].p.x);
 }
 
 // Whether SMS finds the light that a path met through casters again within MANIFOLD_TRIALS + 1 trials: P = 1 - (1 - p)^(T + 1),
