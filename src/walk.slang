@@ -2993,9 +2993,9 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
     var star: float3[MANIFOLD_CHAIN]; for (var i: uint = 0u; i < c.k; i++) star[i] = steps[i].p;
     let sure: uint = select(MANIFOLD_SURE_TRIALS, MANIFOLD_TRIALS, mapped);
-    var counted: uint = 0u;
+    var counted: uint = 0u; let probe: uint = hash(rng ^ 0x2545f491u) & 3u;
     for (var t: uint = 1u; unmet || t <= MANIFOLD_TRIALS; t++) {
-        if (manifoldFinds(scene, solve, c, star, doubt, star_det, steps, rng)) break;
+        if (manifoldFinds(scene, solve, c, star, doubt, star_det, steps, rng)) { counted = t; break; }
         if (t > sure) {
             rng = hash(rng);
             while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
@@ -3003,10 +3003,14 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
         }
         counted = t;
     }
-    // sum_{s=1..n} w_s = min(n, M) + max(n (n^2 - 1) - M (M^2 - 1), 0) / (3 M (M - 1)), as sum_{s=1..n} s (s - 1) =
-    // n (n^2 - 1) / 3
-    let m: float = float(sure); let n: float = float(counted);
-    return contrib * (1.0f + min(n, m) + max(n * (n * n - 1.0f) - m * (m * m - 1.0f), 0.0f) / (3.0f * m * (m - 1.0f)));
+    // PROBE, never to land: red says which of four kinds a sample tells, 0 where it found no way. Lengths in micrometres + 100
+    // 1: x of the way found on both faces. 2: its doubt w + step left on both. 3: det J + 100, trials until found again.
+    // 4: x of the trial that found it again, on both. Sums over q = 1, one guess, one light, one sample a pixel
+    let at0: float = x.x + star[0].x; let at1: float = x.x + star[1].x;
+    if (probe == 0u) return float3(1.0f, 100.0f + 1e6f * at0, 100.0f + 1e6f * at1);
+    if (probe == 1u) return float3(2.0f, 1e6f * doubt[0], 1e6f * doubt[1]);
+    if (probe == 2u) return float3(3.0f, 100.0f + star_det, float(counted));
+    return float3(4.0f, 100.0f + 1e6f * (x.x + steps[0].p.x), 100.0f + 1e6f * (x.x + steps[1].p.x));
 }
 
 // Whether SMS finds the light that a path met through casters again within MANIFOLD_TRIALS + 1 trials: P = 1 - (1 - p)^(T + 1),
