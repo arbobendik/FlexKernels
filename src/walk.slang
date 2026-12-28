@@ -997,6 +997,9 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     /* host may deny it, and phase rays alone bring that sky; a wrong no loses what is clear to shadow rays alone */ \
     XB(bool, fogSkyUsed, (), true, "fcptFogSkyUsed()") \
     XB(bool, lampsUsed, (), lampsFeature(), "fcptLampsUsed()") \
+    /* Whether a ball or soft lamp's light samples, and its light subpaths, aim at its centre, so that it casts the shadows of */ \
+    /* a point; rays still meet it as large as it is, each by the same weights as another's */ \
+    XB(bool, lampAimed, (uint index), false, "fcptLampAimed($0)") \
     /* Whether vertices of fog and of opaque surfaces aim some of their rays at the sun, as glass whose caustics are left */ \
     /* to paths refracts it: the share of them; and from a point the direction, a function of the point alone, and the */ \
     /* squared half-width of the lobe about it, 0 for none (samplePhaseAimed, aimLobe) */ \
@@ -1610,7 +1613,9 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
             shadow = sample.dir * shadowLength(light.position - start);
             sample.radiance = light.color * light.intensity / (dot(light.position - start, light.position - start) * probability);
         } else {
-            let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
+            var random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
+            // An aimed lamp's centre, by the ball's density and weight; from within it the ball's any way
+            if (scene.lampAimed(leaf.y) && distance(light.position, start) > light.variance) random_uv = float2(0.0f);
             sample.dir = sampleSphere(light.position, light.variance, start, random_uv.x, random_uv.y);
             sample.density = probability * sphereDensity(light.position, light.variance, start);
             shadow = sample.dir * raySphere(light.position, light.variance, Ray(start, sample.dir), POW32);
@@ -1626,7 +1631,8 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
         let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v); about t[0] on a rectangle at
         // (2 * u - 1, 2 * v - 1), on an ellipse at sqrt(u) (cos, sin)(2 * PI * v)
-        let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
+        var random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
+        if (shape == 3u && scene.lampAimed(leaf.y)) random_uv = float2(0.0f);  // Its disk's centre
         var uv: float2;
         let point: float3 = shapePoint(t, shape, random_uv, uv);
         let normal: float3 = cross(t[1] - t[0], t[2] - t[0]);
