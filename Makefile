@@ -20,9 +20,9 @@ all: build/cuda-restir/noise.cuh build/cuda-restir/noise.cpp \
 	build/cuda-restir/pathtracer.slang-module build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
 	build/cuda-restir/wave.cuh
 
-# The bidirectional walk alone, a module of its own a consumer compiles only where it is the integrator
+# The bidirectional walk alone, regenerating, a module of its own a consumer compiles only where it is the integrator
 build/cuda-restir/bdpt.cuh: SLANGFLAGS += -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_RAYGEN_PASSES=1 -DFK_REGEN_ALONE=1 \
-	-DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1
+	-DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 -DFK_BDPT_REGEN=1
 build/cuda-bdpt/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_RESTIR_PASSES=1 \
 	-DFK_BDPT=1
 
@@ -178,6 +178,14 @@ build/bdpt-cpu build/bundles-cpu: build/%-cpu: tests/%.cpp build/cpp-bdpt/hooks.
 build/passes-cpu build/walk-cpu: build/%-cpu: tests/%.cpp build/cpp-passes/hooks.o
 	$(PROGRAM)
 
+# BDPT regenerating, a few threads for all pixels
+build/cpp-bdpt-regen/pathtracer.cpp: $(SOURCE) $(SLANGC)
+	mkdir -p $(@D)
+	$(SLANGC) $(SLANGFLAGS) -DFK_RESTIR=1 -DFK_RESTIR_PASSES=1 -DFK_HAIR=1 -DFK_TOON=1 -DFK_BDPT=1 \
+		-DFK_BDPT_REGEN=1 $< -target cpp -o $@
+build/bdpt-regen-cpu: tests/bdpt.cpp build/cpp-bdpt-regen/hooks.o
+	$(call PROGRAM,-DBDPT_REGEN)
+
 # BDPT's single strategies, unweighted (FK_BDPT_STRATEGY 1 s = 0 alone, 3 t = 1 alone), each complete
 # for a scene of no delta lobes and so against the path tracer
 build/cpp-bdpt-s1/pathtracer.cpp build/cpp-bdpt-s3/pathtracer.cpp: \
@@ -223,7 +231,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 		build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
 		build/flight-cpu build/scatternee-cpu build/walk-cpu \
 		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu \
-		build/bdpt-cpu build/bdpt-s1-cpu build/bdpt-s3-cpu build/bundles-cpu
+		build/bdpt-cpu build/bdpt-s1-cpu build/bdpt-s3-cpu build/bdpt-regen-cpu build/bundles-cpu
 	$< < tests/golden-cuda.txt > build/cpu.txt
 	build/parity-untoon-cpu < tests/golden-cuda.txt | cmp - build/cpu.txt
 	build/albedo-cpu
@@ -262,6 +270,12 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# With 3 bundles (b3) scenes get ~1 splat/pixel at 512 spp under t = 1 alone; 2048 converges a, and wide j and l
 	build/bdpt-s3-cpu scene=a spp=2048 out=
 	build/bdpt-s3-cpu scene=jl wide=100 spp=2048 out=
+	# A regenerating launch gives each of 576 pixels what a thread of its own does, to the bit: each thread taking a pixel, the
+	# last thread the last one; the first taking all, the others none; of several samples; and where light paths start everywhere
+	for o in 'paths=1 lightpaths=192 takes=1' 'paths=1 lightpaths=64' 'paths=4 apart=1 lightpaths=192 takes=7' 'paths=4'; do \
+		for b in '' -regen; do rm -rf build/pixels$$b && mkdir build/pixels$$b && build/bdpt$$b-cpu mode=bdpt spp=8 \
+			scene=acfgjklopqrsuWS2 $$o out=build/pixels$$b > build/pixels$$b.log; [ $$? -le 2 ] || exit 1; \
+		done; diff -r build/pixels build/pixels-regen || exit 1; done
 	node tests/compare.mjs tests/golden-cuda.txt build/cpu.txt
 	node tests/compare.mjs tests/golden-wgsl.txt build/cpu.txt 58
 

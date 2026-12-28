@@ -1,6 +1,6 @@
 // Bidirectional path tracing against the unidirectional walk on a small Cornell box of triangles, on the CPU
 // build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8]
-//     [rows=all|default] [lightpaths=N] [lightbounces=N] [at=X] [wide=X] [spread=X] [out=DIR]
+//     [rows=all|default] [lightpaths=N] [lightbounces=N] [at=X] [wide=X] [spread=X] [takes=N] [out=DIR]
 // Scenes: a the empty box, b a brushed metal block in it, c a smooth glass block, d the light 10 times smaller across at
 // 100 times the emission, e a smooth glass ball of flat triangles, f..i a block of smooth glass, mirror, rough glass
 // and glass of IOR 1.0001; j the ceiling open to a mapped sky alone, bright above; k lamps besides the ceiling's light:
@@ -1219,6 +1219,7 @@ SampleBSDF HookScene_sampleHair_0(V, V albedo, V, V, uint32_t state) {
 // SMS's hooks, none of which a bidirectional path takes
 
 static uint32_t W = 24, H = 24, frame_index = 0, paths = 1;
+static uint32_t takes = 0;  // Pixels a regenerating launch's thread takes at most, 0 all left
 // Whether bdptEmit asks: depth 0, length 1 and a light address (bounce 128) of the pixel's samples, as a light sample 1
 // long has not
 static U2 pixel_run(0, 0);
@@ -1473,14 +1474,30 @@ static void refPixel(uint32_t x, uint32_t y) {
     }
 }
 
+#ifdef BDPT_REGEN // Threads one after another, each but the last taking at most takes of the pixels none has taken, 0 all
+static uint32_t next_item = 0, took = 0, pixel_of_thread = 0;
+uint32_t HookScene_takeItem_0() {
+    if (next_item >= W * H || (takes && took++ >= takes && pixel_of_thread + 1 < W * H)) return NONE;
+    const uint32_t x = next_item % W, y = next_item / W;
+    bundle_key = {frame_index, x / 8, y / 8}, pixel_run = U2(x, y);
+    return next_item++;
+}
+#endif
+
 static Image render(int which, uint32_t spp) {
     Image image;
     const auto start = std::chrono::steady_clock::now();
     splats = splats_off = 0;
     for (frame_index = 0; frame_index < std::max(spp / paths, 1u); frame_index++) {
         frame_color.assign(3 * W * H, 0), frame_splat.assign(3 * W * H, 0);
+#ifdef BDPT_REGEN
+        next_item = 0;
+#endif
         for (uint32_t y = 0; y < H; y++)
             for (uint32_t x = 0; x < W; x++) {
+#ifdef BDPT_REGEN
+                pixel_of_thread = y * W + x, took = 0;
+#endif
                 bundle_key = {frame_index, x / 8, y / 8}, pixel_run = U2(x, y);
                 if (which == 1) bdpt_hook(Vector<uint32_t, 3>(x, y, 0));
                 else if (which == 2) refPixel(x, y);
@@ -1725,6 +1742,7 @@ int main(int argc, char** argv) {
         else if (key == "lightpaths") light_paths = uint32_t(atoi(value.c_str()));
         else if (key == "wide") wide = float(atof(value.c_str()));
         else if (key == "spread") spread = float(atof(value.c_str()));
+        else if (key == "takes") takes = uint32_t(atoi(value.c_str()));
         else if (key == "wh") W = uint32_t(atoi(value.c_str())), H = uint32_t(atoi(value.c_str() + value.find('x') + 1));
         else if (key == "cam") camera = value == "blender" ? BLEND_CAMERA : BOX_CAMERA;
         else if (key == "at") at = float(atof(value.c_str()));
@@ -1735,7 +1753,7 @@ int main(int argc, char** argv) {
         else if (key == "rows") rows = value;
         else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
             "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] "
-            "[lightbounces=N] [at=X] [wide=X] [spread=X] [out=DIR]\n", argv[0]); return 1; }
+            "[lightbounces=N] [at=X] [wide=X] [spread=X] [takes=N] [out=DIR]\n", argv[0]); return 1; }
     }
     camera.origin = camera.origin + V(at, at, at);
     if (!out.empty()) mkdir(out.c_str(), 0755);

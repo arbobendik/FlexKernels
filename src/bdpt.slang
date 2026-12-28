@@ -1670,8 +1670,8 @@ public struct BdptJoining {
 
 // Hands a renderer's pass the emission seen directly: once a sample, by its part of three colours (hero 0), its others
 // seeing the same
-[ForceInline] func bdptView<S: IScene>(scene: S, light: float3, hero: float) {
-    if (hero == 0.0f) scene.viewedLight(UINT_MAX, finite(light) / float(scene.samples()));
+[ForceInline] func bdptView<S: IScene>(scene: S, item: uint, light: float3, hero: float) {
+    if (hero == 0.0f) scene.viewedLight(item, finite(light) / float(scene.samples()));
 }
 [ForceInline] func bdptQueue(inout j: BdptJoining, medium: bool, g: float, nee: BdptNee, in_dir: float3,
     HELD context: ShadowContext, address: uint, lobe: uint, beta: float3, dvcm: float, is_inside: bool,
@@ -1682,8 +1682,8 @@ public struct BdptJoining {
 }
 [ForceInline] func bdptHitEmit<S: IScene>(scene: S, hit: Hit, p: float3, in_dir: float3, emission: float3,
     beta: float3, t: uint, last: uint, lit: bool, dvcm: float, dvc: float, HELD prev: BdptNee, prev_delta: bool,
-    share: float, hero: float, inout color: float3) {
-    if (t == 1u) { color += beta * emission; if (scene.passUsed()) bdptView(scene, beta * emission, hero); }
+    share: float, hero: float, item: uint, inout color: float3) {
+    if (t == 1u) { color += beta * emission; if (scene.passUsed()) bdptView(scene, item, beta * emission, hero); }
     else if (t <= last && lit) color += beta * emission * bdptEmitted(scene, hit, p, in_dir, dvcm, dvc, prev, prev_delta, share);
 }
 
@@ -1830,6 +1830,30 @@ func bdptNext<S: IScene>(scene: S, last: uint, bundles: uint, share: float, inou
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media in three colours, its indices those of the wavelength hero, 0 the d line's; every
 // strategy's contribution and the emission seen directly to color, splats to the film
+#ifdef FK_BDPT_REGEN
+// Of a regenerating launch: the camera paths bdptNext has, one begun at the loop's head as the last one ends, until none is
+// left
+func bdptSample<S: IScene>(scene: S, first: int2, last: uint, bundles: uint) {
+    let share: float = float(bundles) / float((scene.renderSize().x + 7u) / 8u * ((scene.renderSize().y + 7u) / 8u));
+    var work: BdptWork = {};
+    work.p = first;
+    work.i = UINT_MAX - 1u;
+    work.part = 3u;
+    var seed: uint = 0u;
+    var hero: float = 0.0f;
+    var parts: uint = 0u;
+    var count: uint = 0u;
+    var lights: BdptVertex[BDPT_VERTICES];
+    var start: BdptStart = {};
+    var dom: Domain = {};
+    var color: float3 = float3(0.0f);
+    var ray: Ray = {};
+    var camera: CameraPdf = {};
+    var hit: Hit = {};
+    var filling: uint2 = uint2(UINT_MAX);
+    var medium: Medium = {};
+    var dvcm: float = 0.0f;
+#else
 func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
     inout lights: BdptVertex[BDPT_VERTICES], HELD start: BdptStart, hero: float,
     inout parts: uint, inout color: float3) {
@@ -1845,6 +1869,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     var medium: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
     if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
     var dvcm: float = 1.0f / camera.pdf_dir;
+#endif
     let reach: uint = min(scene.lightBounces(), BDPT_VERTICES - 1u) + 1u;
     var dvc: float[BDPT_VERTICES];
     for (var i: uint = 0u; i < BDPT_VERTICES; i++) dvc[i] = 0.0f;
@@ -1875,7 +1900,13 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     var shift_pending: bool = false;
     var shift_first: float = 0.0f;
     var shift_scale: float = 0.0f;
+#ifdef FK_BDPT_REGEN
+    var finished: bool = true;  // The first path begins as the next ones do
+    var item: uint = 0u;
+#else
     var finished: bool = false;
+    let item: uint = UINT_MAX;
+#endif
     var joining: BdptJoining;
     var manifold_state: uint = 0u;
     var trail: ManifoldTrail = {};
@@ -1910,7 +1941,43 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             }
         }
         if (finished || b == BDPT_SURFACES) {
+#ifdef FK_BDPT_REGEN
+            let light: float3 = work.by * finite(pathColor(color, work.spectral_weight, hero));
+            if (work.parted) scene.addParting(work.p, float4(light, 0.0f));
+            else work.color += light;
+            color = float3(0.0f);
+            if (!bdptNext(scene, last, bundles, share, work, dom, seed, hero, parts, count, lights, start)) break;
+            item = uint(work.p.x) + scene.renderSize().x * uint(work.p.y);
+            // The next path's start, as above
+            ray = Ray(dom.x0, normalize(dom.x1 - dom.x0));
+            camera = scene.cameraPdf(dom.x0, ray.unit_direction);
+            hit = dom.hit;
+            hit.distance = length(dom.x1 - dom.x0);
+            medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
+            if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+            dvcm = 1.0f / camera.pdf_dir;
+            for (var i: uint = 0u; i < BDPT_VERTICES; i++) dvc[i] = 0.0f;
+            beta = float3(1.0f);
+            viewed = true;
+            prev = BdptNee(camera.origin, float3(0.0f), float3(0.0f), 0.0f, true);
+            prev_delta = true;
+            parting = float3(0.0f);
+            lamps_t = 0u;
+            aimed = false;
+            apart = false;
+            prev_lobe = LOBE_NONE;
+            t = 1u;
+            counts = 0u;
+            counts_left = 0u;
+            shift_pending = false;
+            manifold_state = 0u;
+            trail = {};
+            finished = !(camera.pdf_dir > 0.0f);
+            b = select(0u, UINT_MAX, finished);
+            if (finished) continue;
+#else
             break;
+#endif
         }
         // Emission met past z_t-1, the last scattering vertex: the volume bounces before it
         let lit: bool = withinLimits(counts_left, limits);
@@ -2011,7 +2078,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             lamps_t = t;
             if (!left && any(emission > float3(0.0f)) && !(t <= last && lit && bdptRefound(scene, hit, ray.origin, manifold_state,
                 trail, hero, hash(stream(seed, b + STREAM_MANIFOLD))))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta,
-                t, last, lit, dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, color);
+                t, last, lit, dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, item, color);
             if (bdptPassed(prev_delta, counts, limits)) {
                 finished = true;
                 continue;
@@ -2039,7 +2106,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let emission: float3 = emitted(scene, joining.surface.material.emissive, in_dir, joining.surface.smooth_n);
         if (any(emission > float3(0.0f)) && !(t <= last && lit && bdptRefound(scene, hit, ray.origin, manifold_state, trail,
             hero, hash(stream(seed, b + STREAM_MANIFOLD))))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta, t, last, lit,
-            dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, color);
+            dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, item, color);
         if (joining.surface.skip) {
             // No surface to its shader: a transparent pass, as the path tracer's
             if (bdptPassed(prev_delta, counts, limits)) {
@@ -2348,6 +2415,13 @@ func bdptLightCuda(seed: uint, bundle: uint2, last: uint, scale: float, share: f
     case cuda: __intrinsic_asm "fcptBdptLight($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
     }
 }
+#ifdef FK_BDPT_REGEN
+func bdptSampleCuda(p: int2, last: uint, bundles: uint) {
+    __target_switch {
+    case cuda: __intrinsic_asm "fcptBdptSample($0, $1, $2)";
+    }
+}
+#else
 func bdptSampleCuda(dom: Domain, seed: uint, last: uint, share: float, count: uint,
     inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
     inout color: float3) {
@@ -2355,6 +2429,7 @@ func bdptSampleCuda(dom: Domain, seed: uint, last: uint, share: float, count: ui
     case cuda: __intrinsic_asm "fcptBdptSample($0, $1, $2, $3, $4, $5, $6, $7, $8, $9)";
     }
 }
+#endif
 func bdptLightCall<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float,
     spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
     out start: BdptStart) -> uint {
@@ -2363,6 +2438,7 @@ func bdptLightCall<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     default: return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start);
     }
 }
+#ifndef FK_BDPT_REGEN
 func bdptSampleCall<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
     inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
     inout color: float3) {
@@ -2371,9 +2447,22 @@ func bdptSampleCall<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, sh
     default: bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color);
     }
 }
+#endif
 
 public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     let p: int2 = int2(global_invocation_id.xy);
+#ifdef FK_BDPT_REGEN
+    // Light subpaths a pass over the image, their share and the rest of a sample as below
+    if (any(global_invocation_id.xy >= scene.renderSize())) return;
+    let tiles: uint = (scene.renderSize().x + 7u) / 8u * ((scene.renderSize().y + 7u) / 8u);
+    let asked: uint = scene.bdptLights().w >> 1u;
+    let bundles: uint = select(tiles, min((asked + 63u) / 64u, tiles), asked > 0u);
+    let last: uint = min(scene.maxBounces() + 2u, BDPT_VERTICES + 1u);
+    __target_switch {
+    case cuda: bdptSampleCuda(p, last, bundles);
+    default: bdptSample(scene, p, last, bundles);
+    }
+#else
     var dom: Domain = {};
     if (!scene.currentDomain(p, dom)) {
         return;
@@ -2444,6 +2533,7 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
         }
     }
     scene.addColor(p, float4(seen + color * scale, 1.0f));
+#endif
 }
 [CudaDeviceExport] public func bdpt_light_hook(seed: uint, bundle: uint2, last: uint, scale: float, share: float,
     hero: float, spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
@@ -2461,11 +2551,18 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     HookScene scene;
     return bdptJoined(scene, joining, y, y_index, start, dvcm, dvc, hero, limits);
 }
+#ifdef FK_BDPT_REGEN
+[CudaDeviceExport] public func bdpt_sample_hook(p: int2, last: uint, bundles: uint) {
+    HookScene scene;
+    bdptSample(scene, p, last, bundles);
+}
+#else
 [CudaDeviceExport] public func bdpt_sample_hook(dom: Domain, seed: uint, last: uint, share: float, count: uint,
     inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
     inout color: float3) {
     HookScene scene;
     bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color);
 }
+#endif
 [CudaDeviceExport] public func bdpt_hook(global_invocation_id: uint3) { HookScene scene; bdpt(scene, global_invocation_id); }
 #endif
