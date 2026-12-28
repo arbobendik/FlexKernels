@@ -1,5 +1,5 @@
 // Bidirectional path tracing against the unidirectional walk on a small Cornell box of triangles, on the CPU
-// build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace] [size=24] [paths=1] [bounces=8]
+// build/bdpt-cpu [scene=abc..r|all] [spp=256] [mode=compare|pt|bdpt|ref|trace|region] [size=24] [paths=1] [bounces=8]
 //     [rows=all|default] [lightpaths=N] [lightbounces=N] [at=X] [wide=X] [spread=X] [out=DIR]
 // Scenes: a the empty box, b a brushed metal block in it, c a smooth glass block, d the light 10 times smaller across at
 // 100 times the emission, e a smooth glass ball of flat triangles, f..i a block of smooth glass, mirror, rough glass
@@ -1474,11 +1474,11 @@ static void refPixel(uint32_t x, uint32_t y) {
     }
 }
 
-static Image render(int which, uint32_t spp) {
+static Image render(int which, uint32_t spp, uint32_t first = 0) {
     Image image;
     const auto start = std::chrono::steady_clock::now();
     splats = splats_off = 0;
-    for (frame_index = 0; frame_index < std::max(spp / paths, 1u); frame_index++) {
+    for (frame_index = first; frame_index < first + std::max(spp / paths, 1u); frame_index++) {
         frame_color.assign(3 * W * H, 0), frame_splat.assign(3 * W * H, 0);
         for (uint32_t y = 0; y < H; y++)
             for (uint32_t x = 0; x < W; x++) {
@@ -1491,6 +1491,44 @@ static Image render(int which, uint32_t spp) {
     }
     image.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return image;
+}
+// A border's parts, each rendered as a picture of its own, against the whole picture's same pixels: the squared error a
+// sample leaves in them, part over whole, in sixteen turns of spp samples. By paths 1; by BDPT a part traces its own
+// pixels' light subpaths alone, so that light only they bring (scene A) has as many times the error as it has fewer.
+// The means are the same by both
+static int regions(const char* what, char scene, int which, uint32_t spp) {
+    static const uint32_t PARTS[4][4] = {{24, 24, 8, 8}, {16, 32, 16, 16}, {32, 40, 16, 16}, {0, 16, 16, 16}};
+    static const uint32_t ALL = 832, TURNS = 16;  // Their pixels
+    const Camera all = camera;
+    const uint32_t w = W, h = H;
+    Stat ratio, off, mean[2];
+    double error[2] = {};
+    for (uint32_t turn = 0; turn < TURNS; turn++) {
+        const Image whole = render(which, spp, turn * spp);
+        double sum[2] = {}, light[2] = {};
+        for (const auto& [x0, y0, pw, ph] : PARTS) {  // The camera narrowed to its part of the picture
+            camera.z = all.z + scaled(all.x, (2.0f * x0 + pw) / w - 1) + scaled(all.y, 1 - (2.0f * y0 + ph) / h);
+            camera.x = scaled(all.x, float(pw) / w), camera.y = scaled(all.y, float(ph) / h), W = pw, H = ph;
+            const Image part = render(which, spp, turn * spp);
+            for (uint32_t i = 0; i < pw * ph; i++) {
+                const Stat* of[2] = {&part.pixel[i], &whole.pixel[(y0 + i / pw) * w + x0 + i % pw]};
+                for (int k = 0; k < 2; k++) sum[k] += of[k]->se() * of[k]->se(), light[k] += of[k]->mean() / ALL;
+            }
+            camera = all, W = w, H = h;
+        }
+        if (sum[1] > 0) ratio.add(sum[0] / sum[1]);
+        off.add(light[0] - light[1]);
+        for (int k = 0; k < 2; k++) error[k] += sum[k], mean[k].add(light[k]);
+    }
+    // Stat::se is of n values' mean over n, of the turns due over one less
+    const double wide = sqrt(TURNS / (TURNS - 1.0)), se = ratio.se() * wide, apart = off.se() * wide;
+    const bool good = fabs(off.mean()) <= 5 * apart && (which != 0 || !ratio.n || fabs(ratio.mean() - 1) < 5 * se);
+    printf("region %s %c lightpaths %u: squared error, part over whole %.3f, by turns %.3f +- %.3f; "
+        "means %.5f +- %.5f and %.5f +- %.5f, apart %.5f +- %.5f%s\n", what, scene, light_paths,
+        error[1] > 0 ? error[0] / error[1] : 0, ratio.mean(), se, mean[0].mean(), mean[0].se() * wide, mean[1].mean(),
+        mean[1].se() * wide, off.mean(), apart, good ? "" : "  FAILED");
+    fflush(stdout);
+    return !good;
 }
 // Little-endian RGB PFM, rows bottom up, of the mean over frames (splats: their part alone)
 static void writePFM(const std::string& path, const Image& image, bool splat_only = false) {
@@ -1734,10 +1772,11 @@ int main(int argc, char** argv) {
         else if (key == "lightbounces") light_bounces = uint32_t(atoi(value.c_str()));
         else if (key == "out") out = value;
         else if (key == "rows") rows = value;
-        else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace] [size=N] [paths=N] "
+        else { printf("usage: %s [scene=abc..r|all] [spp=N] [mode=compare|pt|bdpt|ref|trace|region] [size=N] [paths=N] "
             "[bounces=N] [rows=all|default] [wh=WxH] [cam=box|blender] [lightpaths=N] "
             "[lightbounces=N] [at=X] [wide=X] [spread=X] [out=DIR]\n", argv[0]); return 1; }
     }
+    if (mode == "region") W = H = 64;  // What regions()' parts are of
     camera.origin = camera.origin + V(at, at, at);
     if (!out.empty()) mkdir(out.c_str(), 0755);
     closure_materials = {lambert(V(0.7f, 0.1f, 0.1f)), metal(V(0.9f, 0.9f, 0.9f), 0.3f), glass(1.45f), glass(1.0f),
@@ -1790,6 +1829,10 @@ int main(int argc, char** argv) {
             std::string stem = out + "/" + scene + tag + "-";
             std::replace(stem.begin(), stem.end(), ' ', '-');
             Image pt, bd;
+            if (mode == "region") {
+                failed += regions("pt", scene, 0, spp) + regions(BDPT_NAME, scene, 1, spp);
+                continue;
+            }
             if (mode == "trace") {
                 // PT and BDPT's camera subpath (BDPT_DEBUG=1) meet the same surfaces with the same random numbers
                 int differ = 0;
