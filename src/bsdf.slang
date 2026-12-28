@@ -1050,7 +1050,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 // The lobes' weights and shares of one half vector's terms under one coat layer, over lobeWeights' terms free of both
 [ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, layered: bool, material: Material, scale: float3,
-    sheen_component: float, toon_component: float, rebound: float3, sheen: float3, toon: float3, lit: float3)
+    sheen_component: float, toon_component: float, rebound: float3, regains: float3, sheen: float3, toon: float3, lit: float3)
     -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
@@ -1076,6 +1076,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var F: float3 = mix(F_gloss, F_metal * layer.metal * lit, material.metallic) * scale;
     let brushed: float3 = select(0.0f, material.metallic, brushedMetal(material)) * F_metal * layer.metal * scale;
     let F_greyscale: float = rgb_to_greyscale(F);
+    // What a round metal regains goes past the chances, which need none of it: 0.15 of the first bounce's own lobe at most,
+    // it lies where that lobe is drawn and nowhere else
+    if (material.metallic > 0.0f) F += regains * F_metal * layer.metal * lit * scale;
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
     // => diffuse_weight = 1 - F_dielectric * G1_l, the rest of what it receives
@@ -1132,7 +1135,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let n_i: float3 = facing(n, v);
     let coat_frame: CoatFrame = coatFrame(material, n_i);
     let coat_h: float3 = select(float3(0.0f), coat_frame.normal, coatUsed() && material.coat > 0.0f);
-    return lobeWeights(in_dir, v, n_i, facetsAt(in_dir, n_i, n_i, coat_h, material, coat_frame), n_i, coat_h, anisotropicFrame(material, n_i),
+    // A metal's F without what it regains, by which a guide's albedo would pass 1
+    return weightsOf<false>(in_dir, v, n_i, facetsAt(in_dir, n_i, n_i, coat_h, material, coat_frame), n_i, coat_h, anisotropicFrame(material, n_i),
         sheenProfile(v, n_i, material), coat_frame, material, eta_i, eta_o);
 }
 
@@ -1430,6 +1434,11 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 [CudaDeviceExport] public func lobeWeights(in_dir: float3, v: float3, n_i: float3, facets: Facets,
     ggx_n: float3, coat_n: float3, frame: AnisotropicFrame, sheen_profile: SheenProfile, coat_frame: CoatFrame,
     HELD_MAT material: Material, eta_i: float, eta_o: float) -> Weights {
+    return weightsOf<true>(in_dir, v, n_i, facets, ggx_n, coat_n, frame, sheen_profile, coat_frame, material, eta_i, eta_o);
+}
+[ForceInline] func weightsOf<let REGAINS: bool>(in_dir: float3, v: float3, n_i: float3, facets: Facets,
+    ggx_n: float3, coat_n: float3, frame: AnisotropicFrame, sheen_profile: SheenProfile, coat_frame: CoatFrame,
+    HELD_MAT material: Material, eta_i: float, eta_o: float) -> Weights {
     let h: float3 = facets.h;
     let coat_h: float3 = facets.coat_h;
     // r = glossR
@@ -1471,17 +1480,28 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     // light walked between Smith's microfacets, q > 1 for the first met flatter than F's mean. 0.03 leaves at once: of what
     // G1_v * G1_l calls lost, Smith's G2 = 1 / (1 + L_v + L_l) lets out 0.015 to 0.052 for roughness 0.25 to 1; one number,
     // between those that coloured balls allow
+    // Of that light the share S(v) = near * metalShare(v), near = metalNear, stays near the first bounce's way, drawn with it:
+    // F_eff = F(h) * (1 + near * color / F * k(v) * k(l)), near * k(v) * integral k(l) * D * G1_v * G1_l / (4 * n_dot_v) dl
+    // = S(v) * loss(v), the rest is color * loss(v) * (1 - S(v)) * loss(l) * (1 - S(l)) / (PI * mean), mean of what is left
+    // => white returns 1 as before, alike from both sides. By F(h), as where a black specular_tint draws nothing, nothing is due
     // loss = metalLoss of a round metal; a stretched one's light goes from facet to facet instead (bounceOn)
     var rebound: float3 = float3(0.0f);
+    var regains: float3 = float3(0.0f);
     var round: float2 = float2(0.0f);
     if (material.metallic > 0.0f && !brushedMetal(material)) {
         // One least roughness for the lobe and its mean, or what 1 - G1_l rounds to near a mirror is multiplied by 1e8
         let least: float = max(material.roughness, 0.01f);
-        round = float2(least, 1.0f / metalLossMean(least));
+        let row: MetalRow = metalRow(least);
+        let near: float = metalNear(material);
+        let q: float = row.sums.y;
         let F: float3 = metalMean(material);
-        let rough: float = material.roughness;
-        let q: float = 1.26f - 0.541f * rough * rough * rough / (1.0f + rough * (1.4f * rough - 1.6f));
-        rebound = material.metallic * F * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
+        let sent: float3 = material.metallic * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
+        rebound = sent * F * (1.0f - near * metalShare(least, dot(n_i, v)));
+        round = float2(least, row.sums.z / (least * least * least * least * (1.0f - near * row.sums.w)));
+        // A dark specular_tint takes most at the flat angles light goes from facet to facet by, where F(h) may take little
+        let dark: float3 = clamp(1.0f - material.specular_tint, 0.0f, 1.0f);
+        if (REGAINS) regains = sent * (1.0f - dark * dark) * (near * metalRegained(row, least, dot(n_i, v))
+            * metalRegained(row, least, dot(n_i, reflect(in_dir, ggx_n))));
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let layered: bool = coat_frame.ior > 0.0f || sheen_profile.on;
@@ -1494,7 +1514,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     var lit: float3 = float3(1.0f);
     if (under) lit = metalUnder(v, reflect(in_dir, h), n_i, facets.mean, coldCopy(material));
     let drawn: Weights = facetWeights(drawn_half, drawn_layer, layered, material, scale, sheen_component, toon_component,
-        rebound, sheen, toon, lit);
+        rebound, regains, sheen, toon, lit);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
     var leaving: Weights = drawn;
     var over: float3 = facets.over;
@@ -1502,12 +1522,12 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         if (layered && !behind) over = layersOver(reflect(in_dir, ggx_n), n_i, sheen_profile.row, material, coat_frame);
         if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, coldCopy(material));
         leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level,
-            select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
+            select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, regains, sheen, toon, lit);
     }
     var coated: Weights = drawn;
     if (coatUsed() && coat_frame.ior > 0.0f && any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
         coated = facetWeights(drawn_half, coatLayer(in_dir, v, n_i, coat_n, coat_frame, sheen_profile.row, material, eta_i,
-            eta_o), layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
+            eta_o), layered, material, scale, sheen_component, toon_component, rebound, regains, sheen, toon, lit);
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
@@ -1665,11 +1685,12 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
     }
 #endif
-    // A round metal's rebounces in front: + rebound * loss(l) / mean
+    // A round metal's rebounces in front: + rebound * (1 - S(l)) * loss(l) / mean
     if (!through && w.round.y > 0.0f) {
         var lit: float3 = float3(1.0f);
         if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, w.mean, coldCopy(material));
-        f += w.rebound * lit * (w.round.y * metalLoss(w.round.x, dot(n_i, l)) / side);
+        f += w.rebound * lit * (w.round.y * (1.0f - metalNear(material) * metalShare(w.round.x, dot(n_i, l)))
+            * metalLoss(metalRow(w.round.x), w.round.x, dot(n_i, l)) / side);
     }
     return f / w.p_diffuse;
 }
@@ -1905,17 +1926,86 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // What one bounce off round white metal of roughness r, 0.01 at least, loses of light at cosine mu, to facets below the
 // face or behind others, the mean of 1 - G1_l over the visible normals, over that at cosine 0: a fit in u = mu / r^2 by
 // whose share of its own mean white returns 0.996 to 1.002 of one light
-[ForceInline] func metalLoss(r: float, mu_n: float) -> float {
+[ForceInline] func metalLoss(row: MetalRow, r: float, mu_n: float) -> float {
     let u: float = clamp(mu_n, 0.0f, 1.0f) / (r * r);
-    let last: float = 0.5951f + r * (-1.056f - 0.0209f * r);
-    return (1.0f + u * (3.2186f + r * (-8.8944f + 9.3419f * r))) / (1.0f + u * (1.0632f + r * (-5.584f + 6.4395f * r)
-        + u * (-0.2087f + r * (2.636f - 3.0048f * r) + u * last * last)));
+    return (1.0f + u * row.loss.x) / (1.0f + u * (row.loss.y + u * (row.loss.z + u * row.loss.w)));
 }
-// 2 * integral_0^1 mu * metalLoss(r, mu) dmu, a fit within 0.0018 of what white returns
-[ForceInline] func metalLossMean(r: float) -> float {
-    return r * r * r * r * (167.8618f + r * (-194.8177f + 71.6514f * r))
-        / (1.0f + r * (10.8334f + r * (-30.3819f + 46.0889f * r)));
+// S of lobeWeights by metalNear * metalShare, fitted to light walked between Smith's microfacets of roughness 0.1 to 1: none
+// up to 0.1, where facets lose 0.0005 of the light, nor from 0.75 on, where its draws would weigh too unevenly; none straight
+// on, where that light spreads; nor under a whole coat, whose metalUnder is fitted to light going all around
+[ForceInline] func metalNear(HELD_MAT material: Material) -> float {
+    return clamp(min(10.0f * material.roughness - 1.0f, 3.0f - 4.0f * material.roughness), 0.0f, 1.0f)
+        * (1.0f - select(0.0f, clamp(material.coat, 0.0f, 1.0f), coatUsed()));
 }
+[ForceInline] func metalShare(r: float, mu_n: float) -> float {
+    let t: float = 1.0f - clamp(mu_n, 0.0f, 1.0f);
+    return t * (1.125f + 1.516f * r - t * (0.28f + 2.643f * r));
+}
+// k of lobeWeights toward cosine mu, by which white returns 0.9990 to 1.0011
+[ForceInline] func metalRegained(row: MetalRow, r: float, mu_n: float) -> float {
+    let mu: float = clamp(mu_n, 0.0f, 1.0f);
+    let y: float = mu / (mu + 2.3f * r * r);
+    return metalShare(r, mu) * (1.0f - y) * (row.k.x + y * (row.k.y + y * (row.k.z + y * (row.k.w + y * row.sums.x))));
+}
+// What of a round metal goes by its roughness r alone, straight lines from node to node, METAL_LINES of them, two rows each, A
+// and B of A + r * B: k's polynomial in y (k, sums.x); q of lobeWeights (sums.y); r^4 / (2 * integral_0^1 mu * metalLoss dmu)
+// (sums.z); what metalShare takes of that mean (sums.w); metalLoss' polynomials in u (loss)
+struct MetalRow { float4 k; float4 sums; float4 loss; }
+TABLED([ForceInline]) func metalRow(r: float) -> MetalRow {
+    let i: uint = min(uint(r * float(METAL_LINES)), METAL_LINES - 1u) * 6u;
+    return MetalRow(METAL_ROWS[i] + r * METAL_ROWS[i + 3u], METAL_ROWS[i + 1u] + r * METAL_ROWS[i + 4u],
+        METAL_ROWS[i + 2u] + r * METAL_ROWS[i + 5u]);
+}
+static const uint METAL_LINES = 24u;
+static const float4 METAL_ROWS[144] = {
+    float4(0.291699f, 1.9329f, 0.671619f, -9.66087f), float4(8.24224f, 1.26001f, 0.00600686f, 0.633788f), float4(3.21382f, 1.05991f, -0.207163f, 0.353586f),
+    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -0.000689968f, 0.0667573f, 0.0f), float4(-8.44448f, -5.27386f, 2.49128f, -1.20429f),
+    float4(0.291699f, 1.9329f, 0.671619f, -9.66087f), float4(8.24224f, 1.26026f, 0.00626102f, 0.633788f), float4(3.18449f, 1.03968f, -0.197727f, 0.350144f),
+    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -0.00683654f, 0.0606573f, 0.0f), float4(-7.74043f, -4.78855f, 2.26483f, -1.12168f),
+    float4(0.233219f, 2.43903f, -4.12912f, -0.212858f), float4(3.50722f, 1.26148f, 0.00669523f, 0.718636f), float4(3.11816f, 0.993963f, -0.176393f, 0.342326f),
+    float4(0.701767f, -6.07356f, 57.6089f, -113.376f), float4(56.8202f, -0.0214645f, 0.0554468f, -1.01817f), float4(-6.94448f, -4.23989f, 2.00881f, -1.02786f),
+    float4(0.25089f, 2.39165f, -3.69146f, 0.181217f), float4(1.9793f, 1.26455f, 0.00701163f, 0.70545f), float4(3.02143f, 0.927288f, -0.145281f, 0.330864f),
+    float4(0.560401f, -5.69452f, 54.1076f, -116.529f), float4(69.0435f, -0.045992f, 0.0529156f, -0.912682f), float4(-6.17067f, -3.70649f, 1.75992f, -0.936172f),
+    float4(0.274413f, 2.30718f, -2.96479f, 0.393083f), float4(-0.00857237f, 1.27062f, 0.00695962f, 0.685695f), float4(2.89147f, 0.837707f, -0.10348f, 0.31539f),
+    float4(0.419259f, -5.18767f, 49.7476f, -117.8f), float4(80.9708f, -0.0824205f, 0.0532276f, -0.794151f), float4(-5.39092f, -3.169f, 1.50911f, -0.843325f),
+    float4(0.295985f, 2.19151f, -2.04125f, 0.0290109f), float4(-1.74911f, 1.28104f, 0.00613489f, 0.663648f), float4(2.72936f, 0.725958f, -0.051336f, 0.295989f),
+    float4(0.315717f, -4.63245f, 45.3146f, -116.052f), float4(89.3253f, -0.132449f, 0.0571864f, -0.688327f), float4(-4.61277f, -2.63261f, 1.25882f, -0.7502f),
+    float4(0.314634f, 2.03593f, -0.868776f, -1.0978f), float4(-3.13413f, 1.29728f, 0.00404399f, 0.63887f), float4(2.53471f, 0.591786f, 0.0112711f, 0.272579f),
+    float4(0.241117f, -4.01014f, 40.6247f, -111.545f), float4(94.8654f, -0.197397f, 0.06555f, -0.589215f), float4(-3.83419f, -2.09592f, 1.00839f, -0.656562f),
+    float4(0.327274f, 1.83632f, 0.55968f, -3.23759f), float4(-3.86984f, 1.32074f, 4.143e-05f, 0.612389f), float4(2.30766f, 0.435275f, 0.0843022f, 0.245137f),
+    float4(0.19778f, -3.32577f, 35.7271f, -104.209f), float4(97.3879f, -0.277826f, 0.079273f, -0.49842f), float4(-3.05572f, -1.55932f, 0.758002f, -0.562473f),
+    float4(0.331506f, 1.58706f, 2.26582f, -6.61989f), float4(-3.72293f, 1.35253f, -0.0066873f, 0.584753f), float4(2.04816f, 0.256399f, 0.16777f, 0.213617f),
+    float4(0.185084f, -2.57799f, 30.6087f, -94.0618f), float4(96.9471f, -0.373202f, 0.0994592f, -0.415514f), float4(-2.27722f, -1.02269f, 0.507599f, -0.467914f),
+    float4(0.324715f, 1.283f, 4.26672f, -11.4808f), float4(-2.44099f, 1.39317f, -0.0171667f, 0.556664f), float4(1.75623f, 0.055165f, 0.261669f, 0.177983f),
+    float4(0.203196f, -1.76716f, 25.2729f, -81.0994f), float4(93.5286f, -0.481577f, 0.127404f, -0.34061f), float4(-1.49873f, -0.486063f, 0.2572f, -0.372891f),
+    float4(0.30435f, 0.918843f, 6.5809f, -18.0544f), float4(0.222502f, 1.44228f, -0.0326697f, 0.528776f), float4(1.43185f, -0.168429f, 0.366003f, 0.138195f),
+    float4(0.25207f, -0.893183f, 19.7189f, -65.3228f), float4(87.1363f, -0.59943f, 0.164611f, -0.273678f), float4(-0.720237f, 0.0505626f, 0.00679997f, -0.2774f),
+    float4(0.267844f, 0.48934f, 9.22641f, -26.5753f), float4(4.51587f, 1.49833f, -0.0547626f, 0.501756f), float4(1.07504f, -0.414382f, 0.480769f, 0.0942141f),
+    float4(0.331719f, 0.0439146f, 13.9469f, -46.7316f), float4(77.7689f, -0.721729f, 0.212814f, -0.214727f), float4(0.0582545f, 0.587188f, -0.2436f, -0.181441f),
+    float4(0.212635f, -0.0107701f, 12.2215f, -37.2781f), float4(10.6868f, 1.55862f, -0.0853504f, 0.476269f), float4(0.685799f, -0.682694f, 0.605969f, 0.0460006f),
+    float4(0.442139f, 1.04413f, 7.95681f, -25.3262f), float4(65.4271f, -0.842311f, 0.27399f, -0.163753f), float4(0.836746f, 1.12381f, -0.494f, -0.0850137f),
+    float4(0.136152f, -0.586757f, 15.5842f, -50.3975f), float4(18.9836f, 1.61942f, -0.126722f, 0.452981f), float4(0.264116f, -0.973366f, 0.741603f, -0.0064851f),
+    float4(0.583337f, 2.1075f, 1.74859f, -1.10563f), float4(50.1099f, -0.954551f, 0.350367f, -0.120759f), float4(1.61524f, 1.66044f, -0.7444f, 0.0118829f),
+    float4(0.0358507f, -1.24384f, 19.3328f, -66.1666f), float4(29.6524f, 1.67638f, -0.181586f, 0.432552f), float4(-0.190004f, -1.2864f, 0.88767f, -0.0632823f),
+    float4(0.755283f, 3.23393f, -4.67748f, 25.927f), float4(31.8205f, -1.05221f, 0.44442f, -0.0857384f), float4(2.39373f, 2.19706f, -0.9948f, 0.10925f),
+    float4(-0.0909066f, -1.98745f, 23.4859f, -84.8265f), float4(42.9482f, 1.72517f, -0.253094f, 0.415665f), float4(-0.676561f, -1.62179f, 1.04417f, -0.124431f),
+    float4(0.958094f, 4.42369f, -11.3224f, 55.7829f), float4(10.5473f, -1.13027f, 0.558833f, -0.0587184f), float4(3.17222f, 2.73369f, -1.2452f, 0.207087f),
+    float4(-0.246396f, -2.82218f, 28.0592f, -106.585f), float4(59.0908f, 1.76205f, -0.344836f, 0.402915f), float4(-1.19556f, -1.97954f, 1.2111f, -0.18997f),
+    float4(1.19133f, 5.67579f, -18.1824f, 88.4202f), float4(-13.6666f, -1.18559f, 0.696447f, -0.0395934f), float4(3.95071f, 3.27031f, -1.4956f, 0.305396f),
+    float4(-0.434327f, -3.75589f, 33.0807f, -131.784f), float4(78.4394f, 1.78439f, -0.460789f, 0.39524f), float4(-1.74699f, -2.35965f, 1.38847f, -0.25994f),
+    float4(1.45664f, 6.99398f, -25.2716f, 123.996f), float4(-40.9823f, -1.21712f, 0.860145f, -0.0287583f), float4(4.7292f, 3.80694f, -1.746f, 0.404177f),
+    float4(0.658155f, 1.48959f, 14.127f, -38.7872f), float4(47.7026f, 1.79095f, -0.605202f, 0.373671f), float4(-2.33086f, -2.76212f, 1.57627f, -0.334381f),
+    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.22588f, 1.0527f, 0.0f), float4(5.5077f, 4.34356f, -1.9964f, 0.503431f),
+    float4(0.658155f, 1.48959f, 14.127f, -38.7872f), float4(47.7026f, 1.7819f, -0.782386f, 0.373671f), float4(-2.94716f, -3.18695f, 1.7745f, -0.413332f),
+    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.21444f, 1.27651f, 0.0f), float4(6.28619f, 4.88019f, -2.2468f, 0.60316f),
+    float4(0.658155f, 1.48959f, 14.127f, -38.7872f), float4(47.7026f, 1.75856f, -0.996408f, 0.373671f), float4(-3.5959f, -3.63413f, 1.98317f, -0.496834f),
+    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.18643f, 1.53333f, 0.0f), float4(7.06468f, 5.41681f, -2.4972f, 0.703362f),
+    float4(0.658155f, 1.48959f, 14.127f, -38.7872f), float4(47.7026f, 1.72306f, -1.25051f, 0.373671f), float4(-4.2771f, -4.10369f, 2.20227f, -0.58493f),
+    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.14587f, 1.82374f, 0.0f), float4(7.84318f, 5.95345f, -2.7476f, 0.804043f),
+    float4(0.658155f, 1.48959f, 14.127f, -38.7872f), float4(47.7026f, 1.67801f, -1.547f, 0.373671f), float4(-4.99066f, -4.59556f, 2.43179f, -0.677644f),
+    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.09671f, 2.14718f, 0.0f), float4(8.62162f, 6.49003f, -2.99799f, 0.905185f),
+    float4(0.658155f, 1.48959f, 14.127f, -38.7872f), float4(47.7026f, 1.626f, -1.88406f, 0.373671f), float4(-5.73692f, -5.10996f, 2.67182f, -0.775082f),
+    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.04245f, 2.4989f, 0.0f), float4(9.40033f, 7.02681f, -3.24845f, 1.00686f)};
 
 // What the coat's inner face of IOR n returns of the base's diffuse light
 // R_e = 2 * integral_0^1 F(x, 1, n) * x dx
