@@ -1,4 +1,10 @@
 implementing pathtracer;
+// Main's own words where a consumer has no bump under a coat of another normal (coatBumpedUsed)
+#ifdef FK_PLAIN
+#define BUMPED(PLAIN, ...) PLAIN
+#else
+#define BUMPED(PLAIN, ...) __VA_ARGS__
+#endif
 
 // FK's select(f, t, cond) for the types bsdf.slang and noise.slang give it none, within the walk alone
 [ForceInline] int3 select(int3 f, int3 t, bool3 cond) { return select(cond, t, f); }
@@ -860,16 +866,29 @@ static const uint RELIEF_MOST = 1024u;
         let glass: bool = surface.material.transmission > 0.0f;
         G = 2.0f * dot(surface.smooth_n, g) * g;
         if (glass && dot(G, dir) > 0.0f) G = -G;
+#ifndef FK_PLAIN
+        var over: bool = false;  // Whether a coat of its own normal lies over the groove
+        if (coatBumpedUsed()) over = coatOverRelief(surface.material) && !glass && surfaceClosureCount(surface) < 2u;
+#endif
         let up: float = - dot(G, dir);
         shown = - 2.0f * dot(surface.smooth_n, dir) / up * select(1.0f, sign(dot(surface.smooth_n, G)), glass);
         ok = up > 0.0f && !((glass && !(clear && surface.material.ior != 1.0f)) || isTranslucent(surface.material)
-            || dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f
+            || BUMPED(dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f, (dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f && !over))
             || dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f);
     }
     return ok;
 }
 // The other side's normal, out of glass as smooth_n
 [ForceInline] func reliefOther(n: float3, G: float3) -> float3 { return select(-G, G, dot(G, n) > 0.0f) - n; }
+// Tells a groove's coat of its own normal, which lies over both sides, the mesh's: coatApart from here on
+[ForceInline] func reliefCoat(inout material: Material, G: float3) {
+    if (coatBumpedUsed()) {
+        if (dot(material.coat_normal, material.coat_normal) > 0.0f) {
+            material.coat_normal = normalize(material.coat_normal) * COAT_APART;
+            material.emissive = normalize(G);
+        }
+    }
+}
 // The side and the height the view meets, by a number of the vertex's own; relief_n is G from here on, toward the view,
 // while glass' smooth_n points out as ever; await: before light samples, relief_n the normal they set out along
 [ForceInline] func reliefMet(inout surface: Surface, dir: float3, clear: bool = false, await: bool = false) {
@@ -887,6 +906,7 @@ static const uint RELIEF_MOST = 1024u;
             let other: bool = random_side.value >= shown;
             if (other) surface.smooth_n = reliefOther(surface.smooth_n, G);
             surface.relief_n = G;
+            BUMPED(, reliefCoat(surface.material, G);)
             surface.groove = 1.0f - pcg(random_side.state).value * min(1.0f, 2.0f / select(shown, 2.0f - shown, other));
         }
     } else if (await) surface.relief_n = surface.smooth_n;
@@ -935,6 +955,20 @@ func reliefAhead(m: float3, G: float3, height: float, d: float3) -> float {
 #define reliefNormal(s) reliefNormalAt((s).smooth_n, surfaceRelief(s))
 #define liftNormal(scene, s) liftNormalAt(scene, (s).smooth_n, surfaceRelief(s), surfaceGroove(s))
 #define reliefStops(s, d) reliefStopsAt((s).smooth_n, surfaceRelief(s), surfaceGroove(s), (s).material.transmission, d)
+#endif
+
+// Whether a groove's other side stops the gloss of facet h, which then hasn't met a coat that lies over both
+[ForceInline] func reliefBare(HELD_SURF surface: Surface, in_dir: float3, h: float3) -> bool {
+    return coatApart(surface.material) && reliefStops(surface, reflect(in_dir, h));
+}
+#if defined(FK_BDPT) && !defined(FK_PLAIN)
+[ForceInline] func reliefFacets(HELD_SURF surface: Surface, in_dir: float3, wavelength: float) -> Facets {
+    var facets: Facets = pathFacets(in_dir, surface.smooth_n, surface.material, surface.random_state, wavelength);
+    if (coatBumpedUsed()) {
+        if (reliefBare(surface, in_dir, facets.h)) facets.over = float3(1.0f);
+    }
+    return facets;
+}
 #endif
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
@@ -1873,9 +1907,22 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     if (glass && dot(m, G) < 0.0f) { m = -m; out_side = -1.0f; }
     var height: float = surfaceGroove(surface);
     var state: uint = stream(surface.random_state, STREAM_RELIEF + 1u);
+#ifndef FK_PLAIN
+    // A coat over the groove is met once, before the sides: they are bare, and it weighs what leaves them by its last way
+    var apart: bool = false;
+    if (coatBumpedUsed()) {
+        apart = coatApart(surface.material);
+        if (apart) ray.throughput /= max(apartMet(surface.material, ray.unit_direction, ray.lobe), LEAST_NORMAL);
+    }
+#endif
     for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
-        if (!reliefNext(glass, m, G, height, state, ray, out_side, crossed, i)) return ray;
+        if (!reliefNext(glass, m, G, height, state, ray, out_side, crossed, i)) BUMPED(return ray, break);
         var material: Material = surface.material;
+#ifndef FK_PLAIN
+        if (coatBumpedUsed()) {
+            if (apart) material.coat = 0.0f;
+        }
+#endif
         var eta: float2 = wavelengthEta(surface.material, - out_side * dot(m, ray.unit_direction), wavelength);
         var facets: Facets;
         var throughput: float3 = ray.throughput;
@@ -1911,8 +1958,16 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         }
         ray = sampleBSDF(ray.unit_direction, m, material, eta.x, eta.y, facets, state, float2(0.0f));
         ray.throughput *= throughput;
-        if (all(ray.throughput == float3(0.0f))) return ray;
+        if (all(ray.throughput == float3(0.0f))) BUMPED(return ray, break);
     }
+#ifndef FK_PLAIN
+    if (coatBumpedUsed()) {
+        if (apart) {
+            ray.throughput *= apartPass(surface.material, surface.material.coat, ray.unit_direction);
+            if (toward.density > 0.0f) toward.lit *= apartPass(surface.material, surface.material.coat, toward.l);
+        }
+    }
+#endif
     return ray;
 }
 
@@ -1932,7 +1987,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     var first: SampleBSDF = sampleBSDF(in_dir, surface.smooth_n, mat, at_eta.x, at_eta.y, at_facets,
         surface.random_state, float2(0.0f));
     first.throughput *= total;
-    if (any(first.throughput != float3(0.0f)) && reliefStops(surface, first.unit_direction))
+    if (any(first.throughput != float3(0.0f)) && reliefStops(surface, first.unit_direction) BUMPED(, && !coatAbove(surface.material, first.lobe)))
         reliefOn(surface, first, wavelength, toward, hidden);
     return toward.lit;
 }
@@ -1970,7 +2025,9 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
     -> float3 {
     var f: float3 = float3(0.0f);
     let stops: bool = relief && reliefStops(surface, dir);
-    if (stops) {
+    BUMPED(, var none: bool = stops;)
+    BUMPED(, if (coatBumpedUsed()) none = stops && !coatApart(surface.material);)
+    if (BUMPED(stops, none)) {
         terms = {};
         pdfs = {};
     } else {
@@ -1985,6 +2042,11 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
             BSDF(in_dir, dir, surface.smooth_n, surface.material, eta.x, eta.y, refracted, facets,
                 surface.random_state, terms, pdfs);
             [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) if (i == skip_slot) pdfs[i] = 0.0f;
+#ifndef FK_PLAIN
+            if (coatBumpedUsed()) {
+                if (stops) [ForceUnroll] for (var i: uint = 0u; i < 5u; i++) pdfs[i] = 0.0f;  // The coat's own alone
+            }
+#endif
         }
         for (var i: uint = 0u; i < 6u; i++) {
             if (pdfs[i] > 0.0f) {
@@ -4102,6 +4164,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (scene.reliefUsed() && scatter && surfaceGroove(surface) != 0.0f) reliefMet(surface, ray.unit_direction,
             !(scene.manifoldUsed() && scene.isManifoldCaster(hit)));
+#ifndef FK_PLAIN
+        if (coatBumpedUsed()) {
+            if (scene.reliefUsed() && coatApart(surface.material)) {
+                material.coat_normal = surface.material.coat_normal;
+                material.emissive = surface.material.emissive;
+            }
+        }
+#endif
         let grooves: bool = scene.reliefUsed() && !hair && scatter && (live || passing)
             && surfaceGroove(surface) > 0.0f;
         // The facets' draw, the lobes toward both samples and the ray that leaves, each from one place for flat faces and
@@ -4117,6 +4187,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var saved_groove: float = 0.0f;
         var saved_state: uint = 0u;
         var saved_closures: uint = 0u;
+        BUMPED(, var saved_coat: float = 0.0f;)  // Of a coat over the groove, met before its sides, which are bare (reliefOn)
         var in_dir: float3 = ray.unit_direction;
         var at_eta: float2 = eta;
         var carried: float3 = float3(1.0f);
@@ -4134,6 +4205,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 carried *= picked.total;
             } else if ((draws && !mixed) || (replay && hair && sky_on)) {
                 at_facets = pathFacets(in_dir, surface.smooth_n, surface.material, surface.random_state, wavelength);
+#ifndef FK_PLAIN
+                if (coatBumpedUsed()) {
+                    if (turn == 0u && grooves && reliefBare(surface, in_dir, at_facets.h)) at_facets.over = float3(1.0f);
+                }
+#endif
             }
             if (turn == 0u) facets = at_facets;
             for (var place: uint = 0u; place < 2u; place++) {
@@ -4146,10 +4222,15 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (further) refracted = surface.material.transmission > 0.0f && dot(surface.smooth_n, dir) < 0.0f;
                 var terms: float3[6];
                 var pdfs: float[6];
-                let seen: float3 = towardLobes(upward, scene.reliefUsed(), !further && upward && kinds, upward && kinds,
+                BUMPED(let, var) seen: float3 = towardLobes(upward, scene.reliefUsed(), !further && upward && kinds, upward && kinds,
                     in_dir, dir, surface, wavelength, at_eta, refracted, at_facets, select(light.density, sky_pdf, upward), b < last_b,
                     select(select(skip_slot, sky_skip, upward), 6u, further), select(lamp_hidden, sky_hidden, upward), terms, pdfs,
                     further, crossed != refracted);
+#ifndef FK_PLAIN
+                if (coatBumpedUsed()) {
+                    if (further && saved_coat > 0.0f) seen *= apartPass(surface.material, saved_coat, dir);
+                }
+#endif
                 if (further) {
                     if (upward) sky.color += carried * seen;
                     else lit += carried * seen;
@@ -4178,6 +4259,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (scene.reliefUsed() && turn > 0u) left.throughput *= carried;
             if (!scene.reliefUsed() || !grooves || all(left.throughput == float3(0.0f))) break;
             if (turn == 0u) {
+#ifndef FK_PLAIN
+                if (coatBumpedUsed()) {
+                    if (coatAbove(surface.material, left.lobe)) break;
+                }
+#endif
                 if (!reliefStops(surface, left.unit_direction)) break;
                 grooved = true;
                 saved_n = surface.smooth_n;
@@ -4187,6 +4273,15 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 saved_closures = surfaceClosureCount(surface);
                 // The world as each lobe's ray sees it takes the sky's further bounces by their kinds, all at once
                 if (kinds) sky_on = false;
+#ifndef FK_PLAIN
+                if (coatBumpedUsed()) {
+                    if (coatApart(surface.material) && surface.material.coat > 0.0f) {
+                        saved_coat = surface.material.coat;
+                        left.throughput /= max(apartMet(surface.material, left.unit_direction, left.lobe), LEAST_NORMAL);
+                        surface.material.coat = 0.0f;
+                    }
+                }
+#endif
                 surface.random_state = stream(surface.random_state, STREAM_RELIEF + 1u);
                 if (surface.material.transmission > 0.0f && dot(surface.smooth_n, surface.relief_n) < 0.0f) {
                     surface.smooth_n = - surface.smooth_n;
@@ -4204,6 +4299,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             surface.relief_n = saved_G;
             surface.groove = saved_groove;
             surface.random_state = saved_state;
+#ifndef FK_PLAIN
+            if (coatBumpedUsed()) {
+                if (saved_coat > 0.0f) {
+                    left.throughput *= apartPass(surface.material, saved_coat, left.unit_direction);
+                    surface.material.coat = saved_coat;
+                }
+            }
+#endif
             if (mixed) {
                 surface.material = material;
                 surface.closure_count = saved_closures;
@@ -4337,7 +4440,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                         surface.random_state, throughputs, pdfs);
                     if (u < 1.0f) {
                         lobe = sampleAimLobe(toward, diffuseLobe(material), throughputs, pdfs, surface.random_state, u);
-                        if (scene.reliefUsed() && reliefStops(surface, toward)) lobe.throughput = float3(0.0f);
+                        if (scene.reliefUsed() && reliefStops(surface, toward) BUMPED(, && !coatAbove(surface.material, lobe.lobe))) lobe.throughput = float3(0.0f);
                         aimed_here = any(lobe.throughput > float3(0.0f)); grooved = false;
                     }
                     unaimed = lobe.pdf;
@@ -4379,7 +4482,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     // Directions the lobe can't sample carry no throughput
                     var slot_throughput: float3 = float3(0.0f); var slot_pdf: float = 0.0f;
                     [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) if (i == slot) { slot_throughput = throughputs[i]; slot_pdf = pdfs[i]; }
-                    if (slot_pdf > 0.0f && !(scene.reliefUsed() && reliefStops(surface, dir))) {
+                    if (slot_pdf > 0.0f && !(scene.reliefUsed() && reliefStops(surface, dir) BUMPED(, && !coatAbove(surface.material, lobe_index)))) {
                         lobe = SampleBSDF(dir, slot_throughput * closure_total, surface.random_state,
                             lobe_index == LOBE_REFRACT, lobe_index, slot_pdf);
                         unaimed = lobe.pdf;
