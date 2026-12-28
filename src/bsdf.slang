@@ -2838,7 +2838,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
         // The facet drawn made a mirrored ray's direction and has nothing to do with a light sample's: a rough metal's broad lobe
         // counts by the view alone, so that both weigh alike
         var round: bool = false;
-        if (material.metallic > 2.0f && !refracted && !brushedMetal(material)) {
+        if (!TERMS && material.metallic > 2.0f && !refracted && !brushedMetal(material)) {
             round = true;
             density += closuresMetal(dot(facing(n, negate(in_dir)), out_dir), abs(dot(n, in_dir)), weight / total,
                 material.metallic, material.transmission, material.roughness, select(0.0f, material.coat, coatUsed()),
