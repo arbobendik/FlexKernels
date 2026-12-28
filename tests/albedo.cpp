@@ -764,7 +764,8 @@ int main() {
     // Coats over translucent bases with a gloss, a share of them metal: what each part returns in front and behind without
     // the coat, bounced between it and the coat one crossing after the other, against the sampler in front and behind and
     // BSDF() behind. A gloss's mirrored light meets the smooth coat from inside at the angle it would have outside, so it
-    // loses Fresnel's share there; a diffuse's or a metal's meets it from all sides, R_i of it returned
+    // loses Fresnel's share there, and a smooth metal's each time it comes, mirrored by Schlick's share at the angle within the
+    // coat; a diffuse's meets it from all sides, R_i of it returned
     // Of a tint a crossing at cosine z within the coat leaves tint^(1 / (2 z)), the whole tint of light in and out
     // together straight on; a metal's light still loses the whole tint at each crossing
     struct Glossy { float albedo, translucent, roughness, metallic, coat, ior, tint; };
@@ -777,13 +778,12 @@ int main() {
         m.coat_tint = Vector<float, 3>(g.tint, g.tint, g.tint);
         Material bare[2] = {m, m};
         bare[0].coat = bare[1].coat = 0, bare[0].metallic = 0, bare[1].metallic = 1;
-        double leaves = 0, back = 0, r_i = 0, worst = 0, dark = 1;  // Of even light on the coat from inside
+        double leaves = 0, back = 0, worst = 0, dark = 1;  // Of even light on the coat from inside
         for (int i = 0; i < 4096; i++) {
             const double z = (i + 0.5) / 4096, r = fresnel(z, g.ior, 1), of = (2 * i + 1) / 4096.0 / 4096;
-            r_i += of * r, leaves += of * (1 - r) * pow(g.tint, 0.5 / z), back += of * r * pow(g.tint, 1 / z);
+            leaves += of * (1 - r) * pow(g.tint, 0.5 / z), back += of * r * pow(g.tint, 1 / z);
         }
         const auto once = [&](double cosine) { return pow(g.tint, 0.5 / sqrt(1 - (1 - cosine * cosine) / g.ior / g.ior)); };
-        const double metal = g.albedo + (1 - g.albedo) / 21;
         for (int k = 0; k < 3; k++) {
             const Vector<float, 3> in_dir(-sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
             double sum[2] = {}, parts[2][2] = {}, mirrored[2] = {}, bared = 0, e = 0;  // mirrored: a gloss's past the coat, and returned
@@ -802,15 +802,16 @@ int main() {
                 e += faceBSDF(in_dir, l, n, n, m, 1, 1.5f, hash(i)).x * 6.2831853 / (1 << 17);
             }
             const double f_c = fresnel(COSINES[k], 1, g.ior);
+            const double metal = g.albedo + (1 - g.albedo) * pow(1 - sqrt(1 - (1 - COSINES[k] * COSINES[k]) / g.ior / g.ior), 5);
             double out[2] = {f_c, 0};
             for (int c = 0; c < 2; c++) {
                 const double share = c ? g.metallic : 1 - g.metallic, in = share * (1 - f_c) * (c ? g.tint : once(COSINES[k]));
-                double up = in * parts[c][0], down = in * parts[c][1];
+                double up = in * (c ? metal : parts[0][0]), down = in * parts[c][1];
                 if (c == 0) {
                     const double again = 1 / (1 - mirrored[1]);
                     out[0] += in * mirrored[0] * again, up *= again, down *= again;
                 }
-                const double over = c ? (1 - r_i) * g.tint : leaves, under = c ? r_i * g.tint * g.tint : back;
+                const double over = c ? (1 - f_c) * g.tint : leaves, under = c ? f_c * g.tint * g.tint : back;
                 for (int bounce = 0; bounce < 200; bounce++) {
                     out[0] += up * over, out[1] += down;
                     down = c ? 0 : up * under * g.translucent, up *= under * (c ? metal : g.albedo);
@@ -868,6 +869,33 @@ int main() {
         }
         failed |= lost > 0;
         printf("brushed base, metallic %g, roughness %g, under a black coat: %d of %d no number%s\n", metallic, rough, lost, 1 << 14, verdict(lost > 0));
+    }
+    // Rough metal under a coat of roughness 0.1: head on what light walked from facet to facet between the two sheets returns,
+    // Smith's microfacets of both with Fresnel's and Schlick's shares alone; white under half a coat all of it, seen low too,
+    // where a rough metal's light of more bounces than one crosses the coat with the first's
+    struct Painted { float ior, roughness, albedo, mu, coat; double due, rest; };
+    for (const Painted& p : {Painted{1.5f, 0.1f, 0.5f, 1, 1, 0.50995, 0.03}, {1.5f, 0.3f, 0.5f, 1, 1, 0.48645, 0.03},
+             {1.5f, 0.3f, 0.8f, 1, 1, 0.77308, 0.03}, {1.3f, 0.1f, 0.5f, 1, 1, 0.50400, 0.03}, {1.8f, 0.1f, 0.5f, 1, 1, 0.52068, 0.03},
+             {1.5f, 0.45f, 1, 0.2f, 0.5f, 1, SKY_REST}}) {
+        Material m = coated(Vector<float, 3>(p.albedo, p.albedo, p.albedo), 0.1f);
+        m.roughness = p.roughness, m.metallic = 1, m.coat_ior = p.ior, m.coat = p.coat;
+        Mean all;
+        for (unsigned i = 0; i < 1u << 17; i++) all.add(sampleBSDF(Vector<float, 3>(-sqrtf(1 - p.mu * p.mu), 0, -p.mu), Vector<float, 3>(0, 0, 1), m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
+        const bool bad = !(fabs(all.value() / p.due - 1) < p.rest + LIMIT * all.error());
+        failed |= bad;
+        printf("metal of %g, roughness %g, under %g of a coat of IOR %g at cosine %g: %.4f of %.4f%s\n", p.albedo, p.roughness, p.coat,
+            p.ior, p.mu, all.value(), p.due, verdict(bad));
+    }
+    // Seen low, where coatMetal fades out: a view and a lamp across from it that change places give the same light
+    for (const Vector<float, 3>& low : {Vector<float, 3>(0.02f, 0.05f, 0.4f), {0.02f, 0.05f, 0.1f}, {0.08f, 0.15f, 0.4f}}) {
+        Material m = coated(Vector<float, 3>(0.5f, 0.5f, 0.5f), 0);
+        m.roughness = low.z, m.metallic = 1;
+        const Vector<float, 3> UP(0, 0, 1), v(sqrtf(1 - low.x * low.x), 0, low.x), l(-sqrtf(1 - low.y * low.y), 0, low.y);
+        const double there = faceBSDF(-v, l, UP, UP, m, 1, 1.5f, 1).x / l.z, back = faceBSDF(-l, v, UP, UP, m, 1, 1.5f, 1).x / v.z;
+        const bool bad = !(fabs(there / back - 1) < 0.02);
+        failed |= bad;
+        printf("metal of 0.5, roughness %g, under a smooth coat: %.4f from cosine %g to %g, %.4f back%s\n", low.z, there, low.x, low.y,
+            back, verdict(bad));
     }
     // Rough glass, whose facets bounce on what they mask: white returns 1, plain glass as much of it on the side it came
     // from as a walk with heights on the same microsurface; and the light sample's evaluation, BSDF() with glassToward(),
