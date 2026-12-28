@@ -2823,25 +2823,13 @@ public func closureWeight(offset: uint, k: uint) -> float {
             if (lp[i] > 0.0f) {
                 // As metalGlossy; by fixed indices, which leave the arrays in registers
                 let glossy: bool = i == 0u && diffuseLobe(material) == LOBE_METAL;
-                if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
                 let p: float = weight / total * lp[i];
-                if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
                 density += p;
+                if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
+                if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
             }
         }
     }
-}
-
-// Mixture density of a surface's closures toward out_dir for MIS, out of line for walk_0
-[noinline] func closuresDensity(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
-    wavelength: float, refracted: bool, random_state: uint) -> float {
-    var terms: float3[6];
-    var pdfs: float[6];
-    var density: float;
-    var rough: bool;
-    closuresLobes<false>(in_dir, out_dir, n, offset, count, wavelength, refracted, random_state, terms, pdfs, density,
-        rough);
-    return density;
 }
 
 struct ClosurePick {
@@ -2893,6 +2881,18 @@ struct ClosurePick {
     picked.eta = wavelengthEta(picked.material, dot(smooth_n, negate(in_dir)), wavelength);
     picked.facets = pathFacets(in_dir, smooth_n, picked.material, random_state, wavelength);
     return picked;
+}
+
+// Mixture density of a surface's closures toward out_dir for MIS, out of line for walk_0
+[noinline] func closuresDensity(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
+    wavelength: float, refracted: bool, random_state: uint) -> float {
+    var terms: float3[6];
+    var pdfs: float[6];
+    var density: float;
+    var rough: bool;
+    closuresLobes<false>(in_dir, out_dir, n, offset, count, wavelength, refracted, random_state, terms, pdfs, density,
+        rough);
+    return density;
 }
 
 // Light sampling where any closure takes it: a rough closure's lobe is too wide for BSDF sampling alone to find small
