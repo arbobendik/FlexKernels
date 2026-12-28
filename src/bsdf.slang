@@ -484,6 +484,7 @@ extern public bool fkVelvetUsed();
 extern public bool fkAnisotropyUsed();
 extern public bool fkTranslucencyUsed();
 extern public bool fkCoatUsed();
+extern public bool fkCoatLeansUsed();
 extern public bool fkMixedMetalUsed();
 extern public bool fkCoatTintUsed();
 #define ON_SPIRV(NAME) case spirv: return NAME();
@@ -495,6 +496,8 @@ FEATURE(velvetUsed, ON_SPIRV(fkVelvetUsed) ON_GLSL("(VELVET)") ON_HOST("#ifndef 
 FEATURE(anisotropyUsed, ON_SPIRV(fkAnisotropyUsed) ON_GLSL("(ANISOTROPY)") ON_HOST("#ifndef FK_ANISOTROPY\n#define FK_ANISOTROPY true\n#endif\n", "(FK_ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
 FEATURE(translucencyUsed, ON_SPIRV(fkTranslucencyUsed) ON_GLSL("(TRANSLUCENT)") ON_HOST("#ifndef FK_TRANSLUCENT\n#define FK_TRANSLUCENT true\n#endif\n", "(FK_TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
 FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT true\n#endif\n", "(FK_COAT)"), ON_WGSL("(COAT)"))
+// Whether a coat has a bump of its own over a base without one, handed longer than 1 (coatOther)
+FEATURE(coatLeansUsed, ON_SPIRV(fkCoatLeansUsed) ON_GLSL("(false)") ON_HOST("#ifndef FK_COAT_LEANS\n#define FK_COAT_LEANS true\n#endif\n", "(FK_COAT_LEANS)"), ON_WGSL("(false)"))
 // Whether a surface of several closures has a whole metal among them, which a mix's density then counts by the view
 // (closuresLobes): no, where the consumer doesn't say so, as a scene without one pays for the text that never runs in it
 [ForceInline] public bool mixedMetalUsed() {
@@ -858,7 +861,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 #endif
     // Coat
     if (coat_on && w.p_coat > 0.0f) {
-        pdfs[5] = coatPDF(v, coat_n, coat_frame, w);
+        pdfs[5] = coatPDF(v, coat_n, coat_frame, w, coatOther(material, n_i));
         throughputs[5] = coatBSDF(w);
     }
 }
@@ -968,6 +971,55 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     return frame;
 }
+// A coat's normal longer than 1 is a bump of the coat alone, over a base without one: it stands for one side of a
+// groove, whose other side leans as far the other way, u = n_c.n
+[ForceInline] func coatLeans(HELD_MAT material: Material, u: float) -> bool {
+    let long: float = dot(material.coat_normal, material.coat_normal);
+    return coatUsed() && coatLeansUsed() && u < 1.0f - BIAS && long > 2.0f && long < 16.0f;
+}
+// n_c' = 2 u n - n_c, 0 of a coat that doesn't lean
+[CudaDeviceExport] public func coatOther(material: Material, n: float3) -> float3 {
+    if (!(coatUsed() && coatLeansUsed())) return float3(0.0f);
+    let n_c: float3 = coatFace(material, n).normal;
+    let u: float = dot(n_c, n);
+    return select(float3(0.0f), 2.0f * u * n - n_c, material.coat > 0.0f && coatLeans(material, u));
+}
+[ForceInline] func grooved(other: float3) -> bool { return coatUsed() && coatLeansUsed() && any(other != float3(0.0f)); }
+// A leaning coat is met as walk.slang's groove (reliefShown): v sees its normal by the chance min(1, x), x = 2 (n_c.v) / (G.v),
+// G = n_c + n_c', else the other side. Its lobe is the sum of both, so that no density has to know which was drawn
+[ForceInline] func coatMet(v: float3, n_c: float3, other: float3) -> float {
+    return clamp(2.0f * dot(n_c, v) / max(dot(n_c + other, v), LEAST_NORMAL), 0.0f, 1.0f);
+}
+// Each side's chance times its density of the facet coat_h, 0 of a mirror, and the share G1 of the facet's light that leaves:
+// along l it clears the other side from depths under (G.l) / (n_c.l) of those v sees, down to min(1, (G.v) / (n_c.v)); the
+// rest goes on into the base
+[noinline] func coatSides(v: float3, coat_h: float3, n_c: float3, other: float3, a: float) -> float3 {
+    let G: float3 = n_c + other;
+    let l: float3 = reflect(negate(v), coat_h);
+    let near: float2 = float2(dot(n_c, coat_h), dot(other, coat_h));
+    let along: float2 = float2(dot(n_c, l), dot(other, l));
+    let seen: float2 = max(float2(dot(n_c, v), dot(other, v)), float2(LEAST_NORMAL));
+    let clear: float2 = clamp(dot(G, l) * max(seen / max(dot(G, v), LEAST_NORMAL), float2(1.0f)) / max(along, float2(LEAST_NORMAL)), float2(0.0f), float2(1.0f));
+    let open: float2 = clear * float2(select(0.0f, smithG1(a, along.x), along.x > 0.0f), select(0.0f, smithG1(a, along.y), along.y > 0.0f));
+    if (!(a > 0.0f)) return float3(0.0f, 0.0f, select(open.y, open.x, near.x > near.y));
+    let met: float = coatMet(v, n_c, other);
+    let sides: float2 = float2(select(0.0f, met, near.x > 0.0f), select(0.0f, 1.0f - met, near.y > 0.0f)) / (4.0f * seen)
+        * float2(smithG1(a, seen.x) * trowbridgeReitz(a, n_c, coat_h), smithG1(a, seen.y) * trowbridgeReitz(a, other, coat_h));
+    return float3(sides, dot(sides, open) / max(sides.x + sides.y, LEAST_NORMAL));
+}
+// Of a smooth coat's mirror from v to l, drawn from v, what l's own draw has over it: the chance to meet its side, and with it
+// the light that leaves; 1 but for a groove, whose sides each end sees by shares of its own
+func coatTurned(material: Material, n: float3, v: float3, l: float3) -> float2 {
+    let n_i: float3 = facing(n, v);
+    let other: float3 = coatOther(material, n_i);
+    if (!grooved(other)) return float2(1.0f);
+    let n_c: float3 = coatFace(material, n_i).normal;
+    let h: float3 = normalize(v + l);
+    let met: float2 = float2(coatMet(v, n_c, other), coatMet(l, n_c, other));
+    let chance: float2 = select(1.0f - met, met, dot(n_c, h) > dot(other, h));
+    let turned: float = chance.y / max(chance.x, LEAST_NORMAL);
+    return float2(turned, turned * coatSides(l, h, n_c, other, 0.0f).z / max(coatSides(v, h, n_c, other, 0.0f).z, LEAST_NORMAL));
+}
 [CudaDeviceExport] public func coatFrame(material: Material, n: float3) -> CoatFrame {
     var frame: CoatFrame = coatFace(material, n);
     if (coatUsed() && material.coat > 0.0f) frame.inner = coatInner(frame.ior);
@@ -999,7 +1051,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // Under a coat over a part of the surface light at w meets the bare part whole, the coated one but for what the coat
 // returns: 1 / (1 - coatReturn(w)), the bare part's weight in shares of the coated one's
 [ForceInline] func coatBeside(material: Material, coat_frame: CoatFrame, w: float3, n_i: float3) -> float {
-    let returned: float = coatReturn(dot(coat_frame.normal, w), max(dot(n_i, w), 0.0f), material, coat_frame).x;
+    let returned: float = coatReturn(dot(coat_frame.normal, w), max(dot(n_i, w), 0.0f), dot(coat_frame.normal, n_i), material, coat_frame).x;
     return 1.0f / max(1.0f - returned / material.coat, BIAS);
 }
 
@@ -1086,7 +1138,8 @@ struct TintInside { float3 leaves; float3 back; }
     if (coatUsed() && material.coat > 0.0f && dot(coat_h, coat_h) > 0.0f) {
         let behind: bool = eta_i > eta_o;
         // A thin sheet bends no light toward the coat behind it, which meets it from the air
-        let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, select(eta_i, 1.0f, isThin(material)), behind);
+        let f_c: float = coatFresnel(in_dir, v, coat_h, coat_frame, select(eta_i, 1.0f, isThin(material)), behind,
+            coatOther(material, n_i));
         let tint2: float3 = material.coat_tint * material.coat_tint;
         // Under a sheen: out and below of layerAgain
         var over: float3 = float3(1.0f);
@@ -1298,20 +1351,43 @@ struct TintInside { float3 leaves; float3 back; }
 
 // What a coat returns of the light at cosine mu, mu_l to its own normal n_c, tilted from n_i: by the area it shows the
 // light over the surface's, mu_l / mu, at most all of it
-[ForceInline] func coatReturn(mu_l: float, mu: float, HELD_MAT material: Material, HELD coat_frame: CoatFrame) -> float2 {
+[ForceInline] func coatReturn(mu_l: float, mu: float, u: float, HELD_MAT material: Material, HELD coat_frame: CoatFrame) -> float2 {
+    if (coatLeans(material, u)) return coatGroove(mu_l, mu, u, coat_frame) * float2(material.coat, 1.0f);
     let mu_c: float = max(mu_l, 0.0f);
     let seen: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, mu_c);
     return float2(material.coat * min(seen.x * mu_c / max(mu, BIAS), 1.0f), seen.y);
 }
 
+// A leaning coat's by both sides, as alike for a light as for its mirror about n_i: a metal's share M holds then as under a level
+// one. With u = n_c.n_i, G.l = 2 u mu and G.G = 4 u^2 => n_c'.l = 2 u mu - mu_l; each side over the area half of them shows,
+// less what of its mirror the other blocks, as in coatSides: G.(2 (n_c.l) n_c - l) = G.G (n_c.l) - G.l
+[noinline] func coatGroove(mu_l: float, mu: float, u: float, coat_frame: CoatFrame) -> float2 {
+    let all: float = max(2.0f * u * mu, LEAST_NORMAL);
+    let sides: float2 = max(float2(mu_l, 2.0f * u * mu - mu_l), float2(0.0f));
+    let clear: float2 = clamp((4.0f * u * u * sides - all) * max(float2(1.0f / all), 1.0f / max(sides, float2(LEAST_NORMAL))),
+        float2(0.0f), float2(1.0f));
+    let shown: float2 = min(sides / all, float2(1.0f)) * clear;
+    let near: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, sides.x);
+    let far: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, sides.y);
+    return float2(dot(shown, float2(near.x, far.x)), select(far.y, near.y, shown.x > shown.y));
+}
+// What a smooth groove's own lobe takes of w's light, over both sides it draws
+func coatTaken(w: float3, coat_frame: CoatFrame, other: float3) -> float {
+    let met: float = coatMet(w, coat_frame.normal, other);
+    let r: float = coatR(coat_frame);
+    let near: float = glossReturn(r, coat_frame.alpha, max(dot(coat_frame.normal, w), 0.0f)).x;
+    let far: float = glossReturn(r, coat_frame.alpha, max(dot(other, w), 0.0f)).x;
+    return met * near * coatSides(w, coat_frame.normal, coat_frame.normal, other, 0.0f).z
+        + (1.0f - met) * far * coatSides(w, other, coat_frame.normal, other, 0.0f).z;
+}
 // What the layers above a gloss, a sheen and a coat, pass of its reflection toward l
 func layersOver(l: float3, n_i: float3, HELD row: SheenRow, HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
-    return layersPass(max(dot(n_i, l), 0.0f), dot(coat_frame.normal, l), max(dot(n_i, l), 0.0f), row, material, coat_frame);
+    return layersPass(max(dot(n_i, l), 0.0f), dot(coat_frame.normal, l), max(dot(n_i, l), 0.0f), dot(coat_frame.normal, n_i), row, material, coat_frame);
 }
-func layersPass(mu: float, mu_c: float, shown: float, HELD row: SheenRow, HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
+func layersPass(mu: float, mu_c: float, shown: float, u: float, HELD row: SheenRow, HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
     var pass: float3 = float3(1.0f);
     if (row.on) pass = sheenPass(mu, row, material);
-    if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(mu_c, shown, material, coat_frame).x;
+    if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(mu_c, shown, u, material, coat_frame).x;
     return pass;
 }
 
@@ -1338,9 +1414,10 @@ func layersPass(mu: float, mu_c: float, shown: float, HELD row: SheenRow, HELD m
 }
 
 // What all layers leave the diffuse of the light at cosine mu, past what those above the gloss pass, coat what a coat
-// returns of it and the cosine it does at: below of layerAgain for the coat and below for the gloss
+// returns of it and the cosine it does at: below of layerAgain for the coat and below for the gloss. A leaning coat is u upright,
+// and its normal's part along the face meets the light at the cosine lean: what the gloss sends out meets it as the light did
 [ForceInline] func layersLeave(past: float3, coat: float2, mu: float, r: float, alpha: float, HELD row: SheenRow,
-    HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
+    HELD material: Material, HELD coat_frame: CoatFrame, lean: float, u: float) -> float3 {
     var left: float3 = past;
     if (row.on && coat.x > 0.0f) left *= layerAgain(float3(coat.x), sheenPass(coat.y, row, material));
     if (r > 0.0f) {
@@ -1350,7 +1427,10 @@ func layersPass(mu: float, mu_c: float, shown: float, HELD row: SheenRow, HELD m
         // Up to the coat and down again takes the tint once, as in facetWeights
         var again: float3 = float3(gloss.x);
         if (coat_frame.ior > 0.0f && tinted(material)) again *= material.coat_tint;
-        if (coat_frame.ior > 0.0f) over *= 1.0f - material.coat * glossReturn(coatR(coat_frame), coat_frame.alpha, gloss.y).x;
+        if (coatLeans(material, u)) {
+            let side: float = lean * sqrt(max(1.0f - gloss.y * gloss.y, 0.0f) / max(1.0f - mu * mu, BIAS));
+            over *= 1.0f - coatReturn(u * gloss.y + side, gloss.y, u, material, coat_frame).x;
+        } else if (coat_frame.ior > 0.0f) over *= 1.0f - material.coat * glossReturn(coatR(coat_frame), coat_frame.alpha, gloss.y).x;
         left *= (1.0f - gloss.x) * layerAgain(again, over);
     }
     return left;
@@ -1389,11 +1469,16 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
         if (row.on) past = sheenPass(mu, row, material);
         if (coat_frame.ior > 0.0f && upright < UPRIGHT) {
             let lean: float = sqrt((1.0f - mu * mu) * (1.0f - upright * upright));
-            for (var j: uint = 0u; j < 4u; j++)
-                coat += 0.25f * coatReturn(mu * upright + lean * LEAN_COSINES[j], mu, material, coat_frame);
-        } else if (coat_frame.ior > 0.0f) coat = coatReturn(mu, mu, material, coat_frame);
+            for (var j: uint = 0u; j < 4u; j++) {
+                let one: float2 = coatReturn(mu * upright + lean * LEAN_COSINES[j], mu, upright, material, coat_frame);
+                coat += 0.25f * one;
+                if (coatLeans(material, upright)) mean += 0.25f * LAYER_WEIGHTS[i] * layersLeave(past * (1.0f - one.x), one, mu, r,
+                    select(even.x, even.y, (i & 1u) != 0u), row, material, coat_frame, lean * LEAN_COSINES[j], upright);
+            }
+            if (coatLeans(material, upright)) continue;
+        } else if (coat_frame.ior > 0.0f) coat = coatReturn(mu, mu, 1.0f, material, coat_frame);
         mean += LAYER_WEIGHTS[i] * layersLeave(past * (1.0f - coat.x), coat, mu, r, select(even.x, even.y, (i & 1u) != 0u),
-            row, material, coat_frame);
+            row, material, coat_frame, 0.0f, 1.0f);
     }
     return max(mean, float3(BIAS));
 }
@@ -1462,8 +1547,9 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
         }
         var coat: float2 = float2(0.0f);
         let row: SheenRow = sheenRow(material);
-        if (row.on && coat_frame.ior > 0.0f) coat = coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame);
-        return layersLeave(w.over, coat, mu, r, toward, row, material, coat_frame) / w.mean;
+        if (row.on && coat_frame.ior > 0.0f) coat = coatReturn(dot(coat_frame.normal, l), mu, dot(coat_frame.normal, n_i), material, coat_frame);
+        let u: float = dot(coat_frame.normal, n_i);
+        return layersLeave(w.over, coat, mu, r, toward, row, material, coat_frame, dot(coat_frame.normal, l) - u * mu, u) / w.mean;
     }
     let even: float2 = evenAlphas(frame, alpha);
     return float3((1.0f - glossReturn(r, toward, mu).x)
@@ -1496,9 +1582,9 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     let mu_c: float = dot(coat_frame.normal, w);
     // Alone, coatReturn's ratio of the areas both normals show ends at 1
     let shown: float = select(mu, max(mu, mu_c), alone);
-    var pass: float3 = layersPass(mu, mu_c, shown, row, material, coat_frame);
+    var pass: float3 = layersPass(mu, mu_c, shown, dot(coat_frame.normal, n_i), row, material, coat_frame);
     if (row.on && coat_frame.ior > 0.0f) {
-        let coat: float2 = coatReturn(mu_c, shown, material, coat_frame);
+        let coat: float2 = coatReturn(mu_c, shown, dot(coat_frame.normal, n_i), material, coat_frame);
         pass *= layerAgain(float3(coat.x), sheenPass(coat.y, row, material));
     }
     let across: float3 = anisotropicLocal(w, frame.tangent, n_i) * float3(frame.alphas, 0.0f);
@@ -1526,8 +1612,10 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 [ForceInline] func metalEven(v: float3, n_i: float3, HELD material: Material, HELD coat_frame: CoatFrame) -> float {
     let mu: float = dot(n_i, v);
     let mu_c: float = dot(coat_frame.normal, v);
-    if (!(coatUsed() && coat_frame.ior > 0.0f && mu_c > mu)) return 1.0f;
-    let told: float = coatReturn(mu_c, mu, material, coat_frame).x;
+    // A groove is told alike from both its sides
+    let u: float = dot(coat_frame.normal, n_i);
+    if (!(coatUsed() && coat_frame.ior > 0.0f && mu_c > mu) || coatLeans(material, u)) return 1.0f;
+    let told: float = coatReturn(mu_c, mu, u, material, coat_frame).x;
     // A level coat's normal may be n but for a rounding
     if (mu_c - mu < 1e-6f && told < 1.0f) return 1.0f;
     return clamp(10.0f * (min(0.6f + material.roughness, 0.95f) - told), 0.0f, 1.0f);
@@ -1552,17 +1640,19 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
     let row: SheenRow = sheenRow(material);
     let mu: float = dot(n_i, w);
     let mu_c: float = dot(coat_frame.normal, w);
-    let over: float3 = layersPass(mu, 0.0f, mu, row, material, coat_frame);
+    let over: float3 = layersPass(mu, 0.0f, mu, 1.0f, row, material, coat_frame);
     let r: float = glossR(material, eta.x, eta.y);
     let F: float3 = halfTerms(negate(w), w, n_i, n_i, anisotropicFrame(material, n_i), material, eta.x, eta.y, r * r,
         (1.0f + r) / (1.0f - r), over, true).F_dielectric;
     let past: float3 = layersOver(l, n_i, row, material, coat_frame);
     var gloss: float3 = F * past * layerAgain(F * material.coat_tint * material.coat_tint, past);
     var metal: float3 = metalFresnel(material, mu) * metalUnder(w, l, n_i, float3(0.0f), material);
-    // From under its horizon no coat is met
-    if (mu_c > 0.0f) {
-        let taken: float = material.coat * glossReturn(coatR(coat_frame), coat_frame.alpha, mu_c).x;
-        let again: float3 = layerAgain(float3(taken), layersPass(max(2.0f * mu_c * dot(n_i, coat_frame.normal) - mu, 0.0f), 0.0f, 1.0f,
+    // From under its horizon no coat is met; a groove is, by the side that w sees and what of its mirror the other lets go
+    let other: float3 = coatOther(material, n_i);
+    if (mu_c > 0.0f || grooved(other)) {
+        var taken: float = material.coat * glossReturn(coatR(coat_frame), coat_frame.alpha, max(mu_c, 0.0f)).x;
+        if (grooved(other)) taken = material.coat * coatTaken(w, coat_frame, other);
+        let again: float3 = layerAgain(float3(taken), layersPass(max(2.0f * mu_c * dot(n_i, coat_frame.normal) - mu, 0.0f), 0.0f, 1.0f, 1.0f,
             row, material, coat_frame));
         gloss *= (1.0f - taken) * again;
         metal *= (1.0f - material.coat + (material.coat - taken) * coatSeries(coat_frame, material, metalMean(material))) * again;
@@ -2101,14 +2191,15 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // Behind, eta_i > eta_o, the coat's inner face: f_c = F(cos_c, n, 1) * G1_c_l
 // sin_c = eta_i / n * sqrt(1 - v_dot_h_c^2), cos_c = sqrt(1 - sin_c^2)
 [CudaDeviceExport] public func coatFresnel(in_dir: float3, v: float3, coat_h: float3, coat_frame: CoatFrame,
-    eta_i: float, behind: bool) -> float {
+    eta_i: float, behind: bool, other: float3) -> float {
     let n: float = coat_frame.ior;
     let n_dot_l_c: float = dot(coat_frame.normal, reflect(in_dir, coat_h));
     let v_dot_h_c: float = abs(dot(v, coat_h));
     let sin_c: float = eta_i / n * sqrt(max(1.0f - v_dot_h_c * v_dot_h_c, 0.0f));
     let cos_c: float = sqrt(max(1.0f - sin_c * sin_c, 0.0f));
-    return select(0.0f, fresnel(select(v_dot_h_c, cos_c, behind), select(1.0f, n, behind), select(n, 1.0f, behind))
-        * smithG1(coat_frame.alpha, n_dot_l_c), n_dot_l_c > 0.0f);
+    let f: float = fresnel(select(v_dot_h_c, cos_c, behind), select(1.0f, n, behind), select(n, 1.0f, behind));
+    if (grooved(other)) return f * coatSides(v, coat_h, coat_frame.normal, other, coat_frame.alpha).z;
+    return select(0.0f, f * smithG1(coat_frame.alpha, n_dot_l_c), n_dot_l_c > 0.0f);
 }
 
 // A metal's F averaged over the cosine-weighted hemisphere, F_metal as facetWeights reflects it
@@ -2255,12 +2346,12 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 
 // Coat case of sampleBSDF: the mirror about the coat's microfacet coat_h
 [CudaDeviceExport] public func coatSample(in_dir: float3, v: float3, coat_h: float3, coat_frame: CoatFrame,
-    w: Weights, random_state: uint) -> SampleBSDF {
+    w: Weights, random_state: uint, other: float3) -> SampleBSDF {
     return SampleBSDF(normalize(reflect(in_dir, coat_h)), coatBSDF(w), random_state, false, LOBE_COAT,
-        coatPDF(v, coat_h, coat_frame, w));
+        coatPDF(v, coat_h, coat_frame, w, other));
 }
 
-[CudaDeviceExport] public func coatPDF(v: float3, coat_h: float3, coat_frame: CoatFrame, w: Weights) -> float {
+[CudaDeviceExport] public func coatPDF(v: float3, coat_h: float3, coat_frame: CoatFrame, w: Weights, other: float3) -> float {
     // PDF_VNDF = G1_c_v * v_dot_h_c * D_c / n_dot_v
     // JACOBIAN = 1 / (4 * v_dot_h_c)
     // PDF_COAT = PDF_VNDF * JACOBIAN
@@ -2271,6 +2362,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     if (!(alpha_c > 0.0f)) {
         return 0.0f;
     }
+    if (grooved(other)) return w.p_coat * dot(coatSides(v, coat_h, coat_frame.normal, other, alpha_c).xy, float2(1.0f));
     let n_dot_v: float = dot(coat_frame.normal, v);
     // No facet leans to the normal's other side
     return select(0.0f, w.p_coat * (smithG1(alpha_c, n_dot_v) * trowbridgeReitz(alpha_c, coat_frame.normal, coat_h)
@@ -2427,7 +2519,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     }
     // Coat case
     if (coatUsed() && material.coat > 0.0f && random_p.value - w.p_sheen_velvet < w.p_coat) {
-        return coatSample(in_dir, v, coat_h, coat_frame, w, random_state);
+        return coatSample(in_dir, v, coat_h, coat_frame, w, random_state, coatOther(material, n_i));
     }
     // The base lobes over the rest
     let u: float = random_p.value - w.p_sheen_velvet - w.p_coat;
@@ -2494,6 +2586,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 
 // Rough glass and stretched metals: a bounce that another facet stops bounces on there, not lost: Smith's microsurface
 static const uint STREAM_FACETS = 640u;
+static const uint STREAM_COAT = 656u;  // Which side of a leaning coat a view meets
 static const uint STREAM_ASKED = 648u; // One for each of a mix's closures
 [CudaDeviceExport] public func bouncesOn(material: Material, eta_i: float, eta_o: float) -> bool {
     return roughGlassUsed() && ((material.transmission * (1.0f - material.metallic) > 0.0f && material.roughness > 0.0f
@@ -2664,7 +2757,7 @@ struct Toward {
     var state: uint = random_state;
     let coat_frame: CoatFrame = coatFace(material, n_i);
     var facets: Facets = facetsAt(in_dir, n_i, sampleHalfVector(v, n_i, material.roughness * material.roughness,
-        anisotropicFrame(material, n_i), state, NOISE_HALF_1), coatHalf(v, coat_frame, random_state), material, coat_frame);
+        anisotropicFrame(material, n_i), state, NOISE_HALF_1), coatHalf(v, coat_frame, random_state, coatOther(material, n_i)), material, coat_frame);
     // The gloss between material.ior and 1, as vertexEta's; a metal whole has none
     let whole: bool = material.metallic >= 1.0f;
     if (layeredBy(material, coat_frame) && (whole || material.transmission < 1.0f)) {
@@ -2679,12 +2772,16 @@ struct Toward {
 
 // sampleBSDF's coat microfacet, drawn from random_state as sampleBSDF draws it: the VNDF's of alpha_c about n_c, 0
 // without coat or where v lies below it
-[CudaDeviceExport] public func coatHalf(v: float3, coat_frame: CoatFrame, random_state: uint) -> float3 {
-    if (!(dot(coat_frame.normal, v) > 0.0f)) {
+[CudaDeviceExport] public func coatHalf(v: float3, coat_frame: CoatFrame, random_state: uint, other: float3) -> float3 {
+    var side: float3 = coat_frame.normal;
+    if (grooved(other)) {
+        if (pcg(stream(random_state, STREAM_COAT)).value >= coatMet(v, coat_frame.normal, other)) side = other;
+    }
+    if (!(dot(side, v) > 0.0f)) {
         return float3(0.0f);
     }
     var state: uint = random_state;
-    return sampleHalfVector(v, coat_frame.normal, coat_frame.alpha, AnisotropicFrame(float3(0.0f), float2(0.0f)), state,
+    return sampleHalfVector(v, side, coat_frame.alpha, AnisotropicFrame(float3(0.0f), float2(0.0f)), state,
         NOISE_COAT_1);
 }
 

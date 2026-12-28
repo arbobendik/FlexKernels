@@ -233,7 +233,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     let h: float3 = select(reflectedHalf(in_dir, out_dir), crossedHalf(- in_dir, out_dir, n_i, eta.x, eta.y, material),
         refracted);
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted),
-        dot(coatFrame(material, n_i).normal, in_dir) < 0.0f);
+        dot(coatFrame(material, n_i).normal, in_dir) < 0.0f || grooved(coatOther(material, n_i)));
     // Rough glass's facets stand by one number at every vertex, alike for all strategies
     var throughputs: float3[6];
     var pdfs: float[6];
@@ -1048,7 +1048,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
 }
 
 // The chance of light vertex y's mirror drawn from the camera's side o over that from the light's, both of the closure picked
-[noinline] func bdptBack(HELD surface: Surface, HELD y: BdptVertex, o: float3, picked: uint, wavelength: float) -> float {
+[noinline] func bdptBack(HELD surface: Surface, HELD y: BdptVertex, o: float3, picked: uint, wavelength: float, lobe: uint) -> float {
     var camera: Surface = surface;
     var eta: float2 = bdptFace(camera, - o, wavelength);
     var material: Material = camera.material;
@@ -1056,6 +1056,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         material = closureMaterial(surfaceClosureOffset(camera), picked);
         eta = wavelengthEta(material, dot(camera.smooth_n, o), wavelength);
     }
+    if (lobe == LOBE_COAT) return coatTurned(material, camera.smooth_n, y.l, o).x;
     var back: float;
     metalTurned(material, camera.smooth_n, y.l, o, eta, back);
     return back;
@@ -1090,9 +1091,15 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         var turned: float3 = float3(1.0f);
         var back: float;
         if (coatUsed() && sampled.lobe == LOBE_REFLECT && !refracted) turned = metalTurned(material, camera.smooth_n, y.l, o, eta, back);
-        // The normal that mirrored, a coat's its own
+        // The normal that mirrored, a coat's its own, of a groove the side's between o and l
         var mirrored: float3 = camera.smooth_n;
-        if (coatUsed() && sampled.lobe == LOBE_COAT) mirrored = coatFrame(material, camera.smooth_n).normal;
+        if (coatUsed() && sampled.lobe == LOBE_COAT) {
+            mirrored = coatFrame(material, camera.smooth_n).normal;
+            if (coatLeansUsed()) {
+                if (grooved(coatOther(material, facing(camera.smooth_n, o)))) mirrored = o + y.l;
+                reweigh *= coatTurned(material, camera.smooth_n, y.l, o).y;
+            }
+        }
         return turned * sampled.throughput * total * reweigh * cos_out / cos_l * abs(dot(mirrored, y.l))
             / abs(dot(mirrored, o)) * (delta_eta.x * delta_eta.x) / (delta_eta.y * delta_eta.y);
     }
@@ -1262,7 +1269,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
                     // dVC *= Mis(cos_out)
                     dvcm = 0.0f;
                     dvc *= cos_out;
-                    if (coatUsed() && sampled.lobe == LOBE_REFLECT) dvc *= bdptBack(surface, lights[yi], o, picked, hero);
+                    if (coatUsed() && (sampled.lobe == LOBE_REFLECT || (coatLeansUsed() && sampled.lobe == LOBE_COAT)))
+                        dvc *= bdptBack(surface, lights[yi], o, picked, hero, sampled.lobe);
                 }
             }
             beta *= max(factor, float3(0.0f));
@@ -2210,6 +2218,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 metalTurned(material, joining.surface.smooth_n, - in_dir, out_dir, eta, back);
                 shift_scale *= back;
             }
+            if (coatUsed() && coatLeansUsed() && sampled.lobe == LOBE_COAT) shift_scale *= coatTurned(material, joining.surface.smooth_n, - in_dir, out_dir).x;
             dvcm = 0.0f;
         }
         if ((roughGlassUsed() || bdptRelief()) && bounced > 0.0f) {
