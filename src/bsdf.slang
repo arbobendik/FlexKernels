@@ -1183,12 +1183,43 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return 1.0f - material.sheen * sheenAlbedo(mu, row);
 }
 
+// A coat that lies level over a bump, met as a groove's side (reliefMet): coat_normal is the mesh's then, this long
+static const float LEVEL_COAT = 4294967296.0f;
+[ForceInline] func coatLevel(HELD_MAT material: Material) -> bool {
+    return coatUsed() && dot(material.coat_normal, material.coat_normal) > LEVEL_COAT;
+}
+// Whether a coat's normal is the mesh's g over a base that bumps, matte or plastic: a metal's gloss, glass and a sheen
+// above both keep the bump's one normal
+[ForceInline] func coatLiesLevel(HELD_MAT material: Material, g: float3) -> bool {
+    var level: bool = false;
+    if (coatUsed()) level = abs(dot(normalize(material.coat_normal), g)) > UPRIGHT && !(material.metallic > 0.0f)
+        && !(sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f);
+#ifdef FK_TOON
+    if (isToon(material)) level = false;
+#endif
+    return level;
+}
+// What such a coat of weight coat passes of light along d, by its own normal alone
+[ForceInline] func levelPass(HELD_MAT material: Material, coat: float, d: float3) -> float {
+    let coat_frame: CoatFrame = CoatFrame(normalize(material.coat_normal), material.coat_roughness * material.coat_roughness,
+        max(material.coat_ior, 1.01f), 0.0f);
+    return 1.0f - coat * glossReturn(coatR(coat_frame), coat_frame.alpha, abs(dot(coat_frame.normal, d))).x;
+}
+// The share of it a base's ray along d, which the groove's other side stops, has been weighed by: a diffuse one's toward d
+// over its mean, a gloss's none, as it hasn't met the coat, so the mean alone is due
+[ForceInline] func levelMet(HELD_MAT material: Material, d: float3, lobe: uint) -> float {
+    if (lobe == LOBE_DIFFUSE) return levelPass(material, material.coat, d);
+    let n: float3 = normalize(material.coat_normal);
+    return layersMean(0.0f, n, coldCopy(material), coatFace(material, n)).x;
+}
+
 // What a coat returns of the light at cosine mu, mu_l to its own normal n_c, tilted from n_i: by the area it shows the
-// light over the surface's, mu_l / mu, at most all of it
+// light over the surface's, mu_l / mu, at most all of it; a level one's by its own angle, on either side of the mesh
 [ForceInline] func coatReturn(mu_l: float, mu: float, HELD_MAT material: Material, HELD coat_frame: CoatFrame) -> float2 {
-    let mu_c: float = max(mu_l, 0.0f);
+    let level: bool = coatLevel(material);
+    let mu_c: float = select(max(mu_l, 0.0f), abs(mu_l), level);
     let seen: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, mu_c);
-    return float2(material.coat * min(seen.x * mu_c / max(mu, BIAS), 1.0f), seen.y);
+    return float2(material.coat * min(select(seen.x * mu_c / max(mu, BIAS), seen.x, level), 1.0f), seen.y);
 }
 
 // What the layers above a gloss, a sheen and a coat, pass of its reflection toward l
@@ -1259,7 +1290,7 @@ static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.92
 static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
 [noinline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
     let row: SheenRow = sheenRow(material);
-    let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
+    let upright: float = select(min(dot(coat_frame.normal, n_i), 1.0f), 1.0f, coatLevel(material));
     let even: float2 = evenAlphas(anisotropicFrame(material, n_i), material.roughness * material.roughness);
     let first: uint = select(0u, 4u, row.on);
     var mean: float3 = float3(0.0f);

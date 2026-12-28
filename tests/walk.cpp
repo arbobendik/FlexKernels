@@ -88,6 +88,7 @@ static bool veils = false, veils_alone = false; static uint32_t shadow_kind = 30
 bool fcptVeiledUsed() { return veils; }
 static float bumps = 0;  // The angle a normal map leans every normal by, to +x or away from it by chance
 static bool flattened = false;  // As before the groove: walk-cpu bumps before
+static bool coat_level = false;  // Whether a bump's coat is handed the normal before the bump
 bool fcptReliefUsed() { return bumps != 0 && !flattened; }
 // Shapes that shadow rays pass by: a light past one is its light sample's alone to the kinds of rays that meet it, past its
 // own glow the paths'; and all to a lamp casting none
@@ -227,6 +228,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const float to = pcg(hash(state ^ 0x5bd1e995u)).value < 0.5f ? bumps : -bumps;
         const V aside = V(1, 0, 0) - scaled(smooth, smooth.x);
         surface.smooth_n = scaled(smooth, cosf(to)) + scaled(aside, sinf(to) / sqrtf(dotv(aside, aside))), surface.relief_n = smooth;
+        if (coat_level) surface.material.coat_normal = smooth;
     }
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     if (int(hit.instance_index) == kind_glowing)
@@ -1490,6 +1492,42 @@ static void crossedKinds(int& failed) {
     bumps = 0, veils = resampled = summing = lamp_sampled = false, cdf = true, sky = 1, bounces = 64, lamp_veiled = 0, lamp_radius = lamp_glow = 0;
 }
 
+// White bumps under a coat that lies level over them absorb nothing either: a sun's light all leaves them, and an even sky
+// comes back whole, whichever samples bring it
+static void coatedBumps(int& failed) {
+    coat_level = true, closure_count = 0;
+    for (const bool plastic : {false, true}) for (const float coat : {0.1f, 0.3f}) {
+        const float slope = 0.577f;
+        Material white = lambert(1, 0);
+        if (plastic) white.ior = 1.5f, white.roughness = 0.3f;
+        white.coat = 1, white.coat_roughness = coat, white.coat_ior = 1.5f, white.coat_tint = ONE;
+        char name[128];
+        snprintf(name, sizeof name, "white %s in bumps of slope %.2f under a level coat of roughness %.1f", plastic ? "plastic" : "matte", slope, coat);
+        for (const float degrees : {5.0f, 15.0f, 45.0f}) {
+            double error, level;
+            summing = true, resampled = false, seen = false, sky = 0, sun = true, bounces = 1;
+            bumps = 0; const double flat = sendsOut(white, degrees, level, 1 << 18);
+            bumps = atanf(slope); const double sum = sendsOut(white, degrees, error, 1 << 18);
+            const bool ok = fabs(sum - 1) < 4 * error + 0.03;
+            failed += !ok;
+            printf("%s, a sun %g degrees high: %.4f +- %.4f of 1, without bumps %.4f +- %.4f%s\n", name, degrees, sum, error, flat, level, ok ? "" : "  FAILED");
+        }
+        sky = 1, sun = false, bounces = 64;
+        for (int way = 0; way < 4; way++) {
+            resampled = way % 2, summing = !resampled, cdf = way < 2;
+            scene = {{V(0, 0, -1000), 1000, false, white, 1, false, Medium{ZERO, ZERO}}};
+            for (const V& from : {V(0, 0, 3), V(2.598076f, 0, 1.5f), V(2.897777f, 0, 0.776457f)}) {
+                const double back = furnace("  ", from, ZERO, 1e-3f, NAN, failed);
+                const bool ok = fabs(back - 1) < 4 * furnace_se + 0.02;
+                failed += !ok;
+                printf("%s, an even sky %ssampled%s, from height %.2f: %.4f +- %.4f of 1%s\n", name, cdf ? "" : "un", resampled ? ", resampled" : "",
+                    from.z / 3, back, furnace_se, ok ? "" : "  FAILED");
+            }
+        }
+    }
+    coat_level = resampled = false, summing = cdf = true, bumps = 0;
+}
+
 // White bumps absorb nothing: what they send into all directions of a sun's light is what the face receives of it, and
 // under an even sky they are as bright as it is, whichever samples bring the light. Grey ones pay their albedo again for
 // what meets the other side: due what real V grooves of matte walls return, traced wall to wall by furnace's own rays
@@ -1838,6 +1876,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "point")) return pointCaustics(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "coated")) return coatedBumps(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "crossed")) return crossedKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
@@ -4452,5 +4491,6 @@ int main(int argc, char** argv) {
     anyCount(failed);
     longPaths(failed);
     bumped(failed);
+    coatedBumps(failed);
     return failed;
 }
