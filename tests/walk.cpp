@@ -855,7 +855,9 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     int stores = 0, unequal = 0;
     for (unsigned i = 0; i < RP * RS; i++) stores += item_stores[i] > 1;
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
-    memset(item_partings, 0, sizeof item_partings);
+    // A launch finds the last one's partings in its turns' items, all of which it must write
+    for (unsigned i = 0; i < RP * RS; i++)
+        item_partings[i] = Vector<float, 4>(parts_apart && (RF + i / RP - turns_from) % 4 == 0 ? 7.0f : 0.0f);
     regen = true, regen_frame = RF, next_item = RP, walk_calls = 0;
     // In whole groups of 8 x 8 threads, some past the image's edges
     for (unsigned i = 0; i < 64; i++) restir_initial_regen_hook(Vector<uint32_t, 3>(i % 8, i / 8, 0));
