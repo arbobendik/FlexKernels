@@ -507,13 +507,20 @@ func bdptWidth<S: IScene>(scene: S, hit: Hit) -> float {
     if (!scene.lampsUsed() || hit.is_point_light != 1u || hit.instance_index == scene.bdptLights().x) return 1.0f;
     return scene.lampWidth(hit.instance_index);
 }
-// Over the cosine at p, of a face along n (0 in a medium), of the direction dir to the light point q the one a light subpath
-// reaches p by: from the point that stands for q in a lamp less wide than its ball
-func bdptOwnCosine<S: IScene>(scene: S, hit: Hit, q: float3, p: float3, n: float3, dir: float3) -> float {
+// Over the density by which a light subpath from the light point q would reach p, on a face along n (0 in a medium) that sees q
+// along dir, that of one from the point x that stands for q in a lamp less wide than its ball, which reaches p for it:
+// cos_x cos_p(x) / |x - p|^2 over cos_q cos_p(q) / |q - p|^2
+func bdptOwnEdge<S: IScene>(scene: S, hit: Hit, q: float3, p: float3, n: float3, dir: float3) -> float {
     let width: float = bdptWidth(scene, hit);
-    if (!(width < 1.0f) || all(n == float3(0.0f))) return 1.0f;
-    return abs(dot(n, normalize(lampPoint(scene.light(hit.instance_index).position, q, width) - p)))
-        / max(abs(dot(n, dir)), LEAST_NORMAL);
+    if (!(width < 1.0f)) return 1.0f;
+    let centre: float3 = scene.light(hit.instance_index).position;
+    let out_n: float3 = normalize(q - centre);
+    let from_q: float3 = p - q;
+    let from_x: float3 = p - lampPoint(centre, q, width);
+    let way: float3 = normalize(from_x);
+    var ratio: float = dot(out_n, way) / max(- dot(out_n, dir), LEAST_NORMAL) * dot(from_q, from_q) / dot(from_x, from_x);
+    if (any(n != float3(0.0f))) ratio *= abs(dot(n, way)) / max(abs(dot(n, dir)), LEAST_NORMAL);
+    return max(ratio, 0.0f);
 }
 // Density of a light subpath starting at the light point of the emitter hit leaving along out_dir to p: PDF_area *
 // PDF_direction, cosine-distributed about the emitting side's normal, either side of a two-sided triangle by half, a
@@ -595,21 +602,21 @@ func bdptSoftSends(HELD start: BdptStart, p: float3) -> bool {
 }
 
 // The light of a lamp less wide than its ball, sent from its point x along start.omega's normal to p, as its light samples bring
-// it: from the ball's point q of the same normal, by the light q sends to p over the light x does but for the cosines at p,
-// cos_q / |q - p|^2 / (cos_x / |x - p|^2), times q's radiance, 0 where q does not face p (cos_q), as from all within the ball
+// it: from the ball's point q of the same normal, q's radiance, 0 where q does not face p (cos_q), as from all within the ball.
+// ratio the light q sends to p over the light x does but for the cosines at p, cos_q / |q - p|^2 / (cos_x / |x - p|^2)
 func bdptNarrowLight<S: IScene>(scene: S, HELD start: BdptStart, emitter: Hit, p: float3, address: uint, out q: float3,
-    out cos_q: float) -> float3 {
+    out cos_q: float, out ratio: float) -> float3 {
     let light: Light = scene.light(emitter.instance_index);
     q = light.position + light.variance * start.omega;
     let from_q: float3 = p - q;
     let from_x: float3 = p - start.p;
     let way: float3 = normalize(from_q);
     cos_q = dot(start.omega, way);
+    ratio = cos_q / start.cos * dot(from_x, from_x) / dot(from_q, from_q);
     if (!(cos_q > 0.0f)) return float3(0.0f);
     let surface: Surface = scene.lightSurfaceAt(emitter, q, address, - way, 0u, length(from_q));
     if (surface.skip) return float3(0.0f);
-    return cos_q / start.cos * dot(from_x, from_x) / dot(from_q, from_q)
-        * emitted(scene, surface.material.emissive, - way, surface.smooth_n);
+    return emitted(scene, surface.material.emissive, - way, surface.smooth_n);
 }
 
 // A light vertex's dVCM: y_1's times the light tree's area density of y_0 as sampled from y_1, shaded as connected
@@ -1300,7 +1307,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         var light_q: float3 = float3(1.0f);
         var q: float3 = start.p;
         var cos_q: float = start.cos;
-        if (own) light_q = bdptNarrowLight(scene, start, emitter, p, address, q, cos_q);
+        var ratio: float = 1.0f;
+        if (own) light_q = bdptNarrowLight(scene, start, emitter, p, address, q, cos_q, ratio);
         let unlit: bool = own && !(cos_q > 0.0f);
         if (own && !unlit) {
             way = normalize(p - q);
@@ -1315,8 +1323,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             if (count == 0u && start.kind == 3u && !bdptSoftSends(start, p)) break;
             if (unlit) break;
             if (own) {
-                beta *= light_q;
-                dvcm *= start.cos / cos_q;
+                beta *= light_q * ratio;
+                dvcm *= ratio * start.cos / cos_q;
+                dvc *= ratio;
                 start.p = q;
                 start.cos = cos_q;
             }
@@ -1414,8 +1423,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             let cos_x: float = dot(raw_gn, ray.unit_direction);
             if (cos_x == 0.0f || (cos_x * dot(raw_gn, way) < 0.0f && !bdptSided(surface))) break;
             cos_from = abs(cos_x);
-            beta *= light_q * cos_in / cos_from;
-            dvcm *= start.cos / cos_q;
+            beta *= light_q * ratio * cos_in / cos_from;
+            dvcm *= ratio * start.cos / cos_q;  // With |q - p|^2 below |x - p|^2 over cos_x, the ray's own
+            dvc *= ratio;
             start.p = q;
             start.cos = cos_q;
         }
@@ -1464,7 +1474,7 @@ func bdptEmitted<S: IScene>(scene: S, hit: Hit, light_point: float3, in_dir: flo
     var w_camera: float = 0.0f;
     if (!prev_delta) w_camera = bdptMis(bdptNeePdf(scene, prev, scene.lightSlot(hit), light_point) * dvcm);
     if (emission > 0.0f) w_camera += bdptMis(emission * share * dvc / cos_light
-        * bdptOwnCosine(scene, hit, light_point, prev.p, prev.geometry_n, in_dir));
+        * bdptOwnEdge(scene, hit, light_point, prev.p, prev.geometry_n, in_dir));
     return bdptStrategy(1.0f / (1.0f + w_camera), 1u);
 }
 
@@ -1581,7 +1591,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                 var cos_light: float;
                 let emission: float = bdptEmission(scene, light.emitter, light.emitter_point, p, - l, cos_light);
                 let cos_z: float = select(abs(dot(nee.geometry_n, l)), 1.0f, medium)
-                    * bdptOwnCosine(scene, light.emitter, light.emitter_point, p, nee.geometry_n, l);
+                    * bdptOwnEdge(scene, light.emitter, light.emitter_point, p, nee.geometry_n, l);
                 var reverse: float3 = float3(0.0f);
                 if (!hair) bdptVertexDensities(scene, surface, medium, g, in_dir, l, hero, forward, reverse, aim);
                 for (var k: uint = 0u; k < kinds; k++) {

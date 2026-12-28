@@ -1566,9 +1566,10 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
 
 // The point of a lamp of its own width w over its ball's that stands for the ball's point q about the centre c
 [ForceInline] func lampPoint(c: float3, q: float3, w: float) -> float3 { return c + w * (q - c); }
-// How near to a lamp less wide than its ball, in its ball's radii, a light sample asks for the ball's point too: farther off a
-// ray that meets the ball has less than a thousandth of the power heuristic's weights. The lamp's density at D radii is D^2 / PI,
-// a mirroring lobe's at its peak 1 / (4 PI roughness^4), a phase function's (1 + |g|) / (4 PI (1 - |g|)^2)
+// How near to a lamp less wide than its ball, in its ball's radii times the root of its chance P to be picked, a light sample
+// asks for the ball's point too: farther off a ray that meets the ball has less than a thousandth of the power heuristic's
+// weights. The lamp's density at D radii is P D^2 / PI, a mirroring lobe's at its peak 1 / (4 PI roughness^4), a phase function's
+// (1 + |g|) / (4 PI (1 - |g|)^2)
 [ForceInline] func narrowReach(roughness: float) -> float { return max(5.0f, 2.8f / max(roughness * roughness, LEAST_NORMAL)); }
 [ForceInline] func narrowReach(HELD surface: Surface) -> float {
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) return POW32;
@@ -1690,7 +1691,7 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
     if (width < 1.0f) {
         let light: Light = scene.light(leaf.y);
         let away: float = distance(light.position, origin);
-        near = away > light.variance && away <= reach * light.variance;
+        near = away > light.variance && away * sqrt(probability) <= reach * light.variance;
         if (away > light.variance) {
             let own: float3 = lampPoint(light.position, emitter_point, width);
             if (sided) asked_n = smooth_n * sign(dot(geometry_n, own - origin));
@@ -1707,9 +1708,10 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     // No path competes with it where q is hidden, as with a delta light's: below 0 for bidirectional tracing, whose light
-    // subpaths do
+    // subpaths do. By random numbers of its own, as fog may stop either ray by chance
     if (near && any(sample.radiance != float3(0.0f))) {
-        let met_q: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context, init_random_state, emitter);
+        let met_q: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context, hash(init_random_state),
+            emitter);
         if (all(met_q == float3(0.0f))) sample.density = select(- sample.density, 0.0f, alone);
     }
     var met: uint = 0u;
