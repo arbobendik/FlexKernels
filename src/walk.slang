@@ -106,7 +106,8 @@ static const float MANIFOLD_FOLD = 1e-20f;
 // 2 s = 4 w off or more. Any other place may have none; trials and solver refuse it alike, and paths bring it whole
 static const float MANIFOLD_NOISE = 2.3841858e-7f;
 static const float MANIFOLD_APART = 0.5f;
-// The step left changes det J, the light's inverse, by no more than this share, unless C falls no further
+// The step left changes det J, the light's inverse, by no more than this share, within its facet, as the next one has a det J
+// of its own; unless C falls no further
 static const float MANIFOLD_SETTLED = 9.765625e-4f;
 static const float MANIFOLD_ULPS = 9.5367432e-7f;
 // 2^-20, a ray's ends off a face (offFace)
@@ -2580,7 +2581,7 @@ func manifoldDoubt(k: uint, HELD st: ManifoldStep, dist: float, sway: float) -> 
             let before: float = det_area; det_area = manifoldChainStep(c.k, steps, duv, sway, solvable);
             tol2 = 0.0f; thin = false; chain_scale = 1.0f;
             // The step left and w in units of the last step, which changed det J by the share change
-            var left: float = 0.0f; var blur: float = 0.0f; still = true;
+            var left: float = 0.0f; var blur: float = 0.0f; still = true; var within: bool = true;
             let min_d1: float = 0.25f * steps[0].d1;
             var dist: float = 0.0f;
             for (var i: uint = 0u; i < c.k; i++) {
@@ -2593,11 +2594,12 @@ func manifoldDoubt(k: uint, HELD st: ManifoldStep, dist: float, sway: float) -> 
                 chain_scale = min(chain_scale, select(1.0f, dist / step_len, step_len > dist));
                 let w: float = manifoldDoubt(c.k, steps[i], dist, sway[i]); let unit: float = max(last, MANIFOLD_SETTLED * w);
                 left = max(left, step_len / unit); blur = max(blur, w / unit); still = still && step_len <= w;
-                doubt[i] = w + step_len;
+                doubt[i] = w + step_len; let ahead: float2 = c.hits[i].uv + duv[i];
+                within = within && ahead.x >= 0.0f && ahead.y >= 0.0f && ahead.x + ahead.y <= 1.0f;
                 if (i > 0u && steps[i].d1 < min_d1) thin = true;
             }
             let change: float = abs(det_area - before) / min(abs(det_area), abs(before));
-            settled = solvable && change * (left + blur) <= MANIFOLD_APART && (floored || change * left <= MANIFOLD_SETTLED);
+            settled = solvable && change * (left + blur) <= MANIFOLD_APART && (floored || (within && change * left <= MANIFOLD_SETTLED));
         }
         if (err2 < tol2 && facing && settled) return true;
         if (iter == MANIFOLD_MAX_ITER || (thin && iter >= MANIFOLD_THIN_ITER) || !solvable) return false;
