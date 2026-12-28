@@ -2790,6 +2790,16 @@ public func closureWeight(offset: uint, k: uint) -> float {
     }
 }
 
+// The density of a mix's round metal's broad lobe at cosine n_l, by what its facets lose toward the view at cosine n_v on
+// average, 0.064 + 0.32 r^3 at cosine 0, times share. Out of line, as few mixes hold a metal
+[noinline] func closuresMetal(n_l: float, n_v: float, share: float, metallic: float, transmission: float, roughness: float)
+    -> float {
+    if (!(n_l > 0.0f)) return 0.0f;
+    let r: float = max(roughness, 0.01f);
+    return share * n_l * INV_PI * ((1.0f - metallic) * (1.0f - transmission)
+        + metallic * (0.064f + 0.32f * r * r * r) * metalLoss(r, n_v));
+}
+
 // Every closure's BSDF toward out_dir, weighted, as Cycles evaluates its closures at a light sample, and the density
 // MIS weighs sampleClosures' directions by, the same toward a light and toward a sampled direction: each closure's
 // lobes as BSDF weighs them by the microfacets sampleBSDF draws for it from random_state, as a material's light sample
@@ -2819,6 +2829,14 @@ public func closureWeight(offset: uint, k: uint) -> float {
             pathFacets(in_dir, n, material, random_state, wavelength), random_state, throughputs, lp);
         if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
         let weight: float = closureWeight(offset, k);
+        // The facet drawn made a mirrored ray's direction and has nothing to do with a light sample's: a rough metal's broad lobe
+        // counts by the view alone, so that both weigh alike; not yet under a coat
+        var round: bool = false;
+        if (material.metallic > 0.0f && !refracted && !brushedMetal(material) && !(material.coat > 0.0f)) {
+            round = true;
+            density += closuresMetal(dot(facing(n, negate(in_dir)), out_dir), abs(dot(n, in_dir)), weight / total,
+                material.metallic, material.transmission, material.roughness);
+        }
         [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
                 // As metalGlossy; by fixed indices, which leave the arrays in registers
@@ -2826,7 +2844,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
                 if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
                 let p: float = weight / total * lp[i];
                 if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
-                density += p;
+                if (i != 0u || !round) density += p;
             }
         }
     }
