@@ -1959,13 +1959,13 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // stand in a program many times and few surfaces are rough metal
 [noinline] func closuresNear(rough: float, coat: float, mu_v: float, mu_l: float) -> float4 {
     let q: float = 1.26f - 0.541f * rough * rough * rough / (1.0f + rough * (1.4f * rough - 1.6f));
-    let near: float = metalNear(rough, coat);
+    let near: float = select(0.0f, metalNear(rough, coat), rough > 2.0f);
     if (near <= 0.0f) return float4(q, 1.0f, 0.0f, 0.0f);
     return float4(q, 1.0f - near * metalShare(rough, mu_v), near * metalRegained(rough, mu_v), metalRegained(rough, mu_l));
 }
 // (1 - S(l)) * loss(l) / mean
 [noinline] func closuresRest(r: float, coat: float, mu_l: float) -> float {
-    let near: float = metalNear(r, coat);
+    let near: float = select(0.0f, metalNear(r, coat), r > 2.0f);
     // The fit is what metalShare takes of metalLossMean
     let over_mean: float = 1.0f / (metalLossMean(r)
         * (1.0f - near * (0.73752f + r * (-1.37471f + r * (1.76059f - 0.76594f * r)))));
