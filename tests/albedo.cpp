@@ -987,14 +987,20 @@ int main() {
         printf("%s\n", verdict(bad));
     }
     {
-        // An emission seen at 45 degrees past a coat of index 1.5 and roughness 0.7 that leans 30 degrees away, a sheen of 1, roughness 0.3,
-        // over it: due by rays of our own at most 0.837, were each ray the coat mirrors under the surface to cross it whole. Red as yet
-        Material m = {BLACK, WHITE, 0, 0, 0, 1, BLACK, WHITE, 1};
-        m.coat = 1, m.coat_roughness = 0.7f, m.coat_ior = 1.5f, m.coat_tint = WHITE, m.coat_normal = V(-0.5f, 0, 0.8660254f), m.sheen = WHITE, m.sheen_roughness = 0.3f;
-        const float x = emissionPass(V(0.7071068f, 0, 0.7071068f), UP, m).x;
-        const bool bad = !(x <= 0.837f + 1e-2f);
-        failed |= bad;
-        printf("emission past a leaning coat and a sheen over it: %.4f, at most 0.837 within 0.01%s\n", x, verdict(bad));
+        // An emission past a coat of index 1.5 that leans away from the view, a sheen of 1, roughness 0.3, over it: due by rays of our own, where
+        // light that the coat mirrors under the surface comes back up about the surface's normal and meets the sheen. Red as yet
+        struct Leaning { float roughness, lean, degrees, due; };
+        for (const Leaning& a : {Leaning{0, 15, 70, 0.4386f}, {0.7f, 30, 45, 0.8214f}}) {
+            const float t = a.lean * float(M_PI) / 180, d = a.degrees * float(M_PI) / 180;
+            Material m = {BLACK, WHITE, 0, 0, 0, 1, BLACK, WHITE, 1};
+            m.coat = 1, m.coat_roughness = a.roughness, m.coat_ior = 1.5f, m.coat_tint = WHITE, m.coat_normal = V(-sinf(t), 0, cosf(t));
+            m.sheen = WHITE, m.sheen_roughness = 0.3f;
+            const float x = emissionPass(V(sinf(d), 0, cosf(d)), UP, m).x;
+            const bool bad = !(fabs(x - a.due) < 1e-2);
+            failed |= bad;
+            printf("emission past a coat of roughness %g leaning %g away and a sheen over it, %g degrees: %.4f, due %.4f%s\n", a.roughness, a.lean, a.degrees, x,
+                a.due, verdict(bad));
+        }
     }
     {
         // The smallest glossy toons draw their direction with a density that is a number
