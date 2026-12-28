@@ -2317,7 +2317,7 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
     has_next: bool, ndu: float3, ndv: float3, out r: ManifoldStep, out facing: bool) -> bool {
     r = {}; facing = false;
     let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
-    r.dp_du = tri[1] - tri[0]; r.dp_dv = tri[2] - tri[0];
+    r.dp_du = tri[1]; r.dp_dv = tri[2];
     let ng_raw: float3 = cross(r.dp_du, r.dp_dv);
     let area2: float = dot(ng_raw, ng_raw);
     if (!(area2 > 1e-20f)) return false;
@@ -2473,21 +2473,26 @@ func manifoldPoint<S: IScene>(scene: S, hit: ManifoldPoint) -> float3 {
     return tri[0] + hit.uv.x * (tri[1] - tri[0]) + hit.uv.y * (tri[2] - tri[0]);
 }
 
-// C_i(p_i-1, p_i, p_i+1), p_-1 = x, p_k = L; err2 = sum |C_i|^2, facing: every h on its n_i's side
+// A facet's corner from x and its edges: p_i from x round with the way to them, not with x's from the world's origin
+func manifoldTriangle<S: IScene>(scene: S, x: float3, hit: ManifoldPoint) -> float3x3 {
+    let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
+    return float3x3(tri[0] - x, tri[1] - tri[0], tri[2] - tri[0]);
+}
+// C_i(p_i-1, p_i, p_i+1), p_-1 = x, p_k = L, the steps' p_i from x; err2 = sum |C_i|^2, facing: every h on its n_i's side
 [noinline] func manifoldChainEval<S: IScene>(scene: S, x: float3, L_vec: float3, is_distant: bool, ref: float3, HELD c: ManifoldChain,
     inout steps: ManifoldStep[MANIFOLD_CHAIN], out err2: float, out facing: bool) -> bool {
     err2 = 0.0f; facing = true;
-    var tri: float3x3 = scene.worldTriangle(c.hits[0].instance_index, c.hits[0].triangle_index);
+    var tri: float3x3 = manifoldTriangle(scene, x, c.hits[0]);
     for (var i: uint = 0u; i < c.k; i++) {
         let last: bool = i + 1u == c.k;
-        var prev: float3 = x; var pdu: float3 = float3(0.0f); var pdv: float3 = float3(0.0f);
+        var prev: float3 = float3(0.0f); var pdu: float3 = float3(0.0f); var pdv: float3 = float3(0.0f);
         if (i > 0u) { prev = steps[i - 1u].p; pdu = steps[i - 1u].dp_du; pdv = steps[i - 1u].dp_dv; }
-        var next: float3 = L_vec; var ndu: float3 = float3(0.0f); var ndv: float3 = float3(0.0f);
+        var next: float3 = select(L_vec - x, L_vec, is_distant); var ndu: float3 = float3(0.0f); var ndv: float3 = float3(0.0f);
         var next_tri: float3x3 = {};
         if (!last) {
             let nh: ManifoldPoint = c.hits[i + 1u];
-            next_tri = scene.worldTriangle(nh.instance_index, nh.triangle_index);
-            ndu = next_tri[1] - next_tri[0]; ndv = next_tri[2] - next_tri[0];
+            next_tri = manifoldTriangle(scene, x, nh);
+            ndu = next_tri[1]; ndv = next_tri[2];
             next = next_tri[0] + nh.uv.x * ndu + nh.uv.y * ndv;
         }
         var st: ManifoldStep; var face: bool;
@@ -2545,7 +2550,7 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
     var err2: float; var facing: bool;
     if (!manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing)) return false;
     var unused: uint = 0u; var beta: float = 1.0f; var moved: bool = true; var duv: float2[MANIFOLD_CHAIN] = {};
-    // Of c's step, kept while beta alone changes: p_i, its displacement and in w the scale capping |step_i| to d_i
+    // Of c's step, kept while beta alone changes: p_i from x, its displacement and in w the scale capping |step_i| to d_i
     var from: float3[MANIFOLD_CHAIN] = {}; var step: float4[MANIFOLD_CHAIN] = {};
     var saved: ManifoldPoint[MANIFOLD_CHAIN]; var saved_dist: float[MANIFOLD_CHAIN];
     var tol2: float = 0.0f; var thin: bool = false; var step_ok: bool = false; var chain_scale: float = 1.0f;
@@ -2598,7 +2603,7 @@ func manifoldChainStep(k: uint, HELD steps: ManifoldStep[MANIFOLD_CHAIN], out du
             let next_uv: float2 = saved[i].uv + duv[i] * scale;
             if (next_uv.x >= 0.0f && next_uv.y >= 0.0f && next_uv.x + next_uv.y <= 1.0f) c.hits[i].uv = next_uv;
             else {
-                let to_t: float3 = from[i] + step[i].xyz * scale - origin;
+                let to_t: float3 = x + from[i] + step[i].xyz * scale - origin;
                 let tl2: float = dot(to_t, to_t);
                 projected = tl2 > 1e-12f;
                 if (projected) {
@@ -2909,11 +2914,11 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     // Random states apart from the trials': T correlated with N biases E[T N]
     var shading: uint = hash(rng ^ 0x68e31da4u);
     var passes: bool; var ext_1: float3; var fill_1: uint2;
-    let wi_0: float3 = (steps[0].p - x) / steps[0].d1;
+    let wi_0: float3 = steps[0].p / steps[0].d1;
     let f_x: float3 = manifoldVertexWeight(v, wi_0, passes, ext_1, fill_1, slots);
     if (passes != behind || all(f_x == float3(0.0f)) || (scene.reliefUsed() && reliefStops(v.surface, wi_0)))
         return float3(0.0f);
-    let to_last: float3 = L_vec - steps[c.k - 1u].p;
+    let last_p: float3 = x + steps[c.k - 1u].p; let to_last: float3 = L_vec - last_p;
     let last_d2: float = select(length(to_last), 0.0f, is_distant);
     let last_wo_p: float3 = select(to_last / max(last_d2, LEAST_NORMAL), L_vec, is_distant);
     if (((L_hidden >> (manifoldKind(c, c.k, true) / 6u)) & 1u) != 0u) return float3(0.0f);
@@ -2925,9 +2930,9 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         var L_pt: float3 = L_vec; var L_dist: float = last_d2; var L_scale: float = 1.0f;
         if (is_distant) {
             let light: Light = scene.light(L_hit.instance_index);
-            sun_dist = raySphere(light.position, light.variance, Ray(steps[c.k - 1u].p, last_wo_p), POW32);
+            sun_dist = raySphere(light.position, light.variance, Ray(last_p, last_wo_p), POW32);
             if (!(sun_dist < POW32)) return float3(0.0f);
-            L_pt = steps[c.k - 1u].p + last_wo_p * sun_dist; L_dist = sun_dist;
+            L_pt = last_p + last_wo_p * sun_dist; L_dist = sun_dist;
         } else {
             let facing: float = dot(L_n, last_wo_p);
             if (L_one_sided && !(facing > 0.0f || last_d2 < -2.0f * L_r * facing)) return float3(0.0f);
@@ -2944,14 +2949,14 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
     for (var i: uint = 0u; i < c.k; i++) {
         let hit_star: Hit = manifoldHit(c, i);
         let refr: bool = manifoldRefracts(c, i);
-        let prev_p: float3 = select(x, steps[max(i, 1u) - 1u].p, i > 0u);
-        let next_p: float3 = select(steps[min(i + 1u, c.k - 1u)].p, L_vec, i + 1u == c.k);
+        let prev_p: float3 = x + select(float3(0.0f), steps[max(i, 1u) - 1u].p, i > 0u); let p: float3 = x + steps[i].p;
+        let next_p: float3 = select(x + steps[min(i + 1u, c.k - 1u)].p, L_vec, i + 1u == c.k);
         let sh: ManifoldShade = manifoldShade(scene, prev_p, hit_star, next_p, is_distant && i + 1u == c.k,
             refr, c.ior[i], manifoldOutward(c, i));
         shading = hash(shading);
         let wi_x: float3 = -sh.v_p;
-        let seg1: float3 = steps[i].p - p_start;
-        let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, steps[i].p, shading, wi_x, length(seg1));
+        let seg1: float3 = p - p_start;
+        let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, p, shading, wi_x, length(seg1));
         let ior_p: float = select(surf_p.material.ior, dispersedIor(surf_p.material.ior, surf_p.material.dispersion,
             c.wavelength), c.wavelength > 0.0f);
         if (surf_p.skip || (surf_p.material.transmission > 0.0f && surf_p.material.ior != 1.0f) != refr
@@ -2974,7 +2979,7 @@ func manifoldStar<S: IScene>(scene: S, k: uint, HELD steps: ManifoldStep[MANIFOL
         fill_1 = select(front_p, sides.fillings.zw, sides.fillings.xy);
         // On the side of the face that wo_p leaves by, also where the shaded normal points through it
         let along: bool = (dot(sh.n_g, sh.wo_p) > 0.0f) == (dot(sh.n_g, sh.n_s) > 0.0f);
-        p_start = steps[i].p + abs(surf_p.geometry_offset) * select(-sh.n_s, sh.n_s, along);
+        p_start = p + abs(surf_p.geometry_offset) * select(-sh.n_s, sh.n_s, along);
         left = hit_star; lobe_p = select(LOBE_REFLECT, LOBE_REFRACT, refr); surface = true;
     }
     let seg2_len: float = select(shadowLength(L_vec - p_start),
