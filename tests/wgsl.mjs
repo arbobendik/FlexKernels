@@ -407,6 +407,7 @@ export public bool fkVelvetUsed() { return true; }
 export public bool fkAnisotropyUsed() { return true; }
 export public bool fkTranslucencyUsed() { return true; }
 export public bool fkCoatUsed() { return true; }
+export public bool fkCoatLeansUsed() { return true; }
 export public Material fkClosureMaterial(uint offset, uint k) { Material material = {}; return material; }
 export public float fkClosureWeight(uint offset, uint k) { return 0.0f; }
 `;

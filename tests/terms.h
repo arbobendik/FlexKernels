@@ -45,7 +45,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
         pdf = refractPDF(dot_0(out_dir, h), vndfPDF(v, h, n_i, n_i_dot_v, alpha, frame, w.v_dot_h), w, eta_i, eta_o);
         throughput = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), m, w);
     } else if (lobe == 5) {
-        pdf = coatPDF(v, coat_n, coat_frame, w);
+        pdf = coatPDF(v, coat_n, coat_frame, w, coatOther(m, n_i));
         throughput = coatBSDF(w);
     } else if (lobe == 4) {
         pdf = sheenVelvetPDF(n_i_dot_l, n_i_dot_v, w);
