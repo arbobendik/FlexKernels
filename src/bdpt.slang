@@ -1731,6 +1731,102 @@ func bdptJoinedCuda(HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint
     case cuda: __intrinsic_asm "fcptBdptJoined($0, $1, $2, $3, $4, $5, $6, $7)";
     }
 }
+#ifdef FK_BDPT_REGEN
+// What a thread of a regenerating launch walks: a pixel, its sample's and part's terms as bdpt has them, and the light met
+struct BdptWork {
+    int2 p;
+    uint i;
+    uint k;
+    uint part;
+    uint turn;
+    uint2 bundle;
+    bool taken;
+    bool begun;
+    bool paired;
+    bool due;
+    bool parted;
+    float by;
+    float3 spectral_weight;
+    float3 seen;
+    float3 color;
+}
+// Whether sample k of pixel p walks a light subpath too: its 8 x 8 tile's rank in the pass is among the bundles
+func bdptPaired<S: IScene>(scene: S, p: int2, k: uint, bundles: uint) -> bool {
+    let tiles_x: uint = (scene.renderSize().x + 7u) / 8u;
+    let tiles: uint = tiles_x * ((scene.renderSize().y + 7u) / 8u);
+    let tile: uint2 = uint2(p) / 8u;
+    return bundles >= tiles || bdptRank(tile.x + tiles_x * tile.y, tiles, pcg(k ^ 0x9E3779B9u).state) < bundles;
+}
+// Whether any sample of pixel p does: the pixels of a tile alike, so that the threads a card runs in step, a tile's as the
+// launch begins, walk light subpaths together, not each while the others wait
+func bdptBundled<S: IScene>(scene: S, p: int2, bundles: uint) -> bool {
+    var found: bool = false;
+    for (var i: uint = 0u; i < scene.samples() && !found; i++)
+        found = bdptPaired(scene, p, scene.frame() * scene.samples() + i, bundles);
+    return found;
+}
+// The next camera path the thread walks, its light subpath walked first, as bdpt's loops have them: the sample's next part,
+// else the pixel's next sample, else the next pixel, the ended one's sum stored: first the thread's own where light subpaths
+// start, then those without that no thread has taken; false once none is left
+func bdptNext<S: IScene>(scene: S, last: uint, bundles: uint, share: float, inout w: BdptWork, inout dom: Domain,
+    inout seed: uint, inout hero: float, inout parts: uint, inout count: uint,
+    inout lights: BdptVertex[BDPT_VERTICES], inout start: BdptStart) -> bool {
+    let size: uint2 = scene.renderSize();
+    let scale: float = 1.0f / float(scene.samples());
+    let apart: bool = scene.dispersionUsed() && scene.partsApart();
+    for (;;) {
+        w.part++;
+        if (!(w.part < 3u && (parts == 2u || (parts == 1u && w.due)))) {
+            w.i++;
+            if (w.i >= scene.samples()) {
+                if (w.taken) scene.addColor(w.p, float4(w.seen + w.color * scale, 1.0f));
+                var next: bool = w.taken || !bdptBundled(scene, w.p, bundles);
+                while (next) {
+                    let item: uint = scene.takeItem();
+                    if (item == UINT_MAX) return false;
+                    w.p = int2(int(item % size.x), int(item / size.x));
+                    next = bdptBundled(scene, w.p, bundles);
+                }
+                w.taken = true;
+                w.seen = float3(0.0f);
+                w.color = float3(0.0f);
+                w.i = 0u;
+            }
+            w.k = scene.frame() * scene.samples() + w.i;
+            seed = noiseOrigin(uint2(w.p), w.k);
+            scene.currentDomain(w.p, dom);
+            w.begun = seedDomain(scene, w.p, seed, dom);
+            if (!w.begun) w.seen += scene.missed(w.p, dom, scale);
+            let tile: uint2 = uint2(w.p) / 8u;
+            w.paired = bdptPaired(scene, w.p, w.k, bundles);
+            w.bundle = uint2(noiseOrigin(tile * 8u, w.k), (uint(w.p.x) & 7u) | (uint(w.p.y) & 7u) << 3u);
+            w.turn = scene.partingTurn(w.k);
+            if (apart && w.turn != UINT_MAX) scene.addParting(w.p, float4(0.0f, 0.0f, 0.0f, 1.0f));
+            w.due = select((hash(uint(w.p.x) + size.x * uint(w.p.y)) + w.k) % DISPERSION_EVERY == 0u, w.turn != UINT_MAX,
+                apart);
+            parts = 0u;
+            w.part = 0u;
+        }
+        w.parted = apart && w.part > 0u && parts == 1u;
+        w.by = 1.0f;
+        hero = 0.0f;
+        w.spectral_weight = float3(1.0f);
+        if (w.part > 0u) {
+            let drawn: float2 = sampleWavelength((float(wavelengthStratum(uint(w.p.x) + size.x * uint(w.p.y),
+                select(w.k, w.turn, w.parted))) + pcg(stream(seed, STREAM_WAVELENGTH)).value) / 128.0f);
+            w.by = select(float(DISPERSION_EVERY), 1.0f, parts == 2u || apart) * select(-1.0f, 1.0f, w.part == 1u);
+            hero = drawn.x + float(w.part - 1u);
+            w.spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
+        }
+        count = 0u;
+        if (FK_BDPT_STRATEGY != 1 && w.paired) count = bdptLightCall(scene, seed, w.bundle, last,
+            w.by * select(scale, 1.0f, w.parted), share, hero, w.spectral_weight, w.parted, parts, lights, start);
+        if (w.begun) return true;
+    }
+    return false;
+}
+#endif
+
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media in three colours, its indices those of the wavelength hero, 0 the d line's; every
 // strategy's contribution and the emission seen directly to color, splats to the film
