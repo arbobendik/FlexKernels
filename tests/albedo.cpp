@@ -827,6 +827,32 @@ int main() {
             "returned %.4f, off its bounces by %.4f%s\n", g.coat, g.ior, g.tint, g.roughness, g.albedo, g.translucent,
             g.metallic, dark, worst, ok ? "" : "  FAILED");
     }
+    // A coat over a part of the surface: one light and an even sky bring what the bare part and the coated one bring, each by
+    // its share, over a diffuse and its gloss, clear and tinted, seen and lit flat and steep
+    for (const Glossy g : {Glossy{0.8f, 0, 0.5f, 0, 0.5f, 1.5f, 1}, {0.8f, 0, 0.5f, 0, 0.8f, 1.9f, 1}, {0.8f, 0, 0.3f, 0, 0.5f, 1.5f, 0.4f}})
+        for (const float level : {0.0f, 1.0f}) for (const float over : {0.0f, 0.6f}) {
+            double worst = 0, sky = 0;
+            for (const auto [v, l, turn] : {Vector<float, 3>(0.1f, 0.12f, 2.4f), Vector<float, 3>(0.98f, 0.1f, 2.4f), Vector<float, 3>(0.1f, 0.98f, 2.4f), Vector<float, 3>(0.7f, 0.6f, 1)}) {
+                const Vector<float, 3> in_dir(-sqrtf(1 - v * v), 0, -v), n(0, 0, 1);
+                const Vector<float, 3> to(sqrtf(1 - l * l) * cosf(turn), sqrtf(1 - l * l) * sinf(turn), l);
+                double lamp[3] = {}, even[3] = {};
+                for (int k = 0; k < 3; k++) {
+                    Material m = coated(Vector<float, 3>(g.albedo, g.albedo, g.albedo), over);
+                    m.roughness = g.roughness, m.specular_level = level, m.coat = k == 2 ? g.coat : k, m.coat_ior = g.ior;
+                    m.coat_tint = Vector<float, 3>(g.tint, g.tint, g.tint);
+                    for (unsigned i = 0; i < 1u << 16; i++) {
+                        lamp[k] += faceBSDF(in_dir, to, n, n, m, 1, 1.5f, hash(i)).x / (1 << 16);
+                        even[k] += sampleBSDF(in_dir, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 16);
+                    }
+                }
+                worst = fmax(worst, fabs(lamp[2] / ((1 - g.coat) * lamp[0] + g.coat * lamp[1]) - 1));
+                sky = fmax(sky, fabs(even[2] / ((1 - g.coat) * even[0] + g.coat * even[1]) - 1));
+            }
+            const bool ok = worst < 0.03 && sky < 0.03;
+            failed |= !ok;
+            printf("coat over %g of a surface, IOR %g, tint %g, roughness %g, gloss %g: off its two parts by %.4f of one light, "
+                "%.4f of an even sky%s\n", g.coat, g.ior, g.tint, over, level, worst, sky, verdict(!ok));
+        }
     // Under a coat whose tint is black nothing but its own mirrored light is left, brushed and part metallic bases too:
     // every evaluation a number
     for (const float metallic : {0.3f, 0.7f, 1.0f}) for (const float rough : {0.2f, 0.6f}) {
