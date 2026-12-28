@@ -999,10 +999,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // => coat = material.coat * f_c, behind * coat_tint^2 crossing the coat in and out
     // Each lobe under it: mix(1, (1 - f_c) * its way, material.coat)
     // gloss: its mirrored light crosses twice: coat_tint^2, less what layersOver takes
-    // metal, diffuse: returned by the coat's inner face again and again: coatSeries of the metal's albedo, the diffuse's
+    // metal, diffuse: returned by the coat's inner face again and again: coatSeries of the metal's albedo, the diffuse's and
+    // the gloss's g over it, base = g + (1 - g) * albedo
     // through: refracted, crossing once: coat_tint
-    // down, the diffuse leaving behind, translucent: coat_tint / (1 - coat_tint^2 * albedo * R_i)
-    // White of albedo b, translucent 1 - b: b * (1 - R_i) / (1 - b * R_i) + (1 - b) / (1 - b * R_i) = 1
+    // down, the diffuse leaving behind, translucent: coat_tint * (1 - coat_tint^2 * g * R_i) / (1 - coat_tint^2 * base * R_i)
+    // White of albedo b, translucent 1 - b: (b * (1 - R_i) + (1 - b) * (1 - g * R_i)) / (1 - (g + (1 - g) * b) * R_i) = 1
     var layer: CoatLayer = CoatLayer(float3(0.0f), float3(1.0f), float3(1.0f), float3(1.0f), float3(1.0f), float3(1.0f));
     if (coatUsed() && material.coat > 0.0f && dot(coat_h, coat_h) > 0.0f) {
         let behind: bool = eta_i > eta_o;
@@ -1023,8 +1024,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         layer.through = under + crossed * material.coat_tint;
         if (!behind) {
             if (material.metallic > 0.0f) layer.metal = under + crossed * coatSeries(coat_frame, material, metalMean(material));
-            layer.diffuse = under + crossed * coatSeries(coat_frame, material, coatDiffuse(material));
-            layer.down = under + crossed * material.coat_tint / (1.0f - tint2 * coatDiffuse(material) * coat_frame.inner);
+            let r: float = glossR(material, eta_i, eta_o);
+            let gloss: float = select(0.0f, glossMean(r, material.roughness * material.roughness), r > 0.0f && !isThin(material));
+            let base: float3 = mix(coatDiffuse(material), float3(1.0f), gloss);
+            layer.diffuse = under + crossed * coatSeries(coat_frame, material, base);
+            layer.down = under + crossed * material.coat_tint * (1.0f - tint2 * gloss * coat_frame.inner)
+                / (1.0f - tint2 * base * coat_frame.inner);
         }
     }
     return layer;
