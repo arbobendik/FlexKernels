@@ -997,6 +997,11 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     /* host may deny it, and phase rays alone bring that sky; a wrong no loses what is clear to shadow rays alone */ \
     XB(bool, fogSkyUsed, (), true, "fcptFogSkyUsed()") \
     XB(bool, lampsUsed, (), lampsFeature(), "fcptLampsUsed()") \
+    /* Whether any lamp is less wide than its ball (lampWidth) */ \
+    XB(bool, narrowUsed, (), false, "fcptNarrowUsed()") \
+    /* A ball lamp's own width over its ball's, below 1 where it is less wide than a ball rays may meet: it casts the shadows */ \
+    /* of its own width, 0 a point's, while rays meet the ball, each by the same weights as another's */ \
+    XB(float, lampWidth, (uint index), 1.0f, "fcptLampWidth($0)") \
     /* Whether vertices of fog and of opaque surfaces aim some of their rays at the sun, as glass whose caustics are left */ \
     /* to paths refracts it: the share of them; and from a point the direction, a function of the point alone, and the */ \
     /* squared half-width of the lobe about it, 0 for none (samplePhaseAimed, aimLobe) */ \
@@ -1561,6 +1566,42 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
     return met < MET_GLOW && ((met >> (kind / 6u)) & 1u) == 0u;
 }
 
+// The point of a lamp of its own width w over its ball's that stands for the ball's point q about the centre c
+[ForceInline] func lampPoint(c: float3, q: float3, w: float) -> float3 { return c + w * (q - c); }
+// How near to a lamp less wide than its ball, in its ball's radii times the root of its chance P to be picked, a light sample
+// asks for the ball's point too: farther off a ray that meets the ball has less than a thousandth of the power heuristic's
+// weights. The lamp's density at D radii is P D^2 / PI, that of a mirroring lobe of roughness^2 = alpha seen along v at its peak
+// 1 / (4 PI alpha^2 n.v), n.v no less than alpha, a phase function's (1 + |g|) / (4 PI (1 - |g|)^2)
+[ForceInline] func narrowReach<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3) -> float {
+    if (!scene.narrowUsed()) return 5.0f;
+    // Rough glass's refracted lobe is some tens of times as dense, hair's are its own
+    if ((fullTarget() && surfaceClosureCount(surface) >= 2u) || surface.material.transmission > 0.0f
+        || (scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f)) return POW32;
+    var alpha: float = surface.material.roughness;
+    if (surface.material.coat > 0.0f) alpha = min(alpha, surface.material.coat_roughness);
+    alpha = max(alpha * alpha, LEAST_NORMAL);
+    return max(5.0f, 2.8f / (alpha * sqrt(clamp(abs(dot(surface.smooth_n, in_dir)), alpha, 1.0f))));
+}
+[ForceInline] func narrowPhaseReach<S: IScene>(scene: S, g: float) -> float {
+    return select(5.0f, 5.0f * sqrt(1.0f + abs(g)) / max(1.0f - abs(g), LEAST_NORMAL), scene.narrowUsed());
+}
+// Whether a ray that left a vertex (its light sample's origin and lift, 0 in a medium, to the side of geometry_n that the light
+// is on where sided) and met a lamp less wide than its ball at q brings its light: only where the lamp's own point is seen from
+// there, as its light sample asks. Within the ball always
+[noinline] func narrowSeen<S: IScene>(scene: S, hit: Hit, q: float3, origin: float3, lift_n: float3, geometry_n: float3,
+    offset: float, sided: bool, random_state: uint) -> bool {
+    let light: Light = scene.light(hit.instance_index);
+    if (!(distance(light.position, origin) > light.variance)) return true;
+    let own: float3 = lampPoint(light.position, q, scene.lampWidth(hit.instance_index));
+    var n: float3 = lift_n;
+    if (sided) n *= sign(dot(geometry_n, own - origin));
+    let toward: float3 = own - origin - offset * n;
+    let context: ShadowContext = ShadowContext(float3(0.0f), float3(0.0f), uint4(UINT_MAX), n, 1u, LOBE_DIFFUSE,
+        any(lift_n != float3(0.0f)), length(toward), 0.0f, noHit(), false);
+    return any(lightTransmittance(scene, origin, n, offset, normalize(toward) * shadowLength(toward), context, random_state, hit)
+        != float3(0.0f));
+}
+
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
 // Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
 // PDF = solidAngle(P(light))
@@ -1568,7 +1609,7 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
 // alone: weighed against paths alone, not bidirectional tracing's strategies
 // radiance = L * T / PDF; sided: light all around, origin lifted to the light's side of the face
 [noinline] public func sampleLightTree<S: IScene>(scene: S, origin: float3, smooth_n: float3, geometry_n: float3, geometry_offset: float, sided: bool, init_random_state: uint
-    , HELD context: ShadowContext, alone: bool = true
+    , HELD context: ShadowContext, alone: bool = true, reach: float = 5.0f
     ) -> TreeSample {
     let random_pick: Random = draw(init_random_state, NOISE_LIGHT_PICK);
     // The point's draws, a sphere's or a triangle's, past the descent
@@ -1646,7 +1687,27 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
             size + length(point - start)) - start;
         else shadow = sample.dir * shadowLength(point - start);
     }
-    let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
+    // A lamp less wide than its ball lights by the ball's point drawn, q, shaded and weighed as another's, where its own point is
+    // seen, c + w (q - c) for its width w over the ball's: at 0 all of its samples ask the one ray, and its shadow is a point's.
+    // Not from within the ball. Near it q is asked for too, below. What stands before the light that shadow rays pass by is asked
+    // toward q, as the ray that meets it asks
+    var asked: float3 = shadow;
+    var asked_n: float3 = lift_n;
+    var near: bool = false;
+    var width: float = 1.0f;
+    if (lamp && shape == 0u) width = scene.lampWidth(leaf.y);
+    if (width < 1.0f) {
+        let light: Light = scene.light(leaf.y);
+        let away: float = distance(light.position, origin);
+        near = away > light.variance && away * sqrt(probability) <= reach * light.variance;
+        if (away > light.variance) {
+            let own: float3 = lampPoint(light.position, emitter_point, width);
+            if (sided) asked_n = smooth_n * sign(dot(geometry_n, own - origin));
+            asked = own - origin - geometry_offset * asked_n;
+            asked = normalize(asked) * shadowLength(asked);
+        }
+    }
+    let transmitted: float3 = lightTransmittance(scene, origin, asked_n, geometry_offset, asked, context,
         init_random_state, emitter);
     if (emitter.instance_index != UINT_MAX && (!scene.shadowFirst() || !all(transmitted == float3(0.0f)))) {
         let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
@@ -1654,6 +1715,13 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
+    // No path competes with it where q is hidden, as with a delta light's: below 0 for bidirectional tracing, whose light
+    // subpaths do. By random numbers of its own, as fog may stop either ray by chance
+    if (near && any(sample.radiance != float3(0.0f))) {
+        let met_q: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context, hash(init_random_state),
+            emitter);
+        if (all(met_q == float3(0.0f))) sample.density = select(- sample.density, 0.0f, alone);
+    }
     var met: uint = 0u;
     if (scene.shadowlessUsed() && alone && sample.density > 0.0f && any(sample.radiance != float3(0.0f))) {
         var from: Hit = noHit();
@@ -3333,7 +3401,8 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
         let ctx: ShadowContext = ShadowContext(extinction_in, extinction_in, uint4(filling, filling), ray.unit_direction,
             seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(), false);
         if (sampled) {
-            light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b), ctx);
+            light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b), ctx,
+                true, narrowPhaseReach(scene, g_in));
             var hidden: uint = 0u;
             if (scene.veiledUsed()) hidden = lightVeils(scene, light);
             if (((hidden >> (kind / 6u)) & 1u) != 0u) light.radiance = float3(0.0f);
@@ -3988,9 +4057,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let sky_skip: uint = select(6u, skip_slot, m_count == 1u && (manifold_state & 16u) == 0u);
         // Emission met, of the surface or a point light, weighted against light sampling at the vertex the ray left
         var emission: float3 = emitted(scene, material.emissive, ray.unit_direction, front_n);
+        var narrow: bool = false;
         if (point_light_lighting) {
+            narrow = scene.lampWidth(hit.instance_index) < 1.0f;
+            var lamp_length: float = seen_length;
+            if (narrow) lamp_length = distance(nee_vertex.origin, ray.origin);  // Past clear surfaces, as its light samples'
             emission = scene.calculatePointLightContrib(hit.instance_index, ray.unit_direction, seen_b,
-                arrivalLobe(b, prev.lobe), seen_length, ray.origin);
+                arrivalLobe(b, prev.lobe), lamp_length, ray.origin);
             // A ball the ray leaves, met where it entered, no second time
             if (nee_vertex.has(VERTEX_LAMPS)
                 && lampLeft(scene, hit, ray.origin, ray.unit_direction, nee_vertex.origin)) emission = float3(0.0f);
@@ -4027,6 +4100,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (!metAlso(met, nee_vertex.kind())) share = select(0.0f, 1.0f, met >= MET_GLOW);
             }
             emission *= share;
+        }
+        // Seen by the camera a lamp less wide than its ball is the ball. A vertex that light sampling lit asks by its light
+        // sample's lift, one past a delta lobe by its ray's, whose side its normal then faces
+        if (narrow && used && !nee_vertex.has(VERTEX_VIEWED) && rgb_to_greyscale(emission) > 0.0f) {
+            let around: bool = nee_vertex.has(VERTEX_AROUND);
+            var side: float = 1.0f;
+            if (!nee_vertex.has(VERTEX_LIT) && dot(nee_vertex.smooth_n, ray.unit_direction) < 0.0f) side = -1.0f;
+            if (!narrowSeen(scene, hit, ray.origin, nee_vertex.origin, side * nee_vertex.smooth_n, nee_vertex.smooth_n,
+                select(side * nee_vertex.offset, abs(nee_vertex.offset), around), around, noiseAddress(r.seed, b)))
+                emission = float3(0.0f);
         }
         if (scene.veiledUsed() && used && rgb_to_greyscale(emission) > 0.0f) {
             emission *= veiled(scene, nee_vertex, ray.unit_direction, length(ray.origin - nee_vertex.origin
@@ -4072,7 +4155,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var sky_hidden: uint = 0u;
         if (samples_light) {
             light = sampleLightTree(scene, ray.origin, select(lit_n, float3(0.0f), hair), surface.geometry_n,
-                surface.geometry_offset, sided, noiseAddress(r.seed, b), context);
+                surface.geometry_offset, sided, noiseAddress(r.seed, b), context, true, narrowReach(scene, surface, ray.unit_direction));
             if (scene.veiledUsed()) lamp_hidden = lightVeils(scene, light);
             if (inner) lamp_hidden = (lamp_hidden & 17u) * 15u;
             lamp_on = any(light.radiance != float3(0.0f));
@@ -4519,11 +4602,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let lift_n: float3 = liftNormal(scene, surface);
             ray.unit_direction = dir;
             ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(1.0f, -1.0f, is_inside != through) * lift_n;
-            if (scene.veiledUsed() && !straight && !unbent) {
+            if ((scene.veiledUsed() || scene.narrowUsed()) && !straight && !unbent) {
                 if (!nee_vertex.has(VERTEX_LIT)) { // No light sample's vertex, its rays start as the path's
                     nee_vertex.smooth_n = lift_n;
                     nee_vertex.offset = select(surface.geometry_offset, - surface.geometry_offset, is_inside != through);
                 }
+            }
+            if (scene.veiledUsed() && !straight && !unbent) {
                 nee_vertex.flags = (nee_vertex.flags & ((1u << VERTEX_KIND) - 1u) & ~VERTEX_VIEWED)
                     | vertexTold(select(bounceKind(lobe_index, through), BOUNCE_DIFFUSE, inner), told, seen_b);
                 // A body it lies in or just entered isn't there for a ray it is hidden from
