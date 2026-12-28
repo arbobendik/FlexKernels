@@ -507,6 +507,9 @@ func bdptWidth<S: IScene>(scene: S, hit: Hit) -> float {
     if (!scene.narrowUsed() || hit.is_point_light != 1u || hit.instance_index == scene.bdptLights().x) return 1.0f;
     return scene.lampWidth(hit.instance_index);
 }
+// That density over q's as the weights take it, consistently on both sides: the lower, the more light a subpath from x brings
+// at once for q, and the less the weights leave to it
+[ForceInline] func bdptOwnShare(ratio: float) -> float { return ratio * min(ratio, 1.0f); }
 // Over the density by which a light subpath from the light point q would reach p, on a face along n (0 in a medium) that sees q
 // along dir, that of one from the point x that stands for q in a lamp less wide than its ball, which reaches p for it:
 // cos_x cos_p(x) / |x - p|^2 over cos_q cos_p(q) / |q - p|^2
@@ -520,7 +523,7 @@ func bdptOwnEdge<S: IScene>(scene: S, hit: Hit, q: float3, p: float3, n: float3,
     let way: float3 = normalize(from_x);
     var ratio: float = dot(out_n, way) / max(- dot(out_n, dir), LEAST_NORMAL) * dot(from_q, from_q) / dot(from_x, from_x);
     if (any(n != float3(0.0f))) ratio *= abs(dot(n, way)) / max(abs(dot(n, dir)), LEAST_NORMAL);
-    return max(ratio, 0.0f);
+    return bdptOwnShare(max(ratio, 0.0f));
 }
 // Density of a light subpath starting at the light point of the emitter hit leaving along out_dir to p: PDF_area *
 // PDF_direction, cosine-distributed about the emitting side's normal, either side of a two-sided triangle by half, a
@@ -1325,8 +1328,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             if (unlit) break;
             if (own) {
                 beta *= light_q * ratio;
-                dvcm *= ratio * start.cos / cos_q;
-                dvc *= ratio;
+                let held: float = bdptOwnShare(1.0f / ratio);
+                dvcm *= start.cos / (cos_q * held);
+                dvc /= held;
                 start.p = q;
                 start.cos = cos_q;
             }
@@ -1425,9 +1429,12 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             let cos_x: float = dot(raw_gn, ray.unit_direction);
             if (cos_x == 0.0f || (cos_x * dot(raw_gn, way) < 0.0f && !bdptSided(surface))) break;
             cos_from = abs(cos_x);
-            beta *= light_q * ratio * cos_in / cos_from;
-            dvcm *= ratio * start.cos / cos_q;  // With |q - p|^2 below |x - p|^2 over cos_x, the ray's own
-            dvc *= ratio;
+            ratio *= cos_in / cos_from;
+            beta *= light_q * ratio;
+            let held: float = bdptOwnShare(1.0f / ratio);
+            dvcm *= start.cos / (cos_q * held);
+            dvc /= held;
+            cos_from = cos_in;
             start.p = q;
             start.cos = cos_q;
         }
