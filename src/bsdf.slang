@@ -109,8 +109,10 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 coat;
     __extern_cpp public float p_coat;
     __extern_cpp public float translucent_share;
-    // A round metal's rebounces: their albedo, and what metalToward takes of them toward l: its width and share
+    // A round metal's rebounces: their albedo, what of it w(l) adds (lobeWeights), and what metalLoss takes of them toward l:
+    // its width and share
     __extern_cpp public float3 rebound;
+    __extern_cpp public float3 leaves;
     __extern_cpp public float2 round;
     // diffuse_weight of the light leaving behind, which crosses a coat once
     __extern_cpp public float3 translucent_weight;
@@ -1119,7 +1121,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, share, rebound_weight, float2(0.0f), translucent_weight,
+        coat_component * base_component_inv, share, rebound_weight, float3(0.0f), float2(0.0f), translucent_weight,
         F_clear * (material.transmission * (1.0f - material.metallic)) * scale + brushed, brushed, 0.0f, half.over, float3(0.0f));
 }
 
@@ -1451,19 +1453,22 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     // drawn with the diffuse (Kulla and Conty 2017), by the mean over facets h of what each loses, 1 - G1_l:
     // BSDF = color * loss(v) * loss(l) / (PI * mean), mean = 2 * integral_0^1 mu * loss(mu) dmu
     // => white returns (1 - loss(v)) + loss(v) = 1 toward v, alike from both sides as far as loss(l)'s fit is it
-    // color = F * (0.03 + 0.97 * F * q / (1 - F * (1 - q))): F = metalMean at the bounce lost and at each after it, which
+    // color = F * (W + (1 - W) * F * q / (1 - F * (1 - q))): F = metalMean at the bounce lost and at each after it, which
     // leaves with the chance q = 1.26 - 1.09 * m, m = 0.496 r^3 / (1 - 1.6 r + 1.4 r^2) what an even sky loses, a fit of
-    // light walked between Smith's microfacets, q > 1 for the first met flatter than F's mean. 0.03 leaves at once: of what
-    // G1_v * G1_l calls lost, Smith's G2 = 1 / (1 + L_v + L_l) lets out 0.015 to 0.052 for roughness 0.25 to 1; one number,
-    // between those that coloured balls allow
+    // light walked between Smith's microfacets, q > 1 for the first met flatter than F's mean. W = w(v) + w(l) leaves at once,
+    // of what G1_v * G1_l calls lost: next to nothing head on, most along the face, whose first facets stand high. w is a fit
+    // of that light's color toward each view, within 0.008 of an even sky for metals of 0.3 to 0.8 from cosine 0.1 on
     // Of that light the share s = metalShare stays near the first bounce's way, drawn and weighed with it:
     // F_eff = F + s * color * k(v) * k(l), k(v) * integral k(l) * D * G1_v * G1_l / (4 * n_dot_v) dl = loss(v)
-    // => white returns 1 as before, alike from both sides. rebound = (1 - s) * color, regains = s * color * k(v)
+    // => white returns 1 whatever W, alike from both sides. rebound draws by W = 0.03, so that no l changes a chance
     // loss = metalLoss of a round metal; a stretched one's light goes from facet to facet instead (bounceOn)
     var rebound: float3 = float3(0.0f);
     var round: float2 = float2(0.0f);
-    var regains: float3 = float3(0.0f);
     var share: float = 0.0f;
+    var facets_r: MetalFacets = {};
+    var toward_v: float2 = float2(0.0f);
+    var again: float3 = float3(0.0f);
+    var once: float3 = float3(0.0f);
     if (material.metallic > 0.0f && !brushedMetal(material)) {
         // One least roughness for the lobe and its mean, or what 1 - G1_l rounds to near a mirror is multiplied by 1e8
         let least: float = max(material.roughness, 0.01f);
@@ -1471,10 +1476,12 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         let F: float3 = metalMean(material);
         let rough: float = material.roughness;
         let q: float = 1.26f - 0.541f * rough * rough * rough / (1.0f + rough * (1.4f * rough - 1.6f));
-        rebound = material.metallic * F * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
+        again = material.metallic * F * (F * q / (1.0f - F * (1.0f - q)));
+        once = material.metallic * F - again;
         share = metalShare(rough);
-        if (REGAINS) regains = rebound * (share * metalRegained(least, dot(n_i, v)));
-        rebound *= 1.0f - share;
+        facets_r = metalFacets(least);
+        toward_v = metalToward(facets_r, dot(n_i, v));
+        rebound = (1.0f - share) * (again + 0.03f * once);
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let layered: bool = coat_frame.ior > 0.0f || sheen_profile.on;
@@ -1505,10 +1512,12 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     // Added past the chances, which need none of it: a sixth more at most of the first bounce's own
     // lobe, it lies where that lobe is drawn and nowhere else
     if (REGAINS && share > 0.0f)
-        leaving.F += regains * metalRegained(round.x, dot(n_i, reflect(in_dir, ggx_n))) * drawn_layer.metal * lit * scale;
+        leaving.F += metalRegained(again, once, share, toward_v, metalToward(facets_r, dot(n_i, reflect(in_dir, ggx_n)))) * drawn_layer.metal * lit * scale;
+    let lost: float3 = (1.0f - share) * max(1.0f - drawn_half.G1_l, 0.0f) * scale * drawn_layer.metal;
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
-        sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, round,
+        sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share,
+        lost * (again + toward_v.y * once), lost * once, round,
         drawn.translucent_weight, leaving.onward, leaving.brushed, select(r, -1.0f, behind), over, facets.mean);
 }
 
@@ -1662,11 +1671,12 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
     }
 #endif
-    // A round metal's rebounces in front: + rebound * loss(l) / mean
+    // A round metal's rebounces in front: + (rebound + w(l) * leaves) * loss(l) / mean
     if (!through && w.round.y > 0.0f) {
         var lit: float3 = float3(1.0f);
         if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, w.mean, coldCopy(material));
-        f += w.rebound * lit * (w.round.y * metalLoss(w.round.x, dot(n_i, l)) / side);
+        f += max(w.rebound + metalToward(metalFacets(w.round.x), dot(n_i, l)).y * w.leaves, float3(0.0f)) * lit
+            * (w.round.y * metalLoss(w.round.x, dot(n_i, l)) / side);
     }
     return f / w.p_diffuse;
 }
@@ -1917,14 +1927,24 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // s of lobeWeights, by light walked between Smith's microfacets of roughness 0.1 to 1: 0 up to 0.1, where facets lose 0.0005 of
 // the light, and from 0.75 on, as after steep facets it has forgotten the first bounce's way; most, 0.7, about 0.3
 [ForceInline] func metalShare(r: float) -> float { return clamp(min(5.0f * (r - 0.1f), 1.5f - 2.0f * r), 0.0f, 0.7f); }
-// k of lobeWeights toward cosine mu, a fit for roughness 0.1 to 0.75 by which white returns 0.9992 to 1.0008
-[ForceInline] func metalRegained(r: float, mu_n: float) -> float {
-    let a: float4 = float4(0.28877f, 1.61055f, -0.4712f, -6.22395f) + r * (float4(0.01507f, -1.82925f, 26.9077f, -41.3539f) + r * (
-        float4(-0.3913f, -4.34149f, -14.667f, -34.8625f) + r * float4(0.69714f, 9.21895f, -18.4724f, 125.275f)));
-    let b: float = 6.81948f + r * (0.13885f + r * (122.26f + r * (-187.367f)));
+// The numbers of k and w (lobeWeights) that roughness alone makes, once for every direction
+struct MetalFacets { float4 k; float k_4; float3 w; float r2; }
+[ForceInline] func metalFacets(r: float) -> MetalFacets {
+    return MetalFacets(float4(0.28877f, 1.61055f, -0.4712f, -6.22395f) + r * (float4(0.01507f, -1.82925f, 26.9077f, -41.3539f)
+        + r * (float4(-0.3913f, -4.34149f, -14.667f, -34.8625f) + r * float4(0.69714f, 9.21895f, -18.4724f, 125.275f))),
+        6.81948f + r * (0.13885f + r * (122.26f - 187.367f * r)), float3(1.15681f, 1.04717f, 0.43256f)
+        + r * (float3(-0.47599f, -8.18764f, -4.07816f) + r * float3(0.03126f, 1.88705f, 12.7281f)), r * r);
+}
+// k and w toward cosine mu, fits by which white returns 0.9992 to 1.0008
+[ForceInline] func metalToward(facets: MetalFacets, mu_n: float) -> float2 {
     let mu: float = clamp(mu_n, 0.0f, 1.0f);
-    let y: float = mu / (mu + 2.3f * r * r);
-    return (1.0f - y) * (a.x + y * (a.y + y * (a.z + y * (a.w + y * b))));
+    let y: float = mu / (mu + 2.3f * facets.r2);
+    return float2((1.0f - y) * (facets.k.x + y * (facets.k.y + y * (facets.k.z + y * (facets.k.w + y * facets.k_4)))),
+        facets.w.x + y * (facets.w.y + y * facets.w.z));
+}
+// The share near the first bounce's way, both ways' k and w known
+[ForceInline] func metalRegained(again: float3, once: float3, share: float, toward_v: float2, toward_l: float2) -> float3 {
+    return share * toward_v.x * toward_l.x * max(again + (toward_v.y + toward_l.y) * once, float3(0.0f));
 }
 
 // What the coat's inner face of IOR n returns of the base's diffuse light
