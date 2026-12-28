@@ -986,6 +986,18 @@ int main() {
         if (sheen.over > 0) printf("; over the coat %.4f, due %.4f", over, sheen.over);
         printf("%s\n", verdict(bad));
     }
+    // An emission past a smooth coat of index 1.5 and a sheen of 0.5, roughness 0.5, over it, seen flat: due by rays of our own followed from
+    // layer to layer, the sheen's light sent back at all angles of its lobe, errors under 0.0005. Red until layerAgain does so too
+    struct Flat { float degrees, due; };
+    for (const Flat& flat : {Flat{80, 0.5273f}, {85, 0.3848f}, {89, 0.2336f}}) {
+        const double a = flat.degrees * M_PI / 180;
+        Material m = {BLACK, WHITE, 0, 0, 0, 1, BLACK, WHITE, 1};
+        m.coat = 1, m.coat_roughness = 0, m.coat_ior = 1.5f, m.coat_tint = WHITE, m.sheen = V(0.5f, 0.5f, 0.5f), m.sheen_roughness = 0.5f;
+        const float x = emissionPass(V(float(sin(a)), 0, float(cos(a))), UP, m).x;
+        const bool bad = !(fabs(x - flat.due) < 1e-2);
+        failed |= bad;
+        printf("emission at %g degrees past a coat and a sheen over it: %.4f, due %.4f%s\n", flat.degrees, x, flat.due, verdict(bad));
+    }
     {
         // The smallest glossy toons draw their direction with a density that is a number
         int bad = 0;
