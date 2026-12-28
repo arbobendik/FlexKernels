@@ -2768,7 +2768,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
 // => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
 // rough: whether any one's facets bounce on (bouncesOn)
 [ForceInline] func closuresLobes<let TERMS: bool = true>(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
-    wavelength: float, refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6],
+    wavelength: float, refracted: bool, random_state: uint, facets_state: uint, out terms: float3[6], out pdfs: float[6],
     out density: float, out rough: bool) {
     terms = {};
     pdfs = {};
@@ -2786,7 +2786,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
         let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
         float3 throughputs[6];
         float lp[6];
-        BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, random_state),
+        BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, drawFacets(in_dir, n, material, facets_state),
             random_state, throughputs, lp);
         if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
         let weight: float = closureWeight(offset, k);
@@ -2805,13 +2805,13 @@ public func closureWeight(offset: uint, k: uint) -> float {
 
 // Mixture density of a surface's closures toward out_dir for MIS, out of line for walk_0
 [noinline] func closuresDensity(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
-    wavelength: float, refracted: bool, random_state: uint) -> float {
+    wavelength: float, refracted: bool, random_state: uint, facets_state: uint) -> float {
     var terms: float3[6];
     var pdfs: float[6];
     var density: float;
     var rough: bool;
-    closuresLobes<false>(in_dir, out_dir, n, offset, count, wavelength, refracted, random_state, terms, pdfs, density,
-        rough);
+    closuresLobes<false>(in_dir, out_dir, n, offset, count, wavelength, refracted, random_state, facets_state, terms, pdfs,
+        density, rough);
     return density;
 }
 

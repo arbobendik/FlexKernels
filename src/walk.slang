@@ -836,6 +836,7 @@ func facingRay(inout surface: Surface, dir: float3) {
 // where s' > 1, else it goes on from there as from a next surface (reliefOn), so that white returns 1.
 // s' <= 1 <=> s (m.d) <= (m.d) - (G.d) <=> G.d <= (1 - s) (m.d) where m.d > 0, else m'.d < 0 <=> G.d < m.d (reliefStops)
 static const uint STREAM_RELIEF = 704u;
+static const uint STREAM_ANEW = 712u;
 // Past so many bounces in a groove roulette ends the ray by the share it still carries; so many a white one of slope 300 needs,
 // past which it leaves straight
 static const uint RELIEF_BOUNCES = 32u;
@@ -1774,7 +1775,7 @@ func hairLight<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, HELD 
 // A mix's lobes toward dir, out of line
 [noinline] func mixLobes(in_dir: float3, dir: float3, smooth_n: float3, offset: uint, count: uint, wavelength: float,
     refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6], out density: float, out rough: bool) {
-    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, refracted, random_state, terms, pdfs, density, rough);
+    closuresLobes(in_dir, dir, smooth_n, offset, count, wavelength, refracted, random_state, random_state, terms, pdfs, density, rough);
 }
 
 // What rough glass's facets bounce on toward a light sample of PDF density, over it, weighed as glassToward does
@@ -4411,8 +4412,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (mixed && !hair && mis_live) {
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
+                // The facet that mirrored or refracted a ray made its direction, a light sample's asks for facets not its own: drawn
+                // anew, both weigh alike on average. Not under a coat, whose facet the lobe's light depends on and has to stay
+                let anew: bool = (lobe_index == LOBE_REFLECT || lobe_index == LOBE_REFRACT) && !(material.coat > 0.0f);
                 mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, mis_refracted, surface.random_state);
+                    surfaceClosureCount(surface), wavelength, mis_refracted, surface.random_state,
+                    select(surface.random_state, stream(surface.random_state, STREAM_ANEW), anew));
             }
             if (nee && !delta && !wrong_side) {
                 nee_vertex = NEEVertex(VERTEX_LIT | select(0u, VERTEX_AROUND, sided) | select(0u, VERTEX_LAST, b >= last_b)
