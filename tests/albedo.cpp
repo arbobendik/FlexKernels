@@ -949,6 +949,43 @@ int main() {
         failed |= off;
         printf("seen along the face: %d of 4000 draws no number; past a coat whose normal lies in it %.5f of 0.94976%s\n", bad, x, off ? "  FAILED" : "");
     }
+    // What a smooth coat of index 1.5 passes of the emission under it, its tint taken once: due by Fresnel's equations.
+    // One leaning 30 degrees toward the view passes as it does to that view upright, and one the view lies below, all
+    // A sheen of 0.5, roughness 0.5: due by its lobe, Estevez and Kulla's D and Neubelt's V, summed over the hemisphere apart from
+    // this code; over that coat by rays followed from layer to layer, errors under 0.0005, at 0 and 60 degrees alone: seen flatter the
+    // two pass too little, 0.514 of 0.527 at 80 degrees, as layerAgain sends the sheen's light back at one angle
+    const auto passes = [](double degrees) {
+        const double c = cos(degrees * M_PI / 180), t = sqrt(1 - (1 - c * c) / 2.25), s = (c - 1.5 * t) / (c + 1.5 * t), p = (1.5 * c - t) / (1.5 * c + t);
+        return 1 - (s * s + p * p) / 2;
+    };
+    struct Sheen { float degrees, alone, over; };
+    for (const Sheen& sheen : {Sheen{0, 0.9583f, 0.9212f}, {60, 0.8664f, 0.7990f}, {80, 0.7618f, 0}, {89, 0.6549f, 0}}) {
+        const float degrees = sheen.degrees;
+        const double c = cos(degrees * M_PI / 180), due = passes(degrees), tinted = due * 0.5;
+        const V v(float(sqrt(1 - c * c)), 0, float(c));
+        Material m = {BLACK, WHITE, 0, 0, 0, 1, BLACK, WHITE, 1};
+        const float bare = emissionPass(v, UP, m).x;
+        m.coat = 1, m.coat_roughness = 0, m.coat_ior = 1.5f, m.coat_tint = V(1, 0.5f, 0);
+        const V x = emissionPass(v, UP, m);
+        m.coat_normal = V(0.5f, 0, 0.8660254f);
+        const float leaning = emissionPass(v, UP, m).x;
+        m.coat_normal = V(-0.8660254f, 0, 0.5f);
+        const float below = emissionPass(v, UP, m).x;
+        m.coat = 0.5f, m.coat_normal = BLACK;
+        const float half = emissionPass(v, UP, m).x;
+        m.sheen = V(0.5f, 0.5f, 0.5f), m.sheen_roughness = 0.5f, m.coat = 0;
+        const float alone = emissionPass(v, UP, m).x;
+        m.coat = 1, m.coat_tint = WHITE;
+        const float over = emissionPass(v, UP, m).x;
+        const bool bad = !(bare == 1 && fabs(x.x - due) < 1e-3 && fabs(x.y - tinted) < 1e-3 && x.z == 0
+            && fabs(half - (1 + due) / 2) < 1e-3 && fabs(leaning - passes(degrees - 30)) < 1e-3
+            && (degrees < 60 || below == 1) && fabs(alone - sheen.alone) < 1e-2 && (sheen.over == 0 || fabs(over - sheen.over) < 1e-2));
+        failed |= bad;
+        printf("emission at %g degrees past a coat: %.4f, due %.4f; tinted 0.5 %.4f, due %.4f; half a coat %.4f, due %.4f; leaning %.4f, due "
+            "%.4f; a sheen %.4f, due %.4f", degrees, x.x, due, x.y, tinted, half, (1 + due) / 2, leaning, passes(degrees - 30), alone, sheen.alone);
+        if (sheen.over > 0) printf("; over the coat %.4f, due %.4f", over, sheen.over);
+        printf("%s\n", verdict(bad));
+    }
     {
         // The smallest glossy toons draw their direction with a density that is a number
         int bad = 0;
