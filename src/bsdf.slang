@@ -482,6 +482,7 @@ extern public bool fkTranslucencyUsed();
 extern public bool fkCoatUsed();
 extern public bool fkMixedMetalUsed();
 extern public bool fkCoatTintUsed();
+extern public bool fkCoatPartUsed();
 #define ON_SPIRV(NAME) case spirv: return NAME();
 #else
 #define ON_SPIRV(NAME)
@@ -500,7 +501,9 @@ FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COA
     default: return false;
     }
 }
-// Whether some coat's tint isn't white, without which nothing of a tint's ways is compiled
+// Whether some coat's tint isn't white, and whether some coat's weight is between 0 and 1: without them nothing of a
+// tint's ways and of a coat's own two parts is compiled
+FEATURE(coatPartUsed, ON_SPIRV(fkCoatPartUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT_PART\n#define FK_COAT_PART true\n#endif\n", "(FK_COAT_PART)"), ON_WGSL("(COAT)"))
 FEATURE(coatTintUsed, ON_SPIRV(fkCoatTintUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT_TINT\n#define FK_COAT_TINT true\n#endif\n", "(FK_COAT_TINT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
@@ -973,13 +976,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let tint: float3 = material.coat_tint;
     return coatTintUsed() && (tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f);
 }
-[ForceInline] func coatPartUsed() -> bool { return coatTintUsed(); }
-// Whether a tinted coat leaves a part of the surface bare
+// Whether a coat leaves a part of the surface bare
 [ForceInline] func parted(material: Material) -> bool {
-    return tinted(material) && material.coat > 0.0f && material.coat < 1.0f;
+    return coatPartUsed() && material.coat > 0.0f && material.coat < 1.0f;
 }
 // Whether a coat needs more than one number for its base
-[ForceInline] func apart(material: Material) -> bool { return tinted(material); }
+[ForceInline] func apart(material: Material) -> bool { return tinted(material) || parted(material); }
 
 // coat_tint is what is left of light that comes in and leaves straight (OpenPBR 3.4.2), so at a cosine w within the
 // coat one crossing leaves coat_tint^(1 / (2 w)): of light along v, from a medium of IOR eta, bent by the coat's own
