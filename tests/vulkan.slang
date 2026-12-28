@@ -54,6 +54,8 @@ struct TestScene : IScene {
     bool varyingUsed() { return true; }
     bool hairUsed() { return true; }
     bool lampsUsed() { return true; }
+    bool narrowUsed() { return false; }
+    float lampWidth(uint index) { return 1.0f; }
     bool cameraMediaUsed() { return true; }
     bool mediaUsed() { return true; }
     bool dispersionUsed() { return true; }
