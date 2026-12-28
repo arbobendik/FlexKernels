@@ -2800,15 +2800,21 @@ public func closureWeight(offset: uint, k: uint) -> float {
         let weight: float = closureWeight(offset, k);
         // The facet drawn made a mirrored ray's direction and has nothing to do with a light sample's: what is left of a gloss
         // or a rough metal, its broad lobe, counts by the view alone, so that both weigh alike: past the gloss's Fresnel toward
-        // it and by what a metal's facets lose toward it on average, 0.064 + 0.32 r^3 at cosine 0; not yet under a coat
+        // it and by what a metal's facets lose toward it on average, 0.064 + 0.32 r^3 at cosine 0, under a coat of what
+        // its facets leave them on average
         let n_l: float = dot(facing(n, negate(in_dir)), out_dir);
         let gloss: float = glossR(material, eta.x, eta.y);
-        let round: bool = (material.metallic > 0.0f || gloss > 0.0f) && !brushedMetal(material) && !(material.coat > 0.0f)
+        let round: bool = (material.metallic > 0.0f || gloss > 0.0f || material.coat > 0.0f) && !brushedMetal(material)
             && !refracted;
         if (round && n_l > 0.0f) {
             let r: float = max(material.roughness, 0.01f);
             let n_v: float = abs(dot(n, in_dir));
-            density += weight / total * n_l * INV_PI * ((1.0f - material.metallic) * (1.0f - material.transmission)
+            var under: float = 1.0f;
+            if (coatUsed() && material.coat > 0.0f) {
+                let coat_frame: CoatFrame = coatFace(material, facing(n, negate(in_dir)));
+                under -= coatReturn(abs(dot(coat_frame.normal, in_dir)), n_v, material, coat_frame).x;
+            }
+            density += weight / total * under * n_l * INV_PI * ((1.0f - material.metallic) * (1.0f - material.transmission)
                 * (1.0f - fresnel(n_v, 1.0f, (1.0f + gloss) / (1.0f - gloss)))
                 + material.metallic * (0.064f + 0.32f * r * r * r) * metalLoss(r, n_v));
         }
