@@ -699,9 +699,9 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
 // Light tracing, t = 1: the light vertex seen through a lens point, splatted at its raster position, each kind of
 // bounce of y_j (j >= 2) within the limits
 // C = beta * f(e, l) |ns.l| / |ng.l| * |ng.e| * We / PDF_lens, PDF_lens the lens point's solid-angle density at y
-// w = 1 / (1 + Mis(PDF_camera_area) * (dVCM + dVC * Mis(PDF_reverse)))
+// w = 1 / (1 + Mis(PDF_camera_area / turns) * (dVCM + dVC * Mis(PDF_reverse))), turns the subpaths splatted a pixel
 func bdptSplat<S: IScene>(scene: S, HELD vertex: BdptVertex, y_index: uint, HELD start: BdptStart, scale: float, hero: float,
-    spectral_weight: float3, limits: uint, parted: bool) {
+    spectral_weight: float3, limits: uint, parted: bool, turns: float) {
     let seen: CameraSample = scene.sampleCamera(vertex.p, drawPair(vertex.state, NOISE_LENS_X));
     if (!(seen.importance > 0.0f && seen.pdf > 0.0f)) return;
     let to_camera: float3 = seen.origin - vertex.p;
@@ -728,7 +728,7 @@ func bdptSplat<S: IScene>(scene: S, HELD vertex: BdptVertex, y_index: uint, HELD
     if (all(transmitted == float3(0.0f))) return;
     var counts: uint = vertex.counts;
     let told: uint = bdptEdge(scene, start, limits, seen.start, lifted, noHit(), counts);
-    let camera_area: float = scene.cameraPdf(seen.start, - e).pdf_dir * cos_y / d2;
+    let camera_area: float = scene.cameraPdf(seen.start, - e).pdf_dir * cos_y / d2 / turns;
     let first: float = bdptFirst(scene, vertex, y_index, nee, start);
     var color: float3 = float3(0.0f);
     for (var k: uint = 0u; k < select(3u, 1u, y_medium); k++) {
@@ -1111,7 +1111,7 @@ func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir
 // up to last - 1 past y_0 (paths of k = s + t - 1 <= last edges, t >= 1) and up to y_(L + 1) of the scene's most light
 // bounces L. Its throughput in three colours, its
 // indices those of the wavelength hero, 0 the d line's; parts from 1 on where it met glass that parts light
-func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float,
+func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, scale: float, rays: float, hero: float,
     spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
     out start: BdptStart) -> uint {
     let address: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS);
@@ -1127,6 +1127,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     var beta: float3 = radiance * start.cos / emission;
     // Over the share of camera paths a light subpath pairs with (the light-subpath strategies' count n_L = share
     // against the camera's n_C = 1): the C strategies s = 0 and s = 1 enter the light side through these alone
+    let share: float = min(rays, 1.0f);
     var dvcm: float = 1.0f / (emission * share);
     var dvc: float = start.cos / (emission * share);
     // Off a triangle or a lamp past no margin, as where a wall may stand; a soft lamp's beam, from no surface, past it
@@ -1350,7 +1351,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     // Each vertex traced to the camera, t = 1, from one place: the module's compile inlines bdptSplat (it traces) at
     // every call
     for (var j: uint = 0u; j < count; j++) {
-        bdptSplat(scene, lights[j], j + 1u, start, scale / share, hero, spectral_weight, limits, parted);
+        bdptSplat(scene, lights[j], j + 1u, start, scale / rays, hero, spectral_weight, limits, parted, max(rays, 1.0f));
     }
     return count;
 }
@@ -1734,10 +1735,11 @@ func bdptJoinedCuda(HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media in three colours, its indices those of the wavelength hero, 0 the d line's; every
 // strategy's contribution and the emission seen directly to color, splats to the film
-func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
+func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, rays: float, count: uint,
     inout lights: BdptVertex[BDPT_VERTICES], HELD start: BdptStart, hero: float,
     inout parts: uint, inout color: float3) {
-    // The camera: dVCM = Mis(1 / PDF_camera), dVC = 0, its segment from the near plane in the camera's medium
+    // The camera: dVCM = Mis(splats / PDF_camera), dVC = 0, its segment from the near plane in the camera's medium
+    let share: float = min(rays, 1.0f);
     var ray: Ray = Ray(dom.x0, normalize(dom.x1 - dom.x0));
     let camera: CameraPdf = scene.cameraPdf(dom.x0, ray.unit_direction);
     if (!(camera.pdf_dir > 0.0f)) {
@@ -1748,7 +1750,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     var filling: uint2;
     var medium: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
     if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
-    var dvcm: float = 1.0f / camera.pdf_dir;
+    var dvcm: float = max(rays, 1.0f) / camera.pdf_dir;
     let reach: uint = min(scene.lightBounces(), BDPT_VERTICES - 1u) + 1u;
     var dvc: float[BDPT_VERTICES];
     for (var i: uint = 0u; i < BDPT_VERTICES; i++) dvc[i] = 0.0f;
@@ -2287,12 +2289,14 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     // Light subpaths per sample (a pass over the image), all lights together, in bundles of 64: the camera paths of
     // the 8 x 8 tiles of pixels whose tile's rank in the pass's hashed permutation of the tiles is below the asked
     // count / 64, rounded up, pair with one each (0: every one), a bundle each tile; share, the chance of a pixel's, the
-    // light-subpath strategies' count against the camera's
+    // light-subpath strategies' count against the camera's; or, of fewer tiles, as a border's part has, how many a pixel
+    // splats (turns), its last alone joined and that weighed as one
     let tiles_x: uint = (scene.renderSize().x + 7u) / 8u;
     let tiles: uint = tiles_x * ((scene.renderSize().y + 7u) / 8u);
     let asked: uint = scene.bdptLights().w >> 1u;
     let bundles: uint = select(tiles, min((asked + 63u) / 64u, tiles), asked > 0u);
-    let share: float = float(bundles) / float(tiles);
+    let turns: uint = select(1u, max((asked + 63u) / 64u + tiles - 1u, tiles) / tiles, asked > 0u);
+    let share: float = select(float(bundles) / float(tiles), float(turns), turns > 1u);
     let tile: uint2 = global_invocation_id.xy / 8u;
     let cell: uint = (global_invocation_id.x & 7u) | (global_invocation_id.y & 7u) << 3u;
     let last: uint = min(scene.maxBounces() + 2u, BDPT_VERTICES + 1u);
@@ -2308,7 +2312,6 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
         }
         let paired: bool = bundles >= tiles || bdptRank(tile.x + tiles_x * tile.y, tiles, pcg(k ^ 0x9E3779B9u).state)
             < bundles;
-        let bundle: uint2 = uint2(noiseOrigin(tile * 8u, k), cell);
         // The sample in its three colours, every index the d line's, then its parts at the path tracer's wavelength λ
         // (DISPERSION_EVERY): + n at λ's indices, - n at the d line's (λ + 1). n = 1 where a subpath of three colours
         // ended (parts 2), their paths lying apart, else at every nth sample that met glass that parts light (1), or at
@@ -2336,8 +2339,13 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
             var lights: BdptVertex[BDPT_VERTICES];
             var start: BdptStart;
             var count: uint = 0u;
-            if (FK_BDPT_STRATEGY != 1 && paired) count = bdptLightCall(scene, seed, bundle, last,
-                by * select(scale, 1.0f, parted), share, hero, spectral_weight, parted, parts, lights, start);
+            if (FK_BDPT_STRATEGY != 1 && paired) for (var left: uint = turns; left > 0u; left--) {
+                // Each by the numbers of the picture's pixel as many pictures below, the last by its own
+                let below: uint2 = uint2(0u, (left - 1u) * ((scene.renderSize().y + 7u) / 8u * 8u));
+                count = bdptLightCall(scene, noiseOrigin(uint2(p) + below, k),
+                    uint2(noiseOrigin(tile * 8u + below, k), cell), last, by * select(scale, 1.0f, parted), share, hero,
+                    spectral_weight, parted, parts, lights, start);
+            }
             if (begun) {
                 var met: float3 = float3(0.0f);
                 bdptSampleCall(scene, path, seed, last, share, count, lights, start, hero, parts, met);
