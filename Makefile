@@ -71,10 +71,10 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF|bool bouncesOn|float (leavingChance|glassLeaving))\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  sampleHalfVector)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^#pragma once$$/#pragma once\n#ifndef FK_WHOLE\n#define FK_WHOLE(otherwise) otherwise\n#endif/; s/^(static )?__device__ (float3  (emissionPass|occluderTransmittance)\()/\1__device__ FK_WHOLE() \2/' $@
-	case $@ in */bdpt.cuh) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|bdpt[A-Za-z]+|metalUnder|coatMetal|layersLight(Slow)?|layersMean|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@; \
+	case $@ in */bdpt.cuh) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|bdpt[A-Za-z]+|metalUnder|coatMetal|coatSides|coatGroove|layersLight(Slow)?|layersMean|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@; \
 		sed -i -E 's/^static __device__ __noinline__ (.* bdpt(Terms|Density|WalkedSky|Onward|Bounced)_0\()/static __device__ FK_WHOLE(__noinline__) \1/; s/^(static )?__device__ (.* bdptSurfaceNee_0\()/\1__device__ FK_WHOLE() \2/' $@; \
 		sed -i -E '/^static __device__.*(bdptSideDensity|bdptDensity|bdptVertexDensities|bdptGrooved|bdptFactor)_0\(/,/^\}/ s/^([ ]*)for\(;;\)/\1#pragma unroll 1\n\1for(;;)/' $@;; \
-		*) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|metalUnder|coatMetal|layersLight(Slow)?|layersMean|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@;; esac
+		*) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|metalUnder|coatMetal|coatSides|coatGroove|layersLight(Slow)?|layersMean|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@;; esac
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightSeen_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  manifold_hook|bool manifold_refound_hook)\(/static __device__ \1(/' $@
