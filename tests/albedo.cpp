@@ -766,6 +766,8 @@ int main() {
     // BSDF() behind. A gloss's mirrored light meets the smooth coat from inside at the angle it would have outside, so it
     // loses Fresnel's share there, and a smooth metal's each time it comes, mirrored by Schlick's share at the angle within the
     // coat; a diffuse's meets it from all sides, R_i of it returned
+    // Of a tint a crossing at cosine z within the coat leaves tint^(1 / (2 z)), the whole tint of light in and out
+    // together straight on; a smooth metal's crosses at its mirror's angle each time
     struct Glossy { float albedo, translucent, roughness, metallic, coat, ior, tint; };
     for (const Glossy g : {Glossy{0, 1, 0, 0, 1, 1.5f, 1}, {0, 1, 0.5f, 0, 1, 1.5f, 1},
              {0.6f, 0.4f, 0.5f, 0, 0.5f, 2, 1}, {0.6f, 0.4f, 0, 0.5f, 1, 1.5f, 1},
@@ -776,20 +778,22 @@ int main() {
         m.coat_tint = Vector<float, 3>(g.tint, g.tint, g.tint);
         Material bare[2] = {m, m};
         bare[0].coat = bare[1].coat = 0, bare[0].metallic = 0, bare[1].metallic = 1;
-        double r_i = 0, worst = 0, dark = 1;
-        for (int i = 0; i < 4096; i++) r_i += fresnel((i + 0.5f) / 4096, 1, g.ior) * (2 * i + 1) / 4096 / 4096;
-        r_i = 1 - (1 - r_i) / g.ior / g.ior;
-        const double tint2 = g.tint * g.tint;
+        double leaves = 0, back = 0, worst = 0, dark = 1;  // Of even light on the coat from inside
+        for (int i = 0; i < 4096; i++) {
+            const double z = (i + 0.5) / 4096, r = fresnel(z, g.ior, 1), of = (2 * i + 1) / 4096.0 / 4096;
+            leaves += of * (1 - r) * pow(g.tint, 0.5 / z), back += of * r * pow(g.tint, 1 / z);
+        }
+        const auto once = [&](double cosine) { return pow(g.tint, 0.5 / sqrt(1 - (1 - cosine * cosine) / g.ior / g.ior)); };
         for (int k = 0; k < 3; k++) {
             const Vector<float, 3> in_dir(-sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
-            double sum[2] = {}, parts[2][2] = {}, mirrored[2] = {}, e = 0;  // mirrored: a gloss's past the coat, and returned
+            double sum[2] = {}, parts[2][2] = {}, mirrored[2] = {}, bared = 0, e = 0;  // mirrored: a gloss's past the coat, and returned
             for (unsigned i = 0; i < 1u << 17; i++) {
                 const SampleBSDF s = sampleBSDF(in_dir, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
                 sum[s.unit_direction.z < 0] += s.throughput.x / (1 << 17);
                 for (int c = 0; c < 2; c++) {
                     const SampleBSDF b = sampleBSDF(in_dir, n, bare[c], 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
-                    const double back = fresnel(fabsf(b.unit_direction.z), 1, g.ior), x = b.throughput.x / (1 << 17);
-                    if (c == 0 && b.lobe == 2u) mirrored[0] += x * (1 - back), mirrored[1] += x * back;
+                    const double z = fabsf(b.unit_direction.z), f = fresnel(z, 1, g.ior), x = b.throughput.x / (1 << 17);
+                    if (c == 0 && b.lobe == 2u) mirrored[0] += x * (1 - f) * once(z), mirrored[1] += x * f * once(z) * once(z), bared += x;
                     else parts[c][b.unit_direction.z < 0] += x;
                 }
                 const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
@@ -801,20 +805,20 @@ int main() {
             const double metal = g.albedo + (1 - g.albedo) * pow(1 - sqrt(1 - (1 - COSINES[k] * COSINES[k]) / g.ior / g.ior), 5);
             double out[2] = {f_c, 0};
             for (int c = 0; c < 2; c++) {
-                const double share = c ? g.metallic : 1 - g.metallic, in = share * (1 - f_c) * g.tint;
+                const double share = c ? g.metallic : 1 - g.metallic, in = share * (1 - f_c) * once(COSINES[k]);
                 double up = in * (c ? metal : parts[0][0]), down = in * parts[c][1];
                 if (c == 0) {
-                    const double again = 1 / (1 - mirrored[1] * tint2);
-                    out[0] += in * mirrored[0] * again * g.tint, up *= again, down *= again;
+                    const double again = 1 / (1 - mirrored[1]);
+                    out[0] += in * mirrored[0] * again, up *= again, down *= again;
                 }
-                const double r = c ? f_c : r_i;
+                const double way = once(COSINES[k]), over = c ? (1 - f_c) * way : leaves, under = c ? f_c * way * way : back;
                 for (int bounce = 0; bounce < 200; bounce++) {
-                    out[0] += up * (1 - r) * g.tint, out[1] += down;
-                    down = c ? 0 : up * r_i * tint2 * g.translucent, up *= r * tint2 * (c ? metal : g.albedo);
+                    out[0] += up * over, out[1] += down;
+                    down = c ? 0 : up * under * g.translucent, up *= under * (c ? metal : g.albedo);
                 }
             }
             for (int c = 0; c < 2; c++) out[c] = g.coat * out[c] + (1 - g.coat)
-                * ((1 - g.metallic) * (parts[0][c] + (c ? 0 : mirrored[0] + mirrored[1])) + g.metallic * parts[1][c]);
+                * ((1 - g.metallic) * (parts[0][c] + (c ? 0 : bared)) + g.metallic * parts[1][c]);
             worst = fmax(worst, fmax(fmax(fabs(sum[0] - out[0]), fabs(sum[1] - out[1])), fabs(e - out[1])));
             dark = fmin(dark, sum[0] + sum[1]);
         }
