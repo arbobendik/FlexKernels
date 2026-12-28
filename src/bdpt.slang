@@ -1047,8 +1047,11 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     if (bdptRelief()) reweigh *= bdptGrooved(scene, surface, camera, camera_other, y.l, o, other, wavelength, !(sampled.pdf > 0.0f),
         bdptSlotKind(select(slot, 2u, sampled.lobe == LOBE_METAL), refracted));
     if (!(sampled.pdf > 0.0f)) {
-        return sampled.throughput * total * reweigh * cos_out / cos_l * abs(dot(camera.smooth_n, y.l))
-            / abs(dot(camera.smooth_n, o)) * (delta_eta.x * delta_eta.x) / (delta_eta.y * delta_eta.y);
+        // The normal that mirrored: a coat's own where it leans, along the half of o and l
+        let mirrored: float3 = select(camera.smooth_n, o + y.l, coatUsed() && sampled.lobe == LOBE_COAT
+            && abs(dot(coatFrame(material, camera.smooth_n).normal, camera.smooth_n)) < 1.0f - BIAS);
+        return sampled.throughput * total * reweigh * cos_out / cos_l * abs(dot(mirrored, y.l))
+            / max(abs(dot(mirrored, o)), LEAST_NORMAL) * (delta_eta.x * delta_eta.x) / (delta_eta.y * delta_eta.y);
     }
     var throughputs: float3[6];
     var pdfs: float[6];
