@@ -997,8 +997,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     /* host may deny it, and phase rays alone bring that sky; a wrong no loses what is clear to shadow rays alone */ \
     XB(bool, fogSkyUsed, (), true, "fcptFogSkyUsed()") \
     XB(bool, lampsUsed, (), lampsFeature(), "fcptLampsUsed()") \
-    /* Whether a ball or soft lamp casts the shadows of a point: its light samples ask whether its centre is seen; rays still */ \
-    /* meet it as large as it is, each by the same weights as another's */ \
+    /* Whether a ball or soft lamp casts the shadows of a point: its light samples ask whether its centre is seen, its light */ \
+    /* subpaths start there; rays still meet it as large as it is, each by the same weights as another's */ \
     XB(bool, lampAimed, (uint index), false, "fcptLampAimed($0)") \
     /* Whether vertices of fog and of opaque surfaces aim some of their rays at the sun, as glass whose caustics are left */ \
     /* to paths refracts it: the share of them; and from a point the direction, a function of the point alone, and the */ \
