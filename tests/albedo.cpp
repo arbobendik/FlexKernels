@@ -19,6 +19,7 @@ const double METAL_WHOLE_REST = 0.0025;  // Toward a view it is the drawn facet'
 // How far a white metal under a coat or a sheen, or under a velvet, may lie off 1 of one light, by metalUnder's fits
 const double UNDER_REST = 0.051, VELVET_REST = 0.056;
 const double ROUND_UNDER_REST = 0.013;  // A round metal under an upright coat alone, by numbers of its own
+const double BRUSHED_UNDER_REST = 0.03;  // And a brushed one
 const double SKY_REST = 0.011, BRUSHED_SKY_REST = 0.017;  // And of an even sky, as a mean over views
 // What the fits of a layer's return and of its mean leave: everywhere, and wider only at a light of cosine 0.05
 const double FIT_REST = 0.01;
@@ -1130,7 +1131,7 @@ int main() {
     for (const float c : LIGHTS) for (const Layers& a : METALS_UNDER) {
         const Material m = metalUnderLayers(a);
         failed |= lightRow(a.name, m, a.coat > 0 ? fminf(a.coat_roughness, a.roughness) : a.roughness, c, 0, true, false, false,
-            a.velvet > 0 ? VELVET_REST : a.anisotropy == 0 && !(a.sheen > 0) ? ROUND_UNDER_REST : UNDER_REST);
+            a.velvet > 0 ? VELVET_REST : a.sheen > 0 ? UNDER_REST : a.anisotropy == 0 ? ROUND_UNDER_REST : BRUSHED_UNDER_REST);
     }
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;

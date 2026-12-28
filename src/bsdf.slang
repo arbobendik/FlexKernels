@@ -1371,9 +1371,16 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 static const float4 ROUND_COAT = float4(4.8111f, 1.633f, 0.0f, 0.1111f);
 static const float ROUND_TURN = 0.38254f;
 static const float3 COAT_SHIFT[3] = {float3(5.449f, -14.333f, 9.8477f), float3(-9.4175f, 21.686f, -11.724f), float3(3.8614f, -10.244f, 2.9218f)};
-// They give way to METAL_COAT over an anisotropy of 0 to 0.1, as brushing may start within a surface, and as view or light, the
-// flatter of both, goes from a cosine of 0.02 to 0.01, below which they would leave white more wrong
-static const float BRUSHED_FADE = 10.0f;
+// A brushed one too: a is its alpha along w, r = sqrt(a), and shift has (B.x + B.y * x) * (1 - a / sqrt(s)) more. Fitted at anisotropies
+// of 0.2 to 1 and cosines from 0.01 so that no white is 0.02 further off than by METAL_COAT: one light -0.03 to 0.027. From 0 to 0.2 a
+// round metal's numbers turn into these
+static const float4 BRUSHED_COAT = float4(1.0284f, 0.90325f, 0.17727f, 0.15045f);
+static const float BRUSHED_TURN = 0.24425f;
+static const float3 BRUSHED_COAT_SHIFT[3] = {float3(3.6963f, -8.0048f, 4.6102f), float3(-3.8766f, 10.011f, -4.7336f), float3(-0.56473f, -5.8852f, 2.5267f)};
+static const float2 BRUSHED_COAT_TURN = float2(-1.0339f, 0.71631f);  // B
+static const float BRUSHED_FADE = 5.0f;
+// Both give way to METAL_COAT as view or light, the flatter of both, goes from a cosine of 0.02 to 0.01, below which they would leave
+// white more wrong
 static const float FLAT_FADE = 100.0f;
 [ForceInline] func metalLayered(HELD_MAT material: Material, behind: bool) -> bool {
     return !behind && material.metallic > 0.0f && ((coatUsed() && material.coat > 0.0f)
@@ -1382,7 +1389,7 @@ static const float FLAT_FADE = 100.0f;
 // By three rows, not an array, which a program without layers would store
 [ForceInline] func shiftTerms(first: float3, second: float3, third: float3, x: float, r: float3) -> float { return dot(first + x * (second + x * third), r); }
 // p(w) and 1 / sqrt(M(w)) of it, as one product, from outside: with a sheen over a coat p too of what goes back and forth between them;
-// upright the share of ROUND_COAT in M, the rest METAL_COAT's
+// upright the share of ROUND_COAT and BRUSHED_COAT in M, the rest METAL_COAT's
 [ForceInline] func metalSeen(w: float3, n_i: float3, mean: float3, HELD material: Material, HELD coat_frame: CoatFrame,
     HELD frame: AnisotropicFrame, passed: bool, upright: float) -> float3 {
     let row: SheenRow = sheenRow(material);
@@ -1404,12 +1411,27 @@ static const float FLAT_FADE = 100.0f;
     if (row.on && isVelvet(material)) { fit = METAL_VELVET; turn = METAL_TURNS.z; }
     var below: float3 = pass;  // p in M
     if (upright > 0.0f) {
-        let x: float = mu / max(mu + rough, LEAST_NORMAL);
-        let r: float3 = float3(1.0f, material.roughness, rough);
-        let shift: float = shiftTerms(COAT_SHIFT[0], COAT_SHIFT[1], COAT_SHIFT[2], x, r);
-        fit = lerp(fit, ROUND_COAT, upright);
-        turn = lerp(turn, ROUND_TURN, upright);
-        let seen: float = clamp(mu + rough * upright * shift, 0.0f, 1.0f);
+        var a: float = rough;
+        var r: float3 = float3(1.0f, material.roughness, rough);
+        if (brushed) {
+            a = sqrt(a2);
+            r = float3(1.0f, sqrt(a), a);
+        }
+        let x: float = mu / max(mu + a, LEAST_NORMAL);
+        var shift: float = shiftTerms(COAT_SHIFT[0], COAT_SHIFT[1], COAT_SHIFT[2], x, r);
+        var own: float4 = ROUND_COAT;
+        var own_turn: float = ROUND_TURN;
+        if (brushed) {
+            let share: float = min(abs(material.anisotropy) * BRUSHED_FADE, 1.0f);
+            let away: float = 1.0f - a / max(sqrt(even), LEAST_NORMAL);
+            own = lerp(own, BRUSHED_COAT, share);
+            own_turn = lerp(own_turn, BRUSHED_TURN, share);
+            shift = lerp(shift, shiftTerms(BRUSHED_COAT_SHIFT[0], BRUSHED_COAT_SHIFT[1], BRUSHED_COAT_SHIFT[2], x, r)
+                + away * (BRUSHED_COAT_TURN.x + BRUSHED_COAT_TURN.y * x), share);
+        }
+        fit = lerp(fit, own, upright);
+        turn = lerp(turn, own_turn, upright);
+        let seen: float = clamp(mu + a * upright * shift, 0.0f, 1.0f);
         below = float3(1.0f - coatReturn(dot(coat_frame.normal, w) + seen - mu, seen, material, coat_frame).x);
     }
     let n: float = fit.x * fit.x * a2 * a2;
@@ -1430,7 +1452,6 @@ static const float FLAT_FADE = 100.0f;
     if (coatUsed() && !(dot(material.coat_normal, material.coat_normal) > 0.0f)
         && !(sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f))
         upright = clamp(FLAT_FADE * min(dot(n_i, v), dot(n_i, l)) - 1.0f, 0.0f, 1.0f);
-    if (frame.alphas.x > 0.0f) upright *= max(1.0f - abs(material.anisotropy) * BRUSHED_FADE, 0.0f);
     return metalSeen(v, n_i, mean, material, coat_frame, frame, false, upright)
         * metalSeen(l, n_i, mean, material, coat_frame, frame, true, upright);
 }
