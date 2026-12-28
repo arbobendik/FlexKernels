@@ -1040,11 +1040,14 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // => F_metal = clamp(albedo + (1 - albedo) * (1 - mu)^5 - (1 - specular_tint) * edge * 7^7 / 6^6 * mu * (1 - mu)^6,
 //    0, 1)
 [ForceInline] func metalFresnel(material: Material, v_dot_h: float) -> float3 {
+    return metalFresnel(material.albedo, material.specular_tint, v_dot_h);
+}
+[ForceInline] func metalFresnel(albedo: float3, specular_tint: float3, v_dot_h: float) -> float3 {
     let mu_h: float = min(abs(v_dot_h), 1.0f);
     let grazing: float = (1.0f - mu_h) * (1.0f - mu_h);
-    let edge: float3 = material.albedo + (1.0f - material.albedo) * (7776.0f / 16807.0f);
-    return clamp(material.albedo + (1.0f - material.albedo) * grazing * grazing * (1.0f - mu_h)
-        - (1.0f - material.specular_tint) * edge * mu_h * grazing * grazing * grazing * (823543.0f / 46656.0f),
+    let edge: float3 = albedo + (1.0f - albedo) * (7776.0f / 16807.0f);
+    return clamp(albedo + (1.0f - albedo) * grazing * grazing * (1.0f - mu_h)
+        - (1.0f - specular_tint) * edge * mu_h * grazing * grazing * grazing * (823543.0f / 46656.0f),
         float3(0.0f), float3(1.0f));
 }
 
@@ -1132,7 +1135,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let n_i: float3 = facing(n, v);
     let coat_frame: CoatFrame = coatFrame(material, n_i);
     let coat_h: float3 = select(float3(0.0f), coat_frame.normal, coatUsed() && material.coat > 0.0f);
-    return lobeWeights(in_dir, v, n_i, facetsAt(in_dir, n_i, n_i, coat_h, material, coat_frame), n_i, coat_h, anisotropicFrame(material, n_i),
+    // A metal's F without what it regains, by which a guide's albedo would pass 1
+    return weightsOf<false>(in_dir, v, n_i, facetsAt(in_dir, n_i, n_i, coat_h, material, coat_frame), n_i, coat_h, anisotropicFrame(material, n_i),
         sheenProfile(v, n_i, material), coat_frame, material, eta_i, eta_o);
 }
 
@@ -1430,6 +1434,11 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 [CudaDeviceExport] public func lobeWeights(in_dir: float3, v: float3, n_i: float3, facets: Facets,
     ggx_n: float3, coat_n: float3, frame: AnisotropicFrame, sheen_profile: SheenProfile, coat_frame: CoatFrame,
     HELD_MAT material: Material, eta_i: float, eta_o: float) -> Weights {
+    return weightsOf<true>(in_dir, v, n_i, facets, ggx_n, coat_n, frame, sheen_profile, coat_frame, material, eta_i, eta_o);
+}
+[ForceInline] func weightsOf<let REGAINS: bool>(in_dir: float3, v: float3, n_i: float3, facets: Facets,
+    ggx_n: float3, coat_n: float3, frame: AnisotropicFrame, sheen_profile: SheenProfile, coat_frame: CoatFrame,
+    HELD_MAT material: Material, eta_i: float, eta_o: float) -> Weights {
     let h: float3 = facets.h;
     let coat_h: float3 = facets.coat_h;
     // r = glossR
@@ -1477,11 +1486,10 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     if (material.metallic > 0.0f && !brushedMetal(material)) {
         // One least roughness for the lobe and its mean, or what 1 - G1_l rounds to near a mirror is multiplied by 1e8
         let least: float = max(material.roughness, 0.01f);
-        round = float2(least, 1.0f / metalLossMean(least));
-        let F: float3 = metalMean(material);
-        let rough: float = material.roughness;
-        let q: float = 1.26f - 0.541f * rough * rough * rough / (1.0f + rough * (1.4f * rough - 1.6f));
-        rebound = material.metallic * F * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
+        let sent: float4 = closuresRebound(least, select(0.0f, material.coat, coatUsed()), dot(n_i, v), material.metallic,
+            material.albedo, material.specular_tint);
+        rebound = sent.xyz;
+        round = float2(least, sent.w);
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let layered: bool = coat_frame.ior > 0.0f || sheen_profile.on;
@@ -1509,7 +1517,13 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         coated = facetWeights(drawn_half, coatLayer(in_dir, v, n_i, coat_n, coat_frame, sheen_profile.row, material, eta_i,
             eta_o), layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
     }
-    return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
+    var F: float3 = leaving.F;
+    // What a rough metal regains goes past the chances, which need none of it: 0.15 of the first bounce's own lobe at most,
+    // it lies where that lobe is drawn and nowhere else
+    if (REGAINS && round.x > 0.1f && round.x < 0.75f)
+        F += closuresRegained(round.x, select(0.0f, material.coat, coatUsed()), dot(n_i, v), dot(n_i, reflect(in_dir, ggx_n)),
+            leaving.v_dot_h, material.metallic, material.albedo, material.specular_tint) * drawn_layer.metal * lit * scale;
+    return Weights(leaving.v_dot_h, leaving.refracted, F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
         sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, round,
         drawn.translucent_weight, leaving.onward, leaving.brushed, select(r, -1.0f, behind), over, facets.mean);
@@ -1665,11 +1679,11 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
     }
 #endif
-    // A round metal's rebounces in front: + rebound * loss(l) / mean
+    // A round metal's rebounces in front: + rebound * (1 - S(l)) * loss(l) / mean
     if (!through && w.round.y > 0.0f) {
         var lit: float3 = float3(1.0f);
         if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, w.mean, coldCopy(material));
-        f += w.rebound * lit * (w.round.y * metalLoss(w.round.x, dot(n_i, l)) / side);
+        f += w.rebound * lit * (closuresRest(w.round.x, select(0.0f, material.coat, coatUsed()), w.round.y, dot(n_i, l)) / side);
     }
     return f / w.p_diffuse;
 }
@@ -1897,8 +1911,11 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // clamp(F, 0, 1) within 0.0164 of F_metal's own mean for specular_tint in [0, 1], at near black zero-tint metal
 // => F = clamp(albedo + (1 - albedo) / 21 - (1 - specular_tint) * edge * 823543 / 5878656, 0, 1)
 [ForceInline] func metalMean(material: Material) -> float3 {
-    return clamp(material.albedo + (1.0f - material.albedo) / 21.0f - (1.0f - material.specular_tint)
-        * (material.albedo + (1.0f - material.albedo) * (7776.0f / 16807.0f)) * (823543.0f / 5878656.0f),
+    return metalMean(material.albedo, material.specular_tint);
+}
+[ForceInline] func metalMean(albedo: float3, specular_tint: float3) -> float3 {
+    return clamp(albedo + (1.0f - albedo) / 21.0f - (1.0f - specular_tint)
+        * (albedo + (1.0f - albedo) * (7776.0f / 16807.0f)) * (823543.0f / 5878656.0f),
         float3(0.0f), float3(1.0f));
 }
 
@@ -1915,6 +1932,52 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 [ForceInline] func metalLossMean(r: float) -> float {
     return r * r * r * r * (167.8618f + r * (-194.8177f + 71.6514f * r))
         / (1.0f + r * (10.8334f + r * (-30.3819f + 46.0889f * r)));
+}
+
+// S of lobeWeights by metalNear * metalShare, fitted to light walked between Smith's microfacets of roughness 0.1 to 1: none
+// up to 0.1, where facets lose 0.0005 of the light, nor from 0.75 on, where its draws would weigh too unevenly; none straight
+// on, where that light spreads; nor under a whole coat, whose metalUnder is fitted to light going all around
+[ForceInline] func metalNear(r: float, coat: float) -> float {
+    return clamp(min(10.0f * r - 1.0f, 3.0f - 4.0f * r), 0.0f, 1.0f) * (1.0f - clamp(coat, 0.0f, 1.0f));
+}
+[ForceInline] func metalShare(r: float, mu_n: float) -> float {
+    let t: float = 1.0f - clamp(mu_n, 0.0f, 1.0f);
+    return t * (1.125f + 1.516f * r - t * (0.28f + 2.643f * r));
+}
+// k of lobeWeights toward cosine mu, a fit for roughness 0.1 to 0.75 by which white returns 0.9990 to 1.0011
+[ForceInline] func metalRegained(r: float, mu_n: float) -> float {
+    let a: float4 = float4(0.2039f, 2.48855f, -4.65945f, -1.29188f) + r * (float4(1.27492f, -6.91887f, 67.1504f, -90.4894f) + r * (
+        float4(-3.10616f, 2.91259f, -40.4795f, -148.415f) + r * float4(2.95414f, 6.06006f, -20.9345f, 270.188f)));
+    let b: float = 6.10504f + r * (5.77111f + r * (280.253f - 285.571f * r));
+    let mu: float = clamp(mu_n, 0.0f, 1.0f);
+    let y: float = mu / (mu + 2.3f * r * r);
+    return metalShare(r, mu_n) * (1.0f - y) * (a.x + y * (a.y + y * (a.z + y * (a.w + y * b))));
+}
+// color / F of lobeWeights by F, a metal's mean: q sums up what further bounces add
+[ForceInline] func metalSent(F: float3, rough: float) -> float3 {
+    let q: float = 1.26f - 0.541f * rough * rough * rough / (1.0f + rough * (1.4f * rough - 1.6f));
+    return 0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q));
+}
+// A round metal's rebound and 1 / mean, of roughness r, 0.01 at least, under coat, seen at cosine mu_v. This and the two
+// below stand out of line and take numbers alone: a program holds the lobes many times and few surfaces are metal
+[noinline] func closuresRebound(r: float, coat: float, mu_v: float, metallic: float, albedo: float3, specular_tint: float3) -> float4 {
+    let near: float = metalNear(r, coat);
+    let F: float3 = metalMean(albedo, specular_tint);
+    // The fit is what metalShare takes of metalLossMean
+    return float4(metallic * F * metalSent(F, r) * (1.0f - near * metalShare(r, mu_v)), 1.0f / (metalLossMean(r)
+        * (1.0f - near * (0.73752f + r * (-1.37471f + r * (1.76059f - 0.76594f * r))))));
+}
+// What a rough one regains toward cosine mu_l by a microfacet at v_dot_h, over what its layers pass
+[noinline] func closuresRegained(r: float, coat: float, mu_v: float, mu_l: float, v_dot_h: float, metallic: float,
+    albedo: float3, specular_tint: float3) -> float3 {
+    // A dark specular_tint takes most at the flat angles light goes from facet to facet by, where F(h) may take little
+    let dark: float3 = clamp(1.0f - specular_tint, 0.0f, 1.0f);
+    return metallic * metalSent(metalMean(albedo, specular_tint), r) * (metalNear(r, coat) * metalRegained(r, mu_v))
+        * metalRegained(r, mu_l) * (1.0f - dark * dark) * metalFresnel(albedo, specular_tint, v_dot_h);
+}
+// (1 - S(l)) * loss(l) * over_mean
+[noinline] func closuresRest(r: float, coat: float, over_mean: float, mu_l: float) -> float {
+    return over_mean * (1.0f - metalNear(r, coat) * metalShare(r, mu_l)) * metalLoss(r, mu_l);
 }
 
 // What the coat's inner face of IOR n returns of the base's diffuse light
