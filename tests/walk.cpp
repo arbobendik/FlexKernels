@@ -88,7 +88,8 @@ static bool veils = false, veils_alone = false; static uint32_t shadow_kind = 30
 bool fcptVeiledUsed() { return veils; }
 static float bumps = 0;  // The angle a normal map leans every normal by, to +x or away from it by chance
 static bool flattened = false;  // As before the groove: walk-cpu bumps before
-bool fcptReliefUsed() { return bumps != 0 && !flattened; }
+static bool map_grooved = false;  // Whether a mesh's mapped normal paints a relief, too
+bool fcptReliefUsed() { return (bumps != 0 || map_grooved) && !flattened; }
 // Shapes that shadow rays pass by: a light past one is its light sample's alone to the kinds of rays that meet it, past its
 // own glow the paths'; and all to a lamp casting none
 static bool shadowless = false, lamp_unshadowed = false;
@@ -172,10 +173,10 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
 // A mesh's normal mapped as a host maps it, the same to its paths and to SMS: tilted along x by map_amp sin(map_freq x),
 // by map_tilt and by map_len per unit of the length of the segment arriving past 1, as a bump's step grows; none at
 // map_amp 0
-static float map_amp = 0, map_freq = 0, map_tilt = 0, map_len = 0;
+static float map_amp = 0, map_freq = 0, map_tilt = 0, map_len = 0; static bool map_flat = false;  // Flat where it would lean to +x
 bool fcptManifoldNormalUsed() { return true; }
 static V mappedRaw(V p, float length) {
-    return V(-map_amp * sinf(map_freq * p.x) - map_tilt - map_len * (length - 1), 0, 1);
+    return V(-map_amp * (map_flat ? fmaxf(sinf(map_freq * p.x), 0) : sinf(map_freq * p.x)) - map_tilt - map_len * (length - 1), 0, 1);
 }
 Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit hit, float length) {
     if (map_amp == 0 || hit.instance_index != MESH_INST) return Matrix<float, 4, 4>(0.0f);
@@ -185,7 +186,7 @@ Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit hit, float length) {
     const float face = e1.x * e2.y - e1.y * e2.x < 0 ? -1 : 1;  // On the side the triangle faces
     const V n = scaled(mappedRaw(p, length), face * inv);
     const auto d = [&](V raw) { return scaled(raw - scaled(n, dotv(n, raw)), face * inv); };  // Of the unit normal
-    const V dx = d(V(-map_amp * map_freq * cosf(map_freq * p.x), 0, 0)), dl = d(V(-map_len, 0, 0));
+    const V dx = d(V(map_flat && sinf(map_freq * p.x) <= 0 ? 0 : -map_amp * map_freq * cosf(map_freq * p.x), 0, 0)), dl = d(V(-map_len, 0, 0));
     return Matrix<float, 4, 4>(n.x, n.y, n.z, 0, dx.x * e1.x, dx.y * e1.x, dx.z * e1.x, 0, dx.x * e2.x,
         dx.y * e2.x, dx.z * e2.x, 0, dl.x, dl.y, dl.z, 0);
 }
@@ -198,8 +199,9 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const Tri& tr = mesh[hit.triangle_index];
         const V ng = scaled(normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0])), mesh_mirrored ? -1 : 1);
         const Vector<float, 4> mapped = HookScene_manifoldNormal_0(hit, hit.distance).rows[0];
-        const V ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z) : normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
+        const V even = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y)), ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z) : even;
         Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        if (map_grooved && !(ns.x == even.x && ns.y == even.y && ns.z == even.z)) surface.relief_n = even;  // As a host's, none where flat
         if (mesh_halved && tr.p[0].x < 0) surface.material.ior = 1.2f;
         if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
         if (hit.triangle_index == mesh_light) surface.material.emissive = scaled(ONE, 5);
@@ -3536,6 +3538,17 @@ int main(int argc, char** argv) {
         check("mapped normal waving along x", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
         map_amp = 1e-6f, map_len = 2, sun_row = 1;
         check("mapped normal tilted by the length arriving", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
+        map_grooved = true, map_amp = 0.5f, map_len = 0, map_freq = 8, sun_row = 0, mesh_mat.roughness = 0.05f;
+        check("grooves of a mapped normal, rough glass", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17);
+        // Waves flat where they would lean to +x, which show no groove there: 0.151 by 2^23 rays
+        map_flat = true, mesh_mat.roughness = 0;
+        check("grooves of a normal mapped flat in places", V(-0.05f, 0, 0.5f), V(0, 0, -1), 1, 1 << 17, false, false, 0.151);
+        // A guard: off a mirror's back, whose normals look away, all leaning one way and seen from the other, so that the side they
+        // paint shows itself to three quarters of what a flat one would
+        map_flat = false; const Material glass = mesh_mat; mesh_mat = lambert(1, 0), mesh_mat.metallic = 1, mesh_mat.roughness = 0.1f, map_amp = 1e-6f, map_tilt = -0.3f;
+        cdf = false, sun_rad = 0, lamp_sampled = true, lamp_pos = V(-1.84f, 0, 0.7f), lamp_radius = 0.1f, lamp_glow = 100;
+        check("grooves of a mapped normal, a mirror's back", V(0, 0, 0.3f), V(0, 0, -1), 1, 1 << 17);
+        mesh_mat = glass, cdf = true, sun_rad = 50, lamp_sampled = map_grooved = false, lamp_pos = LAMP, lamp_radius = lamp_glow = map_tilt = 0;
         // A map so fine that its solutions lie under 1e-4 of their distance apart: all the light of a sheet of 8 waves, off
         // to the side where they turn it to the sun
         const float half = 6e-4f, wave = 1.5e-4f, aside = 0.2f;
