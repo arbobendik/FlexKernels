@@ -1084,6 +1084,28 @@ static void sameMixed(int& failed) {
     lamp_radius = lamp_glow = 0, lamp_sampled = false, cdf = true, sky = 1;
 }
 
+// Under a wide lamp overhead a ball of half matte, half rough metal is as bright by light samples and rays together as by rays
+// alone, resampled too
+static void metalMixed(int& failed) {
+    Material metal = lambert(1, 0);
+    metal.metallic = 1, metal.roughness = 0.7f;
+    fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight, closure_count = 2;
+    closure_mats[0] = lambert(1, 0), closure_mats[1] = metal, closure_weights[0] = closure_weights[1] = 0.5f;
+    sky = 0, cdf = false, bounces = 6, camera_fog = {ZERO, ZERO}, lamp_radius = 1.5f, lamp_glow = 1;
+    scene = {{ZERO, 1, false, metal, 1, false, {ZERO, ZERO}}};
+    double lit[3], se[3];
+    for (int way = 0; way < 3; way++) {
+        lamp_sampled = way > 0, resampled = way > 1, summing = !resampled;
+        lit[way] = furnace("matte and rough metal", V(1.4f, 0, 0), ZERO, 0.01f, NAN, failed), se[way] = furnace_se;
+    }
+    for (int way = 1; way < 3; way++) {
+        const bool ok = fabs(lit[way] - lit[0]) < 4 * hypot(se[way], se[0]);
+        failed += !ok;
+        printf("  light samples and rays over rays alone%s: %.4f%s\n", way > 1 ? ", resampled" : "", lit[way] / lit[0], ok ? "" : "  FAILED");
+    }
+    resampled = summing = lamp_sampled = false, closure_count = 0, lamp_radius = lamp_glow = 0, cdf = true, sky = 1;
+}
+
 // Skin, fog of it, a body that only absorbs and glass of two tints, a white sky about them, seen through a ball of glass that
 // parts light: as through one that parts none, for no tint and no medium is another past it, but for what the ball itself
 // reflects, of its index at each wavelength, some 0.013 more of blue. A body that stops all light tells that share
@@ -1799,7 +1821,7 @@ static void thinGlass(int& failed) {
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
-    if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "crossed")) return crossedKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
@@ -4406,6 +4428,7 @@ int main(int argc, char** argv) {
         sky = 1, subsurface = seen = resampled = summing = false;
     }
     sameMixed(failed);
+    metalMixed(failed);
     behindParting(failed);
     hiddenKinds(failed);
     widelyScattered(failed);
