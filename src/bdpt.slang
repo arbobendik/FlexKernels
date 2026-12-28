@@ -923,6 +923,11 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     } else if (!lamp || shape != 3u) {
         random_dir = bundlePoint(2.0f * drawPair(shared, NOISE_BDPT_DIR), bundle.y, random_dir, BDPT_SPREAD);
     }
+    // An aimed lamp's rays all lead from its centre, as its light samples aim there: a ball's along its normals, a soft one's
+    // and a spot's from their disk's middle, by the densities of rays from all over it
+    let aimed: bool = lamp && (shape == 0u || shape == 3u) && scene.lampAimed(leaf.y);
+    if (aimed && shape == 0u) random_dir.x = 0.0f;
+    if (aimed && shape == 3u) random_uv.x = 0.0f;
     // Cosine about the emitting normal: cos = sqrt(1 - u), PDF = cos / (PI spread), u below the spread
     var cos_light: float = sqrt(1.0f - random_dir.x);
     let local: float3 = float3(sqrt(random_dir.x) * cos(2.0f * PI * random_dir.y), cos_light,
@@ -970,8 +975,9 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
             // omega onto the sphere: PDF_area * PDF_direction = 1 / (4 PI r^2) * 4 PI / Omega * cos / PI, the sphere's
             // in the cone
             dir = bdptCone(cone, shared, bundle.y, drawPair(address, NOISE_DIR_1));
-            let across: float2 = bdptConcentric(bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y,
+            var across: float2 = bdptConcentric(bundlePoint(2.0f * drawPair(shared, NOISE_CAMERA_X), bundle.y,
                 random_uv, 0.5f * BDPT_ARC));
+            if (aimed) across.x = 0.0f;
             cos_light = sqrt(max(1.0f - across.x, 0.0f));
             normal = tangentToWorld(float3(sqrt(across.x) * cos(2.0f * PI * across.y), cos_light,
                 sqrt(across.x) * sin(2.0f * PI * across.y)), dir);
