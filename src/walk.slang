@@ -2971,7 +2971,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
         if (scene.reliefUsed()) {
             // The other sides of the faces' grooves are the paths', but of a light that none meets, nor a light sample at the
             // last face (neeDecision, by the normal light samples set out along, as a path's), for which the painted ones stand
-            surf_p.relief_n = sh.smooth_n; painted *= reliefLeaving(surf_p, wi_x, sh.wo_p);
+            facingRay(surf_p, wi_x); surf_p.relief_n = sh.smooth_n; painted *= reliefLeaving(surf_p, wi_x, sh.wo_p);
             reliefMet(surf_p, wi_x, true, true);
             if (i + 1u == c.k && !(unmet && !(surf_p.material.roughness > 0.0f
                 && neeDecision(surf_p.material, dot(surf_p.relief_n, sh.v_p), sh.eta.x, sh.eta.y)))) f *= painted;
