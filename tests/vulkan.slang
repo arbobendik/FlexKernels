@@ -14,6 +14,7 @@ export public bool fkTranslucencyUsed() { return true; }
 export public bool fkCoatUsed() { return true; }
 export public bool fkMixedMetalUsed() { return true; }
 export public bool fkCoatTintUsed() { return true; }
+export public bool fkCoatPartUsed() { return true; }
 // Nor any closures: no surface of the test's has two or more
 export public Material fkClosureMaterial(uint offset, uint k) { Material material = {}; return material; }
 export public float fkClosureWeight(uint offset, uint k) { return 0.0f; }

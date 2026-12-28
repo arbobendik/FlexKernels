@@ -485,6 +485,7 @@ extern public bool fkTranslucencyUsed();
 extern public bool fkCoatUsed();
 extern public bool fkMixedMetalUsed();
 extern public bool fkCoatTintUsed();
+extern public bool fkCoatPartUsed();
 #define ON_SPIRV(NAME) case spirv: return NAME();
 #else
 #define ON_SPIRV(NAME)
@@ -503,9 +504,11 @@ FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COA
     default: return false;
     }
 }
-// Whether some coat's tint isn't white: without one nothing of a tint's ways is compiled, each block of theirs being an if
-// of the mark alone
+// Whether some coat's tint isn't white, whether some coat's weight is between 0 and 1, and either: without them nothing
+// of a tint's ways and of a coat's own two parts is compiled, each block of theirs being an if of the mark alone
+FEATURE(coatPartUsed, ON_SPIRV(fkCoatPartUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT_PART\n#define FK_COAT_PART true\n#endif\n", "(FK_COAT_PART)"), ON_WGSL("(COAT)"))
 FEATURE(coatTintUsed, ON_SPIRV(fkCoatTintUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT_TINT\n#define FK_COAT_TINT true\n#endif\n", "(FK_COAT_TINT)"), ON_WGSL("(COAT)"))
+FEATURE(coatApartUsed, ON_SPIRV(fkCoatTintUsed() || fkCoatPartUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT_APART\n#define FK_COAT_APART (FK_COAT_TINT || FK_COAT_PART)\n#endif\n", "(FK_COAT_APART)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
 FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
@@ -977,10 +980,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let tint: float3 = material.coat_tint;
     return coatTintUsed() && (tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f);
 }
-// Whether a tinted coat leaves a part of the surface bare
+// Whether a coat leaves a part of the surface bare
 [ForceInline] func parted(material: Material) -> bool {
-    return tinted(material) && material.coat > 0.0f && material.coat < 1.0f;
+    return coatPartUsed() && material.coat > 0.0f && material.coat < 1.0f;
 }
+// Whether a coat needs more than one number for its base
+[ForceInline] func apart(material: Material) -> bool { return tinted(material) || parted(material); }
 
 // coat_tint is what is left of light that comes in and leaves straight (OpenPBR 3.4.2), so at a cosine w within the
 // coat one crossing leaves coat_tint^(1 / (2 w)): of light along v, from a medium of IOR eta, bent by the coat's own
@@ -1102,7 +1107,7 @@ struct TintInside { float3 leaves; float3 back; }
         }
         // A tint that isn't white over a diffuse and its gloss, not over metal or glass: once in place of coat_tint
         // diffuse: once * sum_k (albedo * back)^k * leaves = once * leaves / (1 - albedo * back), tintInside's two
-        if (coatTintUsed()) { if (!behind && tinted(material)) {
+        if (coatApartUsed()) { if (!behind && apart(material)) {
             parts.beside = under;
             parts.across = crossed;
         } }
@@ -1157,12 +1162,12 @@ struct TintInside { float3 leaves; float3 back; }
     var below: float3 = float3(0.0f);
     var down: float3 = float3(0.0f);
     // Toward a view from under a leaning coat's horizon, which meets no coat, the bare part keeps its share
-    if (coatTintUsed()) { if (parted(material)) bare = float3(1.0f - material.coat); }
-    if (coatTintUsed()) { below = layer.diffuse; down = layer.down; }
+    if (coatPartUsed()) { if (parted(material)) bare = float3(1.0f - material.coat); }
+    if (coatApartUsed()) { below = layer.diffuse; down = layer.down; }
     if (layered) {
         let crossed: float3 = select(float3(1.0f), material.coat_tint * material.coat_tint, coatUsed() && material.coat > 0.0f);
-        if (coatTintUsed()) {
-            let own: bool = tinted(material) && parts.across.x >= 0.0f;
+        if (coatApartUsed()) {
+            let own: bool = apart(material) && parts.across.x >= 0.0f;
             // Before clear, whose terms it shares
             if (!own) again = layerAgain(half.F_dielectric * half.G1_l * crossed, half.over);
             if (material.transmission > 0.0f) clear = layerAgain(half.F_dielectric * crossed, half.over);
@@ -1203,7 +1208,7 @@ struct TintInside { float3 leaves; float3 back; }
     let received: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
         * (1.0f - half.F_dielectric * half.G1_l) * again * scale;
     var diffuse_weight: float3 = received * layer.diffuse;
-    if (coatTintUsed()) diffuse_weight = received * below;
+    if (coatApartUsed()) diffuse_weight = received * below;
     var translucent_weight: float3 = float3(0.0f);
     let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * (1.0f - half.F_dielectric) * clear
         * scale * layer.through;
@@ -1218,7 +1223,7 @@ struct TintInside { float3 leaves; float3 back; }
     var share: float = select(0.0f, translucentShare(material), translucencyUsed());
     if (share > 0.0f) {
         translucent_weight = received * layer.down;
-        if (coatTintUsed()) translucent_weight = received * down;
+        if (coatApartUsed()) translucent_weight = received * down;
         // Its two sides' weights by translucentShare, a round metal's rebounces in front alone
         let back: float = max(rgb_to_greyscale(translucent_weight), 0.0f) * share;
         diffuse_component = max(rgb_to_greyscale(diffuse_weight), 0.0f) * (1.0f - share) + rgb_to_greyscale(rebound_weight)
@@ -1358,7 +1363,7 @@ func layersPass(mu: float, mu_c: float, shown: float, HELD row: SheenRow, HELD m
         let gloss: float2 = glossReturn(r, alpha, mu);
         var over: float3 = float3(1.0f);
         if (row.on) over = sheenPass(gloss.y, row, material);
-        if (coatTintUsed()) {
+        if (coatPartUsed()) {
             if (coat_frame.ior > 0.0f) over *= 1.0f - select(material.coat, 1.0f, whole)
                 * glossReturn(coatR(coat_frame), coat_frame.alpha, gloss.y).x;
         } else if (coat_frame.ior > 0.0f) over *= 1.0f - material.coat * glossReturn(coatR(coat_frame), coat_frame.alpha, gloss.y).x;
@@ -1395,7 +1400,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
 // Where the coat's inner, which coatFace leaves 0, is 1: of a coat over a part of the surface its coated part's alone
 [noinline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
     var whole: bool = false;
-    if (coatTintUsed()) whole = coat_frame.inner == 1.0f;
+    if (coatPartUsed()) whole = coat_frame.inner == 1.0f;
     let row: SheenRow = sheenRow(material);
     let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
     let even: float2 = evenAlphas(anisotropicFrame(material, n_i), material.roughness * material.roughness);
@@ -1411,7 +1416,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
             for (var j: uint = 0u; j < 4u; j++)
                 coat += 0.25f * coatReturn(mu * upright + lean * LEAN_COSINES[j], mu, material, coat_frame);
         } else if (coat_frame.ior > 0.0f) coat = coatReturn(mu, mu, material, coat_frame);
-        if (coatTintUsed()) { if (whole) coat.x /= material.coat; }
+        if (coatPartUsed()) { if (whole) coat.x /= material.coat; }
         mean += LAYER_WEIGHTS[i] * layersLeave(past * (1.0f - coat.x), coat, mu, r, select(even.x, even.y, (i & 1u) != 0u),
             row, material, coat_frame, whole);
     }
@@ -1464,7 +1469,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     var above: float3 = float3(1.0f);
     var over: float3 = float3(1.0f);
     var coated: float3 = float3(1.0f);
-    if (coatTintUsed()) {
+    if (coatPartUsed()) {
         over = w.over;
         bared = layered && !(w.gloss < 0.0f) && parted(material);
         if (bared) {
@@ -1476,7 +1481,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     if (layered && !(r > 0.0f)) {
         // A matte under a coat or a sheen alone
         if (!(w.gloss < 0.0f) && (!coatUsed() || !(material.coat > 0.0f) || !(rgb_to_greyscale(material.sheen) > 0.0f))) {
-            if (coatTintUsed()) { if (bared) return over + w.mean; }
+            if (coatPartUsed()) { if (bared) return over + w.mean; }
             return w.over / w.mean;
         }
     }
@@ -1500,7 +1505,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
         var coat: float2 = float2(0.0f);
         let row: SheenRow = sheenRow(material);
         if (row.on && coat_frame.ior > 0.0f) coat = coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame);
-        if (coatTintUsed()) {
+        if (coatPartUsed()) {
             if (bared) coat.x /= material.coat;
             coated = layersLeave(over, coat, mu, r, toward, row, material, coat_frame, bared);
             if (!bared) return coated / w.mean;
@@ -1511,7 +1516,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
         } else return layersLeave(w.over, coat, mu, r, toward, row, material, coat_frame, false) / w.mean;
     }
     let even: float2 = evenAlphas(frame, alpha);
-    if (coatTintUsed()) {
+    if (coatPartUsed()) {
         let left: float = (1.0f - glossReturn(r, toward, mu).x)
             / (1.0f - 0.5f * (glossMean(r, even.x) + glossMean(r, even.y)));
         if (bared) return coated + w.mean * left;
@@ -1722,7 +1727,7 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
     var parts: CoatParts = CoatParts(float3(0.0f), float3(-1.0f), float3(1.0f), float3(1.0f));
     let drawn_layer: CoatLayer = coatLayer(in_dir, v, n_i, coat_h, coat_frame, sheen_profile.row, material, eta_i, eta_o,
         parts);
-    if (coatTintUsed()) { if (layered && !behind) partsToward(in_dir, n_i, h, material, eta_i, parts); }
+    if (coatApartUsed()) { if (layered && !behind) partsToward(in_dir, n_i, h, material, eta_i, parts); }
     // What layers pass of a round metal toward l; a stretched one's is known only where its facets let the light go
     let under: bool = metalLayered(material, behind) && !brushedMetal(material);
     var lit: float3 = float3(1.0f);
@@ -1736,7 +1741,7 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
         if (layered && !behind) over = layersOver(reflect(in_dir, ggx_n), n_i, sheen_profile.row, material, coat_frame);
         if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, coldCopy(material));
         var leaving_parts: CoatParts = parts;
-        if (coatTintUsed()) { if (layered && !behind) partsToward(in_dir, n_i, ggx_n, material, eta_i, leaving_parts); }
+        if (coatApartUsed()) { if (layered && !behind) partsToward(in_dir, n_i, ggx_n, material, eta_i, leaving_parts); }
         leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level,
             select(over, float3(1.0f), behind), layered), drawn_layer, leaving_parts, layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
     }
@@ -1750,7 +1755,7 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
     // = weight * (1 - b) / M * (coated + M * b / (1 - b) * bare)
     var diffuse_weight: float3 = drawn.diffuse_weight;
     var mean: float3 = facets.mean;
-    if (coatTintUsed()) { if (parted(material) && !behind && material.metallic < 1.0f && mean.x > 0.0f) {
+    if (coatPartUsed()) { if (parted(material) && !behind && material.metallic < 1.0f && mean.x > 0.0f) {
         let coated_share: float3 = max(1.0f - drawn.mean, float3(BIAS));
         diffuse_weight *= coated_share / mean;
         mean *= drawn.mean / coated_share;
@@ -1929,7 +1934,7 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
             if (layered_mean) straight.over = layersOver(n_i, n_i, sheenRow(material), material, coatFace(material, n_i));
             uneven = layersLight(straight, n_i, n_i, 1.0f, material) - 1.0f;
             // coated + M * b / (1 - b) * bare over what it is for coated = M and bare = 1
-            if (coatTintUsed()) { if (layered_mean && !(w.gloss < 0.0f) && parted(material)) {
+            if (coatPartUsed()) { if (layered_mean && !(w.gloss < 0.0f) && parted(material)) {
                 var coat_frame: CoatFrame = coatFace(material, n_i);
                 coat_frame.inner = 1.0f;
                 uneven = (uneven + 1.0f) / (w.mean + layersMean(w.gloss, n_i, coldCopy(material), coat_frame)) - 1.0f;
@@ -2656,7 +2661,7 @@ struct Toward {
     // The gloss between material.ior and 1, as vertexEta's; a metal whole has none
     let whole: bool = material.metallic >= 1.0f;
     // Of a coat over a part of the surface its coated part's alone, as a whole coat's (layersLightSlow)
-    if (coatTintUsed()) {
+    if (coatPartUsed()) {
         var covered: CoatFrame = coat_frame;
         if (!whole && parted(material)) covered.inner = 1.0f;
         if (layeredBy(material, coat_frame) && (whole || material.transmission < 1.0f))
