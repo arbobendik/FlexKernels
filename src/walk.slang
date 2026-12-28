@@ -106,8 +106,8 @@ static const float MANIFOLD_FOLD = 1e-20f;
 // 2 s = 4 w off or more. Any other place may have none; trials and solver refuse it alike, and paths bring it whole
 static const float MANIFOLD_NOISE = 2.3841858e-7f;
 static const float MANIFOLD_APART = 0.5f;
-// The step left changes det J, the light's inverse, by no more than this share, within its facet, as the next one has a det J
-// of its own; unless C falls no further
+// The step left changes det J, the light's inverse, by no more than this share; one that leads out of its facet is taken
+// first, as the next one has a det J of its own. Or C falls no further
 static const float MANIFOLD_SETTLED = 9.765625e-4f;
 static const float MANIFOLD_ULPS = 9.5367432e-7f;
 // 2^-20, a ray's ends off a face (offFace)
@@ -2575,6 +2575,7 @@ func manifoldDoubt(k: uint, HELD st: ManifoldStep, dist: float, sway: float) -> 
     var saved: ManifoldPoint[MANIFOLD_CHAIN]; var saved_dist: float[MANIFOLD_CHAIN];
     var tol2: float = 0.0f; var thin: bool = false; var settled: bool = false; var chain_scale: float = 1.0f;
     var still: bool = false; var floored: bool = false; // Whether c's step is within w, and the last one was and left C as it was
+    var asked: bool = false; // Whether a step left was small enough, and taken only as it leads out of its facet
     for (var iter: uint = 0u; iter <= MANIFOLD_MAX_ITER; iter++) {
         var solvable: bool = true;
         if (moved) {
@@ -2599,10 +2600,11 @@ func manifoldDoubt(k: uint, HELD st: ManifoldStep, dist: float, sway: float) -> 
                 if (i > 0u && steps[i].d1 < min_d1) thin = true;
             }
             let change: float = abs(det_area - before) / min(abs(det_area), abs(before));
-            settled = solvable && change * (left + blur) <= MANIFOLD_APART && (floored || (within && change * left <= MANIFOLD_SETTLED));
+            settled = solvable && change * (left + blur) <= MANIFOLD_APART && (floored || ((within || asked) && change * left <= MANIFOLD_SETTLED));
+            asked = asked || (solvable && err2 < tol2 && change * left <= MANIFOLD_SETTLED);
         }
         if (err2 < tol2 && facing && settled) return true;
-        if (iter == MANIFOLD_MAX_ITER || (thin && iter >= MANIFOLD_THIN_ITER) || !solvable) return false;
+        if (iter == MANIFOLD_MAX_ITER || (thin && iter >= MANIFOLD_THIN_ITER + uint(asked)) || !solvable) return false;
         for (var i: uint = 0u; i < c.k; i++) { saved[i] = c.hits[i]; saved_dist[i] = c.dist[i]; }
         var projected: bool = true;
         var origin: float3 = x; var surface: bool = x_is_surface; var own: Hit = noHit();
@@ -2625,7 +2627,7 @@ func manifoldDoubt(k: uint, HELD st: ManifoldStep, dist: float, sway: float) -> 
         }
         var next_err2: float; var next_facing: bool;
         moved = projected && manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, next_err2, next_facing);
-        floored = moved && still && next_err2 >= err2 && next_err2 < tol2; moved = moved && (floored || next_err2 < err2);
+        floored = moved && still && next_err2 >= err2 && next_err2 < tol2; moved = moved && (floored || next_err2 < err2 || (asked && next_err2 < tol2));
         if (moved) { err2 = next_err2; facing = next_facing; beta = min(1.0f, 2.0f * beta); }
         else {
             for (var i: uint = 0u; i < c.k; i++) { c.hits[i] = saved[i]; c.dist[i] = saved_dist[i]; }
