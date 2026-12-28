@@ -204,17 +204,17 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
     var terms: float3[6];
     var pdfs: float[6];
-    if ((fullTarget() && surfaceClosureCount(faced) >= 2u)) {
-        var density: float;
-        var rough: bool;
-        mixLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
-            wavelength, refracted, faced.random_state, terms, pdfs, density, rough);
-    } else {
+    if (!(fullTarget() && surfaceClosureCount(faced) >= 2u)) {
         BSDF(in_dir, out_dir, faced.smooth_n, faced.material, eta.x, eta.y, refracted,
             pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength), faced.random_state,
             terms, pdfs);
         for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
         metalGlossy(faced.material, terms, pdfs);
+    } else {
+        var density: float;
+        var rough: bool;
+        mixLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
+            wavelength, refracted, faced.random_state, terms, pdfs, density, rough);
     }
     var f: float3x3 = float3x3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {

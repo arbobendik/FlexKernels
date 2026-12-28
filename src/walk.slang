@@ -1970,14 +1970,14 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
         let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
         var mix_density: float = 0.0f;
         var rough: bool;
-        if (mixed) {
-            mixLobes(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
-                refracted, surface.random_state, terms, pdfs, mix_density, rough);
-        } else {
+        if (!mixed) {
             rough = bouncesOn(surface.material, eta.x, eta.y);
             BSDF(in_dir, dir, surface.smooth_n, surface.material, eta.x, eta.y, refracted, facets,
                 surface.random_state, terms, pdfs);
             [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) if (i == skip_slot) pdfs[i] = 0.0f;
+        } else {
+            mixLobes(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
+                refracted, surface.random_state, terms, pdfs, mix_density, rough);
         }
         for (var i: uint = 0u; i < 6u; i++) {
             if (pdfs[i] > 0.0f) {
@@ -4485,8 +4485,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // Its bounce by kind, a transparent pass's apart
             if (!straight && !inner) counts = taken(counts, bounceKind(lobe_index, through));
             // Omega = 1 / PDF ~= PI * theta^2 => spread += 2 * sqrt(1 / (PI * PDF)), at most PI; delta lobes keep it
-            if (fullTarget()) spread += select(0.0f, min(2.0f * sqrt(1.0f / (PI * lobe.pdf)), PI), !delta);
             if (refracted && !through) is_inside = !is_inside;
+            if (fullTarget()) spread += select(0.0f, min(2.0f * sqrt(1.0f / (PI * lobe.pdf)), PI), !delta);
             if (absorbs(scene, surface)) {
                 // The glass's behind its face; before it, what the path came through, unknown where it came from behind
                 if (dot(dir, surface.geometry_n) < 0.0f) extinction_in = glassExtinction(material);
