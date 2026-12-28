@@ -201,7 +201,8 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
 [noinline] func bdptTerms(HELD surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3x3 {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    if (bdptRelief() && reliefStops(faced, out_dir)) return float3x3(0.0f);
+    let stops: bool = bdptRelief() && reliefStops(faced, out_dir);
+    if (stops && !coatApart(faced.material)) return float3x3(0.0f);
     let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
     var terms: float3[6];
     var pdfs: float[6];
@@ -212,14 +213,13 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
             wavelength, refracted, faced.random_state, terms, pdfs, density, rough);
     } else {
         BSDF(in_dir, out_dir, faced.smooth_n, faced.material, eta.x, eta.y, refracted,
-            pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength), faced.random_state,
-            terms, pdfs);
+            reliefFacets(faced, in_dir, wavelength), faced.random_state, terms, pdfs);
         for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
         metalGlossy(faced.material, terms, pdfs);
     }
     var f: float3x3 = float3x3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) f[bdptSlotKind(i, refracted)] += terms[i];
+        if (pdfs[i] > 0.0f && !(stops && i != 5u)) f[bdptSlotKind(i, refracted)] += terms[i];  // A coat's over the groove alone
     }
     return f;
 }
@@ -284,7 +284,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
     if (surfaceGroove(faced) == 0.0f) return float3(0.0f);
-    let facets: Facets = pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength);
+    let facets: Facets = reliefFacets(faced, in_dir, wavelength);
     return reliefToward(in_dir, out_dir, faced, wavelength, eta, facets, select(1.0f, density, density > 0.0f),
         density > 0.0f, false, hidden);
 }
@@ -322,6 +322,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     var G: float3;
     var shown: float;
     let grooved: bool = bdptRelief() && reliefShown(faced, in_dir, G, shown, true);
+    if (grooved) reliefCoat(faced.material, G);
     let p: float = clamp(shown, 0.0f, 1.0f);
     var density: float3 = float3(0.0f);
     for (var side: uint = 0u; side < select(1u, 2u, grooved); side++) {
@@ -1084,7 +1085,8 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     let refracted: bool = dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l) <= 0.0f;
     let slot: uint = sampled.lobe - select(0u, 1u, sampled.lobe == LOBE_SHEEN_VELVET)
         - select(0u, 2u, sampled.lobe == LOBE_TOON) - select(0u, 7u, sampled.lobe == LOBE_METAL);
-    if (bdptRelief()) reweigh *= bdptGrooved(scene, surface, camera, camera_other, y.l, o, other, wavelength, !(sampled.pdf > 0.0f),
+    // The lobe of a coat over the groove is the same from either side
+    if (bdptRelief() && !coatAbove(camera.material, sampled.lobe)) reweigh *= bdptGrooved(scene, surface, camera, camera_other, y.l, o, other, wavelength, !(sampled.pdf > 0.0f),
         bdptSlotKind(select(slot, 2u, sampled.lobe == LOBE_METAL), refracted));
     if (!(sampled.pdf > 0.0f)) {
         var turned: float3 = float3(1.0f);
@@ -1457,7 +1459,7 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
     if (bdptHairy(scene, surface)) return hairLight(scene, surface, in_dir, light, competing);
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    let facets: Facets = pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength);
+    let facets: Facets = reliefFacets(faced, in_dir, wavelength);
     var terms: float3[6];
     var pdfs: float[6];
     return towardLobes(false, bdptRelief(), bdptRelief(), false, in_dir, light.dir, faced, wavelength, eta,
@@ -1468,8 +1470,7 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
     is_inside: bool, competing: bool, depth: uint) -> float3 {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    return skySeen(scene, in_dir, dir, faced, wavelength, eta, is_inside, pathFacets(in_dir, faced.smooth_n,
-        faced.material, faced.random_state, wavelength), pdf, competing, depth, 6u);
+    return skySeen(scene, in_dir, dir, faced, wavelength, eta, is_inside, reliefFacets(faced, in_dir, wavelength), pdf, competing, depth, 6u);
 }
 
 // s = 1 at the camera vertex z_t, the last scattering vertex: the light tree's sample and the sky's, each kind of
@@ -2062,7 +2063,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             facets = picked.facets;
             eta = picked.eta;  // The picked closure's own IOR's
         } else {
-            facets = pathFacets(in_dir, joining.surface.smooth_n, material, joining.surface.random_state, hero);
+            facets = reliefFacets(joining.surface, in_dir, hero);
         }
         var sampled: SampleBSDF = SampleBSDF();
         if (total > 0.0f) sampled = sampleBSDF(in_dir, joining.surface.smooth_n, material, eta.x, eta.y, facets,
@@ -2127,7 +2128,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         var unsolved: bool = false;  // Whether its ray leaves by a way no SMS solution takes
         var aimed_here: bool = false;
         var grooved: bool = false;
-        if (t + 1u <= last && total > 0.0f && bdptRelief() && reliefStops(joining.surface, sampled.unit_direction)) {
+        if (t + 1u <= last && total > 0.0f && bdptRelief() && reliefStops(joining.surface, sampled.unit_direction)
+            && !coatAbove(joining.surface.material, sampled.lobe)) {
             sampled.throughput *= total;
             total = 1.0f;
             var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
@@ -2148,7 +2150,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 joining.surface.random_state, throughputs, pdfs);
             if (u < 1.0f) {
                 sampled = sampleAimLobe(toward, diffuseLobe(material), throughputs, pdfs, joining.surface.random_state, u);
-                if (bdptRelief() && reliefStops(joining.surface, toward)) sampled.throughput = float3(0.0f);
+                if (bdptRelief() && reliefStops(joining.surface, toward) && !coatAbove(joining.surface.material, sampled.lobe)) sampled.throughput = float3(0.0f);
                 aimed_here = any(sampled.throughput > float3(0.0f));
                 bounced = 0.0f; zero_dvc = false; unsolved = false; grooved = false;
             }
