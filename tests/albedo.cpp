@@ -26,6 +26,7 @@ const double MEAN_REST = 0.0004;  // By which the four points' mean of what a sh
 const double STEEP = 3e-5;  // 2e-7 of a cosine between l and its half vector's reflection, by a velvet's slope of 109 a cosine
 const double SHARP_REST = 0.012;  // Two returns of roughness 0.1, each a spike along the face, fall on one light
 const double FAINT_REST = 0.036;  // An index of 1.05 returns 0.0006 head on and nearly all along the face
+const double WALK_ERROR = 0.006;  // One standard error of the least known of walkRows' dues
 const double ACROSS_REST = 0.019;  // Across a brushed gloss a round one's fit stands for the stretched
 
 static double along(V a, V b) { return double(a.x) * b.x + double(a.y) * b.y + double(a.z) * b.z; }
@@ -166,6 +167,49 @@ static bool skyRow(const char* name, const Material& m, double rest) {
     }
     printf("%s, roughness %g, anisotropy %g, of a sky of 1 toward eight azimuths: %.4f to %.4f, +- %.4f, 1 +- %g due%s\n", name,
         m.roughness, m.anisotropy, low, high, sectors[0].error(), rest, bad ? "  FAILED" : "");
+    return bad;
+}
+// Toward a sun 45 or 70 degrees above the face behind the viewer, what a round white metal's facets send on goes near the first
+// bounce's way, not all around. f(v, l) l.z due: light walked between Smith's facets (Heitz et al. 2016), apart from the
+// kernels, 4 million walks a view and more, within WALK_ERROR. Marks of the owner, Dec 28, 3:20, before the text they judge:
+// where main 80b49dbce was right within 5 %, at most 10 % off, else at most half
+static bool walkRows() {
+    const float ROUGH[] = {0.2f, 0.3f, 0.45f, 0.6f}, VIEWS[] = {7, 30, 60}, SUNS[] = {45, 70};
+    const double WALKED[4][2][3] = {{{0.00299, 0.000949, 0.001236}, {0.004864, 0.001864, 0.004717}},
+        {{0.012127, 0.005164, 0.006385}, {0.019527, 0.009727, 0.022961}},
+        {{0.039702, 0.027632, 0.032962}, {0.061939, 0.048364, 0.094361}},
+        {{0.081878, 0.077608, 0.091909}, {0.122351, 0.127322, 0.192561}}};
+    const bool RIGHT[4][2][3] = {{{false, false, true}, {false, true, true}}, {{false, false, false}, {false, true, true}},
+        {{false, false, false}, {false, false, true}}, {{false, false, false}, {false, false, true}}};
+    bool failed = false;
+    for (int r = 0; r < 4; r++) for (int s = 0; s < 2; s++) for (int k = 0; k < 3; k++) {
+        const float a = VIEWS[k] * float(TAU / 360), b = SUNS[s] * float(TAU / 360);
+        const Material white = {WHITE, BLACK, ROUGH[r], 1, 0, 1.5f, BLACK, WHITE, 1};
+        Mean over;
+        for (int i = 0; i < 1 << 16; i++)
+            over.add(faceBSDF(-V(cosf(a), 0, sinf(a)), V(cosf(b), 0, sinf(b)), UP, UP, white, 1, 1.5f, hash(i)).x
+                / WALKED[r][s][k]);
+        const double rest = RIGHT[r][s][k] ? 0.1 : 0.5;
+        const bool bad = !(fabs(over.value() - 1) <= rest + WALK_ERROR + LIMIT * over.error());
+        failed |= bad;
+        printf("white metal of roughness %g seen %g degrees above the face, sun %g behind: %.3f of the walk, 1 +- %g due%s\n",
+            ROUGH[r], VIEWS[k], SUNS[s], over.value(), rest, verdict(bad));
+    }
+    return failed;
+}
+// Where a black F82 tint takes a metal's F to 0 no light is due that no draw brings: what draws carry is what the view sees of
+// a sky of 1, and none weighs over 5; main's wide lobe weighs 4.3 at most
+static bool darkRow(float roughness, float tint) {
+    const V d(sqrtf(1 - 0.15f * 0.15f), 0, 0.15f);
+    const Material metal = {V(0.9f), BLACK, roughness, 1, 0, 1.5f, BLACK, V(tint), 1};
+    const Light light = lightFrom(d, metal, roughness * roughness, roughness * roughness, false, 1, 1.5f);
+    double most = 0;
+    for (int i = 0; i < DRAWS; i++)
+        most = fmax(most, sampleBSDF(-d, UP, metal, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
+    const double off = fabs(light.drawn.value() - light.seen.value()), error = hypot(light.drawn.error(), light.seen.error());
+    const bool bad = !(off <= LIMIT * error && most <= 5);
+    printf("metal of tint %g, roughness %g, at cosine 0.15: drawn %.5f, seen %.5f, +- %.5f, a draw weighs %.2f at most, 5 due%s\n",
+        tint, roughness, light.drawn.value(), light.seen.value(), error, most, verdict(bad));
     return bad;
 }
 // Glass that mirrors and bends without spread, smooth or of index 1: drawn from the light, and lit = the draws that two
@@ -1152,6 +1196,8 @@ int main() {
         for (const bool inside : {false, true}) for (const float r : {0.0f, 0.1f, 0.3f, 0.6f, 1.0f})
             failed |= clearRow({WHITE, BLACK, r, 0, 1, r > 0 ? 1 : 1.5f, BLACK, WHITE, 1}, c, inside);
     }
+    failed |= walkRows();
+    for (const float r : {0.3f, 0.4f}) for (const float tint : {0.0f, 0.1f}) failed |= darkRow(r, tint);
     for (const float r : WIDTHS) for (const float a : {0.5f, 1.0f}) {
         Material metal = {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1};
         metal.anisotropy = a, metal.tangent = V(1, 0, 0);
