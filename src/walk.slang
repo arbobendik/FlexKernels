@@ -1568,13 +1568,14 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
 [ForceInline] func lampPoint(c: float3, q: float3, w: float) -> float3 { return c + w * (q - c); }
 // How near to a lamp less wide than its ball, in its ball's radii times the root of its chance P to be picked, a light sample
 // asks for the ball's point too: farther off a ray that meets the ball has less than a thousandth of the power heuristic's
-// weights. The lamp's density at D radii is P D^2 / PI, a mirroring lobe's at its peak 1 / (4 PI roughness^4), a phase function's
-// (1 + |g|) / (4 PI (1 - |g|)^2)
-[ForceInline] func narrowReach(roughness: float) -> float { return max(5.0f, 2.8f / max(roughness * roughness, LEAST_NORMAL)); }
-[ForceInline] func narrowReach(HELD surface: Surface) -> float {
+// weights. The lamp's density at D radii is P D^2 / PI, that of a mirroring lobe of roughness^2 = alpha seen along v at its peak
+// 1 / (4 PI alpha^2 n.v), n.v no less than alpha, a phase function's (1 + |g|) / (4 PI (1 - |g|)^2)
+[ForceInline] func narrowReach(HELD surface: Surface, in_dir: float3) -> float {
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) return POW32;
-    return narrowReach(select(surface.material.roughness, min(surface.material.roughness, surface.material.coat_roughness),
-        surface.material.coat > 0.0f));
+    var alpha: float = surface.material.roughness;
+    if (surface.material.coat > 0.0f) alpha = min(alpha, surface.material.coat_roughness);
+    alpha = max(alpha * alpha, LEAST_NORMAL);
+    return max(5.0f, 2.8f / (alpha * sqrt(clamp(abs(dot(surface.smooth_n, in_dir)), alpha, 1.0f))));
 }
 [ForceInline] func narrowPhaseReach(g: float) -> float { return 5.0f * sqrt(1.0f + abs(g)) / max(1.0f - abs(g), LEAST_NORMAL); }
 // Whether a ray that left a vertex (its light sample's origin and lift, 0 in a medium, to the side of geometry_n that the light
@@ -4144,7 +4145,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var sky_hidden: uint = 0u;
         if (samples_light) {
             light = sampleLightTree(scene, ray.origin, select(lit_n, float3(0.0f), hair), surface.geometry_n,
-                surface.geometry_offset, sided, noiseAddress(r.seed, b), context, true, narrowReach(surface));
+                surface.geometry_offset, sided, noiseAddress(r.seed, b), context, true, narrowReach(surface, ray.unit_direction));
             if (scene.veiledUsed()) lamp_hidden = lightVeils(scene, light);
             if (inner) lamp_hidden = (lamp_hidden & 17u) * 15u;
             lamp_on = any(light.radiance != float3(0.0f));

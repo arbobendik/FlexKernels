@@ -1554,7 +1554,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
     if (passing) crossing.lobe |= LOBE_PASSING;
     // The light tree's sample
     var reach: float = narrowPhaseReach(g);
-    if (!medium) reach = narrowReach(surface);
+    if (!medium) reach = narrowReach(surface, in_dir);
     var light: TreeSample = sampleLightTree(scene, p, select(nee.smooth_n, float3(0.0f), medium),
         select(nee.geometry_n, float3(0.0f), medium), nee.offset, nee.sided, address, crossing, false, reach);
     // Of a lamp less wide than its ball the ball's point may be hidden where its own is seen: no ray of the camera's subpath
