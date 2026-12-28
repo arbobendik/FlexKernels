@@ -288,7 +288,7 @@ Light HookScene_light_0(uint32_t) {
 }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
 Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
-V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float) { return scaled(ONE, lamp_glow); }
+V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float, V) { return scaled(ONE, lamp_glow); }
 V HookScene_hitPosition_0(Hit hit) {
     const Shape& s = scene[hit.instance_index];
     const V on(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x));
