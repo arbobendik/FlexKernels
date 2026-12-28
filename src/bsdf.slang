@@ -155,6 +155,15 @@ struct CoatLayer {
     float3 through;
     float3 down;
 }
+// Of a coat over a gloss whose tint isn't white, or that covers a part of the surface: what passes beside the coat and what
+// across it toward the view, -1 where CoatLayer's gloss holds; of the reflection, what the tint leaves of it on its way
+// and what a sheen alone passes of it beside the coat
+struct CoatParts {
+    float3 beside;
+    float3 across;
+    float3 once;
+    float3 above;
+}
 
 // Tangent and roughness along tangent and bitangent, 0 when isotropic
 __extern_cpp public struct AnisotropicFrame {
@@ -475,6 +484,7 @@ extern public bool fkAnisotropyUsed();
 extern public bool fkTranslucencyUsed();
 extern public bool fkCoatUsed();
 extern public bool fkMixedMetalUsed();
+extern public bool fkCoatTintUsed();
 #define ON_SPIRV(NAME) case spirv: return NAME();
 #else
 #define ON_SPIRV(NAME)
@@ -493,6 +503,9 @@ FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COA
     default: return false;
     }
 }
+// Whether some coat's tint isn't white: without one nothing of a tint's ways is compiled, each block of theirs being an if
+// of the mark alone
+FEATURE(coatTintUsed, ON_SPIRV(fkCoatTintUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT_TINT\n#define FK_COAT_TINT true\n#endif\n", "(FK_COAT_TINT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
 FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
@@ -960,6 +973,49 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return frame;
 }
 
+[ForceInline] func tinted(material: Material) -> bool {
+    let tint: float3 = material.coat_tint;
+    return coatTintUsed() && all(tint <= 1.0f) && any(tint < 1.0f);
+}
+
+// Whether a tinted coat leaves a part of the surface bare
+[ForceInline] func parted(material: Material) -> bool {
+    return tinted(material) && material.coat > 0.0f && material.coat < 1.0f;
+}
+
+// coat_tint is what is left of light that comes in and leaves straight (OpenPBR 3.4.2), so at a cosine w within the
+// coat one crossing leaves coat_tint^(1 / (2 w)): of light along v, from a medium of IOR eta, bent by the coat's own
+// normal n, w = sqrt(1 - (eta / IOR)^2 * (1 - (n.v)^2)), of a rough coat too, so that light goes alike both ways
+// The IOR as it is, not coatFace's 1.01 at least. Toward w = 0 nothing is left but of white: the 1e-8, under
+// every w > 0 there is, the root of 1 less a product of two floats being 6e-8 at least, only keeps 0 from dividing
+// Black stays 0 to the bit: of a remnant the lobes under it would be drawn by chances too small to divide by
+[ForceInline] func coatOnce(material: Material, coat_frame: CoatFrame, eta: float, v: float3) -> float3 {
+    let b: float = eta / max(material.coat_ior, 1e-8f);
+    let mu: float = dot(coat_frame.normal, v);
+    let w: float = sqrt(max(1.0f - b * b * (1.0f - mu * mu), 0.0f));
+    let tint: float3 = material.coat_tint;
+    let once: float3 = exp(log(max(tint, float3(LEAST_NORMAL))) * (0.5f / max(w, 1e-8f)));
+    return float3(select(tint.x > 0.0f, once.x, 0.0f), select(tint.y > 0.0f, once.y, 0.0f),
+        select(tint.z > 0.0f, once.z, 0.0f));
+}
+
+// Of a base's even light on the inner face of a coat of tint C: what leaves, and what comes back to the base, across
+// the coat and down again. Clear, 1 - R_i and R_i; m the cosine of the critical angle, a crossing at cosine mu leaves
+// C^(1 / (2 mu))
+// Past the angle comes back 2 * integral_0^m mu * C^(1 / mu) dmu = 2 m^2 E_3(x), x = - ln(C) / m
+// => m^2 * e^-x / (1 + x * (1 + x / 2) / (1 + x)), the whole of it within 1.2 % for an IOR of 1.5
+// Short of it R_i - m^2 back and 1 - R_i out, C to the mean of 1 / mu there, 2 / (1 + m)
+struct TintInside { float3 leaves; float3 back; }
+[ForceInline] func tintInside(coat_frame: CoatFrame, material: Material) -> TintInside {
+    let m2: float = 1.0f - 1.0f / (coat_frame.ior * coat_frame.ior);
+    let m: float = sqrt(m2);
+    let lost: float3 = log(max(material.coat_tint, float3(LEAST_NORMAL)));
+    let x: float3 = - lost / m;
+    let once: float3 = exp(lost / (1.0f + m));
+    return TintInside((1.0f - coat_frame.inner) * once, m2 * exp(- x) / (1.0f + x * (1.0f + 0.5f * x) / (1.0f + x))
+        + (coat_frame.inner - m2) * once * once);
+}
+
 // A layer returns r of the light on it, of which what lies above passes o and sends the rest back to it:
 // out = r * o * A, below = (1 - r) * A, A = sum_k (r * (1 - o))^k = 1 / (1 - r * (1 - o)), out + below = 1
 [ForceInline] func layerAgain(r: float3, o: float3) -> float3 {
@@ -1001,6 +1057,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l, over);
 }
 
+// CoatParts of the reflection at facet h
+[ForceInline] func partsToward(in_dir: float3, n_i: float3, h: float3, material: Material, eta_i: float,
+    inout parts: CoatParts) {
+    if (coatTintUsed()) { if (material.coat > 0.0f && tinted(material))
+        parts.once = coatOnce(material, coatFace(material, n_i), eta_i, reflect(in_dir, h)); }
+}
 // The coat at one microfacet coat_h
 [ForceInline] func coatLayer(in_dir: float3, v: float3, n_i: float3, coat_h: float3, coat_frame: CoatFrame,
     row: SheenRow, material: Material, eta_i: float, eta_o: float) -> CoatLayer {
@@ -1703,6 +1765,20 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
     return (single + albedo * ((1.0f - lost) * lost * loss.x * loss.y) / (1.0f - albedo * lost)) / ((1.0f + seen) * (1.0f + lit));
 }
 #endif
+
+// layersLight of a tinted coat: of the light at l the tint takes what its own way takes, where tintInside's leaves hold
+// the mean over all ways; of a coat over a part of the surface it takes it of the coated part alone
+[ForceInline] func tintedLight(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
+    let coat_frame: CoatFrame = coatFace(material, n_i);
+    let m: float = sqrt(1.0f - 1.0f / (coat_frame.ior * coat_frame.ior));
+    let way: float3 = coatOnce(material, coat_frame, 1.0f, l)
+        / exp(log(max(material.coat_tint, float3(LEAST_NORMAL))) / (1.0f + m));
+    if (!parted(material)) return way * layersLight(w, l, n_i, mu, material);
+    let left: float3 = max(way, float3(1e-30f));  // Only keeps 0 from dividing
+    var seen: Weights = w;
+    seen.mean = w.mean / left;
+    return left * layersLight(seen, l, n_i, mu, material);
+}
 
 [CudaDeviceExport] public func diffuseBSDF(l: float3, v: float3, n_i: float3, HELD_MAT material: Material, w: Weights)
     -> float3 {
