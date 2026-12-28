@@ -1374,12 +1374,50 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     return select(float3(1.0f), pass, passed)
         / sqrt(max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL)));
 }
+// That is M of a stretched metal and under a coat that leans, which passes another share toward a view than of a light, so that no M
+// serves both. A round metal's under upright layers is what its lobe about w meets, by one form for every layer: p at two cosines, c - h
+// and c + h, for the light that stays near its way, A for the share t that goes all around:
+// M(w) = (1 - t) * (p(c - h) + p(c + h)) / 2 + t * A, c = mu + a * shift, h = a * width, t = a^2 / (a^2 + 0.01 + local^2), a = r^2
+// shift, width, local: sum_ij K[i][j] * y^i * r^j, y = mu / (mu + a), fitted to sqrt(M(w)) = integral K * p / sqrt(M), where white
+// returns 1 of one light. Under 102 layers at roughness 0.05 to 1 and cosines from 0.04 it returns 0.990 to 1.011, 0.990 to 1.010 under 48
+// others at other roughnesses, 0.976 to 1.012 at 0.01 to 0.04
+static const float3 ROUND_SHIFT[3] = {float3(9.54519f, -18.73606f, 9.60636f), float3(-16.63638f, 24.26401f, -7.0969f), float3(7.15254f, -6.7331f, -1.38692f)};
+static const float3 ROUND_WIDTH[3] = {float3(1.82625f, -0.49113f, -2.80651f), float3(2.60354f, -18.23711f, 21.53842f), float3(-3.48586f, 18.65302f, -18.25082f)};
+static const float3 ROUND_LOCAL[3] = {float3(3.41768f, -5.86918f, 2.57653f), float3(-10.76349f, 18.12013f, -8.24228f), float3(8.199f, -10.88083f, 4.52086f)};
+[ForceInline] func uprightPass(mu: float, HELD row: SheenRow, HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
+    var pass: float3 = float3(1.0f);
+    if (row.on) pass = sheenPass(mu, row, material);
+    if (coatUsed() && coat_frame.ior > 0.0f) {
+        let coat: float2 = coatReturn(mu, mu, material, coat_frame);
+        pass *= 1.0f - coat.x;
+        if (row.on) pass *= layerAgain(float3(coat.x), sheenPass(coat.y, row, material));
+    }
+    return pass;
+}
+[ForceInline] func roundSeen(mu: float, mean: float3, HELD row: SheenRow, HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
+    let a: float = material.roughness * material.roughness;
+    let y: float = mu / max(mu + a, LEAST_NORMAL);
+    let r: float3 = float3(1.0f, material.roughness, a);
+    let c: float = clamp(mu + a * dot(ROUND_SHIFT[0] + y * (ROUND_SHIFT[1] + y * ROUND_SHIFT[2]), r), 0.0f, 1.0f);
+    let h: float = a * dot(ROUND_WIDTH[0] + y * (ROUND_WIDTH[1] + y * ROUND_WIDTH[2]), r);
+    let local: float = dot(ROUND_LOCAL[0] + y * (ROUND_LOCAL[1] + y * ROUND_LOCAL[2]), r);
+    let t: float = a * a / (a * a + 0.01f + local * local);
+    let near: float3 = 0.5f * (uprightPass(clamp(c - h, 0.0f, 1.0f), row, material, coat_frame)
+        + uprightPass(clamp(c + h, 0.0f, 1.0f), row, material, coat_frame));
+    return near + t * (mean - near);
+}
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
     let coat_frame: CoatFrame = coatFace(material, n_i);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     var mean: float3 = known;
     if (material.metallic < 1.0f || !(known.x > 0.0f)) mean = layersMean(0.0f, n_i, material, coat_frame);
+    if (!(frame.alphas.x > 0.0f) && (!(coat_frame.ior > 0.0f) || dot(coat_frame.normal, n_i) > 0.999999f)) {
+        let row: SheenRow = sheenRow(material);
+        let mu: float2 = clamp(float2(dot(n_i, v), dot(n_i, l)), 0.0f, 1.0f);
+        return uprightPass(mu.y, row, material, coat_frame) / sqrt(max(roundSeen(mu.x, mean, row, material, coat_frame)
+            * roundSeen(mu.y, mean, row, material, coat_frame), float3(LEAST_NORMAL)));
+    }
     return metalSeen(v, n_i, mean, material, coat_frame, frame, false)
         * metalSeen(l, n_i, mean, material, coat_frame, frame, true);
 }
