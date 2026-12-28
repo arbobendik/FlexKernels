@@ -764,7 +764,8 @@ int main() {
     // Coats over translucent bases with a gloss, a share of them metal: what each part returns in front and behind without
     // the coat, bounced between it and the coat one crossing after the other, against the sampler in front and behind and
     // BSDF() behind. A gloss's mirrored light meets the smooth coat from inside at the angle it would have outside, so it
-    // loses Fresnel's share there; a diffuse's or a metal's meets it from all sides, R_i of it returned
+    // loses Fresnel's share there, and a smooth metal's each time it comes, mirrored by Schlick's share at the angle within the
+    // coat; a diffuse's meets it from all sides, R_i of it returned
     struct Glossy { float albedo, translucent, roughness, metallic, coat, ior, tint; };
     for (const Glossy g : {Glossy{0, 1, 0, 0, 1, 1.5f, 1}, {0, 1, 0.5f, 0, 1, 1.5f, 1},
              {0.6f, 0.4f, 0.5f, 0, 0.5f, 2, 1}, {0.6f, 0.4f, 0, 0.5f, 1, 1.5f, 1},
@@ -778,7 +779,7 @@ int main() {
         double r_i = 0, worst = 0, dark = 1;
         for (int i = 0; i < 4096; i++) r_i += fresnel((i + 0.5f) / 4096, 1, g.ior) * (2 * i + 1) / 4096 / 4096;
         r_i = 1 - (1 - r_i) / g.ior / g.ior;
-        const double tint2 = g.tint * g.tint, metal = g.albedo + (1 - g.albedo) / 21;
+        const double tint2 = g.tint * g.tint;
         for (int k = 0; k < 3; k++) {
             const Vector<float, 3> in_dir(-sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
             double sum[2] = {}, parts[2][2] = {}, mirrored[2] = {}, e = 0;  // mirrored: a gloss's past the coat, and returned
@@ -797,17 +798,19 @@ int main() {
                 e += faceBSDF(in_dir, l, n, n, m, 1, 1.5f, hash(i)).x * 6.2831853 / (1 << 17);
             }
             const double f_c = fresnel(COSINES[k], 1, g.ior);
+            const double metal = g.albedo + (1 - g.albedo) * pow(1 - sqrt(1 - (1 - COSINES[k] * COSINES[k]) / g.ior / g.ior), 5);
             double out[2] = {f_c, 0};
             for (int c = 0; c < 2; c++) {
                 const double share = c ? g.metallic : 1 - g.metallic, in = share * (1 - f_c) * g.tint;
-                double up = in * parts[c][0], down = in * parts[c][1];
+                double up = in * (c ? metal : parts[0][0]), down = in * parts[c][1];
                 if (c == 0) {
                     const double again = 1 / (1 - mirrored[1] * tint2);
                     out[0] += in * mirrored[0] * again * g.tint, up *= again, down *= again;
                 }
+                const double r = c ? f_c : r_i;
                 for (int bounce = 0; bounce < 200; bounce++) {
-                    out[0] += up * (1 - r_i) * g.tint, out[1] += down;
-                    down = c ? 0 : up * r_i * tint2 * g.translucent, up *= r_i * tint2 * (c ? metal : g.albedo);
+                    out[0] += up * (1 - r) * g.tint, out[1] += down;
+                    down = c ? 0 : up * r_i * tint2 * g.translucent, up *= r * tint2 * (c ? metal : g.albedo);
                 }
             }
             for (int c = 0; c < 2; c++) out[c] = g.coat * out[c] + (1 - g.coat)
@@ -820,6 +823,19 @@ int main() {
         printf("coat %g of IOR %g, tint %g over a gloss of roughness %g, albedo %g, translucent %g, metallic %g: least "
             "returned %.4f, off its bounces by %.4f%s\n", g.coat, g.ior, g.tint, g.roughness, g.albedo, g.translucent,
             g.metallic, dark, worst, ok ? "" : "  FAILED");
+    }
+    // Rough metal under a coat of roughness 0.1, head on: what light walked from facet to facet between the two sheets returns,
+    // Smith's microfacets of both with Fresnel's and Schlick's shares alone
+    struct Painted { float ior, roughness, albedo; double due; };
+    for (const Painted& p : {Painted{1.5f, 0.1f, 0.5f, 0.50995}, {1.5f, 0.3f, 0.5f, 0.48645}, {1.5f, 0.3f, 0.8f, 0.77308},
+             {1.3f, 0.1f, 0.5f, 0.50400}, {1.8f, 0.1f, 0.5f, 0.52068}}) {
+        Material m = coated(Vector<float, 3>(p.albedo, p.albedo, p.albedo), 0.1f);
+        m.roughness = p.roughness, m.metallic = 1, m.coat_ior = p.ior;
+        Mean all;
+        for (unsigned i = 0; i < 1u << 17; i++) all.add(sampleBSDF(Vector<float, 3>(0, 0, -1), Vector<float, 3>(0, 0, 1), m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
+        const bool bad = !(fabs(all.value() / p.due - 1) < 0.03 + LIMIT * all.error());
+        failed |= bad;
+        printf("metal of %g, roughness %g, under a coat of IOR %g: %.4f of %.4f%s\n", p.albedo, p.roughness, p.ior, all.value(), p.due, verdict(bad));
     }
     // Rough glass, whose facets bounce on what they mask: white returns 1, plain glass as much of it on the side it came
     // from as a walk with heights on the same microsurface; and the light sample's evaluation, BSDF() with glassToward(),
