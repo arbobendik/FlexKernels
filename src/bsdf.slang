@@ -504,7 +504,8 @@ FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COA
     default: return false;
     }
 }
-// Whether some coat's tint isn't white, without which nothing of coatOnce and tintInside is compiled
+// Whether some coat's tint isn't white or its weight between 0 and 1, without which nothing of a coat's own two parts
+// is compiled
 FEATURE(coatTintUsed, ON_SPIRV(fkCoatTintUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT_TINT\n#define FK_COAT_TINT true\n#endif\n", "(FK_COAT_TINT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
@@ -973,9 +974,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return frame;
 }
 
+// Whether a coat needs more than one number for its base: a tint that isn't white, or a part of the surface left bare
 [ForceInline] func tinted(material: Material) -> bool {
     let tint: float3 = material.coat_tint;
-    return coatTintUsed() && (tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f);
+    return coatTintUsed() && (tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f
+        || (material.coat > 0.0f && material.coat < 1.0f));
 }
 
 // coat_tint is what is left of light that comes in and leaves straight (OpenPBR 3.4.2), so at a cosine w within the
