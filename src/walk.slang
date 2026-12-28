@@ -107,7 +107,7 @@ static const float MANIFOLD_FOLD = 1e-20f;
 // one past it in; trials refuse the same ones as the solver, which paths then bring whole. Of a lamp of no size none does:
 // there e sway_i is let through, and no more than half of the light of a fold's two solutions is lost at s < sqrt(e)
 static const float MANIFOLD_NOISE = 2.3841858e-7f;
-static const float MANIFOLD_SAME = 1e-4f;
+static const float MANIFOLD_SAME = 6e-4f;
 // The last whole step changes det J by no more than this share c: its light, 1 / |det J|, is then within some c^2 / 2
 static const float MANIFOLD_SETTLED = 0.03f;
 static const float MANIFOLD_ULPS = 9.5367432e-7f;
