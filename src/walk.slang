@@ -997,6 +997,9 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     /* host may deny it, and phase rays alone bring that sky; a wrong no loses what is clear to shadow rays alone */ \
     XB(bool, fogSkyUsed, (), true, "fcptFogSkyUsed()") \
     XB(bool, lampsUsed, (), lampsFeature(), "fcptLampsUsed()") \
+    /* Whether a ball or soft lamp casts the shadows of a point: its light samples ask whether its centre is seen, its light */ \
+    /* subpaths start there; rays still meet it as large as it is, each by the same weights as another's */ \
+    XB(bool, lampAimed, (uint index), false, "fcptLampAimed($0)") \
     /* Whether vertices of fog and of opaque surfaces aim some of their rays at the sun, as glass whose caustics are left */ \
     /* to paths refracts it: the share of them; and from a point the direction, a function of the point alone, and the */ \
     /* squared half-width of the lobe about it, 0 for none (samplePhaseAimed, aimLobe) */ \
@@ -1646,12 +1649,24 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
             size + length(point - start)) - start;
         else shadow = sample.dir * shadowLength(point - start);
     }
+    // An aimed lamp lights by its point drawn, shaded and weighed as another's, where its centre is seen: all of its samples ask
+    // the one ray, so that its shadow is a point's. Not from within it
+    let aimed: bool = lamp && (shape == 0u || shape == 3u) && scene.lampAimed(leaf.y);
+    if (aimed) {
+        let light: Light = scene.light(leaf.y);
+        if (distance(light.position, origin) > light.variance) {
+            if (sided) lift_n = smooth_n * sign(dot(geometry_n, light.position - origin));
+            let centre: float3 = light.position - origin - geometry_offset * lift_n;
+            shadow = normalize(centre) * shadowLength(centre);
+        }
+    }
     let transmitted: float3 = lightTransmittance(scene, origin, lift_n, geometry_offset, shadow, context,
         init_random_state, emitter);
     if (emitter.instance_index != UINT_MAX && (!scene.shadowFirst() || !all(transmitted == float3(0.0f)))) {
         let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
             context.depth, length(emitter_point - origin));
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
+        if (aimed) sample.density = max(sample.density, probability * AIMED_DENSITY);
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     var met: uint = 0u;
@@ -1704,6 +1719,13 @@ public func meanEmission<S: IScene>(scene: S, light: uint, emitted: float) -> fl
 HOOK_EXPORT(meanEmission, (light: uint, emitted: float), float, light, emitted)
 #endif
 
+// The least density of an aimed lamp's sample in the weights, that of a lamp an eighth of a steradian wide: nearer to it, rays
+// that meet it by chance would light the shadow of its centre
+static const float AIMED_DENSITY = 8.0f;
+[ForceInline] func aimedDensity<S: IScene>(scene: S, index: uint, probability: float, density: float) -> float {
+    return select(density, max(density, probability * AIMED_DENSITY), scene.lampAimed(index));
+}
+
 // PDF = solidAngle(P(light)) or P(light) * sphereDensity, P(light) the product of child shares down the trail
 // of slot j; with no smooth_n, all around
 public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smooth_n: float3, start: float3, j: uint,
@@ -1730,13 +1752,15 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
-        return probability * sphereDensity(light.position, light.variance, start);
+        return aimedDensity(scene, leaf.y, probability, probability * sphereDensity(light.position, light.variance, start));
     }
     var triangle_index: uint = UINT_MAX;
     if (!lamp) {
         triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
     }
     let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
+    if (lamp && shape == 3u) return aimedDensity(scene, leaf.y, probability,
+        solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start));
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
