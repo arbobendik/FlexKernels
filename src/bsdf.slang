@@ -1087,9 +1087,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     var F: float3 = mix(F_gloss, F_metal * lit, material.metallic) * scale;
     let brushed: float3 = select(0.0f, material.metallic, brushedMetal(material)) * F_metal * scale;
     let F_greyscale: float = rgb_to_greyscale(F);
-    // What a round metal regains goes past the chances, which need none of it: 0.15 of the first bounce's own lobe at most,
-    // it lies where that lobe is drawn and nowhere else
-    if (material.metallic > 0.0f) F += regains * F_metal * lit * scale;
+    // What a round metal regains goes past the chances, which need none of it: it lies where the first bounce's lobe is drawn
+    // and nowhere else
+    if (material.metallic > 0.0f) F += material.metallic * regains * F_metal * lit * scale;
     // BSDF weights (these are artistic choices to balance the lobes)
     let reflect_weight: float = 1.0f;
     // => diffuse_weight = 1 - F_dielectric * G1_l, the rest of what it receives
@@ -1491,10 +1491,13 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     // light walked between Smith's microfacets, q > 1 for the first met flatter than F's mean. 0.03 leaves at once: of what
     // G1_v * G1_l calls lost, Smith's G2 = 1 / (1 + L_v + L_l) lets out 0.015 to 0.052 for roughness 0.25 to 1; one number,
     // between those that coloured balls allow
-    // Of that light the share S(v) = near * metalShare(v), near = metalNear, stays near the first bounce's way, drawn with it:
-    // F_eff = F(h) * (1 + near * color / F * k(v) * k(l)), near * k(v) * integral k(l) * D * G1_v * G1_l / (4 * n_dot_v) dl
-    // = S(v) * loss(v), the rest is color * loss(v) * (1 - S(v)) * loss(l) * (1 - S(l)) / (PI * mean), mean of what is left
-    // => white returns 1 as before, alike from both sides. By F(h), as where a black specular_tint draws nothing, nothing is due
+    // Bare, of roughness from metalAt's table, what one bounce loses is shadowed jointly, G2 = 1 / (1 + L_v + L_l) = J * G1_v
+    // * G1_l, and what goes on from facet to facet lies partly near the first bounce's way, a, partly all around, more away
+    // from the viewer than back to it by t; q = v.l - v.n * l.n sums to 0 over all l, so t moves light and adds none:
+    // BSDF = F_metal * J * (1 + color / F * a(v) * a(l)) * D * G1_v * G1_l / (4 * v.n * l.n)
+    //     + color * s(v) * (1 - G1_l) * e(l) * (1 - q * t(v) * t(l)) / PI, integral of e(l) * l.n / PI = 1
+    // a, t: fits of light walked between Smith's microfacets; s, e: by a, so that white returns 1 and view and light change
+    // places. A coat's metalUnder is a fit for the form above, into which it fades this
     // loss = metalLoss of a round metal; a stretched one's light goes from facet to facet instead (bounceOn)
     var rebound: float3 = float3(0.0f);
     var regains: float3 = float3(0.0f);
@@ -1502,17 +1505,22 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     if (material.metallic > 0.0f && !brushedMetal(material)) {
         // One least roughness for the lobe and its mean, or what 1 - G1_l rounds to near a mirror is multiplied by 1e8
         let least: float = max(material.roughness, 0.01f);
-        let row: MetalRow = metalRow(least);
-        let near: float = metalNear(material);
-        let q: float = row.sums.y;
+        let bare: float = 1.0f - select(0.0f, clamp(material.coat, 0.0f, 1.0f), coatUsed());
+        let at: float4 = metalAt(least, dot(n_i, v));
         let F: float3 = metalMean(material);
-        let sent: float3 = material.metallic * (0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q)));
-        rebound = sent * F * (1.0f - near * metalShare(least, dot(n_i, v)));
-        round = float2(least, row.sums.z / (least * least * least * least * (1.0f - near * row.sums.w)));
-        // A dark specular_tint takes most at the flat angles light goes from facet to facet by, where F(h) may take little
-        let dark: float3 = clamp(1.0f - material.specular_tint, 0.0f, 1.0f);
-        if (REGAINS) regains = sent * (1.0f - dark * dark) * (near * metalRegained(row, least, dot(n_i, v))
-            * metalRegained(row, least, dot(n_i, reflect(in_dir, ggx_n))));
+        let q: float = 1.26f - 0.541f * least * least * least / (1.0f + least * (1.4f * least - 1.6f));
+        let sent: float3 = 0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q));
+        rebound = material.metallic * F * sent * lerp(1.0f, at.z, bare);
+        round = float2(at.y, select(1.0f, 1.0f / metalLossMean(least), coatUsed()));
+        if (REGAINS) {
+            // A dark specular_tint takes most at the flat angles light goes from facet to facet by, where F(h) may take little
+            let dark: float3 = clamp(1.0f - material.specular_tint, 0.0f, 1.0f);
+            let l_n: float = dot(n_i, reflect(in_dir, ggx_n));
+            let G_v: float = smithG1(least * least, dot(n_i, v));
+            let G_l: float = smithG1(least * least, max(l_n, 0.0f));
+            regains = bare * ((1.0f + sent * (1.0f - dark * dark) * (at.x * metalAt(least, l_n).x))
+                / max(G_v + G_l - G_v * G_l, 1e-6f) - 1.0f);
+        }
     }
     // h's terms and coat_h's layer, each once for the pairs sharing it
     let layered: bool = coat_frame.ior > 0.0f || sheen_profile.on;
@@ -1702,12 +1710,16 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
     }
 #endif
-    // A round metal's rebounces in front: + rebound * (1 - S(l)) * loss(l) / mean
+    // A round metal's rebounces in front: + rebound * e(l) * (1 - q * t(v) * t(l)), under a coat * loss(l) / mean
     if (!through && w.round.y > 0.0f) {
         var lit: float3 = float3(1.0f);
         if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, w.mean, coldCopy(material));
-        f += w.rebound * lit * (w.round.y * (1.0f - metalNear(material) * metalShare(w.round.x, dot(n_i, l)))
-            * metalLoss(metalRow(w.round.x), w.round.x, dot(n_i, l)) / side);
+        let r: float = max(material.roughness, 0.01f);
+        let at: float4 = metalAt(r, dot(n_i, l));
+        let scaled: float = r * r / (r * r + 0.4f);
+        var sent: float = at.w / (scaled * scaled) * (1.0f - (dot(v, l) - dot(n_i, v) * dot(n_i, l)) * w.round.x * at.y);
+        if (coatUsed()) sent = lerp(sent, w.round.y * metalLoss(r, dot(n_i, l)), clamp(material.coat, 0.0f, 1.0f));
+        f += w.rebound * lit * (sent / side);
     }
     return f / w.p_diffuse;
 }
@@ -1943,102 +1955,80 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // What one bounce off round white metal of roughness r, 0.01 at least, loses of light at cosine mu, to facets below the
 // face or behind others, the mean of 1 - G1_l over the visible normals, over that at cosine 0: a fit in u = mu / r^2 by
 // whose share of its own mean white returns 0.996 to 1.002 of one light
-[ForceInline] func metalLoss(row: MetalRow, r: float, mu_n: float) -> float {
+[ForceInline] func metalLoss(r: float, mu_n: float) -> float {
     let u: float = clamp(mu_n, 0.0f, 1.0f) / (r * r);
-    return (1.0f + u * row.loss.x) / (1.0f + u * (row.loss.y + u * (row.loss.z + u * row.loss.w)));
+    let last: float = 0.5951f + r * (-1.056f - 0.0209f * r);
+    return (1.0f + u * (3.2186f + r * (-8.8944f + 9.3419f * r))) / (1.0f + u * (1.0632f + r * (-5.584f + 6.4395f * r)
+        + u * (-0.2087f + r * (2.636f - 3.0048f * r) + u * last * last)));
 }
-// S of lobeWeights by metalNear * metalShare, fitted to light walked between Smith's microfacets of roughness 0.1 to 1: none
-// up to 0.1, where facets lose 0.0005 of the light, nor from 0.75 on, where its draws would weigh too unevenly; none straight
-// on, where that light spreads; nor under a whole coat, whose metalUnder is fitted to light going all around
-[ForceInline] func metalNear(HELD_MAT material: Material) -> float {
-    return clamp(min(10.0f * material.roughness - 1.0f, 3.0f - 4.0f * material.roughness), 0.0f, 1.0f)
-        * (1.0f - select(0.0f, clamp(material.coat, 0.0f, 1.0f), coatUsed()));
+// 2 * integral_0^1 mu * metalLoss(r, mu) dmu, a fit within 0.0018 of what white returns
+[ForceInline] func metalLossMean(r: float) -> float {
+    return r * r * r * r * (167.8618f + r * (-194.8177f + 71.6514f * r))
+        / (1.0f + r * (10.8334f + r * (-30.3819f + 46.0889f * r)));
 }
-[ForceInline] func metalShare(r: float, mu_n: float) -> float {
-    let t: float = 1.0f - clamp(mu_n, 0.0f, 1.0f);
-    return t * (1.125f + 1.516f * r - t * (0.28f + 2.643f * r));
-}
-// k of lobeWeights toward cosine mu, by which white returns 0.9990 to 1.0011
-[ForceInline] func metalRegained(row: MetalRow, r: float, mu_n: float) -> float {
+
+// a, t, s and e * (r^2 / (r^2 + 0.4))^2 of lobeWeights for a bare metal of roughness r at cosine mu, straight between rows of
+// roughness 0.1, 0.2 to 1 and METAL_NODES even steps of sqrt(mu * (1 + 2.3 r^2) / (mu + 2.3 r^2)), along which facets of
+// little roughness scatter alike
+TABLED([ForceInline]) func metalAt(r: float, mu_n: float) -> float4 {
+    let row: float = clamp(10.0f * r - 1.0f, 0.0f, 8.999f);
     let mu: float = clamp(mu_n, 0.0f, 1.0f);
-    let y: float = mu / (mu + 2.3f * r * r);
-    return metalShare(r, mu) * (1.0f - y) * (row.k.x + y * (row.k.y + y * (row.k.z + y * (row.k.w + y * row.sums.x))));
+    let x: float = sqrt(mu * (1.0f + 2.3f * r * r) / (mu + 2.3f * r * r)) * float(METAL_NODES - 1u);
+    let j: uint = min(uint(x), METAL_NODES - 2u);
+    let i: uint = uint(row) * METAL_NODES + j;
+    let u: float = x - float(j);
+    return lerp(lerp(METAL_TABLE[i], METAL_TABLE[i + 1u], u), lerp(METAL_TABLE[i + METAL_NODES], METAL_TABLE[i + METAL_NODES + 1u], u),
+        row - float(uint(row)));
 }
-// What of a round metal goes by its roughness r alone, straight lines from node to node, METAL_LINES of them, two rows each, A
-// and B of A + r * B: k's polynomial in y (k, sums.x); q of lobeWeights (sums.y); r^4 / (2 * integral_0^1 mu * metalLoss dmu)
-// (sums.z); what metalShare takes of that mean (sums.w); metalLoss' polynomials in u (loss)
-struct MetalRow { float4 k; float4 sums; float4 loss; }
-TABLED([ForceInline]) func metalRow(r: float) -> MetalRow {
-    let i: uint = min(uint(r * float(METAL_LINES)), METAL_LINES - 1u) * 6u;
-    return MetalRow(METAL_ROWS[i] + r * METAL_ROWS[i + 3u], METAL_ROWS[i + 1u] + r * METAL_ROWS[i + 4u],
-        METAL_ROWS[i + 2u] + r * METAL_ROWS[i + 5u]);
-}
-static const uint METAL_LINES = 32u;
-static const float4 METAL_ROWS[192] = {
-    float4(0.299152f, 1.86922f, 1.27546f, -10.8391f), float4(8.82183f, 1.26f, 0.00598941f, 0.623073f), float4(3.2156f, 1.06113f, -0.207735f, 0.353794f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -0.000391666f, 0.0677477f, 0.0f), float4(-8.54546f, -5.34347f, 2.52376f, -1.2161f),
-    float4(0.299152f, 1.86922f, 1.27546f, -10.8391f), float4(8.82183f, 1.26011f, 0.00613589f, 0.623073f), float4(3.19952f, 1.05005f, -0.202563f, 0.351909f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -0.00373038f, 0.0630604f, 0.0f), float4(-8.03087f, -4.98876f, 2.35825f, -1.15579f),
-    float4(0.299152f, 1.86922f, 1.27546f, -10.8391f), float4(8.82183f, 1.26059f, 0.00642982f, 0.623073f), float4(3.16206f, 1.02422f, -0.190512f, 0.347504f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -0.0114702f, 0.0583576f, 0.0f), float4(-7.43144f, -4.57556f, 2.16544f, -1.08532f),
-    float4(0.234281f, 2.43595f, -4.10126f, -0.192552f), float4(3.4159f, 1.26178f, 0.00673532f, 0.71782f), float4(3.10771f, 0.986761f, -0.173032f, 0.341089f),
-    float4(0.691962f, -6.04514f, 57.3517f, -113.564f), float4(57.6633f, -0.0241165f, 0.0550989f, -1.01063f), float4(-6.85174f, -4.17597f, 1.97898f, -1.01688f),
-    float4(0.248541f, 2.39862f, -3.75416f, 0.138675f), float4(2.18094f, 1.26408f, 0.00698234f, 0.707272f), float4(3.03459f, 0.936356f, -0.149512f, 0.332425f),
-    float4(0.577883f, -5.7465f, 54.5749f, -116.213f), float4(67.5429f, -0.0425293f, 0.0531228f, -0.926251f), float4(-6.26675f, -3.77273f, 1.79082f, -0.947575f),
-    float4(0.265754f, 2.34148f, -3.25387f, 0.362f), float4(0.716227f, 1.26798f, 0.00703513f, 0.693297f), float4(2.9434f, 0.873503f, -0.120183f, 0.321581f),
-    float4(0.467716f, -5.38079f, 51.373f, -117.643f), float4(76.9171f, -0.0674898f, 0.0527849f, -0.83681f), float4(-5.68319f, -3.37047f, 1.60312f, -0.878172f),
-    float4(0.282552f, 2.26771f, -2.64445f, 0.316747f), float4(-0.674272f, 1.27403f, 0.00674696f, 0.677806f), float4(2.83391f, 0.798029f, -0.084966f, 0.308511f),
-    float4(0.378129f, -4.98735f, 48.1228f, -117.401f), float4(84.3331f, -0.099762f, 0.0543218f, -0.754195f), float4(-5.09924f, -2.96794f, 1.41529f, -0.808463f),
-    float4(0.298555f, 2.17342f, -1.90227f, -0.0772299f), float4(-1.94719f, 1.28283f, 0.00593068f, 0.660579f), float4(2.7062f, 0.709993f, -0.0438863f, 0.293208f),
-    float4(0.304974f, -4.55631f, 44.73f, -115.6f), float4(90.1522f, -0.140007f, 0.0580534f, -0.675441f), float4(-4.51539f, -2.56549f, 1.2275f, -0.738506f),
-    float4(0.312457f, 2.05693f, -1.02473f, -0.924843f), float4(-2.97853f, 1.29501f, 0.00436216f, 0.642055f), float4(2.56023f, 0.609374f, 0.00306417f, 0.275652f),
-    float4(0.249364f, -4.09033f, 41.2198f, -112.21f), float4(94.2775f, -0.188717f, 0.0643274f, -0.601344f), float4(-3.93151f, -2.16301f, 1.0397f, -0.668285f),
-    float4(0.323247f, 1.91584f, -0.00260537f, -2.32319f), float4(-3.66972f, 1.31116f, 0.00177055f, 0.622464f), float4(2.39601f, 0.49618f, 0.0558828f, 0.255829f),
-    float4(0.211001f, -3.58869f, 37.5856f, -107.238f), float4(96.7351f, -0.246137f, 0.0735421f, -0.531689f), float4(-3.34765f, -1.76055f, 0.8519f, -0.597803f),
-    float4(0.329821f, 1.74799f, 1.17131f, -4.37178f), float4(-3.91435f, 1.3318f, -0.00216807f, 0.602103f), float4(2.21356f, 0.370409f, 0.11457f, 0.233722f),
-    float4(0.189963f, -3.05158f, 33.8291f, -100.682f), float4(97.5179f, -0.312175f, 0.0861456f, -0.466533f), float4(-2.76378f, -1.35808f, 0.6641f, -0.527059f),
-    float4(0.331104f, 1.55115f, 2.50481f, -7.16939f), float4(-3.6084f, 1.35729f, -0.00783915f, 0.581248f), float4(2.01285f, 0.23206f, 0.179127f, 0.209314f),
-    float4(0.186231f, -2.47895f, 29.9498f, -92.544f), float4(96.6279f, -0.386326f, 0.102643f, -0.405863f), float4(-2.17991f, -0.955609f, 0.4763f, -0.456054f),
-    float4(0.326012f, 1.3231f, 4.00553f, -10.815f), float4(-2.64712f, 1.38777f, -0.0156987f, 0.56018f), float4(1.7939f, 0.0811343f, 0.249552f, 0.182588f),
-    float4(0.199809f, -1.87081f, 25.9478f, -82.8223f), float4(94.0645f, -0.467608f, 0.123602f, -0.349682f), float4(-1.59604f, -0.553141f, 0.2885f, -0.384786f),
-    float4(0.313464f, 1.06162f, 5.68115f, -15.4076f), float4(-0.925974f, 1.42308f, -0.0262832f, 0.539179f), float4(1.5567f, -0.0823686f, 0.325845f, 0.153529f),
-    float4(0.230697f, -1.22717f, 21.8233f, -71.5175f), float4(89.8278f, -0.554533f, 0.149656f, -0.297988f), float4(-1.01217f, -0.150672f, 0.1007f, -0.313255f),
-    float4(0.292378f, 0.764493f, 7.53932f, -21.046f), float4(1.65962f, 1.46271f, -0.0402199f, 0.518526f), float4(1.30126f, -0.258449f, 0.408008f, 0.122119f),
-    float4(0.278893f, -0.548019f, 17.576f, -58.6296f), float4(83.9179f, -0.645125f, 0.181512f, -0.250782f), float4(-0.428303f, 0.251797f, -0.0871f, -0.241461f),
-    float4(0.261672f, 0.429496f, 9.58772f, -27.8294f), float4(5.21425f, 1.50577f, -0.0582379f, 0.498502f), float4(1.02757f, -0.447106f, 0.496039f, 0.0883425f),
-    float4(0.3444f, 0.16664f, 13.2061f, -44.1586f), float4(76.3347f, -0.736984f, 0.21995f, -0.208064f), float4(0.155566f, 0.654266f, -0.2749f, -0.169405f),
-    float4(0.220264f, 0.0544126f, 11.834f, -35.8564f), float4(9.84248f, 1.55099f, -0.081179f, 0.479387f), float4(0.735637f, -0.64834f, 0.589939f, 0.0521823f),
-    float4(0.427215f, 0.916808f, 8.71351f, -28.1044f), float4(67.0782f, -0.827421f, 0.265832f, -0.169834f), float4(0.739434f, 1.05673f, -0.4627f, -0.0970842f),
-    float4(0.167073f, -0.362978f, 14.2859f, -45.2263f), float4(15.6489f, 1.59679f, -0.110008f, 0.461462f), float4(0.425457f, -0.862152f, 0.689708f, 0.0136218f),
-    float4(0.52734f, 1.70248f, 4.09827f, -10.467f), float4(56.1484f, -0.913628f, 0.320099f, -0.136092f), float4(1.3233f, 1.4592f, -0.6505f, -0.0244998f),
-    float4(0.101016f, -0.824893f, 16.9509f, -56.0377f), float4(22.7381f, 1.64137f, -0.145822f, 0.445006f), float4(0.0970309f, -1.08854f, 0.795345f, -0.0273555f),
-    float4(0.644774f, 2.52367f, -0.639625f, 8.75333f), float4(43.5455f, -0.992882f, 0.383767f, -0.106838f), float4(1.90717f, 1.86167f, -0.8383f, 0.0483488f),
-    float4(0.0210102f, -1.33356f, 19.8369f, -68.3901f), float4(31.2148f, 1.68286f, -0.189856f, 0.430302f), float4(-0.249641f, -1.32751f, 0.906852f, -0.0707665f),
-    float4(0.779521f, 3.38037f, -5.50022f, 29.5572f), float4(29.2689f, -1.06276f, 0.45793f, -0.0820721f), float4(2.49104f, 2.26414f, -1.0261f, 0.121462f),
-    float4(-0.0740157f, -1.89117f, 22.9513f, -82.381f), float4(41.1825f, 1.71945f, -0.243487f, 0.417626f), float4(-0.614559f, -1.57905f, 1.02423f, -0.116628f),
-    float4(0.931563f, 4.27254f, -10.4833f, 51.9428f), float4(13.3205f, -1.1213f, 0.543741f, -0.0617912f), float4(3.07491f, 2.66661f, -1.2139f, 0.19484f),
-    float4(-0.185189f, -2.50004f, 26.3024f, -98.1141f), float4(52.7503f, 1.74956f, -0.308231f, 0.40727f), float4(-0.997723f, -1.84317f, 1.14747f, -0.164956f),
-    float4(1.10097f, 5.20035f, -15.5897f, 75.9169f), float4(-4.30657f, -1.16719f, 0.642398f, -0.0460107f), float4(3.65878f, 3.06908f, -1.4017f, 0.268483f),
-    float4(-0.313413f, -3.16198f, 29.8959f, -115.671f), float4(66.0053f, 1.77195f, -0.385729f, 0.399475f), float4(-1.39913f, -2.11987f, 1.27658f, -0.215768f),
-    float4(1.28748f, 6.16317f, -20.8167f, 101.454f), float4(-23.5866f, -1.19975f, 0.755121f, -0.0346714f), float4(4.24265f, 3.47155f, -1.5895f, 0.342392f),
-    float4(-0.460467f, -3.88088f, 33.7463f, -135.218f), float4(81.1202f, 1.78579f, -0.477726f, 0.394676f), float4(-1.81879f, -2.40914f, 1.41156f, -0.269081f),
-    float4(1.49207f, 7.16337f, -26.1737f, 128.65f), float4(-44.6159f, -1.21901f, 0.883117f, -0.0279946f), float4(4.82652f, 3.87402f, -1.7773f, 0.416567f),
-    float4(0.658589f, 1.49165f, 14.116f, -38.7304f), float4(47.6582f, 1.79071f, -0.586035f, 0.37368f), float4(-2.25669f, -2.71099f, 1.55241f, -0.324912f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.22558f, 1.02753f, 0.0f), float4(5.41038f, 4.27648f, -1.9651f, 0.491007f),
-    float4(0.658589f, 1.49165f, 14.116f, -38.7304f), float4(47.6582f, 1.78679f, -0.712482f, 0.37368f), float4(-2.71284f, -3.02542f, 1.69913f, -0.383277f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.22055f, 1.18938f, 0.0f), float4(5.99425f, 4.67895f, -2.1529f, 0.565715f),
-    float4(0.658589f, 1.49165f, 14.116f, -38.7304f), float4(47.6582f, 1.77447f, -0.858827f, 0.37368f), float4(-3.18723f, -3.35243f, 1.85172f, -0.444193f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.20539f, 1.3695f, 0.0f), float4(6.57812f, 5.08142f, -2.3407f, 0.640688f),
-    float4(0.658589f, 1.49165f, 14.116f, -38.7304f), float4(47.6582f, 1.75452f, -1.02666f, 0.37368f), float4(-3.67987f, -3.69201f, 2.01018f, -0.507678f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.18174f, 1.56841f, 0.0f), float4(7.16199f, 5.48389f, -2.5285f, 0.71593f),
-    float4(0.658589f, 1.49165f, 14.116f, -38.7304f), float4(47.6582f, 1.7279f, -1.21728f, 0.37368f), float4(-4.19075f, -4.04417f, 2.1745f, -0.573748f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.15132f, 1.78626f, 0.0f), float4(7.74586f, 5.88636f, -2.7163f, 0.791438f),
-    float4(0.658589f, 1.49165f, 14.116f, -38.7304f), float4(47.6582f, 1.69571f, -1.43149f, 0.37368f), float4(-4.7199f, -4.40892f, 2.3447f, -0.642422f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.1158f, 2.02263f, 0.0f), float4(8.32974f, 6.28884f, -2.9041f, 0.867217f),
-    float4(0.658589f, 1.49165f, 14.116f, -38.7304f), float4(47.6582f, 1.65908f, -1.66967f, 0.37368f), float4(-5.26722f, -4.78619f, 2.52074f, -0.713705f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.07673f, 2.2767f, 0.0f), float4(8.91355f, 6.69127f, -3.09189f, 0.943251f),
-    float4(0.658589f, 1.49165f, 14.116f, -38.7304f), float4(47.6582f, 1.61908f, -1.93027f, 0.37368f), float4(-5.83305f, -5.17623f, 2.70274f, -0.787668f),
-    float4(0.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, -1.03544f, 2.54569f, 0.0f), float4(9.49764f, 7.09388f, -3.27975f, 1.0196f)};
+static const uint METAL_NODES = 14u;
+static const float4 METAL_TABLE[140] = {
+    float4(0.0051617f, 0.38472f, 0.01413f, 0.0053326f), float4(0.012286f, 0.34554f, 0.0f, 0.0f), float4(0.029654f, 0.3086f, 0.065642f, 0.02634f),
+    float4(0.067997f, 0.27474f, 0.13122f, 0.057813f), float4(0.14024f, 0.24489f, 0.1496f, 0.07462f), float4(0.24908f, 0.22005f, 0.11077f, 0.063465f),
+    float4(0.37041f, 0.20121f, 0.049153f, 0.031843f), float4(0.45308f, 0.18954f, 0.0068783f, 0.004743f), float4(0.45046f, 0.18673f, 0.0f, 0.0f),
+    float4(0.36882f, 0.19565f, 0.005825f, 0.0029816f), float4(0.23754f, 0.22166f, 0.072159f, 0.021961f), float4(0.14142f, 0.27524f, 0.050954f, 0.0062028f),
+    float4(0.062128f, 0.37342f, 0.090188f, 0.0023236f), float4(0.0073669f, 0.45701f, 0.48952f, 0.00030355f), float4(0.0024681f, 0.46787f, 0.0f, 0.0f),
+    float4(0.00761f, 0.4286f, 0.015624f, 0.0038479f), float4(0.022037f, 0.39029f, 0.085774f, 0.022263f), float4(0.056891f, 0.35359f, 0.15445f, 0.043723f),
+    float4(0.12555f, 0.31931f, 0.1758f, 0.0559f), float4(0.2301f, 0.28834f, 0.14391f, 0.052239f), float4(0.34856f, 0.26169f, 0.09327f, 0.038304f),
+    float4(0.45398f, 0.24042f, 0.029323f, 0.013f), float4(0.43234f, 0.22167f, 0.099789f, 0.043384f), float4(0.3719f, 0.203f, 0.1173f, 0.042801f),
+    float4(0.26903f, 0.19647f, 0.139f, 0.033829f), float4(0.16258f, 0.23266f, 0.19264f, 0.022695f), float4(0.080662f, 0.41601f, 0.30878f, 0.011352f),
+    float4(0.016402f, 0.78326f, 0.83332f, 0.0052541f), float4(0.0013787f, 0.35645f, 7.0982e-08f, 1.4026e-08f), float4(0.0054051f, 0.31375f, 0.023851f, 0.0047783f),
+    float4(0.019698f, 0.28368f, 0.091266f, 0.019143f), float4(0.059918f, 0.27344f, 0.14047f, 0.031787f), float4(0.13619f, 0.28076f, 0.14277f, 0.0358f),
+    float4(0.2266f, 0.28844f, 0.14861f, 0.042007f), float4(0.28975f, 0.28433f, 0.21592f, 0.068735f), float4(0.39499f, 0.27535f, 0.17376f, 0.060486f),
+    float4(0.40813f, 0.26748f, 0.22429f, 0.079804f), float4(0.37851f, 0.272f, 0.25043f, 0.081323f), float4(0.29833f, 0.26044f, 0.28561f, 0.071579f),
+    float4(0.19757f, 0.25761f, 0.35288f, 0.054304f), float4(0.11475f, 0.468f, 0.47141f, 0.033768f), float4(0.020628f, 0.94158f, 0.93759f, 0.024878f),
+    float4(0.0011706f, 0.40178f, 7.9835e-08f, 1.475e-08f), float4(0.0049133f, 0.31079f, 0.029137f, 0.0054479f), float4(0.018301f, 0.24536f, 0.10043f, 0.019508f),
+    float4(0.054065f, 0.2142f, 0.16159f, 0.033428f), float4(0.11493f, 0.21387f, 0.20007f, 0.045077f), float4(0.17317f, 0.23471f, 0.26702f, 0.066612f),
+    float4(0.24719f, 0.2615f, 0.30668f, 0.085129f), float4(0.3141f, 0.28131f, 0.34284f, 0.10446f), float4(0.36097f, 0.28333f, 0.37016f, 0.11902f),
+    float4(0.36617f, 0.26691f, 0.39768f, 0.12564f), float4(0.32299f, 0.24158f, 0.43079f, 0.12f), float4(0.24254f, 0.24746f, 0.48683f, 0.10317f),
+    float4(0.16484f, 0.46736f, 0.56789f, 0.076715f), float4(0.039267f, 0.91027f, 0.91717f, 0.067949f), float4(0.0012446f, 0.47178f, 7.8654e-07f, 1.5079e-07f),
+    float4(0.0052127f, 0.31759f, 0.034323f, 0.0066463f), float4(0.018378f, 0.20541f, 0.11163f, 0.022303f), float4(0.048367f, 0.14346f, 0.19069f, 0.040105f),
+    float4(0.089416f, 0.12064f, 0.27149f, 0.061194f), float4(0.13449f, 0.12637f, 0.35586f, 0.087196f), float4(0.19003f, 0.15546f, 0.4213f, 0.11306f),
+    float4(0.24611f, 0.19527f, 0.47417f, 0.13893f), float4(0.29846f, 0.22492f, 0.5093f, 0.15994f), float4(0.32781f, 0.22763f, 0.53898f, 0.17465f),
+    float4(0.32614f, 0.21374f, 0.5631f, 0.17708f), float4(0.28565f, 0.23403f, 0.59459f, 0.16643f), float4(0.234f, 0.40977f, 0.62382f, 0.13932f),
+    float4(0.079247f, 0.79519f, 0.87244f, 0.13875f), float4(0.0014347f, 0.53732f, 0.0f, 0.0f), float4(0.0065949f, 0.34179f, 0.037646f, 0.0081522f),
+    float4(0.022128f, 0.19485f, 0.11761f, 0.026154f), float4(0.048579f, 0.11304f, 0.21018f, 0.048797f), float4(0.077792f, 0.077669f, 0.31399f, 0.077232f),
+    float4(0.11067f, 0.069167f, 0.41495f, 0.10941f), float4(0.15002f, 0.080509f, 0.50031f, 0.14251f), float4(0.19294f, 0.1129f, 0.56856f, 0.17525f),
+    float4(0.23784f, 0.16232f, 0.61752f, 0.20469f), float4(0.27758f, 0.20514f, 0.6511f, 0.2282f), float4(0.30538f, 0.22182f, 0.67142f, 0.2415f),
+    float4(0.30787f, 0.23111f, 0.68713f, 0.24252f), float4(0.29683f, 0.296f, 0.68749f, 0.22407f), float4(0.18815f, 0.48379f, 0.78111f, 0.21824f),
+    float4(0.0034729f, 0.57811f, 0.0f, 0.0f), float4(0.015348f, 0.37822f, 0.041594f, 0.0081818f), float4(0.053622f, 0.21407f, 0.12463f, 0.025102f),
+    float4(0.12305f, 0.11638f, 0.21575f, 0.045141f), float4(0.17445f, 0.070516f, 0.33161f, 0.072986f), float4(0.22099f, 0.055092f, 0.44902f, 0.10501f),
+    float4(0.26004f, 0.058439f, 0.55945f, 0.14002f), float4(0.28459f, 0.083167f, 0.6594f, 0.17724f), float4(0.28634f, 0.14114f, 0.74775f, 0.21569f),
+    float4(0.26299f, 0.23248f, 0.82295f, 0.25323f), float4(0.21966f, 0.33441f, 0.88368f, 0.28653f), float4(0.1463f, 0.45699f, 0.93511f, 0.31323f),
+    float4(0.050693f, 0.6117f, 0.97795f, 0.32884f), float4(0.012548f, 0.73962f, 0.9973f, 0.32388f), float4(0.0041055f, 0.58653f, 0.0f, 0.0f),
+    float4(0.019201f, 0.43563f, 0.043495f, 0.010364f), float4(0.070315f, 0.29239f, 0.12616f, 0.030723f), float4(0.1576f, 0.18229f, 0.21731f, 0.054803f),
+    float4(0.21239f, 0.11228f, 0.33656f, 0.088895f), float4(0.26508f, 0.073922f, 0.45401f, 0.12673f), float4(0.30372f, 0.056204f, 0.56578f, 0.16798f),
+    float4(0.3219f, 0.051976f, 0.66769f, 0.2117f), float4(0.31517f, 0.061518f, 0.75714f, 0.25672f), float4(0.28048f, 0.0939f, 0.83314f, 0.30168f),
+    float4(0.22447f, 0.16743f, 0.89434f, 0.3444f), float4(0.13296f, 0.28318f, 0.94504f, 0.38419f), float4(0.031677f, 0.38742f, 0.98281f, 0.41717f),
+    float4(0.0057989f, 0.43398f, 0.99921f, 0.43605f), float4(0.0032912f, 0.5706f, 0.0f, 0.0f), float4(0.019551f, 0.47568f, 0.042529f, 0.012517f),
+    float4(0.084308f, 0.3787f, 0.11158f, 0.033518f), float4(0.18756f, 0.28563f, 0.18527f, 0.057497f), float4(0.2445f, 0.20476f, 0.30076f, 0.097442f),
+    float4(0.31638f, 0.14211f, 0.40726f, 0.13889f), float4(0.36742f, 0.098426f, 0.51538f, 0.18611f), float4(0.39878f, 0.07063f, 0.61682f, 0.23675f),
+    float4(0.4045f, 0.054106f, 0.70909f, 0.28982f), float4(0.37925f, 0.045513f, 0.79089f, 0.34427f), float4(0.32333f, 0.04328f, 0.86078f, 0.39853f),
+    float4(0.24021f, 0.046951f, 0.91819f, 0.45097f), float4(0.087381f, 0.056054f, 0.97138f, 0.50418f), float4(0.015805f, 0.069025f, 0.99777f, 0.54456f),
+    float4(0.0020511f, 0.5548f, 0.0f, 0.0f), float4(0.018293f, 0.48382f, 0.037191f, 0.014705f), float4(0.097567f, 0.41201f, 0.065786f, 0.026512f),
+    float4(0.20834f, 0.3414f, 0.097078f, 0.040335f), float4(0.27641f, 0.27523f, 0.19173f, 0.082924f), float4(0.38207f, 0.21703f, 0.26166f, 0.11869f),
+    float4(0.461f, 0.16927f, 0.35517f, 0.16987f), float4(0.53175f, 0.13258f, 0.44801f, 0.22669f), float4(0.57966f, 0.10604f, 0.54268f, 0.29095f),
+    float4(0.59915f, 0.08815f, 0.63546f, 0.36105f), float4(0.58393f, 0.077449f, 0.72375f, 0.43535f), float4(0.52672f, 0.072827f, 0.80598f, 0.51236f),
+    float4(0.42481f, 0.073303f, 0.87975f, 0.58967f), float4(0.21894f, 0.077163f, 0.95532f, 0.67334f)};
 
 // What the coat's inner face of IOR n returns of the base's diffuse light
 // R_e = 2 * integral_0^1 F(x, 1, n) * x dx
