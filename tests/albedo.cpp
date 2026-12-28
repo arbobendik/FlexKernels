@@ -987,6 +987,16 @@ int main() {
         printf("%s\n", verdict(bad));
     }
     {
+        // An emission seen at 45 degrees past a coat of index 1.5 and roughness 0.7 that leans 30 degrees away, a sheen of 1, roughness 0.3,
+        // over it: due by rays of our own at most 0.837, were each ray the coat mirrors under the surface to cross it whole. Red as yet
+        Material m = {BLACK, WHITE, 0, 0, 0, 1, BLACK, WHITE, 1};
+        m.coat = 1, m.coat_roughness = 0.7f, m.coat_ior = 1.5f, m.coat_tint = WHITE, m.coat_normal = V(-0.5f, 0, 0.8660254f), m.sheen = WHITE, m.sheen_roughness = 0.3f;
+        const float x = emissionPass(V(0.7071068f, 0, 0.7071068f), UP, m).x;
+        const bool bad = !(x <= 0.837f + 1e-2f);
+        failed |= bad;
+        printf("emission past a leaning coat and a sheen over it: %.4f, at most 0.837 within 0.01%s\n", x, verdict(bad));
+    }
+    {
         // The smallest glossy toons draw their direction with a density that is a number
         int bad = 0;
         for (const float size : {1e-3f, 1.5e-4f, 1e-5f}) for (unsigned i = 0; i < 1000; i++) {
