@@ -475,6 +475,7 @@ extern public bool fkAnisotropyUsed();
 extern public bool fkTranslucencyUsed();
 extern public bool fkCoatUsed();
 extern public bool fkMixedMetalUsed();
+extern public bool fkCoatTintUsed();
 #define ON_SPIRV(NAME) case spirv: return NAME();
 #else
 #define ON_SPIRV(NAME)
@@ -493,6 +494,8 @@ FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COA
     default: return false;
     }
 }
+// Whether some coat's tint isn't white, without which nothing of a tint's ways is compiled
+FEATURE(coatTintUsed, ON_SPIRV(fkCoatTintUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT_TINT\n#define FK_COAT_TINT true\n#endif\n", "(FK_COAT_TINT)"), ON_WGSL("(COAT)"))
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
 FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
@@ -960,6 +963,18 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return frame;
 }
 
+[ForceInline] func tinted(material: Material) -> bool {
+    let tint: float3 = material.coat_tint;
+    return coatTintUsed() && (tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f);
+}
+[ForceInline] func coatPartUsed() -> bool { return coatTintUsed(); }
+// Whether a tinted coat leaves a part of the surface bare
+[ForceInline] func parted(material: Material) -> bool {
+    return tinted(material) && material.coat > 0.0f && material.coat < 1.0f;
+}
+// Whether a coat needs more than one number for its base
+[ForceInline] func apart(material: Material) -> bool { return tinted(material); }
+
 // A layer returns r of the light on it, of which what lies above passes o and sends the rest back to it:
 // out = r * o * A, below = (1 - r) * A, A = sum_k (r * (1 - o))^k = 1 / (1 - r * (1 - o)), out + below = 1
 [ForceInline] func layerAgain(r: float3, o: float3) -> float3 {
@@ -1201,9 +1216,12 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // What a coat returns of the light at cosine mu, mu_l to its own normal n_c, tilted from n_i: by the area it shows the
 // light over the surface's, mu_l / mu, at most all of it
 [ForceInline] func coatReturn(mu_l: float, mu: float, HELD_MAT material: Material, HELD coat_frame: CoatFrame) -> float2 {
+    return coatTold(material.coat, mu_l, mu, coat_frame);
+}
+[ForceInline] func coatTold(weight: float, mu_l: float, mu: float, HELD coat_frame: CoatFrame) -> float2 {
     let mu_c: float = max(mu_l, 0.0f);
     let seen: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, mu_c);
-    return float2(material.coat * min(seen.x * mu_c / max(mu, BIAS), 1.0f), seen.y);
+    return float2(weight * min(seen.x * mu_c / max(mu, BIAS), 1.0f), seen.y);
 }
 
 // What the layers above a gloss, a sheen and a coat, pass of its reflection toward l
@@ -1241,14 +1259,14 @@ func layersPass(mu: float, mu_c: float, shown: float, HELD row: SheenRow, HELD m
 // What all layers leave the diffuse of the light at cosine mu, past what those above the gloss pass, coat what a coat
 // returns of it and the cosine it does at: below of layerAgain for the coat and below for the gloss
 [ForceInline] func layersLeave(past: float3, coat: float2, mu: float, r: float, alpha: float, HELD row: SheenRow,
-    HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
+    HELD material: Material, HELD coat_frame: CoatFrame, weight: float) -> float3 {
     var left: float3 = past;
     if (row.on && coat.x > 0.0f) left *= layerAgain(float3(coat.x), sheenPass(coat.y, row, material));
     if (r > 0.0f) {
         let gloss: float2 = glossReturn(r, alpha, mu);
         var over: float3 = float3(1.0f);
         if (row.on) over = sheenPass(gloss.y, row, material);
-        if (coat_frame.ior > 0.0f) over *= 1.0f - material.coat * glossReturn(coatR(coat_frame), coat_frame.alpha, gloss.y).x;
+        if (coat_frame.ior > 0.0f) over *= 1.0f - weight * glossReturn(coatR(coat_frame), coat_frame.alpha, gloss.y).x;
         left *= (1.0f - gloss.x) * layerAgain(float3(gloss.x), over);
     }
     return left;
@@ -1274,7 +1292,14 @@ static const float LAYER_NODES[8] = {0.068371f, 0.287131f, 0.624548f, 0.917471f,
 static const float LAYER_WEIGHTS[8] = {0.018633f, 0.170167f, 0.436017f, 0.375182f, 0.013621f, 0.100178f, 0.349875f, 0.536326f};
 static const float LEAN_COSINES[4] = {0.9238795f, 0.3826834f, -0.3826834f, -0.9238795f};
 static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's normal counts as n_i
+// Its coat weighs material.coat, or what weighed() has put into its frame
+[ForceInline] func weighed(coat_frame: CoatFrame, weight: float) -> CoatFrame {
+    var told: CoatFrame = coat_frame;
+    if (coatPartUsed()) told.inner = weight;
+    return told;
+}
 [noinline] func layersMean(r: float, n_i: float3, material: Material, coat_frame: CoatFrame) -> float3 {
+    let weight: float = select(material.coat, coat_frame.inner, coatPartUsed());
     let row: SheenRow = sheenRow(material);
     let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
     let even: float2 = evenAlphas(anisotropicFrame(material, n_i), material.roughness * material.roughness);
@@ -1288,10 +1313,10 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
         if (coat_frame.ior > 0.0f && upright < UPRIGHT) {
             let lean: float = sqrt((1.0f - mu * mu) * (1.0f - upright * upright));
             for (var j: uint = 0u; j < 4u; j++)
-                coat += 0.25f * coatReturn(mu * upright + lean * LEAN_COSINES[j], mu, material, coat_frame);
-        } else if (coat_frame.ior > 0.0f) coat = coatReturn(mu, mu, material, coat_frame);
+                coat += 0.25f * coatTold(weight, mu * upright + lean * LEAN_COSINES[j], mu, coat_frame);
+        } else if (coat_frame.ior > 0.0f) coat = coatTold(weight, mu, mu, coat_frame);
         mean += LAYER_WEIGHTS[i] * layersLeave(past * (1.0f - coat.x), coat, mu, r, select(even.x, even.y, (i & 1u) != 0u),
-            row, material, coat_frame);
+            row, material, coat_frame, weight);
     }
     return max(mean, float3(BIAS));
 }
@@ -1356,12 +1381,13 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
         if (w.gloss < 0.0f) {
             // From inside a sheen alone lies over it
             coat_frame.ior = 0.0f;
-            return layersOver(l, n_i, sheenRow(material), material, coat_frame) / layersMean(0.0f, n_i, material, coat_frame);
+            return layersOver(l, n_i, sheenRow(material), material, coat_frame)
+                / layersMean(0.0f, n_i, material, weighed(coat_frame, material.coat));
         }
         var coat: float2 = float2(0.0f);
         let row: SheenRow = sheenRow(material);
         if (row.on && coat_frame.ior > 0.0f) coat = coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame);
-        return layersLeave(w.over, coat, mu, r, toward, row, material, coat_frame) / w.mean;
+        return layersLeave(w.over, coat, mu, r, toward, row, material, coat_frame, material.coat) / w.mean;
     }
     let even: float2 = evenAlphas(frame, alpha);
     return float3((1.0f - glossReturn(r, toward, mu).x)
@@ -1435,7 +1461,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     let coat_frame: CoatFrame = coatFace(material, n_i);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     var mean: float3 = known;
-    if (material.metallic < 1.0f || !(known.x > 0.0f)) mean = layersMean(0.0f, n_i, material, coat_frame);
+    if (material.metallic < 1.0f || !(known.x > 0.0f)) mean = layersMean(0.0f, n_i, material, weighed(coat_frame, material.coat));
     let even: float = metalEven(v, n_i, material, coat_frame);
     var lit: float3 = float3(0.0f);
     if (even > 0.0f) lit = even * metalSeen(v, n_i, mean, material, coat_frame, frame, false, false)
@@ -2541,7 +2567,7 @@ struct Toward {
     let whole: bool = material.metallic >= 1.0f;
     if (layeredBy(material, coat_frame) && (whole || material.transmission < 1.0f))
         facets.mean = layersMean(select(glossR(material, 1.0f, wavelengthIor(material, wavelength)), 0.0f, whole), n_i,
-            coldCopy(material), coat_frame);
+            coldCopy(material), weighed(coat_frame, material.coat));
     return facets;
 }
 
