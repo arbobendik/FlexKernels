@@ -484,15 +484,15 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
     return select(LOBE_NONE, lobeRead(prev_lobe), b > 0u);
 }
 
-// A volume alone's face: the second slot alone, leaving into the volume alone around it
+// A volume alone's face: the second slot alone, whose key past it the host tells from the one held: of several that
+// overlap one of its own for them all, whose media it adds, else the volume entered or the one alone around it
 func mediumSides<S: IScene>(scene: S, HELD surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3,
     hit: Hit) -> MediumSides {
     var sides: MediumSides = MediumSides(medium, medium, uint4(filling, filling));
     // Its face is a vertex as any other's, spending one of the path's bounces (LAST_VERTEX)
     if (surfaceEncloses(surface) && surface.alone) {
-        // One slot: a volume alone entered inside another replaces it, the outer's medium dropped inside the inner
-        sides.fillings.y = surfaceFills(surface);
-        if (dot(dir, n) > 0.0f) sides.fillings.w = scene.outsideAlone(hit);
+        sides.fillings.y = scene.insideAlone(hit, surfaceFills(surface), filling.y);
+        if (dot(dir, n) > 0.0f) sides.fillings.w = scene.outsideAlone(hit, filling.y);
     } else if (surfaceEncloses(surface)) {
         sides.behind = surfaceVolume(surface);
         sides.fillings.x = surfaceFills(surface);
@@ -990,6 +990,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
         float3 dir, float2 raster), "surfaceAt($0, $1, $2)", "fcptSurfaceAtPath($0, $1, $2, $3, $4, $5, $6, $7)") \
     X(float, majorant, (uint filling), "0.0f", "fcptMajorant($0)") \
     XB(bool, varyingUsed, (), false, "fcptVaryingUsed()") \
+    /* Whether volumes alone may overlap, constant where it compiles */ \
+    XB(bool, overlapUsed, (), false, "fcptOverlapUsed()") \
     XB(bool, subsurfaceUsed, (), false, "fcptSubsurfaceUsed()") \
     XB(bool, hairUsed, (), false, "fcptHairUsed()") \
     XB(bool, dispersionUsed, (), dispersiveUsed(), "fcptDispersionUsed()") \
@@ -1057,13 +1059,18 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     /* The medium a ray leaving a volume through the face of hit enters, and its key where it varies, else UINT_MAX */ \
     X(Medium, outsideMedium, (Hit hit), "Medium()", "fcptOutsideMedium($0)") \
     X(uint, outsideFills, (Hit hit), "0xFFFFFFFFu", "fcptOutsideFills($0)") \
-    /* Of a volume alone's face, the volume alone a ray leaving it enters, else UINT_MAX */ \
-    X(uint, outsideAlone, (Hit hit), "0xFFFFFFFFu", "fcptOutsideAlone($0)") \
+    /* Of a volume alone's face, the key a ray holding one goes on with, else UINT_MAX: entering it, whose own is */ \
+    /* fills, and leaving it. Where none overlap also asked of another volume's, for the one alone around it */ \
+    X(uint, insideAlone, (Hit hit, uint fills, uint held), "$1", "fcptInsideAlone($0, $1, $2)") \
+    X(uint, outsideAlone, (Hit hit, uint held), "0xFFFFFFFFu", "fcptOutsideAlone($0, $1)") \
     /* Medium the camera is in, its varying material key and its volume alone's, each else UINT_MAX */ \
     X(Medium, cameraMedium, (float3 direction, float distance, out uint2 filling), "Medium()", \
         "fcptCameraMedium($0, $1, $2)") \
     X(Medium, mediumAt, (uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow), "Medium()", \
         "fcptMediumAt($0, $1, $2, $3, $4)") \
+    /* Where volumes alone overlap, of a key's the one a collision under their bound meets, by a uniform number */ \
+    X(Medium, mediumMet, (uint filling, float3 p, float3 dir, MediumRay ray, float bound, float u, out float3 glow), \
+        "Medium()", "fcptMediumMet($0, $1, $2, $3, $4, $5, $6)") \
     X(void, scattered, (float3 scatter, float3 extinction), "", "fcptScattered($0, $1)") \
     /* A varying medium's point p in units of its majorant cells, w their count per axis, 0 for none; a cell's */ \
     /* bound, ever above the extinction within it, its index x fastest */ \
@@ -1413,7 +1420,13 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         float3 glow = float3(0, 0, 0), lone = float3(0, 0, 0);
         Medium at = {}, part = {};
         if (material != UINT_MAX) at = scene.mediumAt(material, origin + direction * along, direction, ray, glow);
-        if (alone && adds) part = scene.mediumAt(materials.y, origin + direction * along, direction, ray, lone);
+        if (alone && adds && !scene.overlapUsed())
+            part = scene.mediumAt(materials.y, origin + direction * along, direction, ray, lone);
+        // Of several that overlap one is met, drawn by its share of their bound here, and stands for all: its medium over
+        // that share, whose mean is their sum and which their bound holds as its own holds it
+        if (alone && adds && scene.overlapUsed())
+            part = scene.mediumMet(materials.y, origin + direction * along, direction, ray,
+                select(added, bound, within && apart), random(state), lone);
         const float own = (at.scatter.x + at.scatter.y + at.scatter.z) / 3, theirs = (part.scatter.x + part.scatter.y
             + part.scatter.z) / 3;
         at.scatter = at.scatter + part.scatter;
