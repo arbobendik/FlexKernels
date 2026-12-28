@@ -1050,7 +1050,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 // The lobes' weights and shares of one half vector's terms under one coat layer, over lobeWeights' terms free of both
 [ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, layered: bool, material: Material, scale: float3,
-    sheen_component: float, toon_component: float, rebound: float3, sheen: float3, toon: float3, lit: float3)
+    sheen_component: float, toon_component: float, rebound: float3, regains: float3, sheen: float3, toon: float3, lit: float3)
     -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
@@ -1073,7 +1073,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         F_clear *= half.over * layer.gloss * clear;
         F_gloss = mix(F_gloss * half.over * layer.gloss * again, F_clear, material.transmission);
     }
-    var F: float3 = mix(F_gloss, F_metal * layer.metal * lit, material.metallic) * scale;
+    let metal: float3 = F_metal * layer.metal * lit;
+    var F: float3 = mix(F_gloss, metal, material.metallic) * scale;
     let brushed: float3 = select(0.0f, material.metallic, brushedMetal(material)) * F_metal * layer.metal * scale;
     let F_greyscale: float = rgb_to_greyscale(F);
     // BSDF weights (these are artistic choices to balance the lobes)
@@ -1117,7 +1118,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_diffuse: float = diffuse_component * base_component_inv;
     let p_reflect: float = reflect_component * base_component_inv;
     let p_refract: float = refract_component * base_component_inv;
-    return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
+    // What a round metal regains, past the chances, which need none of it: 0.15 of the first bounce's own lobe at most, it
+    // lies where that lobe is drawn and nowhere else
+    return Weights(half.v_dot_h, half.refracted, F + regains * metal * scale, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
         coat_component * base_component_inv, share, rebound_weight, float2(0.0f), translucent_weight,
         F_clear * (material.transmission * (1.0f - material.metallic)) * scale + brushed, brushed, 0.0f, half.over, float3(0.0f));
@@ -1509,7 +1512,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     var lit: float3 = float3(1.0f);
     if (under) lit = metalUnder(v, reflect(in_dir, h), n_i, facets.mean, coldCopy(material));
     let drawn: Weights = facetWeights(drawn_half, drawn_layer, layered, material, scale, sheen_component, toon_component,
-        rebound, sheen, toon, lit);
+        rebound, regains, sheen, toon, lit);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
     var leaving: Weights = drawn;
     var over: float3 = facets.over;
@@ -1517,19 +1520,14 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         if (layered && !behind) over = layersOver(reflect(in_dir, ggx_n), n_i, sheen_profile.row, material, coat_frame);
         if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, coldCopy(material));
         leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level,
-            select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
+            select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, regains, sheen, toon, lit);
     }
     var coated: Weights = drawn;
     if (coatUsed() && coat_frame.ior > 0.0f && any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
         coated = facetWeights(drawn_half, coatLayer(in_dir, v, n_i, coat_n, coat_frame, sheen_profile.row, material, eta_i,
-            eta_o), layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
+            eta_o), layered, material, scale, sheen_component, toon_component, rebound, regains, sheen, toon, lit);
     }
-    var F: float3 = leaving.F;
-    // Added past the chances, which need none of it: 0.15 of the first bounce's own lobe at most, it lies where that
-    // lobe is drawn and nowhere else
-    if (REGAINS && regains.x > 0.0f)
-        F += regains * metalFresnel(material, leaving.v_dot_h) * drawn_layer.metal * lit * scale;
-    return Weights(leaving.v_dot_h, leaving.refracted, F, leaving.reflect_weight, drawn.diffuse_weight,
+    return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
         sheen, toon, coated.coat, coated.p_coat, drawn.translucent_share, drawn.rebound, round,
         drawn.translucent_weight, leaving.onward, leaving.brushed, select(r, -1.0f, behind), over, facets.mean);
