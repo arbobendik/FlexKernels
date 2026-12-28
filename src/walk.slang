@@ -2932,7 +2932,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
         if (any(scene.manifoldNormal(manifoldHit(c, i), 1.0f)[0].xyz != float3(0.0f))) bumped |= 1u << i;
     }
     let mapped: bool = unmet && bumped != 0u;
-    var star_det: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN];
+    var star_det: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN]; var start: ManifoldChain = c;
     var found: bool = manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, star_det, steps);
     var weight: float = 1.0f; // 1 / the chance of the sides solved
     if (manifoldGrooved(scene)) {
@@ -2948,13 +2948,11 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
                 if (!reliefShown(surf, dir, G, shown, true)) shown = 1.0f;
                 let least: float = select(0.125f, clamp(0.25f * sqrt(max(1.0f - lean * lean, 0.0f)), 0.015625f, 0.0625f), found);
                 let q: float = clamp(1.0f - shown, least, 1.0f - least); let turned: bool = random(rng) < q;
-                weight /= select(1.0f - q, q, turned); c.flags |= select(0u, 1u << (i + 16u), turned);
+                weight /= select(1.0f - q, q, turned); start.flags |= select(0u, 1u << (i + 16u), turned);
             }
         }
-        if ((c.flags & MANIFOLD_TURNED) != 0u) {
-            manifoldSetHit(c, 0u, seed_hit);
-            found = manifoldContinue(scene, x, solve.ref, L_hit, false, solve.most, c, rng)
-                && manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, star_det, steps);
+        if ((start.flags & MANIFOLD_TURNED) != 0u) {
+            c = start; found = manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, star_det, steps);
         }
     }
     if (!found || !(abs(star_det) > MANIFOLD_FOLD)) return float3(0.0f);
