@@ -1407,8 +1407,11 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         / sqrt(max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL)));
 }
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
+// A coat leaning on it passes l as an upright one: its mirror returns light elsewhere than the metal does, so that what the
+// two leave can't be alike from both sides, and an even sky's view, p(v) here, comes before one light's
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
-    let coat_frame: CoatFrame = coatFace(material, n_i);
+    var coat_frame: CoatFrame = coatFace(material, n_i);
+    coat_frame.normal = n_i;
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     var mean: float3 = known;
     if (material.metallic < 1.0f || !(known.x > 0.0f)) mean = layersMean(0.0f, n_i, material, coat_frame);
@@ -2484,9 +2487,11 @@ struct Toward {
         anisotropicFrame(material, n_i), state, NOISE_HALF_1), coatHalf(v, coat_frame, random_state), material, coat_frame);
     // The gloss between material.ior and 1, as vertexEta's; a metal whole has none
     let whole: bool = material.metallic >= 1.0f;
+    var mean_frame: CoatFrame = coat_frame;
+    if (whole) mean_frame.normal = n_i;  // As metalUnder's
     if (layeredBy(material, coat_frame) && (whole || material.transmission < 1.0f))
         facets.mean = layersMean(select(glossR(material, 1.0f, wavelengthIor(material, wavelength)), 0.0f, whole), n_i,
-            coldCopy(material), coat_frame);
+            coldCopy(material), mean_frame);
     return facets;
 }
 
