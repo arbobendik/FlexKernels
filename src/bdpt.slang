@@ -1047,7 +1047,9 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     if (bdptRelief()) reweigh *= bdptGrooved(scene, surface, camera, camera_other, y.l, o, other, wavelength, !(sampled.pdf > 0.0f),
         bdptSlotKind(select(slot, 2u, sampled.lobe == LOBE_METAL), refracted));
     if (!(sampled.pdf > 0.0f)) {
-        return sampled.throughput * total * reweigh * cos_out / cos_l * abs(dot(camera.smooth_n, y.l))
+        var turned: float3 = float3(1.0f);
+        if (sampled.lobe == LOBE_REFLECT && !refracted) turned = metalTurned(material, camera.smooth_n, y.l, o, eta);
+        return turned * sampled.throughput * total * reweigh * cos_out / cos_l * abs(dot(camera.smooth_n, y.l))
             / abs(dot(camera.smooth_n, o)) * (delta_eta.x * delta_eta.x) / (delta_eta.y * delta_eta.y);
     }
     var throughputs: float3[6];
