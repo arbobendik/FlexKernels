@@ -4417,7 +4417,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let behind: bool = thin && dot(dir, surface.geometry_n) < 0.0f;
             let through: bool = thin && wrongSide(is_inside, false, dir, surface.geometry_n);
             // Inverse ray footprint criterion for the density of the direction leaving this vertex (Eq. 5)
-            let inverse_footprint: bool = lobe.pdf > 0.0f
+            // None at a caster of a chain that SMS solves past it: by its view a groove shows the side SMS solves or not
+            let inverse_footprint: bool = lobe.pdf > 0.0f && !(scene.reliefUsed() && manifold_from_x && !mirrored
+                && lobe_index == select(LOBE_REFLECT, LOBE_REFRACT, caster_refracting))
                 && (spread_out || lobe.pdf * prev.cos / (hit.distance * hit.distance) * threshold <= 1.0f);
             // Whether a sampled lobe is rough enough to reconnect through (Sec. 4.2)
             let rough: bool = lobe.pdf > 0.0f && (spread_out || roughness >= RESTIR_ROUGHNESS);
