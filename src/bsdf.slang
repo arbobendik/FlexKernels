@@ -109,9 +109,9 @@ __extern_cpp public struct Weights {
     __extern_cpp public float3 coat;
     __extern_cpp public float p_coat;
     __extern_cpp public float translucent_share;
-    // A round metal's rebounces: their albedo, and what metalToward takes of them toward l: its width and share
+    // A round metal's rebounces: their albedo, and the roughness closuresRest takes toward l, 0 without
     __extern_cpp public float3 rebound;
-    __extern_cpp public float2 round;
+    __extern_cpp public float round;
     // diffuse_weight of the light leaving behind, which crosses a coat once
     __extern_cpp public float3 translucent_weight;
     // What of F meets the facets again where they stop it, glass's part and a stretched metal's, brushed: a round metal's
@@ -1123,7 +1123,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let p_refract: float = refract_component * base_component_inv;
     return Weights(half.v_dot_h, half.refracted, F + regained, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
         p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, coat_weight,
-        coat_component * base_component_inv, share, rebound_weight, float2(0.0f), translucent_weight,
+        coat_component * base_component_inv, share, rebound_weight, 0.0f, translucent_weight,
         F_clear * (material.transmission * (1.0f - material.metallic)) * scale + brushed, brushed, 0.0f, half.over, float3(0.0f));
 }
 
@@ -1487,14 +1487,13 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     // => white returns 1 as before, alike from both sides. By F(h), as where a black specular_tint draws nothing, nothing is due
     // loss = metalLoss of a round metal; a stretched one's light goes from facet to facet instead (bounceOn)
     var rebound: float3 = float3(0.0f);
-    var round: float2 = float2(0.0f);
+    var round: float = 0.0f;
     var regains: float3 = float3(0.0f);
     if (material.metallic > 0.0f && !brushedMetal(material)) {
         // One least roughness for the lobe and its mean, or what 1 - G1_l rounds to near a mirror is multiplied by 1e8
-        let least: float = max(material.roughness, 0.01f);
+        round = max(material.roughness, 0.01f);
         let near: float4 = closuresNear(material.roughness, select(0.0f, material.coat, coatUsed()), dot(n_i, v),
             REGAINS ? dot(n_i, reflect(in_dir, ggx_n)) : 1.0f);
-        round = float2(least, 1.0f);
         let F: float3 = metalMean(material);
         let q: float = near.x;
         let sent: float3 = 0.03f + 0.97f * F * q / (1.0f - F * (1.0f - q));
@@ -1686,10 +1685,10 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     }
 #endif
     // A round metal's rebounces in front: + rebound * (1 - S(l)) * loss(l) / mean
-    if (!through && w.round.y > 0.0f) {
+    if (!through && w.round > 0.0f) {
         var lit: float3 = float3(1.0f);
         if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, w.mean, coldCopy(material));
-        f += w.rebound * lit * (closuresRest(w.round.x, select(0.0f, material.coat, coatUsed()), dot(n_i, l)) / side);
+        f += w.rebound * lit * (closuresRest(w.round, select(0.0f, material.coat, coatUsed()), dot(n_i, l)) / side);
     }
     return f / w.p_diffuse;
 }
