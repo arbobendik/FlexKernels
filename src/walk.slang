@@ -1169,8 +1169,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(float4, sceneSphere, (), WGSL_SPHERE, "fcptSceneSphere()") \
     X(uint, triangleOffset, (uint instance_index), "(instance_uint[$0 * INSTANCE_UINT_SIZE] / TRIANGLE_SIZE)", \
         "fcptTriangleOffset($0)") \
-    X(float3, calculatePointLightContrib, (uint index, float3 dir, uint depth, uint lobe, float length), \
-        "calculatePointLightContrib($0)", "fcptCalculatePointLightContrib($0, $1, $2, $3, $4)") \
+    X(float3, calculatePointLightContrib, (uint index, float3 dir, uint depth, uint lobe, float length, float3 point), \
+        "calculatePointLightContrib($0)", "fcptCalculatePointLightContrib($0, $1, $2, $3, $4, $5)") \
     X(float3, env_map_sample, (float3 dir, uint depth, uint lobe), "env_map_sample($0)", \
         "fcptEnvMapSample($0, $1, $2)") \
     X(bool, zUp, (), "(false)", "(true)", __target_intrinsic(cpp, "(true)")) \
@@ -4081,7 +4081,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var emission: float3 = emitted(scene, material.emissive, ray.unit_direction, front_n);
         if (point_light_lighting) {
             emission = scene.calculatePointLightContrib(hit.instance_index, ray.unit_direction, seen_b,
-                arrivalLobe(b, prev.lobe), seen_length);
+                arrivalLobe(b, prev.lobe), seen_length, ray.origin);
             // A ball the ray leaves, met where it entered, no second time
             if (nee_vertex.has(VERTEX_LAMPS)
                 && lampLeft(scene, hit, ray.origin, ray.unit_direction, nee_vertex.origin)) emission = float3(0.0f);
