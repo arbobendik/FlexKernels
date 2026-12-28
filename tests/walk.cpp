@@ -1824,7 +1824,7 @@ static void thinGlass(int& failed) {
 // which det J jumps by 0.59: the three's light in 64 bits
 static void pointCaustics(int& failed) {
     const Medium none = {ZERO, ZERO}; camera_fog = world = mesh_vol = none, mesh_encloses = false, scene = {{V(0, 0, -100), 100, false, lambert(1, 0), 1, false, none}};
-    sky = 0, cdf = false, sun = manifold_on = true, sun_intensity = 1;
+    const float spot_sky = sun_rad; sky = sun_rad = 0, cdf = false, sun = manifold_on = true, sun_intensity = 1; // No light but the lamp's
     const auto lit = [](int N, float wide, V at, double& error) {
         double sum = 0, sum2 = 0;
         for (int i = 0; i < N; i++) {
@@ -1851,7 +1851,7 @@ static void pointCaustics(int& failed) {
     }
     const V spot(-0.156303674f, -0.233138531f, 0.1f); scene[0].center = V(spot.x, spot.y, -100);
     const double ball = lit(1 << 15, 0, spot, error); told("a facet's edge", ball, error, 0.013405258 + 5.5022523 + 5.6023544);
-    sun = manifold_on = false, sun_pos = SUN, sun_intensity = 1e8f, cdf = true, sky = 1, mesh.clear();
+    sun = manifold_on = false, sun_pos = SUN, sun_intensity = 1e8f, cdf = true, sky = 1, sun_rad = spot_sky, mesh.clear();
 }
 
 int main(int argc, char** argv) {
