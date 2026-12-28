@@ -2826,7 +2826,9 @@ public func closureWeight(offset: uint, k: uint) -> float {
                 if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
                 let p: float = weight / total * lp[i];
                 if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
-                density += p;
+                // A metal's broad lobe is left out: its chance hangs on the facet drawn, which made a mirrored ray's direction and
+                // has nothing to do with a light sample's, so that the weights of both didn't sum to 1
+                if (!glossy) density += p;
             }
         }
     }
