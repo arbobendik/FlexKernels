@@ -507,12 +507,11 @@ func bdptWidth<S: IScene>(scene: S, hit: Hit) -> float {
     if (!scene.narrowUsed() || hit.is_point_light != 1u || hit.instance_index == scene.bdptLights().x) return 1.0f;
     return scene.lampWidth(hit.instance_index);
 }
-// That density over q's as the weights take it, consistently on both sides: the lower, the more light a subpath from x brings
-// at once for q, and the less the weights leave to it
+// What the weights take for the density by which a light subpath from the point x of a lamp less wide than its ball reaches p for
+// the ball's point q, over that of one from q, by their ratio: below 1, where it brings the more light at once, its square
 [ForceInline] func bdptOwnShare(ratio: float) -> float { return ratio * min(ratio, 1.0f); }
-// Over the density by which a light subpath from the light point q would reach p, on a face along n (0 in a medium) that sees q
-// along dir, that of one from the point x that stands for q in a lamp less wide than its ball, which reaches p for it:
-// cos_x cos_p(x) / |x - p|^2 over cos_q cos_p(q) / |q - p|^2
+// It for p on a face along n (0 in a medium) that sees q along dir: ratio = cos_x cos_p(x) / |x - p|^2 over
+// cos_q cos_p(q) / |q - p|^2
 func bdptOwnEdge<S: IScene>(scene: S, hit: Hit, q: float3, p: float3, n: float3, dir: float3) -> float {
     let width: float = bdptWidth(scene, hit);
     if (!(width < 1.0f)) return 1.0f;
@@ -1423,24 +1422,21 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         // infinity without the first edge's distance
         let cos_in: float = abs(dot(raw_gn, in_dir));
         if (unlit || !(cos_in > 0.0f)) break;
-        var cos_from: float = cos_in;
         if (own) {
             // An opaque face lit by q from behind has none of its light, though the ray meets its front
             let cos_x: float = dot(raw_gn, ray.unit_direction);
             if (cos_x == 0.0f || (cos_x * dot(raw_gn, way) < 0.0f && !bdptSided(surface))) break;
-            cos_from = abs(cos_x);
-            ratio *= cos_in / cos_from;
+            ratio *= cos_in / abs(cos_x);
             beta *= light_q * ratio;
             let held: float = bdptOwnShare(1.0f / ratio);
             dvcm *= start.cos / (cos_q * held);
             dvc /= held;
-            cos_from = cos_in;
             start.p = q;
             start.cos = cos_q;
         }
         if (count > 0u || start.kind == 0u) dvcm *= dot(to_prev, to_prev);
-        dvcm /= cos_from;
-        dvc /= cos_from;
+        dvcm /= cos_in;
+        dvc /= cos_in;
         let tri_size: float = largest(scene.worldTriangle(hit.instance_index, hit.triangle_index));
         // A soft lamp's beam lights y_1 only where y_1's disk takes the ray back
         if (count == 0u && start.kind == 3u && !bdptSoftSends(start, p)) break;
@@ -1467,6 +1463,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     // Each vertex traced to the camera, t = 1, from one place: the module's compile inlines bdptSplat (it traces) at
     // every call
     for (var j: uint = 0u; j < count; j++) {
+        // What a lamp less wide than its ball lights and the camera sees is the camera's subpath's alone: a subpath from its own
+        // point brings the light of the ball's points unevenly
+        if (narrow && j == 0u) continue;
         bdptSplat(scene, lights[j], j + 1u, start, scale / share, hero, spectral_weight, limits, parted);
     }
     return count;
@@ -1552,7 +1551,7 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
 func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, HELD nee: BdptNee, in_dir: float3,
     HELD context: ShadowContext, address: uint, b: uint, lobe: uint, beta: float3, dvcm: float, dvc: float,
     hero: float, is_inside: bool, filling: uint2,
-    extinction: float3, share: float, passing: bool, competing: bool, aim: float4) -> float3 {
+    extinction: float3, share: float, passing: bool, competing: bool, aim: float4, seen: bool) -> float3 {
     var color: float3 = float3(0.0f);
     let p: float3 = nee.p;
     let kinds: uint = select(3u, 1u, medium);
@@ -1571,6 +1570,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
     // brings its light, whose share the sample then takes too, as light subpaths keep theirs
     let hidden: bool = scene.narrowUsed() && light.density < 0.0f;
     if (hidden) light.density = 0.0f;
+    let unjoined: bool = seen && bdptWidth(scene, light.emitter) < 1.0f;
     if (scene.shadowsApart() && any(light.radiance > float3(0.0f))) {
         // Whole past what shadow rays pass by and paths meet, as the path tracer's (metBy)
         var met: uint = 0u;
@@ -1609,7 +1609,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                         continue;
                     }
                     var w_camera: float = 0.0f;
-                    if (emission > 0.0f) w_camera = bdptMis(emission * share * cos_z / (direct * cos_light)
+                    if (emission > 0.0f && !unjoined) w_camera = bdptMis(emission * share * cos_z / (direct * cos_light)
                         * bdptRoot(dvcm, dvc * reverse[k]));
                     var held: float = 1.0f / (bdptMis(forward[k] / direct) + 1.0f + w_camera);
                     if (hidden) held *= bdptMis(forward[k] / direct) + 1.0f;
@@ -1812,7 +1812,8 @@ public struct BdptJoining {
     share: float, hero: float, inout color: float3) {
     if (t == 1u) { color += beta * emission; if (scene.passUsed()) bdptView(scene, beta * emission, hero); }
     else if (t <= last && lit && !(bdptWidth(scene, hit) < 1.0f && !narrowSeen(scene, hit, p, prev.p, prev.smooth_n,
-        prev.geometry_n, prev.offset, prev.sided, hash(asuint(p.x) ^ asuint(p.y))))) color += beta * emission * bdptEmitted(scene, hit, p, in_dir, dvcm, dvc, prev, prev_delta, share);
+        prev.geometry_n, prev.offset, prev.sided, hash(asuint(p.x) ^ asuint(p.y))))) color += beta * emission * bdptEmitted(scene, hit, p, in_dir, dvcm,
+        select(dvc, 0.0f, t == 2u && bdptWidth(scene, hit) < 1.0f), prev, prev_delta, share);
 }
 
 // SMS at a camera vertex x that is seen only past sharp glass: no light subpath joins the camera there, none a vertex
@@ -1841,7 +1842,8 @@ func bdptLit<S: IScene>(scene: S, HELD joining: BdptJoining, dvc: float, hero: f
     last: uint) -> float3 {
     return bdptLightSample(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir,
         joining.context, joining.address, joining.context.depth, joining.lobe, joining.beta, joining.dvcm, dvc, hero,
-        joining.is_inside, joining.filling, joining.extinction, share, passing, joining.t + 2u <= last, joining.aim);
+        joining.is_inside, joining.filling, joining.extinction, share, passing, joining.t + 2u <= last, joining.aim,
+        scene.narrowUsed() && joining.t == 1u);
 }
 func bdptJoined<S: IScene>(scene: S, HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint, HELD start: BdptStart,
     dvcm: float, dvc: float, hero: float, limits: uint) -> float3 {
@@ -1921,7 +1923,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 default: color += bdptLightSample(scene, joining.surface, joining.medium, joining.g, joining.nee,
                     joining.in_dir, joining.context, joining.address, joining.context.depth, joining.lobe, joining.beta,
                     joining.dvcm, bdptParts(dvc, int(reach) - 1), hero, joining.is_inside, joining.filling,
-                    joining.extinction, share, k == 1u, joining.t + 2u <= last, joining.aim);
+                    joining.extinction, share, k == 1u, joining.t + 2u <= last, joining.aim,
+                    scene.narrowUsed() && joining.t == 1u);
                 }
             }
             let joined: uint = select(count, 0u, !joining.medium && bdptHairy(scene, joining.surface));
