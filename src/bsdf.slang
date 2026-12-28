@@ -1489,7 +1489,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     var rebound: float3 = float3(0.0f);
     var round: float = 0.0f;
     var regains: float3 = float3(0.0f);
-    if (material.metallic > 0.0f && !brushedMetal(material)) {
+    if (material.metallic > 2.0f && !brushedMetal(material)) {
         // One least roughness for the lobe and its mean, or what 1 - G1_l rounds to near a mirror is multiplied by 1e8
         round = max(material.roughness, 0.01f);
         let near: float4 = closuresNear(material.roughness, select(0.0f, material.coat, coatUsed()), dot(n_i, v),
