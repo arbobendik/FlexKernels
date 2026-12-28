@@ -997,6 +997,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     /* host may deny it, and phase rays alone bring that sky; a wrong no loses what is clear to shadow rays alone */ \
     XB(bool, fogSkyUsed, (), true, "fcptFogSkyUsed()") \
     XB(bool, lampsUsed, (), lampsFeature(), "fcptLampsUsed()") \
+    /* Whether any lamp is less wide than its ball (lampWidth) */ \
+    XB(bool, narrowUsed, (), false, "fcptNarrowUsed()") \
     /* A ball lamp's own width over its ball's, below 1 where it is less wide than a ball rays may meet: it casts the shadows */ \
     /* of its own width, 0 a point's, while rays meet the ball, each by the same weights as another's */ \
     XB(float, lampWidth, (uint index), 1.0f, "fcptLampWidth($0)") \
@@ -1570,14 +1572,17 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
 // asks for the ball's point too: farther off a ray that meets the ball has less than a thousandth of the power heuristic's
 // weights. The lamp's density at D radii is P D^2 / PI, that of a mirroring lobe of roughness^2 = alpha seen along v at its peak
 // 1 / (4 PI alpha^2 n.v), n.v no less than alpha, a phase function's (1 + |g|) / (4 PI (1 - |g|)^2)
-[ForceInline] func narrowReach(HELD surface: Surface, in_dir: float3) -> float {
+[ForceInline] func narrowReach<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3) -> float {
+    if (!scene.narrowUsed()) return 5.0f;
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) return POW32;
     var alpha: float = surface.material.roughness;
     if (surface.material.coat > 0.0f) alpha = min(alpha, surface.material.coat_roughness);
     alpha = max(alpha * alpha, LEAST_NORMAL);
     return max(5.0f, 2.8f / (alpha * sqrt(clamp(abs(dot(surface.smooth_n, in_dir)), alpha, 1.0f))));
 }
-[ForceInline] func narrowPhaseReach(g: float) -> float { return 5.0f * sqrt(1.0f + abs(g)) / max(1.0f - abs(g), LEAST_NORMAL); }
+[ForceInline] func narrowPhaseReach<S: IScene>(scene: S, g: float) -> float {
+    return select(5.0f, 5.0f * sqrt(1.0f + abs(g)) / max(1.0f - abs(g), LEAST_NORMAL), scene.narrowUsed());
+}
 // Whether a ray that left a vertex (its light sample's origin and lift, 0 in a medium, to the side of geometry_n that the light
 // is on where sided) and met a lamp less wide than its ball at q brings its light: only where the lamp's own point is seen from
 // there, as its light sample asks. Within the ball always
@@ -3395,7 +3400,7 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
             seenDepth(scene, b, spared, counts), arrivalLobe(b, prev.lobe), false, seen_length, width, noHit(), false);
         if (sampled) {
             light = sampleLightTree(scene, ray.origin, float3(0.0f), float3(0.0f), 0.0f, true, noiseAddress(r.seed, b), ctx,
-                true, narrowPhaseReach(g_in));
+                true, narrowPhaseReach(scene, g_in));
             var hidden: uint = 0u;
             if (scene.veiledUsed()) hidden = lightVeils(scene, light);
             if (((hidden >> (kind / 6u)) & 1u) != 0u) light.radiance = float3(0.0f);
@@ -4145,7 +4150,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var sky_hidden: uint = 0u;
         if (samples_light) {
             light = sampleLightTree(scene, ray.origin, select(lit_n, float3(0.0f), hair), surface.geometry_n,
-                surface.geometry_offset, sided, noiseAddress(r.seed, b), context, true, narrowReach(surface, ray.unit_direction));
+                surface.geometry_offset, sided, noiseAddress(r.seed, b), context, true, narrowReach(scene, surface, ray.unit_direction));
             if (scene.veiledUsed()) lamp_hidden = lightVeils(scene, light);
             if (inner) lamp_hidden = (lamp_hidden & 17u) * 15u;
             lamp_on = any(light.radiance != float3(0.0f));

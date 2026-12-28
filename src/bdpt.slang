@@ -504,7 +504,7 @@ func bdptWithin<S: IScene>(scene: S, node: uint, out_dir: float3) -> float {
 }
 // The width of a light subpath's emitter over its ball's, 1 of all but a lamp less wide than its ball
 func bdptWidth<S: IScene>(scene: S, hit: Hit) -> float {
-    if (!scene.lampsUsed() || hit.is_point_light != 1u || hit.instance_index == scene.bdptLights().x) return 1.0f;
+    if (!scene.narrowUsed() || hit.is_point_light != 1u || hit.instance_index == scene.bdptLights().x) return 1.0f;
     return scene.lampWidth(hit.instance_index);
 }
 // Over the density by which a light subpath from the light point q would reach p, on a face along n (0 in a medium) that sees q
@@ -1029,7 +1029,8 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         }
         // Within the lamp, which blocks nothing, by the rounding its ray's start is lifted by and as much again: a wall
         // touching it lies past the start
-        let width: float = scene.lampWidth(leaf.y);
+        var width: float = 1.0f;
+        if (scene.narrowUsed()) width = scene.lampWidth(leaf.y);
         start.p = light.position + width * light.variance * normal;
         start.size = largest(start.p);
         // One less wide than its ball starts right there, as a floor may cut it, its rounding the ball's at least, which at the
@@ -1379,8 +1380,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         if (scene.dispersionUsed() && dispersive(surface.material)) parts = max(parts, 1u);
         let is_inside: bool = surface.material.transmission > 0.0f && dot(in_dir, surface.geometry_n) > 0.0f;
         // The way through coloured glass, as the path tracer's
-        if (surface.material.transmission > 0.0f && dot(ray.unit_direction, surface.geometry_n) > 0.0f)
-            beta *= beerLambert(hit.distance, surface.material.absorption);
+        var leaves: bool = is_inside;
+        if (own) leaves = surface.material.transmission > 0.0f && dot(ray.unit_direction, surface.geometry_n) > 0.0f;
+        if (leaves) beta *= beerLambert(hit.distance, surface.material.absorption);
         let raw_gn: float3 = surface.geometry_n;
         var eta: float2 = bdptFace(surface, in_dir, hero, other);
         var material: Material = surface.material;
@@ -1553,13 +1555,14 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
     var crossing: ShadowContext = context;
     if (passing) crossing.lobe |= LOBE_PASSING;
     // The light tree's sample
-    var reach: float = narrowPhaseReach(g);
-    if (!medium) reach = narrowReach(surface, in_dir);
+    var reach: float = 5.0f;
+    if (scene.narrowUsed() && medium) reach = narrowPhaseReach(scene, g);
+    if (scene.narrowUsed() && !medium) reach = narrowReach(scene, surface, in_dir);
     var light: TreeSample = sampleLightTree(scene, p, select(nee.smooth_n, float3(0.0f), medium),
         select(nee.geometry_n, float3(0.0f), medium), nee.offset, nee.sided, address, crossing, false, reach);
     // Of a lamp less wide than its ball the ball's point may be hidden where its own is seen: no ray of the camera's subpath
     // brings its light, whose share the sample then takes too, as light subpaths keep theirs
-    let hidden: bool = bdptWidth(scene, light.emitter) < 1.0f && light.density < 0.0f;
+    let hidden: bool = scene.narrowUsed() && light.density < 0.0f;
     if (hidden) light.density = 0.0f;
     if (scene.shadowsApart() && any(light.radiance > float3(0.0f))) {
         // Whole past what shadow rays pass by and paths meet, as the path tracer's (metBy)
@@ -1601,9 +1604,9 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                     var w_camera: float = 0.0f;
                     if (emission > 0.0f) w_camera = bdptMis(emission * share * cos_z / (direct * cos_light)
                         * bdptRoot(dvcm, dvc * reverse[k]));
-                    let met: float = bdptMis(forward[k] / direct);
-                    color += beta * f[k] * light.radiance
-                        * bdptStrategy(select(1.0f, 1.0f + met, hidden) / (met + 1.0f + w_camera), 2u);
+                    var held: float = 1.0f / (bdptMis(forward[k] / direct) + 1.0f + w_camera);
+                    if (hidden) held *= bdptMis(forward[k] / direct) + 1.0f;
+                    color += beta * f[k] * light.radiance * bdptStrategy(held, 2u);
                 }
                 if (roughGlassUsed() && !medium && !hair) color += beta * bdptOnward(surface, in_dir, light.dir, hero,
                     select(direct, 0.0f, hidden)) * light.radiance * bdptStrategy(1.0f, 2u);

@@ -5,5 +5,5 @@ bool fcptVaryingUsed(), fcptHairUsed(), fcptDispersionUsed(), fcptFogSkyUsed(), 
     fcptShadowsApart(), fcptFlagsEscapes(), fcptSceneUnchanged(), fcptPreviousScenes(), fcptTemporalQueued(), fcptRegenerates(),
     fcptCameraMediaUsed(), fcptMediaUsed(), fcptManifoldUsed(), fcptReservoirsKept(),
     fcptRoughGlassUsed(), fcptPassesSeen(), fcptVeiledUsed(), fcptReliefUsed(), fcptSubsurfaceUsed(), fcptPassUsed(), fcptShadowlessUsed(), fcptAimUsed(), fcptPartsApart(), fcptForesees(unsigned), fcptClears(float);
-bool fcptManifoldNormalUsed();
+bool fcptManifoldNormalUsed(), fcptNarrowUsed();
 float fcptLampWidth(unsigned);
