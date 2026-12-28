@@ -855,6 +855,7 @@ static int regenerated(V center, const Medium& clear, const char* what = "",
     int stores = 0, unequal = 0;
     for (unsigned i = 0; i < RP * RS; i++) stores += item_stores[i] > 1;
     memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+    memset(item_partings, 0, sizeof item_partings);
     regen = true, regen_frame = RF, next_item = RP, walk_calls = 0;
     // In whole groups of 8 x 8 threads, some past the image's edges
     for (unsigned i = 0; i < 64; i++) restir_initial_regen_hook(Vector<uint32_t, 3>(i % 8, i / 8, 0));
@@ -2822,6 +2823,8 @@ int main(int argc, char** argv) {
     failed += regenerated(center, none, " past dispersive glass", &parted);
     parts_apart = true, turns_from = RF;
     failed += regenerated(center, none, " past dispersive glass, its parting apart", &parted);
+    turns_from = RF + 2;  // Of a turn taken from the queue, not a thread's first
+    failed += regenerated(center, none, " past dispersive glass, its parting apart, of the third sample", &parted);
     parts_apart = false;
     failed += waved(center, none, " past dispersive glass", &parted);
     regen_restir = true;
