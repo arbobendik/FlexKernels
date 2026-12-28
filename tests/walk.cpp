@@ -88,6 +88,8 @@ static bool veils = false, veils_alone = false; static uint32_t shadow_kind = 30
 bool fcptVeiledUsed() { return veils; }
 static float bumps = 0;  // The angle a normal map leans every normal by, to +x or away from it by chance
 static bool flattened = false;  // As before the groove: walk-cpu bumps before
+static bool coat_own = false;  // Whether a bump's coat has a normal of its own, COAT_TOLD long, that before the bump leaning toward +x by
+static float coat_lean = 0;
 bool fcptReliefUsed() { return bumps != 0 && !flattened; }
 // Shapes that shadow rays pass by: a light past one is its light sample's alone to the kinds of rays that meet it, past its
 // own glow the paths'; and all to a lamp casting none
@@ -227,6 +229,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const float to = pcg(hash(state ^ 0x5bd1e995u)).value < 0.5f ? bumps : -bumps;
         const V aside = V(1, 0, 0) - scaled(smooth, smooth.x);
         surface.smooth_n = scaled(smooth, cosf(to)) + scaled(aside, sinf(to) / sqrtf(dotv(aside, aside))), surface.relief_n = smooth;
+        if (coat_own) surface.material.coat_normal = scaled(scaled(smooth, cosf(coat_lean)) + scaled(aside, sinf(coat_lean) / sqrtf(dotv(aside, aside))), 256);
     }
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
     if (int(hit.instance_index) == kind_glowing)
@@ -1463,7 +1466,7 @@ static void longPaths(int& failed) {
 }
 
 // What a face of the material sends into all directions of a sun's light degrees over it, the share of what it receives:
-// drawn by the cosine, glass from both sides
+// drawn by the cosine, glass from both sides, under a coat half of them by its mirror
 static double sendsOut(const Material& material, float degrees, double& error, int N) {
     const float up = degrees / 57.29578f;
     const V g(sinf(up), 0, cosf(up)), across(0, 1, 0), along(cosf(up), 0, -sinf(up));
@@ -1474,7 +1477,22 @@ static double sendsOut(const Material& material, float degrees, double& error, i
     for (int i = 0; i < N; i++) {
         Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
         const float s = sqrtf(1 - u.value), phi = 6.2831853f * v.value, side = clear && i % 2 ? -1 : 1;
-        const V to = scaled(g, side * sqrtf(u.value)) + scaled(along, s * cosf(phi)) + scaled(across, s * sinf(phi));
+        V to = scaled(g, side * sqrtf(u.value)) + scaled(along, s * cosf(phi)) + scaled(across, s * sinf(phi));
+        double share = 1;  // The cosine's density over the drawn one
+        if (material.coat > 0) {
+            // h by D (h.n), D = a^2 / (pi ((h.n)^2 (a^2 - 1) + 1)^2), about the coat's normal n; the sun from +x
+            const float a = fmaxf(material.coat_roughness * material.coat_roughness, 1e-3f), lean = coat_own ? coat_lean : 0;
+            const V n = scaled(g, cosf(lean)) + scaled(normv(V(1, 0, 0) - scaled(g, g.x)), sinf(lean)), t = crossv(across, n), l(1, 0, 0);
+            if (i % 2) {
+                const float up_h = sqrtf((1 - u.value) / (1 + (a * a - 1) * u.value)), out = sqrtf(fmaxf(1 - up_h * up_h, 0));
+                const V h = scaled(n, up_h) + scaled(t, out * cosf(phi)) + scaled(across, out * sinf(phi));
+                to = scaled(h, 2 * dotv(h, l)) - l;
+            }
+            const V h = normv(to + l);
+            const double c = dotv(h, n), d = c * c * (a * a - 1) + 1, up_to = dotv(to, g);
+            if (!(up_to > 0)) continue;
+            share = 2 * up_to / (up_to + (c > 0 ? a * a / (d * d) * c / (4 * dotv(h, l)) : 0));
+        }
         const V from = scaled(to, 2), dir = scaled(to, -1);
         const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
         Domain dom = {from, from + scaled(dir, hit.distance), hit};
@@ -1483,7 +1501,7 @@ static double sendsOut(const Material& material, float degrees, double& error, i
         Selection sel = {};
         sel.sums = true;
         walk_hook(dom, r, false, 1, &sel);
-        const double y = sel.color[0] * 3.14159265 / sin(up) * (clear ? side < 0 && material.dispersion >= 0 ? 2 * 1.5 * 1.5 : 2 : 1);  // Within glass, no
+        const double y = share * sel.color[0] * 3.14159265 / sin(up) * (clear ? side < 0 && material.dispersion >= 0 ? 2 * 1.5 * 1.5 : 2 : 1);  // Within glass, no
             // thin sheet, radiance is n^2 of what the walk tells
         sum += y / N, squares += y * y / N;
     }
@@ -1511,6 +1529,42 @@ static void crossedKinds(int& failed) {
         }
     }
     bumps = 0, veils = resampled = summing = lamp_sampled = false, cdf = true, sky = 1, bounces = 64, lamp_veiled = 0, lamp_radius = lamp_glow = 0;
+}
+
+// White bumps under a coat that lies level over them absorb nothing either: a sun's light all leaves them, and an even sky
+// comes back whole, whichever samples bring it
+static void coatedBumps(int& failed) {
+    coat_own = true, closure_count = 0;
+    for (const bool plastic : {false, true}) for (const float coat : {0.1f, 0.3f}) {
+        const float slope = 0.577f;
+        Material white = lambert(1, 0);
+        if (plastic) white.ior = 1.5f, white.roughness = 0.3f;
+        white.coat = 1, white.coat_roughness = coat, white.coat_ior = 1.5f, white.coat_tint = ONE;
+        char name[128];
+        snprintf(name, sizeof name, "white %s in bumps of slope %.2f under a level coat of roughness %.1f", plastic ? "plastic" : "matte", slope, coat);
+        for (const float degrees : {5.0f, 15.0f, 45.0f}) {
+            double error, level;
+            summing = true, resampled = false, seen = false, sky = 0, sun = true, bounces = 1;
+            bumps = 0; const double flat = sendsOut(white, degrees, level, 1 << 18);
+            bumps = atanf(slope); const double sum = sendsOut(white, degrees, error, 1 << 18);
+            const bool ok = fabs(sum - 1) < 4 * error + 0.03;
+            failed += !ok;
+            printf("%s, a sun %g degrees high: %.4f +- %.4f of 1, without bumps %.4f +- %.4f%s\n", name, degrees, sum, error, flat, level, ok ? "" : "  FAILED");
+        }
+        sky = 1, sun = false, bounces = 64;
+        for (int way = 0; way < 4; way++) {
+            resampled = way % 2, summing = !resampled, cdf = way < 2;
+            scene = {{V(0, 0, -1000), 1000, false, white, 1, false, Medium{ZERO, ZERO}}};
+            for (const V& from : {V(0, 0, 3), V(2.598076f, 0, 1.5f), V(2.897777f, 0, 0.776457f)}) {
+                const double back = furnace("  ", from, ZERO, 1e-3f, NAN, failed);
+                const bool ok = fabs(back - 1) < 4 * furnace_se + 0.02;
+                failed += !ok;
+                printf("%s, an even sky %ssampled%s, from height %.2f: %.4f +- %.4f of 1%s\n", name, cdf ? "" : "un", resampled ? ", resampled" : "",
+                    from.z / 3, back, furnace_se, ok ? "" : "  FAILED");
+            }
+        }
+    }
+    coat_own = resampled = false, summing = cdf = true, bumps = 0;
 }
 
 // White bumps absorb nothing: what they send into all directions of a sun's light is what the face receives of it, and
@@ -1861,6 +1915,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "point")) return pointCaustics(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "coated")) return coatedBumps(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "crossed")) return crossedKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
@@ -4476,5 +4531,6 @@ int main(int argc, char** argv) {
     anyCount(failed);
     longPaths(failed);
     bumped(failed);
+    coatedBumps(failed);
     return failed;
 }
