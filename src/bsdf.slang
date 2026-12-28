@@ -483,6 +483,7 @@ extern public bool fkVelvetUsed();
 extern public bool fkAnisotropyUsed();
 extern public bool fkTranslucencyUsed();
 extern public bool fkCoatUsed();
+extern public bool fkCoatBumpedUsed();
 extern public bool fkMixedMetalUsed();
 extern public bool fkCoatTintUsed();
 extern public bool fkCoatPartUsed();
@@ -495,6 +496,22 @@ FEATURE(velvetUsed, ON_SPIRV(fkVelvetUsed) ON_GLSL("(VELVET)") ON_HOST("#ifndef 
 FEATURE(anisotropyUsed, ON_SPIRV(fkAnisotropyUsed) ON_GLSL("(ANISOTROPY)") ON_HOST("#ifndef FK_ANISOTROPY\n#define FK_ANISOTROPY true\n#endif\n", "(FK_ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
 FEATURE(translucencyUsed, ON_SPIRV(fkTranslucencyUsed) ON_GLSL("(TRANSLUCENT)") ON_HOST("#ifndef FK_TRANSLUCENT\n#define FK_TRANSLUCENT true\n#endif\n", "(FK_TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
 FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT true\n#endif\n", "(FK_COAT)"), ON_WGSL("(COAT)"))
+// Whether a bump lies under a coat of another normal (coatApart). CUDA's text is made without all of that (FK_PLAIN) and with it,
+// and one file of both by the Makefile: a consumer that doesn't define FK_COAT_BUMPED before it compiles the first alone, as even
+// branches never taken cost a program that keeps them
+#ifdef FK_PLAIN
+#define BUMPED(PLAIN, ...) PLAIN
+#else
+#define BUMPED(PLAIN, ...) __VA_ARGS__
+#endif
+[ForceInline] public bool coatBumpedUsed() {
+    __target_switch {
+    ON_SPIRV(fkCoatBumpedUsed)
+    ON_GLSL("(COAT)")
+    ON_WGSL("(COAT)")
+    default: return true;
+    }
+}
 // Whether a surface of several closures has a whole metal among them, which a mix's density then counts by the view
 // (closuresLobes): no, where the consumer doesn't say so, as a scene without one pays for the text that never runs in it
 [ForceInline] public bool mixedMetalUsed() {
@@ -966,7 +983,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             n_c = normalize(material.coat_normal);
         }
         let ior: float = max(material.coat_ior, 1.01f);
-        frame = CoatFrame(facing(n_c, n), material.coat_roughness * material.coat_roughness, ior, 0.0f);
+        frame = CoatFrame(facing(n_c, BUMPED(n, select(n, material.emissive, coatApart(material)))), material.coat_roughness * material.coat_roughness, ior, 0.0f);
     }
     return frame;
 }
@@ -1312,6 +1329,48 @@ struct TintInside { float3 leaves; float3 back; }
     return 1.0f - material.sheen * sheenAlbedo(mu, row);
 }
 
+// Whether a coat of its own normal lies over a bump met as a groove's side: coat_normal is this long then, and emissive, which
+// no lobe reads and the walk has taken, the mesh's normal toward the view (reliefCoat), for which a field would grow every
+// material
+static const float COAT_APART = 65536.0f;
+[ForceInline] func coatApart(HELD_MAT material: Material) -> bool {
+    return coatBumpedUsed() && dot(material.coat_normal, material.coat_normal) > COAT_APART * COAT_APART * 0.5f;
+}
+// Whether a lobe is such a coat's, above the groove, whose sides don't stop it
+[ForceInline] func coatAbove(HELD_MAT material: Material, lobe: uint) -> bool { return coatApart(material) && lobe == LOBE_COAT; }
+// Whether one may over this base, matte or plastic, where the consumer tells so by a normal COAT_TOLD long: over a metal, glass and
+// a mix, and under a sheen the bump keeps its one normal, and so it does under a coat not told of
+static const float COAT_TOLD = 256.0f;
+[ForceInline] func coatOverRelief(HELD_MAT material: Material) -> bool {
+    var over: bool = coatBumpedUsed() && dot(material.coat_normal, material.coat_normal) > COAT_TOLD * COAT_TOLD * 0.5f
+        && !(material.metallic > 0.0f) && !(sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f);
+#ifdef FK_TOON
+    if (isToon(material)) over = false;
+#endif
+    return over;
+}
+// What such a coat of weight coat passes of light along d, met once above the groove: coatReturn's share over the mesh's
+// cosine, not its side's, by which a side facing a low light would be told that next to nothing was returned. Never 0, as
+// what goes on in the groove is weighed by its last way over its first; that may point into the mesh, and counts as mirrored
+[noinline] func apartShare(normal: float3, g: float3, alpha: float, ior: float, coat: float, d: float3) -> float {
+    let up: float3 = d - 2.0f * min(dot(g, d), 0.0f) * g;
+    let mu_c: float = max(dot(facing(normalize(normal), g), up), 0.0f);
+    return max(1.0f - coat * min(glossReturn((ior - 1.0f) / (ior + 1.0f), alpha, mu_c).x * mu_c / max(dot(g, up), BIAS), 1.0f), BIAS);
+}
+// By numbers, as a material's address would keep it in its caller's memory
+[ForceInline] func apartPass(HELD_MAT material: Material, coat: float, d: float3) -> float {
+    return apartShare(material.coat_normal, material.emissive, material.coat_roughness * material.coat_roughness,
+        max(material.coat_ior, 1.01f), coat, d);
+}
+// The share of it a base's ray along d, which the groove's other side stops, has been weighed by: a diffuse one's toward d
+// over its mean, a gloss's none, as it hasn't met the coat, so the mean alone is due
+[ForceInline] func apartMet(HELD_MAT material: Material, d: float3, lobe: uint) -> float {
+    if (lobe == LOBE_DIFFUSE) return apartPass(material, material.coat, d);
+    // layersMean's of the level coat, within 1.4 % up to a lean of 15 degrees and an IOR of 2; asking it would keep a material in the walk's memory
+    let ior: float = max(material.coat_ior, 1.01f);
+    return 1.0f - material.coat * glossMean((ior - 1.0f) / (ior + 1.0f), material.coat_roughness * material.coat_roughness);
+}
+
 // What a coat returns of the light at cosine mu, mu_l to its own normal n_c, tilted from n_i: by the area it shows the
 // light over the surface's, mu_l / mu, at most all of it
 [ForceInline] func coatReturn(mu_l: float, mu: float, HELD_MAT material: Material, HELD coat_frame: CoatFrame) -> float2 {
@@ -1329,6 +1388,14 @@ func layersPass(mu: float, mu_c: float, shown: float, HELD row: SheenRow, HELD m
     if (row.on) pass = sheenPass(mu, row, material);
     if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(mu_c, shown, material, coat_frame).x;
     return pass;
+}
+
+// The same of any but a metal, whose coat may lie over its bump
+[ForceInline] func layersToward(l: float3, n_i: float3, HELD row: SheenRow, HELD_MAT material: Material, HELD coat_frame: CoatFrame) -> float3 {
+    if (coatBumpedUsed()) {
+        if (coatApart(material)) return float3(apartPass(material, material.coat, l));
+    }
+    return layersOver(l, n_i, row, material, coat_frame);
 }
 
 // What a surface's own coat and sheen pass of its emission toward v, for a host to weigh it by before mixing it with others':
@@ -1402,7 +1469,7 @@ static const float UPRIGHT = 0.9999f;  // From this cosine to n_i on a coat's no
     var whole: bool = false;
     if (coatPartUsed()) whole = coat_frame.inner == 1.0f;
     let row: SheenRow = sheenRow(material);
-    let upright: float = min(dot(coat_frame.normal, n_i), 1.0f);
+    let upright: float = min(dot(coat_frame.normal, BUMPED(n_i, select(n_i, material.emissive, coatApart(material)))), 1.0f);
     let even: float2 = evenAlphas(anisotropicFrame(material, n_i), material.roughness * material.roughness);
     let first: uint = select(0u, 4u, row.on);
     var mean: float3 = float3(0.0f);
@@ -1646,7 +1713,7 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
 [ForceInline] func facetsAt(in_dir: float3, n_i: float3, h: float3, coat_h: float3, HELD_MAT material: Material,
     HELD coat_frame: CoatFrame) -> Facets {
     var over: float3 = float3(1.0f);
-    if (layeredBy(material, coat_frame) && glossR(material, 1.0f, material.ior) > 0.0f) over = layersOver(reflect(in_dir, h), n_i, sheenRow(material), material, coat_frame);
+    if (layeredBy(material, coat_frame) && glossR(material, 1.0f, material.ior) > 0.0f) over = BUMPED(layersOver, layersToward)(reflect(in_dir, h), n_i, sheenRow(material), material, coat_frame);
     return Facets(h, coat_h, over, float3(0.0f));
 }
 [ForceInline] func layeredBy(HELD_MAT material: Material, HELD coat_frame: CoatFrame) -> bool {
@@ -1738,7 +1805,7 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
     var leaving: Weights = drawn;
     var over: float3 = facets.over;
     if (any(ggx_n != h)) {
-        if (layered && !behind) over = layersOver(reflect(in_dir, ggx_n), n_i, sheen_profile.row, material, coat_frame);
+        if (layered && !behind) over = BUMPED(layersOver, layersToward)(reflect(in_dir, ggx_n), n_i, sheen_profile.row, material, coat_frame);
         if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, coldCopy(material));
         var leaving_parts: CoatParts = parts;
         if (coatApartUsed()) { if (layered && !behind) partsToward(in_dir, n_i, ggx_n, material, eta_i, leaving_parts); }
@@ -1931,7 +1998,7 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
         var uneven: float3 = float3(0.0f);
         if (w.gloss > 0.0f || layered_mean) {
             var straight: Weights = w;
-            if (layered_mean) straight.over = layersOver(n_i, n_i, sheenRow(material), material, coatFace(material, n_i));
+            if (layered_mean) straight.over = BUMPED(layersOver, layersToward)(n_i, n_i, sheenRow(material), material, coatFace(material, n_i));
             uneven = layersLight(straight, n_i, n_i, 1.0f, material) - 1.0f;
             // coated + M * b / (1 - b) * bare over what it is for coated = M and bare = 1
             if (coatPartUsed()) { if (layered_mean && !(w.gloss < 0.0f) && parted(material)) {
@@ -1978,7 +2045,7 @@ func mirrorWeight(w: float3, l: float3, n_i: float3, HELD_MAT material: Material
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
     // w toward dir, not toward its half vector's reflection
     var toward_dir: Weights = w;
-    if ((sheenUsed() || coatUsed()) && w.mean.x > 0.0f && !through) toward_dir.over = layersOver(dir, n_i, sheenRow(material), material, coatFace(material, n_i));
+    if ((sheenUsed() || coatUsed()) && w.mean.x > 0.0f && !through) toward_dir.over = BUMPED(layersOver, layersToward)(dir, n_i, sheenRow(material), material, coatFace(material, n_i));
     return SampleBSDF(dir, diffuseBSDF(dir, v, n_i, material, toward_dir), random_state, through,
         select(diffuseLobe(material), LOBE_DIFFUSE, through),
         diffusePDF(toward, n_i_dot_v, material, w));
