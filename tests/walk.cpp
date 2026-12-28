@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#include <tuple>
 #include <vector>
 #include <string>
 #include <initializer_list>
@@ -1819,9 +1820,45 @@ static void thinGlass(int& failed) {
     sun_pos = SUN, sun_intensity = 1e8f, sun_rad = 50, cdf = true, bounces = 8;
     scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
 }
+// A lamp of no size by SMS alone. A map's waves far off, whose solutions lie nearer to each other than 1e-4 of the way: over a
+// whole wave the floor has the light it has of the flat face. And a ball, one of three ways 16 um from a facet's edge, past
+// which det J jumps by 0.59: the three's light in 64 bits
+static void pointCaustics(int& failed) {
+    const auto kept = std::make_tuple(scene, mesh, mesh_lo, mesh_hi, mesh_mat, mesh_vol, mesh_encloses, camera_fog, world, sky, sun_rad, cdf, sun, sun_pos, sun_intensity, bounces, manifold_on, seeds_spread, map_amp, map_freq);
+    const Medium none = {ZERO, ZERO}; camera_fog = world = mesh_vol = none, mesh_encloses = false, scene = {{V(0, 0, -100), 100, false, lambert(1, 0), 1, false, none}};
+    sky = sun_rad = 0, cdf = false, sun = manifold_on = true, sun_intensity = 1; // No light but the lamp's
+    const auto lit = [](int N, float wide, V at, double& error) {
+        double sum = 0, sum2 = 0;
+        for (int i = 0; i < N; i++) {
+            const V cam = at + V(wide * ((i + 0.5f) / N - 0.5f), 0, 0), down(0, 0, -1); const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, down}, true, 1e30f, true, NO_HIT, true);
+            Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101)), path.path = stratumOf(i); Selection sel = {}; sel.random_state = hash(uint32_t(3 * i + 103)), sel.sums = true;
+            walk_hook({cam, cam + scaled(down, h.distance), h}, path, false, 1, &sel); const double y = sel.color.x + sel.glow.x; sum += y, sum2 += y * y;
+        }
+        error = sqrt(fmax(sum2 / N - sum * sum / N / N, 0) / N); return sum / N;
+    };
+    const auto told = [&](const char* name, double got, double error, double due) {
+        const bool ok = error < 0.025 * due && fabs(got - due) < 3 * error; failed += !ok;
+        printf("manifold point light, %s: SMS %.5f +- %.5f of %.5f%s\n", name, got, error, due, ok ? "" : "  FAILED");
+    };
+    const float length = 0.05f, high = 19.1f; const V up(0, 0, 1), a(-0.185f, -0.205f, high), b(0.215f, 0.195f, high), c(b.x, a.y, high), d(a.x, b.y, high);
+    mesh = {{{a, c, b}, {up, up, up}}, {{a, b, d}, {up, up, up}}}, mesh_lo = a - V(0, 0, 1e-4f), mesh_hi = b + V(0, 0, 1e-4f), mesh_mat = dielectric(1.33f);
+    bounces = 1, seeds_spread = true, sun_pos = V(0, 0, 11 * high), map_freq = 6.2831853f / length; double error, flat = lit(64, 0, V(0, 0, 0.1f), error);
+    map_amp = 0.005f; const double waved = lit(1 << 17, length * (1 + 1 / 13.3f), V(0, 0, 0.1f), error); told("waves", waved / flat, error / flat, 1);
+    map_amp = map_freq = 0, seeds_spread = false, bounces = 2, mesh_mat = dielectric(1.45f), sun_pos = V(0.508660853f, 0.278891921f, 1.78789151f), mesh.clear(), mesh_lo = V(-0.5f, -0.5f, 0.2f), mesh_hi = V(0.5f, 0.5f, 1.2f);
+    const auto at = [](int it, int ip) { const float t = 3.14159265f * it / 32, q = 6.2831853f * ip / 64; return V(sinf(t) * cosf(q), sinf(t) * sinf(q), cosf(t)); };
+    const auto face = [](V a, V b, V d) { const V m(0, 0, 0.7f); mesh.push_back({{m + scaled(a, 0.5f), m + scaled(b, 0.5f), m + scaled(d, 0.5f)}, {a, b, d}}); };
+    for (int it = 0; it < 32; it++) for (int ip = 0; ip < 64; ip++) {
+        if (it > 0) face(at(it, ip), at(it + 1, ip), at(it, ip + 1)); if (it < 31) face(at(it, ip + 1), at(it + 1, ip), at(it + 1, ip + 1));
+    }
+    const V spot(-0.156303674f, -0.233138531f, 0.1f); scene[0].center = V(spot.x, spot.y, -100);
+    const double ball = lit(1 << 15, 0, spot, error); told("a facet's edge", ball, error, 0.013405258 + 5.5022523 + 5.6023544);
+    std::tie(scene, mesh, mesh_lo, mesh_hi, mesh_mat, mesh_vol, mesh_encloses, camera_fog, world, sky, sun_rad, cdf, sun, sun_pos, sun_intensity, bounces, manifold_on, seeds_spread, map_amp, map_freq) = kept;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "point")) return pointCaustics(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "crossed")) return crossedKinds(failed), failed;
@@ -4035,6 +4072,7 @@ int main(int argc, char** argv) {
             scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
         }
         thinGlass(failed);
+        pointCaustics(failed);
         // A clear ball of 320 faces with the round ball's normals gives each ray that meets it, by its outline too, all of
         // an even sky, but for what circles within past a path's last vertex
         {
