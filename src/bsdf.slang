@@ -1220,8 +1220,8 @@ func layersOver(l: float3, n_i: float3, HELD row: SheenRow, HELD material: Mater
     let mu: float = max(dot(n, v), 0.0f);
     var pass: float3 = float3(1.0f);
     if (row.on) pass = sheenPass(mu, row, material);
-    // As coatLayer's through toward a view, which meets no coat from below the coat's own normal
-    let mu_c: float = dot(coat_frame.normal, v);
+    // As coatLayer's through toward a view
+    let mu_c: float = abs(dot(coat_frame.normal, v));
     if (coatUsed() && mu_c > 0.0f) {
         let coat: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, mu_c);
         pass *= mix(float3(1.0f), (1.0f - coat.x) * material.coat_tint, material.coat);
@@ -1507,7 +1507,11 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     // What a coat leaves the metal of h, the same for each of the coat's microfacets
     let crosses: bool = coatUsed() && material.metallic > 0.0f && drawn_layer.crossed.x > 0.0f;
     var returned: CoatMetal = CoatMetal(float3(0.0f), float3(0.0f));
-    if (crosses) returned = coatMetal(dot(h, v), dot(n_i, v), dot(coat_frame.normal, v), dot(coat_frame.normal, n_i), coat_frame, material);
+    // From below the coat's plane v turned about it, which it meets alike
+    let upright: float = dot(coat_frame.normal, n_i);
+    let c_v: float = abs(dot(coat_frame.normal, v));
+    let n_v: float = dot(n_i, v) + (c_v - dot(coat_frame.normal, v)) * upright;
+    if (crosses) returned = coatMetal(dot(h, v), n_v, c_v, upright, coat_frame, material);
     let drawn: Weights = facetWeights(drawn_half, drawn_layer, layered, material, scale, sheen_component, toon_component,
         rebound, sheen, toon, lit, returned);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
@@ -1517,7 +1521,7 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         if (layered && !behind) over = layersOver(reflect(in_dir, ggx_n), n_i, sheen_profile.row, material, coat_frame);
         if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, coldCopy(material));
         var other: CoatMetal = returned;
-        if (crosses) other = coatMetal(dot(ggx_n, v), dot(n_i, v), dot(coat_frame.normal, v), dot(coat_frame.normal, n_i), coat_frame, material);
+        if (crosses) other = coatMetal(dot(ggx_n, v), n_v, c_v, upright, coat_frame, material);
         leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level,
             select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit, other);
     }
@@ -1892,14 +1896,14 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 #endif
 
 // The light the coat's microfacet coat_h returns
-// l_c = reflect(in_dir, coat_h), n = max(coat_ior, 1.01)
+// l_c = reflect(in_dir, coat_h), n = max(coat_ior, 1.01), n_c on v's side: from below its plane a view meets the coat alike
 // f_c = F(v_dot_h_c, 1, n) * G1_c_l, 0 where l_c falls below n_c
 // Behind, eta_i > eta_o, the coat's inner face: f_c = F(cos_c, n, 1) * G1_c_l
 // sin_c = eta_i / n * sqrt(1 - v_dot_h_c^2), cos_c = sqrt(1 - sin_c^2)
 [CudaDeviceExport] public func coatFresnel(in_dir: float3, v: float3, coat_h: float3, coat_frame: CoatFrame,
     eta_i: float, behind: bool) -> float {
     let n: float = coat_frame.ior;
-    let n_dot_l_c: float = dot(coat_frame.normal, reflect(in_dir, coat_h));
+    let n_dot_l_c: float = dot(facing(coat_frame.normal, v), reflect(in_dir, coat_h));
     let v_dot_h_c: float = abs(dot(v, coat_h));
     let sin_c: float = eta_i / n * sqrt(max(1.0f - v_dot_h_c * v_dot_h_c, 0.0f));
     let cos_c: float = sqrt(max(1.0f - sin_c * sin_c, 0.0f));
@@ -2083,10 +2087,11 @@ struct CoatMetal {
     if (!(alpha_c > 0.0f)) {
         return 0.0f;
     }
-    let n_dot_v: float = dot(coat_frame.normal, v);
+    let n_c: float3 = facing(coat_frame.normal, v);
+    let n_dot_v: float = dot(n_c, v);
     // No facet leans to the normal's other side
-    return select(0.0f, w.p_coat * (smithG1(alpha_c, n_dot_v) * trowbridgeReitz(alpha_c, coat_frame.normal, coat_h)
-        / (4.0f * n_dot_v)), dot(coat_frame.normal, coat_h) > 0.0f);
+    return select(0.0f, w.p_coat * (smithG1(alpha_c, n_dot_v) * trowbridgeReitz(alpha_c, n_c, coat_h)
+        / (4.0f * n_dot_v)), dot(n_c, coat_h) > 0.0f);
 }
 
 [CudaDeviceExport] public func refractBSDF(G1_l: float, material: Material, w: Weights) -> float3 {
@@ -2485,14 +2490,15 @@ struct Toward {
     return facets;
 }
 
-// sampleBSDF's coat microfacet, drawn from random_state as sampleBSDF draws it: the VNDF's of alpha_c about n_c, 0
-// without coat or where v lies below it
+// sampleBSDF's coat microfacet, drawn from random_state as sampleBSDF draws it: the VNDF's of alpha_c about n_c on v's
+// side, 0 without coat
 [CudaDeviceExport] public func coatHalf(v: float3, coat_frame: CoatFrame, random_state: uint) -> float3 {
-    if (!(dot(coat_frame.normal, v) > 0.0f)) {
+    let n_c: float3 = facing(coat_frame.normal, v);
+    if (!(dot(n_c, v) > 0.0f)) {
         return float3(0.0f);
     }
     var state: uint = random_state;
-    return sampleHalfVector(v, coat_frame.normal, coat_frame.alpha, AnisotropicFrame(float3(0.0f), float2(0.0f)), state,
+    return sampleHalfVector(v, n_c, coat_frame.alpha, AnisotropicFrame(float3(0.0f), float2(0.0f)), state,
         NOISE_COAT_1);
 }
 

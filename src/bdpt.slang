@@ -232,7 +232,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     let h: float3 = select(reflectedHalf(in_dir, out_dir), crossedHalf(- in_dir, out_dir, n_i, eta.x, eta.y, material),
         refracted);
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted),
-        dot(coatFrame(material, n_i).normal, in_dir) < 0.0f);
+        dot(coatFrame(material, n_i).normal, in_dir) != 0.0f);
     // Rough glass's facets stand by one number at every vertex, alike for all strategies
     var throughputs: float3[6];
     var pdfs: float[6];
