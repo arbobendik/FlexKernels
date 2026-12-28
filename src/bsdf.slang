@@ -2856,6 +2856,14 @@ public func closureWeight(offset: uint, k: uint) -> float {
             pathFacets(in_dir, n, material, random_state, wavelength), random_state, throughputs, lp);
         if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
         let weight: float = closureWeight(offset, k);
+        // The facet drawn made a mirrored ray's direction and has nothing to do with a light sample's: a metal's broad lobe
+        // counts by the view alone, so that both weigh alike, by what its facets lose toward it on average, 0.064 + 0.32 r^3
+        // at cosine 0, and 0.2 r^2 more, for under an even sky, where every path brings the same, noise falls as paths weigh more
+        if (diffuseLobe(material) == LOBE_METAL) {
+            let r: float = max(material.roughness, 0.01f);
+            density += weight / total * max(dot(facing(n, negate(in_dir)), out_dir), 0.0f) * INV_PI
+                * ((0.064f + 0.32f * r * r * r) * metalLoss(r, abs(dot(n, in_dir))) + 0.2f * r * r);
+        }
         [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
                 // As metalGlossy; by fixed indices, which leave the arrays in registers
@@ -2863,7 +2871,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
                 if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
                 let p: float = weight / total * lp[i];
                 if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
-                density += p;
+                if (!glossy) density += p;
             }
         }
     }
