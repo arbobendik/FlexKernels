@@ -2868,9 +2868,9 @@ public func closureWeight(offset: uint, k: uint) -> float {
 // lobes as BSDF weighs them by the microfacets sampleBSDF draws for it from random_state, as a material's light sample
 // weighs its own, so a light sample's terms match what sampling the closure reaches
 // => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
-// rough: whether any one's facets bounce on (bouncesOn)
-[ForceInline] func closuresLobes<let TERMS: bool = true>(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
-    wavelength: float, refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6],
+// rough: whether any one's facets bounce on (bouncesOn). TERMS, DENSITY: whether the caller takes them, the density 0 else
+[ForceInline] func closuresLobes<let TERMS: bool = true, let DENSITY: bool = true>(in_dir: float3, out_dir: float3, n: float3,
+    offset: uint, count: uint, wavelength: float, refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6],
     out density: float, out rough: bool) {
     terms = {};
     pdfs = {};
@@ -2894,11 +2894,11 @@ public func closureWeight(offset: uint, k: uint) -> float {
             pathFacets(in_dir, n, material, random_state, wavelength), random_state, throughputs, lp);
         if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
         let weight: float = closureWeight(offset, k);
-        if (mixedMetalUsed() && coatUsed()) coat += weight / total * material.coat;
+        if (DENSITY && mixedMetalUsed() && coatUsed()) coat += weight / total * material.coat;
         // The facet drawn made a mirrored ray's direction and has nothing to do with a light sample's: a metal's broad lobe
         // counts by the view alone, so that both weigh alike, by what its facets lose toward it on average, 0.064 + 0.32 r^3
         // at cosine 0, and 0.2 r^2 more, for under an even sky, where every path brings the same, noise falls as paths weigh more
-        if (mixedMetalUsed() && diffuseLobe(material) == LOBE_METAL) {
+        if (DENSITY && mixedMetalUsed() && diffuseLobe(material) == LOBE_METAL) {
             let r: float = max(material.roughness, 0.01f);
             density += weight / total * max(dot(facing(n, negate(in_dir)), out_dir), 0.0f) * INV_PI
                 * ((0.064f + 0.32f * r * r * r) * metalLoss(r, abs(dot(n, in_dir))) + 0.2f * r * r);
@@ -2910,14 +2910,14 @@ public func closureWeight(offset: uint, k: uint) -> float {
                 if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
                 let p: float = weight / total * lp[i];
                 if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
-                if (!(mixedMetalUsed() && glossy)) density += p;
-                if (mixedMetalUsed()) drawn += p;
+                if (DENSITY && !(mixedMetalUsed() && glossy)) density += p;
+                if (DENSITY && mixedMetalUsed()) drawn += p;
             }
         }
     }
     // Under a coat a light sample gains noise by the view's: from a mean weight of 0.1 on metals count by the facets drawn,
     // below it by both, so that the light changes with the coat by degrees
-    if (mixedMetalUsed() && coatUsed()) {
+    if (DENSITY && mixedMetalUsed() && coatUsed()) {
         let bare: float = max(1.0f - 10.0f * coat, 0.0f);
         density = density * bare + drawn * (1.0f - bare);
     }

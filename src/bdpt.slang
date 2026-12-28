@@ -195,6 +195,15 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     return select(select(0u, 1u, i == 2u || i == 5u), 2u, i == 1u || (i == 0u && refracted));
 }
 
+// A mix's lobes toward out_dir without the density of mixLobes', by which no strategy here weighs; out of line as that
+[noinline] func bdptMixTerms(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint, wavelength: float,
+    refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6]) {
+    var density: float;
+    var rough: bool;
+    closuresLobes<true, false>(in_dir, out_dir, n, offset, count, wavelength, refracted, random_state, terms, pdfs, density,
+        rough);
+}
+
 // f(v, l) * |ns.l| toward out_dir of v = -in_dir at the wavelength's indices by the kind of bounce (rows), the facets drawn
 // from v by the surface's random_state: the path tracer's light sample of unit radiance lobe by lobe, unweighted
 [noinline] func bdptTerms(HELD surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3x3 {
@@ -205,10 +214,8 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     var terms: float3[6];
     var pdfs: float[6];
     if ((fullTarget() && surfaceClosureCount(faced) >= 2u)) {
-        var density: float;
-        var rough: bool;
-        mixLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
-            wavelength, refracted, faced.random_state, terms, pdfs, density, rough);
+        bdptMixTerms(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
+            wavelength, refracted, faced.random_state, terms, pdfs);
     } else {
         BSDF(in_dir, out_dir, faced.smooth_n, faced.material, eta.x, eta.y, refracted,
             pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength), faced.random_state,
