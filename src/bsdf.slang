@@ -1200,6 +1200,27 @@ func layersOver(l: float3, n_i: float3, HELD row: SheenRow, HELD material: Mater
     return pass;
 }
 
+// What a surface's own coat and sheen pass of its emission toward v, for a host to weigh it by before mixing it with others':
+// past the coat once, (1 - w) + w * (1 - R) * coat_tint, then past the sheen, with what goes back and forth between the two
+// Emission is what shows bare: what the coat's inner face returns isn't added to it
+[CudaDeviceExport] public func emissionPass(v: float3, n: float3, material: Material) -> float3 {
+    let row: SheenRow = sheenRow(material);
+    let coat_frame: CoatFrame = coatFace(material, n);
+    let mu: float = max(dot(n, v), 0.0f);
+    var pass: float3 = float3(1.0f);
+    if (row.on) pass = sheenPass(mu, row, material);
+    // As coatLayer's through toward a view, which meets no coat from below the coat's own normal
+    let mu_c: float = dot(coat_frame.normal, v);
+    if (coatUsed() && mu_c > 0.0f) {
+        let coat: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, mu_c);
+        pass *= mix(float3(1.0f), (1.0f - coat.x) * material.coat_tint, material.coat);
+        // The sheen at the cosine the coat's facets return the light at, a leaning coat's turned as its mirror's
+        let mirrored: float = dot(n, reflect(negate(v), coat_frame.normal)) + coat.y - mu_c;
+        if (row.on) pass *= layerAgain(float3(material.coat * coat.x), sheenPass(mirrored, row, material));
+    }
+    return pass;
+}
+
 // What all layers leave the diffuse of the light at cosine mu, past what those above the gloss pass, coat what a coat
 // returns of it and the cosine it does at: below of layerAgain for the coat and below for the gloss
 [ForceInline] func layersLeave(past: float3, coat: float2, mu: float, r: float, alpha: float, HELD row: SheenRow,
