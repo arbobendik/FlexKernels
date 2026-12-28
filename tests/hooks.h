@@ -4,5 +4,6 @@
 bool fcptVaryingUsed(), fcptHairUsed(), fcptDispersionUsed(), fcptFogSkyUsed(), fcptLampsUsed(), fcptShadowFirst(), fcptWorldReadsPath(),
     fcptShadowsApart(), fcptFlagsEscapes(), fcptSceneUnchanged(), fcptPreviousScenes(), fcptTemporalQueued(), fcptRegenerates(),
     fcptCameraMediaUsed(), fcptMediaUsed(), fcptManifoldUsed(), fcptReservoirsKept(),
-    fcptRoughGlassUsed(), fcptPassesSeen(), fcptVeiledUsed(), fcptReliefUsed(), fcptSubsurfaceUsed(), fcptPassUsed(), fcptShadowlessUsed(), fcptAimUsed(), fcptPartsApart(), fcptForesees(unsigned), fcptLampAimed(unsigned), fcptClears(float);
+    fcptRoughGlassUsed(), fcptPassesSeen(), fcptVeiledUsed(), fcptReliefUsed(), fcptSubsurfaceUsed(), fcptPassUsed(), fcptShadowlessUsed(), fcptAimUsed(), fcptPartsApart(), fcptForesees(unsigned), fcptClears(float);
 bool fcptManifoldNormalUsed();
+float fcptLampWidth(unsigned);

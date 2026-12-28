@@ -997,9 +997,9 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     /* host may deny it, and phase rays alone bring that sky; a wrong no loses what is clear to shadow rays alone */ \
     XB(bool, fogSkyUsed, (), true, "fcptFogSkyUsed()") \
     XB(bool, lampsUsed, (), lampsFeature(), "fcptLampsUsed()") \
-    /* Whether a ball or soft lamp casts the shadows of a point: its light samples ask whether its centre is seen; rays still */ \
-    /* meet it as large as it is, each by the same weights as another's */ \
-    XB(bool, lampAimed, (uint index), false, "fcptLampAimed($0)") \
+    /* A ball lamp's own width over its ball's, below 1 where it is less wide than a ball rays may meet: it casts the shadows */ \
+    /* of its own width, 0 a point's, while rays meet the ball, each by the same weights as another's */ \
+    XB(float, lampWidth, (uint index), 1.0f, "fcptLampWidth($0)") \
     /* Whether vertices of fog and of opaque surfaces aim some of their rays at the sun, as glass whose caustics are left */ \
     /* to paths refracts it: the share of them; and from a point the direction, a function of the point alone, and the */ \
     /* squared half-width of the lobe about it, 0 for none (samplePhaseAimed, aimLobe) */ \
@@ -1564,6 +1564,12 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
     return met < MET_GLOW && ((met >> (kind / 6u)) & 1u) == 0u;
 }
 
+// The least density in the weights of a sample of a lamp of no width, that of a ball an eighth of a steradian wide: nearer to
+// it, rays that meet the ball by chance would light the shadow of its centre
+static const float NARROW_DENSITY = 8.0f;
+// The point of a lamp of its own width w over its ball's that stands for the ball's point q about the centre c
+[ForceInline] func lampPoint(c: float3, q: float3, w: float) -> float3 { return c + w * (q - c); }
+
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
 // Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
 // PDF = solidAngle(P(light))
@@ -1649,18 +1655,21 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
             size + length(point - start)) - start;
         else shadow = sample.dir * shadowLength(point - start);
     }
-    // An aimed lamp lights by its point drawn, shaded and weighed as another's, where its centre is seen: all of its samples ask
-    // the one ray, so that its shadow is a point's. Not from within it. What stands before the light that shadow rays pass by
-    // is asked toward the point drawn, as the ray that meets it asks
+    // A lamp less wide than its ball lights by the ball's point drawn, q, shaded and weighed as another's, where its own point is
+    // seen, c + w (q - c) for its width w over the ball's: at 0 all of its samples ask the one ray, and its shadow is a point's.
+    // Not from within the ball. What stands before the light that shadow rays pass by is asked toward q, as the ray that meets
+    // it asks
     var asked: float3 = shadow;
     var asked_n: float3 = lift_n;
-    let aimed: bool = lamp && (shape == 0u || shape == 3u) && scene.lampAimed(leaf.y);
-    if (aimed) {
+    var narrow: float = 0.0f;
+    if (lamp && shape == 0u) narrow = 1.0f - scene.lampWidth(leaf.y);
+    if (narrow > 0.0f) {
         let light: Light = scene.light(leaf.y);
         if (distance(light.position, origin) > light.variance) {
-            if (sided) asked_n = smooth_n * sign(dot(geometry_n, light.position - origin));
-            let centre: float3 = light.position - origin - geometry_offset * asked_n;
-            asked = normalize(centre) * shadowLength(centre);
+            let own: float3 = lampPoint(light.position, emitter_point, 1.0f - narrow);
+            if (sided) asked_n = smooth_n * sign(dot(geometry_n, own - origin));
+            asked = own - origin - geometry_offset * asked_n;
+            asked = normalize(asked) * shadowLength(asked);
         }
     }
     let transmitted: float3 = lightTransmittance(scene, origin, asked_n, geometry_offset, asked, context,
@@ -1669,7 +1678,7 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
         let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
             context.depth, length(emitter_point - origin));
         sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
-        if (aimed) sample.density = max(sample.density, probability * AIMED_DENSITY);
+        if (narrow > 0.0f) sample.density = max(sample.density, probability * NARROW_DENSITY * narrow);
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     var met: uint = 0u;
@@ -1722,12 +1731,6 @@ public func meanEmission<S: IScene>(scene: S, light: uint, emitted: float) -> fl
 HOOK_EXPORT(meanEmission, (light: uint, emitted: float), float, light, emitted)
 #endif
 
-// The least density of an aimed lamp's sample in the weights, that of a lamp an eighth of a steradian wide: nearer to it, rays
-// that meet it by chance would light the shadow of its centre
-static const float AIMED_DENSITY = 8.0f;
-[ForceInline] func aimedDensity<S: IScene>(scene: S, index: uint, probability: float, density: float) -> float {
-    return select(density, max(density, probability * AIMED_DENSITY), scene.lampAimed(index));
-}
 
 // PDF = solidAngle(P(light)) or P(light) * sphereDensity, P(light) the product of child shares down the trail
 // of slot j; with no smooth_n, all around
@@ -1755,15 +1758,16 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
     if (lamp && shape == 0u) {
         let light: Light = scene.light(leaf.y);
-        return aimedDensity(scene, leaf.y, probability, probability * sphereDensity(light.position, light.variance, start));
+        var density: float = probability * sphereDensity(light.position, light.variance, start);
+        let narrow: float = 1.0f - scene.lampWidth(leaf.y);
+        if (narrow > 0.0f) density = max(density, probability * NARROW_DENSITY * narrow);
+        return density;
     }
     var triangle_index: uint = UINT_MAX;
     if (!lamp) {
         triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
     }
     let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
-    if (lamp && shape == 3u) return aimedDensity(scene, leaf.y, probability,
-        solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start));
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
