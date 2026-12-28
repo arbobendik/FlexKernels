@@ -1750,6 +1750,37 @@ struct BdptWork {
     float3 seen;
     float3 color;
 }
+// The index of a rank in bdptRank's permutation: its steps undone from the last on, the products by their inverses
+func bdptUnshifted(i: uint, by: uint) -> uint {
+    var out: uint = i;
+    for (var k: uint = by; k < 32u; k <<= 1u) out ^= out >> k;
+    return out;
+}
+func bdptRanked(rank: uint, n: uint, seed: uint) -> uint {
+    var w: uint = n - 1u;
+    w |= w >> 1u;
+    w |= w >> 2u;
+    w |= w >> 4u;
+    w |= w >> 8u;
+    w |= w >> 16u;
+    let odd: uint = 1u | seed >> 27u;
+    var inverse: uint = odd;  // By Newton, 3 bits of it right, then twice as many each time
+    for (var k: uint = 0u; k < 4u; k++) inverse *= 2u - odd * inverse;
+    var i: uint = (rank + (n - seed % n)) % n;
+    for (;;) {
+        i = bdptUnshifted(i, 5u);
+        i = bdptUnshifted((i * 0xcef8d81fu) & w, 2u);
+        i = bdptUnshifted((i * 0x21ae73ebu) & w, 2u);
+        i = bdptUnshifted((i * 0xf247cfabu) & w, 11u);
+        i = bdptUnshifted((i * 0xae4f35d9u * inverse) & w, 1u) ^ seed >> 23u;
+        i = bdptUnshifted((i * 0xf95384bfu ^ seed >> 8u) & w, 4u) ^ seed >> 16u;
+        i = (i * 0x3e779615u ^ seed) & w;
+        if (i < n) {
+            break;
+        }
+    }
+    return i;
+}
 // Whether sample k of pixel p walks a light subpath too: its 8 x 8 tile's rank in the pass is among the bundles
 func bdptPaired<S: IScene>(scene: S, p: int2, k: uint, bundles: uint) -> bool {
     let tiles_x: uint = (scene.renderSize().x + 7u) / 8u;
@@ -1766,8 +1797,8 @@ func bdptBundled<S: IScene>(scene: S, p: int2, bundles: uint) -> bool {
     return found;
 }
 // The next camera path the thread walks, its light subpath walked first, as bdpt's loops have them: the sample's next part,
-// else the pixel's next sample, else the next pixel, the ended one's sum stored: first the thread's own where light subpaths
-// start, then those without that no thread has taken; false once none is left
+// else the pixel's next sample, else the next pixel, the ended one's sum stored: first the thread's own, if on the image and
+// light subpaths start there, then those without that no thread has taken; false once none is left
 func bdptNext<S: IScene>(scene: S, last: uint, bundles: uint, share: float, inout w: BdptWork, inout dom: Domain,
     inout seed: uint, inout hero: float, inout parts: uint, inout count: uint,
     inout lights: BdptVertex[BDPT_VERTICES], inout start: BdptStart) -> bool {
@@ -1780,7 +1811,7 @@ func bdptNext<S: IScene>(scene: S, last: uint, bundles: uint, share: float, inou
             w.i++;
             if (w.i >= scene.samples()) {
                 if (w.taken) scene.addColor(w.p, float4(w.seen + w.color * scale, 1.0f));
-                var next: bool = w.taken || !bdptBundled(scene, w.p, bundles);
+                var next: bool = w.taken || any(uint2(w.p) >= size) || !bdptBundled(scene, w.p, bundles);
                 while (next) {
                     let item: uint = scene.takeItem();
                     if (item == UINT_MAX) return false;
@@ -2458,9 +2489,22 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     let asked: uint = scene.bdptLights().w >> 1u;
     let bundles: uint = select(tiles, min((asked + 63u) / 64u, tiles), asked > 0u);
     let last: uint = min(scene.maxBounces() + 2u, BDPT_VERTICES + 1u);
+    // Of one sample a pixel, the tiles light subpaths start from in as few rows of threads as hold them, where those are no
+    // more than the image's: the threads' 8 x 8 blocks in turn walk the tiles by rank. Threads past them have no pixel
+    var own: int2 = p;
+    let across: uint = scene.renderSize().x / 8u;
+    if (scene.samples() == 1u && across > 0u && (bundles + across - 1u) / across * 8u <= scene.renderSize().y) {
+        let block: uint2 = global_invocation_id.xy / 8u;
+        own = int2(-1);
+        if (block.x < across && block.x + across * block.y < bundles) {
+            let tiles_x: uint = (scene.renderSize().x + 7u) / 8u;
+            let tile: uint = bdptRanked(block.x + across * block.y, tiles, pcg(scene.frame() ^ 0x9E3779B9u).state);
+            own = int2(uint2(tile % tiles_x, tile / tiles_x) * 8u + (global_invocation_id.xy & 7u));
+        }
+    }
     __target_switch {
-    case cuda: bdptSampleCuda(p, last, bundles);
-    default: bdptSample(scene, p, last, bundles);
+    case cuda: bdptSampleCuda(own, last, bundles);
+    default: bdptSample(scene, own, last, bundles);
     }
 #else
     var dom: Domain = {};

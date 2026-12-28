@@ -1260,6 +1260,8 @@ uint32_t HookScene_frame_0() { return frame_index; }
 uint32_t HookScene_samples_0() { return paths; }
 // Every pixel is live; the passes draw its domain from the seed
 bool HookScene_currentDomain_0(I2 p, Domain* dom) {
+    // The pixel the thread walks, regenerating not its number's
+    bundle_key = {frame_index, uint32_t(p.x) / 8, uint32_t(p.y) / 8}, pixel_run = U2(p.x, p.y);
     *dom = {};
     dom->hit.instance_index = NONE;
     return p.x >= 0 && p.y >= 0 && uint32_t(p.x) < W && uint32_t(p.y) < H;
@@ -1478,8 +1480,6 @@ static void refPixel(uint32_t x, uint32_t y) {
 static uint32_t next_item = 0, took = 0, pixel_of_thread = 0;
 uint32_t HookScene_takeItem_0() {
     if (next_item >= W * H || (takes && took++ >= takes && pixel_of_thread + 1 < W * H)) return NONE;
-    const uint32_t x = next_item % W, y = next_item / W;
-    bundle_key = {frame_index, x / 8, y / 8}, pixel_run = U2(x, y);
     return next_item++;
 }
 #endif
@@ -1678,6 +1678,12 @@ static int ranks() {
             if (!taken[rank]) taken[rank] = true, left--;
         }
         failed += line("light paths' places left out", left, 0, 0, left == 0);
+#ifdef BDPT_REGEN
+        uint32_t wrong = 0;
+        for (const uint32_t of : {1u, 2u, 9u, 57600u, n})
+            for (uint32_t i = 0; i < of; i++) wrong += bdptRanked_0(bdptRank_0(i, of, seed), of, seed) != i;
+        failed += line("places not found again by their rank", wrong, 0, 0, wrong == 0);
+#endif
     }
     return failed;
 }
