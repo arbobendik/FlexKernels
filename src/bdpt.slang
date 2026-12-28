@@ -502,6 +502,14 @@ func bdptWithin<S: IScene>(scene: S, node: uint, out_dir: float3) -> float {
     let cone: LightBounds = scene.lightBounds(node);
     return select(0.0f, 2.0f / (1.0f - cone.cos_theta_o), dot(out_dir, cone.w) >= cone.cos_theta_o);
 }
+// What the way of a soft lamp's beam from its start on to the disk facing p lets through: light samples end there, c / cos t from
+// p for the angle t to the centre at c, the beam starts across it at the centre, c cos t from p
+func bdptSoftRest<S: IScene>(scene: S, HELD start: BdptStart, p: float3, extinction: float3, filling: uint2, state: uint) -> float3 {
+    let rest: float = distance(bdptSoftPoint(start, p), start.p);
+    return scene.shadowTransmittanceIn(Ray(start.p, start.omega), rest, extinction, filling, state, 0u, LOBE_DIFFUSE, false, rest,
+        0.0f, noHit(), noHit());
+}
+
 // The width of a light subpath's emitter over its ball's, 1 of all but a lamp less wide than its ball
 func bdptWidth<S: IScene>(scene: S, hit: Hit) -> float {
     if (!scene.narrowUsed() || hit.is_point_light != 1u || hit.instance_index == scene.bdptLights().x) return 1.0f;
@@ -1215,6 +1223,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     var filling: uint2 = uint2(UINT_MAX);
     var medium: Medium = Medium(float3(0.0f), float3(0.0f), 0.0f);
     if ((scene.bdptLights().w & 1u) != 0u) medium = bdptStartMedium(scene, ray, left, on_surface, filling);
+    // A soft lamp's own, for the rest of its beam's way (bdptSoftRest)
+    let rest_extinction: float3 = medium.extinction;
+    let rest_filling: uint2 = filling;
     // The last vertex's sample, its throughput and weights awaiting its neighbour toward the camera
     var pending: bool = false;
     var sampled: SampleBSDF = SampleBSDF();
@@ -1326,6 +1337,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             // y_count+1 in the medium: dVCM * Mis(d^2), its distance density outside the weights
             if (count > 0u || start.kind == 0u) dvcm *= dot(to_prev, to_prev);
             if (count == 0u && start.kind == 3u && !bdptSoftSends(start, p)) break;
+            if (scene.mediaUsed() && count == 0u && start.kind == 3u)
+                beta *= bdptSoftRest(scene, start, p, rest_extinction, rest_filling, v_state);
             if (unlit) break;
             if (own) {
                 beta *= light_q * ratio;
@@ -1442,6 +1455,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         let tri_size: float = largest(scene.worldTriangle(hit.instance_index, hit.triangle_index));
         // A soft lamp's beam lights y_1 only where y_1's disk takes the ray back
         if (count == 0u && start.kind == 3u && !bdptSoftSends(start, p)) break;
+        if (scene.mediaUsed() && count == 0u && start.kind == 3u)
+            beta *= bdptSoftRest(scene, start, p, rest_extinction, rest_filling, v_state);
         count++;
         if (count == 1u) start.crossing = bdptCrossing(surface);
         lights[count - 1u] = BdptVertex(hit.uv, hit.instance_index, hit.triangle_index, hit.distance, p, - in_dir,
