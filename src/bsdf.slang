@@ -945,6 +945,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 #endif
 
+// The coat's normal on n's side, n where coat_normal is 0
+[ForceInline] func coatNormal(HELD_MAT material: Material, n: float3) -> float3 {
+    return facing(select(n, normalize(material.coat_normal), dot(material.coat_normal, material.coat_normal) > 0.0f), n);
+}
+
 // Without what its inner face returns, which the weights alone read
 [ForceInline] func coatFace(HELD_MAT material: Material, n: float3) -> CoatFrame {
     var frame: CoatFrame = CoatFrame(float3(0.0f), 0.0f, 0.0f, 0.0f);
@@ -1209,6 +1214,29 @@ func layersOver(l: float3, n_i: float3, HELD row: SheenRow, HELD material: Mater
     var pass: float3 = float3(1.0f);
     if (row.on) pass = sheenPass(mu, row, material);
     if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame).x;
+    return pass;
+}
+
+// What a surface's own coat and sheen pass of its emission toward v, for a host to weigh it by before mixing it with others':
+// past the coat once, (1 - w) + w * (1 - R) * coat_tint^(1 / (2 cos_t)), then past the sheen, with what goes back and forth
+// Emission is what shows bare: what the coat's inner face returns isn't added to it
+[CudaDeviceExport] public func emissionPass(v: float3, n: float3, material: Material) -> float3 {
+    let row: SheenRow = sheenRow(material);
+    var pass: float3 = select(float3(1.0f), sheenPass(max(dot(n, v), 0.0f), row, material), row.on);
+    if (coatUsed() && material.coat > 0.0f) {
+        let n_c: float3 = coatNormal(material, n);
+        pass *= coatPass(v, n, n_c, dot(n_c, v), row, material);
+    }
+    return pass;
+}
+// What a coat passes once at cosine mu_c to its normal n_c, and back-and-forth with an overlying sheen
+[ForceInline] func coatPass(v: float3, n: float3, n_c: float3, mu_c: float, HELD row: SheenRow, HELD_MAT material: Material) -> float3 {
+    if (!(mu_c > 0.0f)) return float3(1.0f);
+    let ior: float = max(material.coat_ior, 1.0f);
+    let coat: float2 = glossReturn((ior - 1.0f) / (ior + 1.0f), material.coat_roughness * material.coat_roughness, mu_c);
+    let cos_t: float = sqrt(max(1.0f - (1.0f - mu_c * mu_c) / (ior * ior), 0.0f));
+    var pass: float3 = mix(float3(1.0f), (1.0f - coat.x) * coatTint(material, cos_t), material.coat);
+    if (row.on) pass *= layerAgain(float3(material.coat * coat.x), sheenPass(dot(n, reflect(negate(v), n_c)) + coat.y - mu_c, row, material));
     return pass;
 }
 
@@ -2061,6 +2089,11 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
         / (4.0f * n_dot_v)), dot(coat_frame.normal, coat_h) > 0.0f);
 }
 
+// tint^(1 / (2 cos)) a way
+[ForceInline] func coatTint(HELD_MAT material: Material, cosine: float) -> float3 {
+    return pow(material.coat_tint, float3(0.5f / max(abs(cosine), BIAS)));
+}
+
 [CudaDeviceExport] public func refractBSDF(G1_l: float, material: Material, w: Weights) -> float3 {
     // Microfacet term
     // BSDF = refract_weight * v_dot_h / n_dot_v / n_dot_l * D * G * JACOBIAN * sqrt(albedo), refract_weight holding
@@ -2860,8 +2893,7 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
 }
 
 // Covered share straight through at IOR 1, else blocked; the uncovered rest passes
-// A coat crossed once: through *= mix(1, (1 - F(|n_c . toward|, 1, n)) * coat_tint, coat), n = max(coat_ior, 1.01),
-// the smooth coat's Fresnel in place of the refracted lobe's E_VNDF[f_c]
+// A coat crossed once: coatPass (glossReturn reflection and path-length Beer-Lambert tint^(1 / (2 cos_t)))
 // The sheen and the toon over it take lobeWeights' scale off it, as off the refraction the walk passes straight:
 // through *= 1 - sheen * min(albedo(v), 1), v = -toward; through *= 1 - min(|w|, 1)
 [CudaDeviceExport] public func occluderTransmittance(toward: float3, n: float3, material: Material, coverage: float) -> float3 {
@@ -2878,12 +2910,9 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
             through *= 1.0f - min(abs(material.toon.x), 1.0f);
         }
 #endif
-        let coat_frame: CoatFrame = coatFrame(material, n);
-        if (coat_frame.ior > 0.0f) {
-            // As coatLayer's through, over the coat's facets
-            let coat: float2 = glossReturn(coatR(coat_frame), coat_frame.alpha, abs(dot(coat_frame.normal, toward)));
-            through *= mix(float3(1.0f), (1.0f - coat.x) * material.coat_tint, material.coat);
-            if (sheenUsed()) through *= layerAgain(float3(material.coat * coat.x), sheenPass(coat.y, sheenRow(material), material));
+        if (coatUsed() && material.coat > 0.0f) {
+            let n_c: float3 = coatNormal(material, n);
+            through *= coatPass(v, facing(n, v), n_c, abs(dot(n_c, toward)), sheenRow(material), material);
         }
     }
     return through * coverage + (1.0f - coverage);
