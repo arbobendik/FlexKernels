@@ -2335,7 +2335,7 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
         }
         let paired: bool = bundles >= tiles || bdptRank(tile.x + tiles_x * tile.y, tiles, pcg(k ^ 0x9E3779B9u).state)
             < bundles;
-        let bundle: uint2 = uint2(noiseOrigin(tile * 8u, k), cell);
+        let bundle: uint2 = uint2(seed, 0u);
         // The sample in its three colours, every index the d line's, then its parts at the path tracer's wavelength λ
         // (DISPERSION_EVERY): + n at λ's indices, - n at the d line's (λ + 1). n = 1 where a subpath of three colours
         // ended (parts 2), their paths lying apart, else at every nth sample that met glass that parts light (1), or at
