@@ -48,6 +48,7 @@ struct TestScene : IScene {
     }
     float majorant(uint filling) { return float(filling) * 0.5f; }
     bool varyingUsed() { return true; }
+    bool overlapUsed() { return true; }
     bool hairUsed() { return true; }
     bool lampsUsed() { return true; }
     bool cameraMediaUsed() { return true; }
@@ -107,7 +108,8 @@ struct TestScene : IScene {
     }
     Medium outsideMedium(Hit hit) { return Medium(float3(0.125f), float3(0.25f), 0.0f); }
     uint outsideFills(Hit hit) { return 0xFFFFFFFFu; }
-    uint outsideAlone(Hit hit) { return 0xFFFFFFFFu; }
+    uint insideAlone(Hit hit, uint fills, uint held) { return fills; }
+    uint outsideAlone(Hit hit, uint held) { return 0xFFFFFFFFu; }
     Medium cameraMedium(float3 direction, float distance, out uint2 filling) {
         filling = uint2(7u, 0xFFFFFFFFu);
         return Medium(float3(0.25f) * direction, float3(0.5f * distance), 0.5f);
@@ -115,6 +117,9 @@ struct TestScene : IScene {
     Medium mediumAt(uint filling, float3 p, float3 dir, MediumRay ray, out float3 glow) {
         glow = p + float3(float(ray.depth + ray.lobe + uint(ray.camera)));
         return Medium(dir, float3(float(filling)), float(ray.depth) * 0.1f);
+    }
+    Medium mediumMet(uint filling, float3 p, float3 dir, MediumRay ray, float bound, float u, out float3 glow) {
+        return mediumAt(filling, p, dir, ray, glow);
     }
     void scattered(float3 scatter, float3 extinction) {}
     float4 majorantCells(uint filling, float3 p) { return float4(p, 0.0f); }
