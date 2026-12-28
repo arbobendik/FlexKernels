@@ -3907,11 +3907,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             n_dot_v, around);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
         // A face that parts the companions from their hero: whether it samples light is one answer for all three, by the d line,
-        // and their light through its lobes theirs, lit_apart; past it, what facets bounce on is the hero's alone
+        // and their light through its lobes theirs; past it, what facets bounce on is the hero's alone
         let parts: bool = scene.dispersionUsed() && companied(spectral_weight) && scatter && dispersive(material);
         var seen_by: Spectrum = spectral_weight;
         if (parts) seen_by = spectrumAlone(companionColor(float3(1.0f), wavelength));
-        var lit_apart: float3 = float3(0.0f);
         if (parts && live && !mixed) {
             let flat: float2 = wavelengthEta(material, n_dot_v, 0.0f);
             nee = neeDecision(material, n_dot_v, flat.x, flat.y);
@@ -4100,10 +4099,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     select(select(skip_slot, sky_skip, upward), 6u, further), select(lamp_hidden, sky_hidden, upward), terms, pdfs,
                     further, crossed != refracted, !parts || mixed || further);
                 if (parts && !mixed && !further && !(scene.reliefUsed() && reliefStops(surface, dir)))
-                    lit_apart += spectrumToward(spectral_weight, wavelength, in_dir, dir, surface.smooth_n, n_dot_v,
-                        coldCopy(surface.material), refracted, at_facets, surface.random_state,
-                        throughput * select(light.radiance, sky.radiance, upward), select(light.density, sky_pdf, upward),
-                        b < last_b, upward);
+                    offerEnd<S, RESAMPLE>(scene, sel, chain, END_NEE, b, spectrumToward(spectral_weight, wavelength,
+                        in_dir, dir, surface.smooth_n, n_dot_v, coldCopy(surface.material), refracted, at_facets,
+                        surface.random_state, throughput * select(light.radiance, sky.radiance, upward),
+                        select(light.density, sky_pdf, upward), b < last_b, upward), scale, density);
                 if (further) {
                     if (upward) sky.color += carried * seen;
                     else lit += carried * seen;
@@ -4225,7 +4224,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (skies && any(sky.color != float3(0.0f)))
                     offerLit<S, RESAMPLE>(scene, sel, chain_found, chain, here, footprint, b, counts, chain_throughput,
                         sky.dir, sky.radiance, throughput * sky.color, END_SKY, scale, density, seen_by, wavelength);
-                if (any(lit_apart != float3(0.0f))) offerEnd<S, RESAMPLE>(scene, sel, here, END_NEE, b, lit_apart, scale, density);
             }
             if (scene.manifoldUsed() && nee && !hair && !at_caster && b < last_b) {
                 var mv: ManifoldVertex = {};
@@ -4376,9 +4374,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var mis_pdf: float = lobe.pdf;
             if (scene.aimUsed() && aim.w > 0.0f && lobe.pdf > 0.0f) mis_pdf = unaimed;
             if ((roughGlassUsed() || scene.reliefUsed()) && bounced > 0.0f) mis_pdf = bounced;
-            if (parts && (mixed || grooved || wrong_side || bounced > 0.0f)) spectral_weight = seen_by;
-            else if (parts) spectral_weight = followed(spectral_weight, wavelength, ray.unit_direction, dir, surface.smooth_n,
-                n_dot_v, coldCopy(material), facets, surface.random_state, lobe_index, lobe.throughput, mis_pdf);
+            if (parts) {
+                if (mixed || grooved || wrong_side || bounced > 0.0f) spectral_weight = seen_by;
+                else spectral_weight = followed(spectral_weight, wavelength, ray.unit_direction, dir, surface.smooth_n,
+                    n_dot_v, coldCopy(material), facets, surface.random_state, lobe_index, lobe.throughput, mis_pdf);
+            }
             if (mixed && !hair && mis_live) {
                 let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                     && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
@@ -4652,7 +4652,7 @@ func pixelNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
 func storedNeighbor<S: IScene>(scene: S, p: int2) -> int2 {
     __target_switch {
     case wgsl: return pixelNeighbor(scene, p);
-    default: if (scene.sceneUnchanged()) return pixelNeighbor(scene, p);
+    default: if (scene.dispersionUsed() && scene.sceneUnchanged()) return pixelNeighbor(scene, p);
         return scene.loadTemporalNeighbor(p);
     }
 }
@@ -4708,9 +4708,13 @@ EMPTY(, ShiftJob, emptyShiftJob, "ShiftJob{}")
 [ForceInline] func moves<S: IScene>(scene: S, path: uint) -> bool {
     return !scene.dispersionUsed() || scene.samples() == 1u || extractBits(path, PATH_SPECTRAL, 2u) < 2u;
 }
+// Whether a sample stays where it is in time: in an unchanged view unless it takes the frame's wavelength, which in
+// frame 0 nobody knows of the frame before
+func rests<S: IScene>(scene: S, path: uint) -> bool {
+    return select(scene.sceneUnchanged(), scene.frame() == 0u, takesWavelength(scene, path));
+}
 // r to be replayed at p in a frame; false where it doesn't move
 func atWavelength<S: IScene>(scene: S, p: int2, frame: uint, inout r: Reservoir) -> bool {
-    if (!scene.dispersionUsed()) return true;
     // By the frames, one after another: at every nth sample alone the order's bits, reversed, leave out part of the spectrum
     r.w = - max(wavelengthU(noiseOrigin(uint2(p), frame)), 0x1p-24f);
     return moves(scene, r.path);
@@ -4721,27 +4725,36 @@ func atWavelength<S: IScene>(scene: S, p: int2, frame: uint, inout r: Reservoir)
 // In a view's frame 0 nobody knows the wavelengths of the frame before, and none of those is reused
 public func temporalJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job: ShiftJob, target: bool) -> bool {
     if (t > 1u || any(p >= int2(scene.renderSize())) || q.x < 0) return false;
-    let still: bool = scene.sceneUnchanged();
-    if (still && !scene.dispersionUsed()) return false;
+    if (!scene.dispersionUsed() && scene.sceneUnchanged()) return false;
     if (t == 0u) {
         if (!target) {
             let head: uint4 = scene.reservoirPrevious(q, 0u);
             job.r.path = head.y; job.r.w = asfloat(head.z);
-        } else job.r = scene.loadReservoirPrevious(q);
-        let takes: bool = takesWavelength(scene, job.r.path);
-        if (!(job.r.w > 0.0f) || (still && !takes) || (takes && scene.frame() == 0u)) return false;
-        return !target || (scene.storedDomainInitial(p, job.r.seed, job.dom)
-            && atWavelength(scene, p, scene.frame(), job.r));
+            if (scene.dispersionUsed()) if (rests(scene, job.r.path)) return false;
+            return job.r.w > 0.0f;
+        }
+        job.r = scene.loadReservoirPrevious(q);
+        if (scene.dispersionUsed()) if (rests(scene, job.r.path)) return false;
+        let held: bool = job.r.w > 0.0f && scene.storedDomainInitial(p, job.r.seed, job.dom);
+        if (scene.dispersionUsed()) if (held) return atWavelength(scene, p, scene.frame(), job.r);
+        return held;
     }
     job.r = scene.loadReservoirInitial(p);
-    let takes: bool = takesWavelength(scene, job.r.path);
-    if (!(job.r.w > 0.0f) || (still && !takes) || (takes && scene.frame() == 0u)) return false;
-    if (!target && (takes || scene.previousScenes())) return true;
+    if (scene.dispersionUsed()) {
+        if (rests(scene, job.r.path)) return false;
+        if (job.r.w > 0.0f && takesWavelength(scene, job.r.path)) {
+            if (!target) return true;
+            job.dom = scene.previousDomain(q, job.r.seed);
+            return atWavelength(scene, q, scene.frame() - 1u, job.r);
+        }
+    }
+    if (!target && scene.previousScenes()) return job.r.w > 0.0f;
     job.dom = scene.previousDomain(q, job.r.seed);
     var own: Domain = {};
-    return (takes || scene.previousScenes()
-        || !(scene.storedDomainInitial(p, job.r.seed, own) && sameDomain(job.dom, own)))
-        && atWavelength(scene, q, scene.frame() - 1u, job.r);
+    let anew: bool = job.r.w > 0.0f && (scene.previousScenes()
+        || !(scene.storedDomainInitial(p, job.r.seed, own) && sameDomain(job.dom, own)));
+    if (scene.dispersionUsed()) if (anew) return atWavelength(scene, q, scene.frame() - 1u, job.r);
+    return anew;
 }
 func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
     var job: ShiftJob = emptyShiftJob();
@@ -4767,7 +4780,8 @@ public func spatialJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job
     let rc: uint = extractBits(head.y, PATH_RC, 2u);
     if (rc == RC_SURFACE || rc == RC_ENV) job.r = scene.loadReservoirTemporal(p);
     else { job.r.seed = head.x; job.r.path = head.y; job.r.w = asfloat(head.z); }
-    return atWavelength(scene, q, scene.frame(), job.r);
+    if (scene.dispersionUsed()) return atWavelength(scene, q, scene.frame(), job.r);
+    return true;
 }
 
 public func shiftBin(r: Reservoir) -> uint {
@@ -4875,7 +4889,7 @@ func beginPath<S: IScene>(scene: S, p: int2, k: uint, dom: Domain, scale: float,
     out path: Domain, inout seen: float3) -> bool {
     r = emptyReservoir();
     r.seed = noiseOrigin(uint2(p), k);
-    if (scene.restirUsed()) atWavelength(scene, p, k / scene.samples(), r);
+    if (scene.dispersionUsed()) if (scene.restirUsed()) atWavelength(scene, p, k / scene.samples(), r);
     path = dom;
     if (seedDomain(scene, p, r.seed, path)) {
         return true;
