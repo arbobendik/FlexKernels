@@ -1365,13 +1365,26 @@ static const float4 METAL_COAT = float4(8.362f, 11.882f, 0.4556f, -0.3692f);  //
 static const float4 METAL_SHEEN = float4(19.01f, 82.555f, 0.7371f, -0.1886f);
 static const float4 METAL_VELVET = float4(0.8138f, 0.01888f, 1.289f, -0.881f);
 static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of each
+// A round metal under an upright coat alone has numbers of its own, and p(w) in M read at mu + a * shift, where its light goes on
+// average: shift = sum_ij S[i][j] * x^i * r^j, x = mu / (mu + a), a = r^2, fitted to sqrt(M(w)) = integral K * p / sqrt(M) dl, where
+// white returns 1 of one light: at roughness 0.05 to 1 and cosines from 0.04 -0.008 to 0.007 off it; an even sky's mean -0.006 to 0.005
+static const float4 ROUND_COAT = float4(4.8111f, 1.633f, 0.0f, 0.1111f);
+static const float ROUND_TURN = 0.38254f;
+static const float3 COAT_SHIFT[3] = {float3(5.449f, -14.333f, 9.8477f), float3(-9.4175f, 21.686f, -11.724f), float3(3.8614f, -10.244f, 2.9218f)};
+// They give way to METAL_COAT over an anisotropy of 0 to 0.1, as brushing may start within a surface, and as view or light, the
+// flatter of both, goes from a cosine of 0.02 to 0.01, below which they would leave white more wrong
+static const float BRUSHED_FADE = 10.0f;
+static const float FLAT_FADE = 100.0f;
 [ForceInline] func metalLayered(HELD_MAT material: Material, behind: bool) -> bool {
     return !behind && material.metallic > 0.0f && ((coatUsed() && material.coat > 0.0f)
         || (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f));
 }
-// p(w) and 1 / sqrt(M(w)) of it, as one product, from outside: with a sheen over a coat p too of what goes back and forth between them
+// By three rows, not an array, which a program without layers would store
+[ForceInline] func shiftTerms(first: float3, second: float3, third: float3, x: float, r: float3) -> float { return dot(first + x * (second + x * third), r); }
+// p(w) and 1 / sqrt(M(w)) of it, as one product, from outside: with a sheen over a coat p too of what goes back and forth between them;
+// upright the share of ROUND_COAT in M, the rest METAL_COAT's
 [ForceInline] func metalSeen(w: float3, n_i: float3, mean: float3, HELD material: Material, HELD coat_frame: CoatFrame,
-    HELD frame: AnisotropicFrame, passed: bool) -> float3 {
+    HELD frame: AnisotropicFrame, passed: bool, upright: float) -> float3 {
     let row: SheenRow = sheenRow(material);
     let mu: float = clamp(dot(n_i, w), 0.0f, 1.0f);
     var pass: float3 = layersOver(w, n_i, row, material, coat_frame);
@@ -1389,11 +1402,21 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     var turn: float = METAL_TURNS.x;
     if (row.on) { fit = METAL_SHEEN; turn = METAL_TURNS.y; }
     if (row.on && isVelvet(material)) { fit = METAL_VELVET; turn = METAL_TURNS.z; }
+    var below: float3 = pass;  // p in M
+    if (upright > 0.0f) {
+        let x: float = mu / max(mu + rough, LEAST_NORMAL);
+        let r: float3 = float3(1.0f, material.roughness, rough);
+        let shift: float = shiftTerms(COAT_SHIFT[0], COAT_SHIFT[1], COAT_SHIFT[2], x, r);
+        fit = lerp(fit, ROUND_COAT, upright);
+        turn = lerp(turn, ROUND_TURN, upright);
+        let seen: float = clamp(mu + rough * upright * shift, 0.0f, 1.0f);
+        below = float3(1.0f - coatReturn(dot(coat_frame.normal, w) + seen - mu, seen, material, coat_frame).x);
+    }
     let n: float = fit.x * fit.x * a2 * a2;
     let t: float = pow(n / max(mu2 + fit.y * a2 + n, LEAST_NORMAL), turn);
     let bent: float = fit.z * (a2 / max(even, LEAST_NORMAL) - 1.0f) + fit.w * (1.0f - t);
     return select(float3(1.0f), pass, passed)
-        / sqrt(max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL)));
+        / sqrt(max(below + t * (mean - below + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL)));
 }
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
@@ -1401,8 +1424,15 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     var mean: float3 = known;
     if (material.metallic < 1.0f || !(known.x > 0.0f)) mean = layersMean(0.0f, n_i, material, coat_frame);
-    return metalSeen(v, n_i, mean, material, coat_frame, frame, false)
-        * metalSeen(l, n_i, mean, material, coat_frame, frame, true);
+    // None under a coat with a normal of its own, a choice of the whole material, which passes another share toward a view than of a
+    // light, so that no M serves both, nor where a sheen lies over the metal
+    var upright: float = 0.0f;
+    if (coatUsed() && !(dot(material.coat_normal, material.coat_normal) > 0.0f)
+        && !(sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f))
+        upright = clamp(FLAT_FADE * min(dot(n_i, v), dot(n_i, l)) - 1.0f, 0.0f, 1.0f);
+    if (frame.alphas.x > 0.0f) upright *= max(1.0f - abs(material.anisotropy) * BRUSHED_FADE, 0.0f);
+    return metalSeen(v, n_i, mean, material, coat_frame, frame, false, upright)
+        * metalSeen(l, n_i, mean, material, coat_frame, frame, true, upright);
 }
 
 // Facets of half vector h and coat microfacet coat_h with what the layers pass toward h's reflection, without their mean,
