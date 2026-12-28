@@ -863,7 +863,14 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         let surface: Surface = scene.lightSurfaceAt(emitter, at, address, - dir, 0u, span);
         radiance = select(emitted(scene, surface.material.emissive, - dir, surface.smooth_n), float3(0.0f),
             surface.skip);
-        if (bdptWidth(scene, emitter) < 1.0f) radiance = float3(1.0f);  // Its own at y_1 (bdptNarrowLight)
+        if (bdptWidth(scene, emitter) < 1.0f) {
+            // A lamp less wide than its ball starts right at its own point, as a floor may cut it, its rounding the ball's at
+            // least, which at the world's origin alone is none; its radiance at y_1 (bdptNarrowLight)
+            let light: Light = scene.light(emitter.instance_index);
+            start.p = light.position + bdptWidth(scene, emitter) * light.variance * start.omega;
+            start.size = max(largest(start.p), light.variance);
+            radiance = float3(1.0f);
+        }
         if (scene.lampsUsed() && emitter.is_point_light == 1u) start.limit = scene.lampLimit(emitter.instance_index);
     }
     return valid && any(radiance > float3(0.0f));
@@ -1033,12 +1040,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         // touching it lies past the start
         start.p = light.position + light.variance * normal;
         start.size = largest(start.p);
-        // One less wide than its ball starts right at its own point, as a floor may cut it, its rounding the ball's at least,
-        // which at the world's origin alone is none
-        if (scene.narrowUsed() && scene.lampWidth(leaf.y) < 1.0f) {
-            start.p = lampPoint(light.position, start.p, scene.lampWidth(leaf.y));
-            start.size = max(largest(start.p), light.variance);
-        } else start.p = offFace(start.p, -2.0f * normal, start.size);
+        start.p = offFace(start.p, -2.0f * normal, start.size);
         pdf_area = probability / (4.0f * PI * light.variance * light.variance);
         emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
     } else {
