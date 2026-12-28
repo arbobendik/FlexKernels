@@ -2831,15 +2831,20 @@ public func closureWeight(offset: uint, k: uint) -> float {
         let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
         float3 throughputs[6];
         float lp[6];
-        BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted,
-            pathFacets(in_dir, n, material, random_state, wavelength), random_state, throughputs, lp);
-        if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
-        let weight: float = closureWeight(offset, k);
         // The facet drawn made a mirrored ray's direction and has nothing to do with a light sample's: a rough metal's broad lobe
         // counts by the view alone, so that both weigh alike
-        var round: bool = false;
-        if (material.metallic > 0.0f && !refracted && !brushedMetal(material)) {
-            round = true;
+        let round: bool = material.metallic > 0.0f && !refracted && !brushedMetal(material);
+        // Of a metal without layers the broad lobe alone reads the facet drawn: where only the density is asked none is
+        // drawn, and out_dir's own, the gloss's, is weighed once for both
+        let drawn: bool = TERMS || !round || (coatUsed() && material.coat > 0.0f)
+            || (sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f) || abs(material.toon.x) > 0.0f;
+        var facets: Facets = Facets(float3(0.0f), float3(0.0f), float3(1.0f), float3(0.0f));
+        if (drawn) facets = pathFacets(in_dir, n, material, random_state, wavelength);
+        else facets.h = reflectedHalf(in_dir, out_dir);
+        BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, facets, random_state, throughputs, lp);
+        if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
+        let weight: float = closureWeight(offset, k);
+        if (round) {
             density += closuresMetal(dot(facing(n, negate(in_dir)), out_dir), abs(dot(n, in_dir)), weight / total,
                 material.metallic, material.transmission, material.roughness, select(0.0f, material.coat, coatUsed()),
                 material.coat_ior, material.coat_roughness);
