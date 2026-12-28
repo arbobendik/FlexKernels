@@ -96,6 +96,8 @@ static const uint MANIFOLD_SURE_TRIALS = 1024u;
 // them, or a path does: sum_{t=0..T} p (1 - p)^t + (1 - p)^(T + 1) = 1 (manifoldAgain). Few, as one launch
 // waits for a whole path of solves; where solutions are rarer more would bring more noise than paths alone
 static const uint MANIFOLD_TRIALS = 8u;
+// Of a chain past a bump, whose solutions are rarer: few enough that no solve of its sides holds up a launch for long
+static const uint MANIFOLD_BUMP_TRIALS = 32u;
 // |det dC/dA| down to which a solution counts, SMS's and a path's alike: at a fold its light has no bound
 static const float MANIFOLD_FOLD = 1e-20f;
 // Each find knows its place up to w_i = MANIFOLD_NOISE r_i (k |dp_i/dC| / path_i + 1) by C's rounding e and p_i's own, and
@@ -2486,10 +2488,22 @@ func manifoldSetHit(inout c: ManifoldChain, i: uint, h: Hit) {
 func manifoldRefracts(HELD c: ManifoldChain, i: uint) -> bool { return ((c.flags >> i) & 1u) != 0u; }
 func manifoldOutward(HELD c: ManifoldChain, i: uint) -> float { return select(1.0f, -1.0f, ((c.flags >> (i + 8u)) & 1u) != 0u); }
 
+// Whether a ray meets the groove of clear glass too: at a caster only where SMS solves its sides, else by its bump's normal alone
+func manifoldClear<S: IScene>(scene: S, hit: Hit) -> bool {
+    return manifoldGrooved(scene) || !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
+}
 // Whether SMS solves caster i by the side of its groove that its bump doesn't paint
 static const uint MANIFOLD_TURNED = 0x3F0000u;
 [ForceInline] func manifoldGrooved<S: IScene>(scene: S) -> bool { return scene.reliefUsed() && scene.manifoldNormalUsed(); }
 func manifoldTurned<S: IScene>(scene: S, HELD c: ManifoldChain, i: uint) -> bool { return manifoldGrooved(scene) && ((c.flags >> (i + 16u)) & 1u) != 0u; }
+// The casters of a chain whose material bumps, where flat too, a bit each: the same at every solution, on the same materials
+func manifoldBumped<S: IScene>(scene: S, HELD c: ManifoldChain) -> uint {
+    var bumped: uint = 0u;
+    for (var i: uint = 0u; i < c.k && scene.manifoldNormalUsed(); i++) {
+        if (any(scene.manifoldNormal(manifoldHit(c, i), 1.0f)[0].xyz != float3(0.0f))) bumped |= 1u << i;
+    }
+    return bumped;
+}
 
 // The kind of the ray that leaves caster i - 1, or x, whose lobes the solver sums and takes for diffuse ones
 func manifoldKind(HELD c: ManifoldChain, i: uint, x_is_surface: bool) -> uint {
@@ -2885,7 +2899,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
 // E[R_t] = prod_{s=M+1..t} (s - 2) / s = M (M - 1) / (t (t - 1)), w_t = 1 / E[R_t], 1 up to M
 // E[N] = 1 + sum_{t>=1} P(K > t) E[R_t] w_t = sum_{t>=0} (1 - p)^t = 1 / p
 // E[trials] <= 1 + M + sum_{t>M} E[R_t-1] = 2 M + 1 whatever p, by R_t of 1 / t^2, not 1 / t; t meets 2^32 at P < 6e-14
-// => contrib N; by T = MANIFOLD_TRIALS alone where a path meets the light too: E[N_T] = (1 - (1 - p)^(T + 1)) / p
+// => contrib N; by T trials alone, MANIFOLD_TRIALS or MANIFOLD_BUMP_TRIALS, where a path meets the light too: E[N_T] = (1 - (1 - p)^(T + 1)) / p
 // A one-sided light shines from its back -L_n; a sphere of radius L_r from within as well, as the path tracer sees it:
 // p = L - d wo inside it iff |p - c|^2 = L_r^2 + 2 L_r d L_n.wo + d^2 < L_r^2 <=> d < -2 L_r L_n.wo
 [noinline] func manifoldSolve<S: IScene>(scene: S, HELD v: ManifoldVertex, L_vec: float3, is_distant: bool, L_rad: float3,
@@ -2927,35 +2941,36 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     // A light no path meets, a lamp of no size, is SMS's whole, trials without a bound; under a mapped normal, roulette
     // starts at MANIFOLD_TRIALS so E[trials] <= 2 M + 1 stays small while keeping E[N] = 1 / p exact
     let unmet: bool = !is_distant && L_hit.instance_index == UINT_MAX;
-    var bumped: uint = 0u; // Its casters whose material bumps, where flat too
-    for (var i: uint = 0u; i < c.k && (unmet || manifoldGrooved(scene)) && scene.manifoldNormalUsed(); i++) {
-        if (any(scene.manifoldNormal(manifoldHit(c, i), 1.0f)[0].xyz != float3(0.0f))) bumped |= 1u << i;
-    }
-    let mapped: bool = unmet && bumped != 0u;
-    var star_det: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN]; var start: ManifoldChain = c;
-    var found: bool = manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, star_det, steps);
-    var weight: float = 1.0f; // 1 / the chance of the sides solved
-    if (manifoldGrooved(scene)) {
-        // The other side of a face's groove by the chance q that the view is shown it where the painted ones solve it, at least by
-        // a quarter of the bump's lean and 1 / 64, as another solution's may lean more, 1 / 8 without one. Trials keep the sides,
-        // and count what they find from a bump's flat places too, so that q is never 0 there
-        var from: float3 = x;
-        for (var i: uint = 0u; i < c.k; i++) {
-            let p: float3 = manifoldPoint(scene, c.hits[i]); let dir: float3 = normalize(p - from); from = p;
-            var surf: Surface = scene.manifoldSurfaceAt(manifoldHit(c, i), p, rng, dir, 0.0f); facingRay(surf, dir);
-            var G: float3; var shown: float; let lean: float = dot(surf.smooth_n, surfaceRelief(surf));
-            if (((bumped >> i) & 1u) != 0u) {
-                if (!reliefShown(surf, dir, G, shown, true)) shown = 1.0f;
-                let least: float = select(0.125f, clamp(0.25f * sqrt(max(1.0f - lean * lean, 0.0f)), 0.015625f, 0.0625f), found);
-                let q: float = clamp(1.0f - shown, least, 1.0f - least); let turned: bool = random(rng) < q;
-                weight /= select(1.0f - q, q, turned); start.flags |= select(0u, 1u << (i + 16u), turned);
+    let bumped: uint = select(0u, manifoldBumped(scene, c), unmet || manifoldGrooved(scene));
+    let trials: uint = select(MANIFOLD_TRIALS, MANIFOLD_BUMP_TRIALS, manifoldGrooved(scene) && bumped != 0u);
+    // Every set of its bumps' sides a solve of its own, from the one start: the painted ones, then of the 2^n - 1 others all up
+    // to 3, else 3 spread evenly from a drawn one on, each of a chance 3 / (2^n - 1). So at most 4 solves of trials each
+    let sets: uint = (1u << countbits(bumped)) - 1u; let more: uint = select(0u, min(sets, 3u), manifoldGrooved(scene));
+    var drawn: uint = 0u; var sum: float3 = float3(0.0f);
+    if (more < sets && manifoldGrooved(scene)) drawn = min(uint(random(rng) * float(sets)), sets - 1u);
+    for (var k: uint = 0u; k <= more; k++) {
+        if (k > 0u) {
+            var turned: uint = 1u + (drawn + (k - 1u) * (sets / more)) % sets; c.flags &= ~MANIFOLD_TURNED;
+            for (var i: uint = 0u; i < c.k; i++) {
+                if (((bumped >> i) & 1u) != 0u) { c.flags |= (turned & 1u) << (i + 16u); turned >>= 1u; }
             }
         }
-        if ((start.flags & MANIFOLD_TURNED) != 0u) {
-            c = start; found = manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, star_det, steps);
-        }
+        let side: float3 = manifoldSide(scene, v, solve, c, L_rad, L_n, L_one_sided, L_r, rng, throughput, L_soft, L_hidden, sided,
+            behind, slots, sky_rad, unmet, unmet && bumped != 0u, trials);
+        sum = select(sum + side * (float(sets) / float(max(more, 1u))), side, k == 0u);
     }
-    if (!found || !(abs(star_det) > MANIFOLD_FOLD)) return float3(0.0f);
+    return sum;
+}
+
+// The light of one start's chain by the sides that its flags tell, the sum of its trials with it
+func manifoldSide<S: IScene>(scene: S, HELD v: ManifoldVertex, HELD solve: ManifoldAim, HELD start: ManifoldChain, L_rad: float3,
+    L_n: float3, L_one_sided: bool, L_r: float, inout rng: uint, throughput: float3, L_soft: bool, L_hidden: uint, sided: bool,
+    behind: bool, slots: uint, sky_rad: float3, unmet: bool, mapped: bool, trials: uint) -> float3 {
+    let x: float3 = solve.x; let L_vec: float3 = solve.L_vec; let is_distant: bool = solve.is_distant; let L_hit: Hit = solve.L_hit;
+    let seen_b: uint = v.context.depth; var c: ManifoldChain = start;
+    var star_det: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN];
+    if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, star_det, steps)
+        || !(abs(star_det) > MANIFOLD_FOLD)) return float3(0.0f);
     let det_area: float = abs(star_det);
     for (var i: uint = 0u; i < c.k; i++) {
         if (scene.manifoldMaterial(manifoldHit(c, i)) != c.material[i]) return float3(0.0f);
@@ -2992,7 +3007,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
             * L_rad * L_scale;
     }
     if (all(L_term == float3(0.0f))) return float3(0.0f);
-    var f: float3 = throughput * f_x * (select(1.0f, 2.0f, sided) * weight);
+    var f: float3 = throughput * f_x * select(1.0f, 2.0f, sided);
     var p_start: float3 = x; var left: Hit = noHit(); var lobe_p: uint = v.context.lobe;
     var surface: bool = v.is_surface; var seg1_len: float = v.context.length;
     for (var i: uint = 0u; i < c.k; i++) {
@@ -3061,7 +3076,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     for (var i: uint = 0u; i < c.k; i++) { star[i] = steps[i].p; doubt[i] = steps[i].C.x; }
     let sure: uint = select(MANIFOLD_SURE_TRIALS, MANIFOLD_TRIALS, mapped);
     var counted: uint = 0u;
-    for (var t: uint = 1u; unmet || t <= MANIFOLD_TRIALS; t++) {
+    for (var t: uint = 1u; unmet || t <= trials; t++) {
         if (manifoldFinds(scene, solve, c, star, doubt, star_det, steps, rng)) break;
         if (t > sure) {
             rng = hash(rng);
@@ -3121,7 +3136,8 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     }
     // MANIFOLD_TRIALS, as no chain is longer, but no constant: by one NVIDIA's compiler writes all nine out, whose
     // frames OptiX keeps each, 40 KB of a thread's stack
-    let trials: uint = select(MANIFOLD_TRIALS, 0u, c.k > MANIFOLD_CHAIN);
+    let bumped: bool = manifoldGrooved(scene) && manifoldBumped(scene, c) != 0u;
+    let trials: uint = select(select(MANIFOLD_TRIALS, MANIFOLD_BUMP_TRIALS, bumped), 0u, c.k > MANIFOLD_CHAIN);
     for (var t: uint = 0u; t <= trials; t++) {
         if (manifoldFinds(scene, solve, c, star, doubt, star_det, steps, rng)) return true;
     }
@@ -3965,7 +3981,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             inner = withinSubsurface(scene, g_in) && is_inside && surfaceEncloses(surface);
             if (inner) spared++;
             facingRay(surface, ray.unit_direction);
-            if (scene.reliefUsed()) reliefMet(surface, ray.unit_direction, true, true);
+            if (scene.reliefUsed()) reliefMet(surface, ray.unit_direction, manifoldClear(scene, hit), true);
             // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
             if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(extinction_in == float3(0.0f)))) {
                 throughput *= beerLambert(hit.distance, surface.material.absorption);
@@ -4152,7 +4168,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (sky_on && scene.shadowlessUsed() && b < last_b) sky_hidden = skyPast(scene, ray.origin, surface, is_inside, sky.dir) << 4u;
         }
         let painted_n: float3 = surface.smooth_n;
-        if (scene.reliefUsed() && scatter && surfaceGroove(surface) != 0.0f) reliefMet(surface, ray.unit_direction, true);
+        if (scene.reliefUsed() && scatter && surfaceGroove(surface) != 0.0f) reliefMet(surface, ray.unit_direction, manifoldClear(scene, hit));
         if (manifoldGrooved(scene) && manifold_from_x && !replay && any(surface.smooth_n != painted_n)) trail.kind |= 1u << (m_count + 15u);
         let grooves: bool = scene.reliefUsed() && !hair && scatter && (live || passing)
             && surfaceGroove(surface) > 0.0f;
