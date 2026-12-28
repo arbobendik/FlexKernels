@@ -144,8 +144,6 @@ struct HalfTerms {
     float G1_l;
     // What the layers above pass of the reflection, 1 without
     float3 over;
-    // F_dielectric at the d line, by which clear glass that parts light picks its lobe
-    float3 chance;
 }
 
 // The coat at one microfacet coat_h: its own weight, and what it leaves each lobe under it
@@ -485,7 +483,7 @@ FEATURE(velvetUsed, ON_SPIRV(fkVelvetUsed) ON_GLSL("(VELVET)") ON_HOST("#ifndef 
 FEATURE(anisotropyUsed, ON_SPIRV(fkAnisotropyUsed) ON_GLSL("(ANISOTROPY)") ON_HOST("#ifndef FK_ANISOTROPY\n#define FK_ANISOTROPY true\n#endif\n", "(FK_ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
 FEATURE(translucencyUsed, ON_SPIRV(fkTranslucencyUsed) ON_GLSL("(TRANSLUCENT)") ON_HOST("#ifndef FK_TRANSLUCENT\n#define FK_TRANSLUCENT true\n#endif\n", "(FK_TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
 FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT true\n#endif\n", "(FK_COAT)"), ON_WGSL("(COAT)"))
-FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
+FEATURE(dispersiveUsed, ON_HOST("#ifndef FK_DISPERSIVE\n#define FK_DISPERSIVE true\n#endif\n", "(FK_DISPERSIVE)"), ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
 FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
 // Bumps lit as the relief they stand for: a constant on wgsl, elsewhere the scene's own word (reliefUsed)
@@ -972,6 +970,18 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         float3(1.0f), total);
 }
 
+// F_dielectric at the d line, by which clear glass that parts light picks its lobe: one choice for every wavelength, so
+// that a path replayed at another goes on as it did, its light by the ratio of both; but where that would weigh much,
+// toward total internal reflection, its own F
+func lobeChance(HELD_MAT material: Material, v_dot_h: float, eta_i: float, F: float3) -> float3 {
+    let d_line: float2 = select(float2(material.ior, 1.0f), float2(1.0f, material.ior), eta_i == 1.0f);
+    let r: float = glossR(material, d_line.x, d_line.y);
+    var total: bool;
+    let chance: float3 = dielectricF(material, v_dot_h, d_line.x, d_line.y, r * r, (1.0f + r) / (1.0f - r), total);
+    return select(F, chance, !total && all(F < 2.0f * chance) && all(chance < 2.0f * F)
+        && all(1.0f - F < 2.0f * (1.0f - chance)) && all(1.0f - chance < 2.0f * (1.0f - F)));
+}
+
 // One half vector ggx_n's dielectric terms
 [ForceInline] func halfTerms(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, frame: AnisotropicFrame,
     material: Material, eta_i: float, eta_o: float, f0: float, eta_level: float, over: float3, layered: bool) -> HalfTerms {
@@ -979,19 +989,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let v_dot_h: float = dot(ggx_n, v);
     var total: bool;
     let F_dielectric: float3 = dielectricF(material, v_dot_h, eta_i, eta_o, f0, eta_level, total);
-    // One choice for every wavelength, so that a path replayed at another goes on as it did, its light by the ratio of
-    // both; but where that would weigh much, toward total internal reflection
-    var chance: float3 = F_dielectric;
-#ifdef FK_RESTIR_PASSES
-    if (dispersive(material) && !isThin(material) && !total) {
-        let d_line: float2 = select(float2(material.ior, 1.0f), float2(1.0f, material.ior), eta_i == 1.0f);
-        let r: float = glossR(material, d_line.x, d_line.y);
-        var stays: bool;
-        let F: float3 = dielectricF(material, v_dot_h, d_line.x, d_line.y, r * r, (1.0f + r) / (1.0f - r), stays);
-        if (!stays && all(F_dielectric < 2.0f * F) && all(F < 2.0f * F_dielectric)
-            && all(1.0f - F_dielectric < 2.0f * (1.0f - F)) && all(1.0f - F < 2.0f * (1.0f - F_dielectric))) chance = F;
-    }
-#endif
     // Try refraction through the properly oriented half vector, where the material transmits short of total internal
     // reflection
     var refracted: float3 = float3(0.0f);
@@ -1007,9 +1004,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     // A thin sheet's reflection is a closure of its own beside it
     if (isThin(material)) {
-        return HalfTerms(v_dot_h, thinned(reflect(in_dir, ggx_n), n_i), float3(0.0f), G1_l, over, float3(0.0f));
+        return HalfTerms(v_dot_h, thinned(reflect(in_dir, ggx_n), n_i), float3(0.0f), G1_l, over);
     }
-    return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l, over, chance);
+    return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l, over);
 }
 
 // The coat at one microfacet coat_h
@@ -1070,8 +1067,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 
 // The lobes' weights and shares of one half vector's terms under one coat layer, over lobeWeights' terms free of both
-[ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, layered: bool, material: Material, scale: float3,
-    sheen_component: float, toon_component: float, rebound: float3, sheen: float3, toon: float3, lit: float3)
+[ForceInline] func facetWeights(half: HalfTerms, layer: CoatLayer, layered: bool, material: Material, eta_i: float,
+    scale: float3, sheen_component: float, toon_component: float, rebound: float3, sheen: float3, toon: float3, lit: float3)
     -> Weights {
     let coat_weight: float3 = scale * layer.coat;
     let coat_component: float = rgb_to_greyscale(coat_weight);
@@ -1125,10 +1122,11 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     }
     var refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
 #ifdef FK_RESTIR_PASSES
-    if (dispersive(material) && !layered && material.transmission == 1.0f && material.metallic == 0.0f
-        && refract_component > 0.0f) {
-        reflect_component = rgb_to_greyscale(half.chance * scale);
-        refract_component = rgb_to_greyscale((1.0f - half.chance) * scale);
+    if (dispersiveUsed()) if (dispersive(material) && !layered && material.transmission == 1.0f
+        && material.metallic == 0.0f && refract_component > 0.0f) {
+        let chance: float3 = lobeChance(material, half.v_dot_h, eta_i, half.F_dielectric);
+        reflect_component = rgb_to_greyscale(chance * scale);
+        refract_component = rgb_to_greyscale((1.0f - chance) * scale);
     }
 #endif
     // p_sheen_velvet = min(sheen_component, 1), 1 without base lobes
@@ -1500,8 +1498,8 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     let under: bool = metalLayered(material, behind) && !brushedMetal(material);
     var lit: float3 = float3(1.0f);
     if (under) lit = metalUnder(v, reflect(in_dir, h), n_i, facets.mean, coldCopy(material));
-    let drawn: Weights = facetWeights(drawn_half, drawn_layer, layered, material, scale, sheen_component, toon_component,
-        rebound, sheen, toon, lit);
+    let drawn: Weights = facetWeights(drawn_half, drawn_layer, layered, material, eta_i, scale, sheen_component,
+        toon_component, rebound, sheen, toon, lit);
     // The other pairs where they differ from it: sampleBSDF's all alike, the coat's alike or unread without coat_n
     var leaving: Weights = drawn;
     var over: float3 = facets.over;
@@ -1509,12 +1507,13 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
         if (layered && !behind) over = layersOver(reflect(in_dir, ggx_n), n_i, sheen_profile.row, material, coat_frame);
         if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, coldCopy(material));
         leaving = facetWeights(halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level,
-            select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
+            select(over, float3(1.0f), behind), layered), drawn_layer, layered, material, eta_i, scale, sheen_component,
+            toon_component, rebound, sheen, toon, lit);
     }
     var coated: Weights = drawn;
     if (coatUsed() && coat_frame.ior > 0.0f && any(coat_n != coat_h) && dot(coat_n, coat_n) > 0.0f) {
         coated = facetWeights(drawn_half, coatLayer(in_dir, v, n_i, coat_n, coat_frame, sheen_profile.row, material, eta_i,
-            eta_o), layered, material, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
+            eta_o), layered, material, eta_i, scale, sheen_component, toon_component, rebound, sheen, toon, lit);
     }
     return Weights(leaving.v_dot_h, leaving.refracted, leaving.F, leaving.reflect_weight, drawn.diffuse_weight,
         leaving.refract_weight, drawn.p_diffuse, leaving.p_reflect, leaving.p_refract, drawn.p_sheen_velvet, drawn.p_toon,
@@ -2448,7 +2447,7 @@ struct Toward {
 
 // Light parts by wavelength only through a dispersive material's refraction
 [CudaDeviceExport] public func dispersive(material: Material) -> bool {
-    return material.dispersion > 0.0f && material.ior != 1.0f;
+    return dispersiveUsed() && material.dispersion > 0.0f && material.ior != 1.0f;
 }
 
 // Cauchy n(λ) = A + B / λ^2 through n_d = ior with Abbe number V = (n_d - 1) / (n_F - n_C) = 1 / dispersion, λ in um
@@ -2526,8 +2525,8 @@ TABLED() [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float)
 }
 
 // Indices at the path's wavelength past its first dispersive hit, at the material's IOR before (wavelength 0)
-func wavelengthIor(HELD_MAT material: Material, wavelength: float) -> float {
-    if (wavelength > 0.0f) return dispersedIor(material.ior, material.dispersion, wavelength);
+[ForceInline] func wavelengthIor(HELD_MAT material: Material, wavelength: float) -> float {
+    if (dispersiveUsed() && wavelength > 0.0f) return dispersedIor(material.ior, material.dispersion, wavelength);
     return material.ior;
 }
 [CudaDeviceExport] public func wavelengthEta(material: Material, n_dot_v: float, wavelength: float) -> float2 {
@@ -2539,7 +2538,7 @@ func wavelengthIor(HELD_MAT material: Material, wavelength: float) -> float {
 // Colour at accumulation: f_c = w_c(λ) / p(λ) * upsample(f, λ), f the light a path of λ's indices brings by the scene's
 // three colours: E_λ[f_c] = f_c, so that tints and media multiply as on any path; of wavelength 0 unchanged
 [CudaDeviceExport] public func pathColor(f: float3, weight: float3, wavelength: float) -> float3 {
-    if (wavelength > 0.0f) {
+    if (dispersiveUsed() && wavelength > 0.0f) {
         return weight * upsample(f, wavelength);
     }
     return f;
@@ -2582,9 +2581,15 @@ func wavelengthBin(wavelength: float) -> uint {
     return (companionColor(f, wavelength) + companionColor(f, others.x) * spectrum.z + companionColor(f, others.y) * spectrum.w)
         / (1.0f + spectrum.x + spectrum.y);
 }
-[ForceInline] func pathColor(f: float3, spectrum: Spectrum, wavelength: float) -> float3 {
+func partedColor(f: float3, spectrum: Spectrum, wavelength: float) -> float3 {
     if (companied(spectrum)) return spectrumColor(f, spectrum, wavelength);
     return pathColor(f, spectrum.xyz, wavelength);
+}
+// The text of a scene that parts no light has none of it
+[ForceInline] func pathColor(f: float3, spectrum: Spectrum, wavelength: float) -> float3 {
+    var color: float3 = f;
+    if (dispersiveUsed()) color = partedColor(f, spectrum, wavelength);
+    return color;
 }
 // Whether companions follow a lobe: a refraction, a reflection or a coat whose light differs by λ in one factor of all three
 // colours, as g_j is one. At any other they end, whichever the hero is
