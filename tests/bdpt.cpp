@@ -1069,7 +1069,7 @@ bool fcptPassesSeen() { return by_path || limited; }
 uint32_t HookScene_lampLimit_0(uint32_t k) { return limited && k == 0 ? limit : NONE; }
 static float spread = 1; // spread=X: flat lamps shine within an angle of sin^2 X about their normal alone
 float HookScene_lightSpread_0(uint32_t) { return spread; }
-V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t depth, uint32_t lobe, float) {
+V HookScene_calculatePointLightContrib_0(uint32_t k, V dir, uint32_t depth, uint32_t lobe, float, V) {
     const Lamp& l = lamps[k];
     mistold += passed_seen && lobe == 3 && depth != 2u << 16;
     if (k == 0 && !lightReaches(depth)) return ZERO;
@@ -1116,7 +1116,8 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
     }
     if (hit.is_point_light) {
         Surface lamp = {};
-        lamp.material.emissive = HookScene_calculatePointLightContrib_0(hit.instance_index, dir, depth + 1, 0, length);
+        lamp.material.emissive = HookScene_calculatePointLightContrib_0(hit.instance_index, dir, depth + 1, 0, length,
+            point);
         lamp.random_state = state;
         return lamp;
     }
