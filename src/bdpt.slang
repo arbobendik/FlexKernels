@@ -2349,6 +2349,14 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
     }
     scene.addColor(p, float4(seen + color * scale, 1.0f));
 }
+// The rank of pixel p's tile among those whose camera paths pair with a light subpath at sample k: theirs are the bundles'
+// (bdpt), so that by it a renderer keeps what light subpaths need for their pixels alone
+[CudaDeviceExport] public func bdpt_rank_hook(p: uint2, k: uint) -> uint {
+    HookScene scene;
+    let tiles_x: uint = (scene.renderSize().x + 7u) / 8u;
+    return bdptRank(p.x / 8u + tiles_x * (p.y / 8u), tiles_x * ((scene.renderSize().y + 7u) / 8u),
+        pcg(k ^ 0x9E3779B9u).state);
+}
 [CudaDeviceExport] public func bdpt_light_hook(seed: uint, bundle: uint2, last: uint, scale: float, share: float,
     hero: float, spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
     out start: BdptStart) -> uint {
