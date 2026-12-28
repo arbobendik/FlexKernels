@@ -474,6 +474,7 @@ extern public bool fkVelvetUsed();
 extern public bool fkAnisotropyUsed();
 extern public bool fkTranslucencyUsed();
 extern public bool fkCoatUsed();
+extern public bool fkMixedMetalUsed();
 #define ON_SPIRV(NAME) case spirv: return NAME();
 #else
 #define ON_SPIRV(NAME)
@@ -483,6 +484,15 @@ FEATURE(velvetUsed, ON_SPIRV(fkVelvetUsed) ON_GLSL("(VELVET)") ON_HOST("#ifndef 
 FEATURE(anisotropyUsed, ON_SPIRV(fkAnisotropyUsed) ON_GLSL("(ANISOTROPY)") ON_HOST("#ifndef FK_ANISOTROPY\n#define FK_ANISOTROPY true\n#endif\n", "(FK_ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
 FEATURE(translucencyUsed, ON_SPIRV(fkTranslucencyUsed) ON_GLSL("(TRANSLUCENT)") ON_HOST("#ifndef FK_TRANSLUCENT\n#define FK_TRANSLUCENT true\n#endif\n", "(FK_TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
 FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT true\n#endif\n", "(FK_COAT)"), ON_WGSL("(COAT)"))
+// Whether a surface of several closures has a whole metal among them, which a mix's density then counts by the view
+// (closuresLobes): no, where the consumer doesn't say so, as a scene without one pays for the text that never runs in it
+[ForceInline] public bool mixedMetalUsed() {
+    __target_switch {
+    ON_SPIRV(fkMixedMetalUsed)
+    ON_HOST("#ifndef FK_MIXED_METAL\n#define FK_MIXED_METAL false\n#endif\n", "(FK_MIXED_METAL)")
+    default: return false;
+    }
+}
 FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
 FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
 FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
@@ -2810,6 +2820,8 @@ public func closureWeight(offset: uint, k: uint) -> float {
     if (!(total > 0.0f)) {
         return;
     }
+    var coat: float = 0.0f; // The coats' mean weight
+    var drawn: float = 0.0f;
     for (var k: uint = 0u; k < count; k++) {
         let material: Material = closureMaterial(offset, k);
         let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
@@ -2819,6 +2831,15 @@ public func closureWeight(offset: uint, k: uint) -> float {
             pathFacets(in_dir, n, material, random_state, wavelength), random_state, throughputs, lp);
         if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
         let weight: float = closureWeight(offset, k);
+        if (mixedMetalUsed() && coatUsed()) coat += weight / total * material.coat;
+        // The facet drawn made a mirrored ray's direction and has nothing to do with a light sample's: a metal's broad lobe
+        // counts by the view alone, so that both weigh alike, by what its facets lose toward it on average, 0.064 + 0.32 r^3
+        // at cosine 0, and 0.2 r^2 more, for under an even sky, where every path brings the same, noise falls as paths weigh more
+        if (mixedMetalUsed() && diffuseLobe(material) == LOBE_METAL) {
+            let r: float = max(material.roughness, 0.01f);
+            density += weight / total * max(dot(facing(n, negate(in_dir)), out_dir), 0.0f) * INV_PI
+                * ((0.064f + 0.32f * r * r * r) * metalLoss(r, abs(dot(n, in_dir))) + 0.2f * r * r);
+        }
         [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
                 // As metalGlossy; by fixed indices, which leave the arrays in registers
@@ -2826,9 +2847,16 @@ public func closureWeight(offset: uint, k: uint) -> float {
                 if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
                 let p: float = weight / total * lp[i];
                 if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
-                density += p;
+                if (!(mixedMetalUsed() && glossy)) density += p;
+                if (mixedMetalUsed()) drawn += p;
             }
         }
+    }
+    // Under a coat a light sample gains noise by the view's: from a mean weight of 0.1 on metals count by the facets drawn,
+    // below it by both, so that the light changes with the coat by degrees
+    if (mixedMetalUsed() && coatUsed()) {
+        let bare: float = max(1.0f - 10.0f * coat, 0.0f);
+        density = density * bare + drawn * (1.0f - bare);
     }
 }
 
