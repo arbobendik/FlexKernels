@@ -1021,6 +1021,20 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     return pdf_area > 0.0f && pdf_dir > 0.0f;
 }
 
+// The chance of light vertex y's mirror drawn from the camera's side o over that from the light's, both of the closure picked
+[noinline] func bdptBack(HELD surface: Surface, HELD y: BdptVertex, o: float3, picked: uint, wavelength: float) -> float {
+    var camera: Surface = surface;
+    var eta: float2 = bdptFace(camera, - o, wavelength);
+    var material: Material = camera.material;
+    if ((fullTarget() && surfaceClosureCount(camera) >= 2u)) {
+        material = closureMaterial(surfaceClosureOffset(camera), picked);
+        eta = wavelengthEta(material, dot(camera.smooth_n, o), wavelength);
+    }
+    var back: float;
+    metalTurned(material, camera.smooth_n, y.l, o, eta, back);
+    return back;
+}
+
 // The factor of light vertex y's sample toward o at hero's indices, seen from its neighbour there: the camera's side of
 // the lobe sampled from the light's, f(o, l) |ns.l| / |ng.l| * |ng.o| / PDF_light(o) of its slot, a closure picked by
 // the light side's weights reweighed, w_k(camera) / w_k(light) * W(light) f_k / PDF_k; a delta lobe's weight, the
@@ -1047,8 +1061,14 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     if (bdptRelief()) reweigh *= bdptGrooved(scene, surface, camera, camera_other, y.l, o, other, wavelength, !(sampled.pdf > 0.0f),
         bdptSlotKind(select(slot, 2u, sampled.lobe == LOBE_METAL), refracted));
     if (!(sampled.pdf > 0.0f)) {
-        return sampled.throughput * total * reweigh * cos_out / cos_l * abs(dot(camera.smooth_n, y.l))
-            / abs(dot(camera.smooth_n, o)) * (delta_eta.x * delta_eta.x) / (delta_eta.y * delta_eta.y);
+        var turned: float3 = float3(1.0f);
+        var back: float;
+        if (coatUsed() && sampled.lobe == LOBE_REFLECT && !refracted) turned = metalTurned(material, camera.smooth_n, y.l, o, eta, back);
+        // The normal that mirrored, a coat's its own
+        var mirrored: float3 = camera.smooth_n;
+        if (coatUsed() && sampled.lobe == LOBE_COAT) mirrored = coatFrame(material, camera.smooth_n).normal;
+        return turned * sampled.throughput * total * reweigh * cos_out / cos_l * abs(dot(mirrored, y.l))
+            / abs(dot(mirrored, o)) * (delta_eta.x * delta_eta.x) / (delta_eta.y * delta_eta.y);
     }
     var throughputs: float3[6];
     var pdfs: float[6];
@@ -1212,9 +1232,11 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
                         bdptFirst(scene, lights[yi], count, light_nee, start));
                     dvcm = 1.0f / forward;
                 } else {
-                    // Its pick's density taken as the same from either side, the delta's cancelling: dVC *= Mis(cos_out)
+                    // Its pick's density taken as the same from either side but for a coated metal's, the delta's cancelling:
+                    // dVC *= Mis(cos_out)
                     dvcm = 0.0f;
                     dvc *= cos_out;
+                    if (coatUsed() && sampled.lobe == LOBE_REFLECT) dvc *= bdptBack(surface, lights[yi], o, picked, hero);
                 }
             }
             beta *= max(factor, float3(0.0f));
@@ -2155,8 +2177,13 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             shift_scale = cos_out / forward * reverse_d[kind / 6u];
             dvcm = 1.0f / forward;
         } else {
-            // Its pick's density taken as the same from either side, the delta's cancelling
+            // Its pick's density taken as the same from either side but for a coated metal's, the delta's cancelling
             shift_pending = true; shift_first = 0.0f; shift_scale = select(cos_out, 0.0f, zero_dvc);
+            if (coatUsed() && sampled.lobe == LOBE_REFLECT) {
+                var back: float;
+                metalTurned(material, joining.surface.smooth_n, - in_dir, out_dir, eta, back);
+                shift_scale *= back;
+            }
             dvcm = 0.0f;
         }
         if ((roughGlassUsed() || bdptRelief()) && bounced > 0.0f) {
