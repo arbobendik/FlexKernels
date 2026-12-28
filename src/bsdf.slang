@@ -1193,11 +1193,17 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 // What the layers above a gloss, a sheen and a coat, pass of its reflection toward l
 func layersOver(l: float3, n_i: float3, HELD row: SheenRow, HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
-    let mu: float = max(dot(n_i, l), 0.0f);
+    return layersPass(max(dot(n_i, l), 0.0f), dot(coat_frame.normal, l), max(dot(n_i, l), 0.0f), row, material, coat_frame);
+}
+func layersPass(mu: float, mu_c: float, shown: float, HELD row: SheenRow, HELD material: Material, HELD coat_frame: CoatFrame) -> float3 {
     var pass: float3 = float3(1.0f);
     if (row.on) pass = sheenPass(mu, row, material);
-    if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(dot(coat_frame.normal, l), mu, material, coat_frame).x;
+    if (coatUsed() && coat_frame.ior > 0.0f) pass *= 1.0f - coatReturn(mu_c, shown, material, coat_frame).x;
     return pass;
+}
+// Whether the coat's normal and n_i part, by a bump of either
+[ForceInline] func coatParts(HELD coat_frame: CoatFrame, n_i: float3) -> bool {
+    return coatUsed() && coat_frame.ior > 0.0f && dot(coat_frame.normal, n_i) < UPRIGHT;
 }
 
 // What a surface's own coat and sheen pass of its emission toward v, for a host to weigh it by before mixing it with others':
@@ -1371,12 +1377,15 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
 }
 // p(w) and 1 / sqrt(M(w)) of it, as one product, from outside: with a sheen over a coat p too of what goes back and forth between them
 [ForceInline] func metalSeen(w: float3, n_i: float3, mean: float3, HELD material: Material, HELD coat_frame: CoatFrame,
-    HELD frame: AnisotropicFrame, passed: bool) -> float3 {
+    HELD frame: AnisotropicFrame, passed: bool, alone: bool) -> float3 {
     let row: SheenRow = sheenRow(material);
     let mu: float = clamp(dot(n_i, w), 0.0f, 1.0f);
-    var pass: float3 = layersOver(w, n_i, row, material, coat_frame);
+    let mu_c: float = dot(coat_frame.normal, w);
+    // Alone, coatReturn's ratio of the areas both normals show ends at 1
+    let shown: float = select(mu, max(mu, mu_c), alone);
+    var pass: float3 = layersPass(mu, mu_c, shown, row, material, coat_frame);
     if (row.on && coat_frame.ior > 0.0f) {
-        let coat: float2 = coatReturn(dot(coat_frame.normal, w), mu, material, coat_frame);
+        let coat: float2 = coatReturn(mu_c, shown, material, coat_frame);
         pass *= layerAgain(float3(coat.x), sheenPass(coat.y, row, material));
     }
     let across: float3 = anisotropicLocal(w, frame.tangent, n_i) * float3(frame.alphas, 0.0f);
@@ -1392,8 +1401,9 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     let n: float = fit.x * fit.x * a2 * a2;
     let t: float = pow(n / max(mu2 + fit.y * a2 + n, LEAST_NORMAL), turn);
     let bent: float = fit.z * (a2 / max(even, LEAST_NORMAL) - 1.0f) + fit.w * (1.0f - t);
-    return select(float3(1.0f), pass, passed)
-        / sqrt(max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL)));
+    let M: float3 = max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL));
+    if (alone) return select(1.0f / M, pass, passed);
+    return select(float3(1.0f), pass, passed) / sqrt(M);
 }
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
@@ -1401,8 +1411,35 @@ static const float3 METAL_TURNS = float3(0.3032f, 0.3709f, 0.2013f);  // e of ea
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     var mean: float3 = known;
     if (material.metallic < 1.0f || !(known.x > 0.0f)) mean = layersMean(0.0f, n_i, material, coat_frame);
-    return metalSeen(v, n_i, mean, material, coat_frame, frame, false)
-        * metalSeen(l, n_i, mean, material, coat_frame, frame, true);
+    // A coat seen from the side it leans to, by a bump of its own or of the metal, is told to return R(mu_c) mu_c / mu, all of it at
+    // a flat view, and light its lobe has handed on was divided by the root of 0. There a smooth metal sends all of v's light to
+    // its mirror v' = 2 (n.v) n - v, and over M(v') alone white hands on what it was left; the other end's share: metalTurned.
+    // sqrt(M(v) * M(l)) stays where the coat keeps back under half, sliding from three quarters on, and from a roughness of 0.03
+    // on, sliding from 0.02 on
+    let mu: float = dot(n_i, v);
+    let mu_c: float = dot(coat_frame.normal, v);
+    var even: float = 1.0f;
+    if (coatParts(coat_frame, n_i) && mu_c > mu) even = clamp(max(100.0f * material.roughness - 2.0f,
+        3.0f - 4.0f * coatReturn(mu_c, mu, material, coat_frame).x), 0.0f, 1.0f);
+    var lit: float3 = float3(0.0f);
+    if (even > 0.0f) lit = even * metalSeen(v, n_i, mean, material, coat_frame, frame, false, false)
+        * metalSeen(l, n_i, mean, material, coat_frame, frame, true, false);
+    if (even < 1.0f) lit += (1.0f - even) * metalSeen(2.0f * dot(n_i, v) * n_i - v, n_i, mean, material, coat_frame, frame, false, true)
+        * metalSeen(l, n_i, mean, material, coat_frame, frame, true, true);
+    return lit;
+}
+
+// A metal's mirror from l to o, drawn from the light at l, as the camera's end draws it from o: what the coat and sheen leave the
+// metal toward o and it hands on, over the same from l; 1 where the coat's normal is n
+public func metalTurned(material: Material, n: float3, l: float3, o: float3) -> float3 {
+    let n_i: float3 = facing(n, o);
+    let coat_frame: CoatFrame = coatFace(material, n_i);
+    if (!(material.metallic > 0.0f && coatParts(coat_frame, n_i))) return float3(1.0f);
+    let row: SheenRow = sheenRow(material);
+    let mu: float2 = float2(dot(n_i, l), dot(n_i, o));
+    let mu_c: float2 = float2(dot(coat_frame.normal, l), dot(coat_frame.normal, o));
+    return layersPass(mu.y, mu_c.y, max(mu.y, mu_c.y), row, material, coat_frame) * metalUnder(o, l, n_i, float3(0.0f), material)
+        / max(layersPass(mu.x, mu_c.x, max(mu.x, mu_c.x), row, material, coat_frame) * metalUnder(l, o, n_i, float3(0.0f), material), float3(LEAST_NORMAL));
 }
 
 // Facets of half vector h and coat microfacet coat_h with what the layers pass toward h's reflection, without their mean,
