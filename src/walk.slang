@@ -3649,6 +3649,12 @@ func pathWavelength(r: Reservoir) -> float2 {
     return sampleWavelength((float(extractBits(r.path, PATH_STRATUM, 7u))
         + pcg(stream(r.seed, STREAM_WAVELENGTH)).value) / 128.0f);
 }
+// w_c(λ) / p(λ) of a path that took it, 1 of one that hasn't
+func pathWeight(r: Reservoir, wavelength: float) -> float3 {
+    if (!(wavelength > 0.0f)) return float3(1.0f);
+    let drawn: float2 = pathWavelength(r);
+    return wavelengthWeights(drawn.x) / drawn.y;
+}
 
 // A sample's part of one wavelength takes it from the camera on
 [ForceInline] func partStart<S: IScene>(scene: S, r: Reservoir, replay: bool, inout wavelength: float,
@@ -4591,6 +4597,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             select(nee_vertex.kind(), KIND_CAMERA, withinSubsurface(scene, g_in)), select(0.0f, distance(nee_vertex.origin
                 + nee_vertex.offset * nee_vertex.smooth_n, ray.origin), scene.lampsUsed())
             );
+        // Formed anew, so that no ray carries it
+        if (REGEN && scene.dispersionUsed()) spectral_weight = pathWeight(r, wavelength);
         // Reaching the reconnection vertex, it is shaded exactly where the stored path has it
         if (replay && b == stop && rc == RC_SURFACE && hit.instance_index == rc_hit.instance_index && hit.triangle_index == rc_hit.triangle_index) {
             hit.uv = rc_hit.uv;
