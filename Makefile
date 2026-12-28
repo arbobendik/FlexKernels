@@ -51,6 +51,8 @@ build/restir-passes/pathtracer.slang-module: MODULEFLAGS = -DFK_RESTIR=1 -DFK_RE
 # in but one of the two, by chance the other; the regenerating walk into its callable too, which past some size NVVM calls
 # and the plain one into each of its two, of which neither then compiles the other's part: one generates, one replays.
 # So is the wave, and a mix's lobes into its walks, which kept the surface in memory to hand its address
+# So are bdpt's functions that take a surface or a material whole: past 128 bytes NVVM reads one through its parameter's
+# address, which small OptiX programs lose, their launch then ending on an address out of range
 build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/passes.cuh build/cuda-restir/regen.cuh \
 		build/cuda-restir/wave.cuh build/cuda-restir/bdpt.cuh: \
 		$(SOURCE) $(SLANGC)
@@ -68,6 +70,7 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF|bool bouncesOn|float (leavingChance|glassLeaving))\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  sampleHalfVector)\(/__device__ __forceinline__ \1(/' $@
 	case $@ in */bdpt.cuh) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|bdpt[A-Za-z]+|metalUnder|layersLight(Slow)?|layersMean|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@; \
+		sed -i -E 's/^static __device__ __noinline__ (.* bdpt(Terms|Density|WalkedSky|Onward|Bounced)_0\()/static __device__ __forceinline__ \1/; s/^__device__ (float3  occluderTransmittance\()/__device__ __forceinline__ \1/' $@; \
 		sed -i -E '/^static __device__.*(bdptSideDensity|bdptDensity|bdptVertexDensities|bdptGrooved|bdptFactor)_0\(/,/^\}/ s/^([ ]*)for\(;;\)/\1#pragma unroll 1\n\1for(;;)/' $@;; \
 		*) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|metalUnder|layersLight(Slow)?|layersMean|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@;; esac
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightSeen_0)\(/static __device__ __forceinline__ \1(/' $@
