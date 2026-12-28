@@ -81,6 +81,8 @@ static V lamp_pos = LAMP;
 static bool lamp_soft = false;  // Or a soft one, a disk facing where the ray was last bent
 static uint32_t lamp_veiled = 0;  // The kinds of rays it is hidden from
 static bool lamp_sampled = false;  // Light samples pick it
+static bool lamp_aimed = false;  // It casts a point's shadow
+bool fcptLampAimed(uint32_t) { return lamp_aimed; }
 // Every ray but the camera's goes past all to the sky: one meeting with a surface
 static bool met_once = false;
 // Objects hidden from kinds of rays; within a hook's shadow ray, a kind's, or past all but those hidden from it
@@ -1855,8 +1857,79 @@ static void pointCaustics(int& failed) {
     std::tie(scene, mesh, mesh_lo, mesh_hi, mesh_mat, mesh_vol, mesh_encloses, camera_fog, world, sky, sun_rad, cdf, sun, sun_pos, sun_intensity, bounces, manifold_on, seeds_spread, map_amp, map_freq) = kept;
 }
 
+// A lamp that casts a point's shadow, its light samples asking whether its centre is seen: a matte ball's point that sees it past a
+// black ball has all of the lamp's light, however much of it the ball hides, and one that doesn't none. Where nothing stands before
+// it the lamp lights as another, bit for bit: a highlight of black plastic, whose matte part asks for samples at any roughness. Near
+// it, where rays often meet it by chance, its shadow on metal is dark but for a hundredth, and what it lights open as bright
+static void aimedLamp(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    const bool sampled = cdf, sums = summing, kept = resampled;
+    const float was = sky;
+    sky = 0, cdf = false, lamp_sampled = true, bounces = 4, camera_fog = none;
+    for (const bool soft : {false, true}) for (const bool store : {false, true}) for (const float y : {0.32f, 0.28f}) {
+        lamp_aimed = true, lamp_soft = soft, resampled = store, summing = !store;
+        lamp_radius = 0.1f, lamp_glow = 4 / (lamp_radius * lamp_radius);  // 2 from the point it lights
+        scene = {{ZERO, 1, false, lambert(0.6f, 0), 1, false, none}, {V(2, y, 0), 0.3f, false, lambert(0, 0), 1, false, none}};
+        char name[80];
+        snprintf(name, sizeof name, "%s lamp's centre %s, %s", soft ? "soft" : "ball", y > 0.3f ? "seen" : "hidden", store ? "resampled" : "summed");
+        furnace(name, V(2, -1.5f, 1), V(1, 0, 0), 0, y > 0.3f ? soft ? 0.6 / 1.0025 : 0.6 : 0, failed);
+    }
+    // From far, and from six of its radii; past five nothing of the lamp's own is left in the weights (AIMED_DENSITY)
+    for (const bool store : {false, true}) for (const bool soft : {false, true}) for (const bool near : {false, true})
+        for (const float roughness : {0.01f, 0.1f, 0.5f}) {
+        Material plastic = lambert(roughness < 0.5f ? 0 : 0.6f, 0);
+        plastic.roughness = roughness, plastic.ior = 1.5f, lamp_soft = soft, resampled = store, summing = !store;
+        lamp_radius = near ? 0.4f : 0.01f, lamp_glow = near ? 1 : 1e4f;
+        scene = {{ZERO, 1, false, plastic, 1, false, none}};
+        std::vector<double> drawn[2];
+        for (const bool aims : {false, true}) {
+            lamp_aimed = aims, furnace_ys = &drawn[aims];
+            furnace(aims ? "  a point's shadow" : "a highlight", V(0, 0, 3), V(sqrtf(0.5f), 0, sqrtf(0.5f)), 0.02f, NAN, failed);
+        }
+        size_t lit = 0, apart = 0;
+        for (size_t i = 0; i < drawn[0].size(); i++) lit += drawn[0][i] > 0, apart += drawn[0][i] != drawn[1][i];
+        const bool ok = lit > 0 && apart == 0;
+        failed += !ok;
+        printf("%s lamp of a point's shadow%s, plastic of roughness %.2f, %s: %zu of %zu lit paths other than its own%s\n",
+            soft ? "soft" : "ball", near ? " six radii off" : "", roughness, store ? "resampled" : "summed", apart, lit, ok ? "" : "  FAILED");
+    }
+    furnace_ys = nullptr, resampled = false, summing = true, lamp_radius = 0.1f, lamp_glow = 100;
+    Material metal = lambert(1, 0);
+    metal.metallic = 1, metal.roughness = 0.5f, lamp_pos = V(1.3f, 0, 0);
+    // Three radii before the point lit, open and with its centre just behind a black ball's edge
+    for (const bool soft : {false, true}) {
+        double light[2][2];
+        lamp_soft = soft;
+        for (const bool aims : {false, true}) for (const bool behind : {false, true}) {
+            lamp_aimed = aims, scene = {{ZERO, 1, false, metal, 1, false, none}};
+            if (behind) scene.push_back({V(1.15f, 0.055f, 0), 0.06f, false, lambert(0, 0), 1, false, none});
+            light[aims][behind] = furnace(behind ? "  its centre behind a black ball" : "a near lamp over metal", V(1.5f, -1, 0), V(1, 0, 0), 0,
+                NAN, failed);
+        }
+        const double rest = light[1][1] / light[1][0], open = light[1][0] / light[0][0] - 1, was = light[0][1] / light[0][0];
+        const bool ok = rest < 0.01 && fabs(open) < 0.005 && was > 0.05;
+        failed += !ok;
+        printf("%s lamp of a point's shadow near metal: %.4f of its light in the shadow, %.4f of another's, open %+.2f %%%s\n",
+            soft ? "soft" : "ball", rest, was, 100 * open, ok ? "" : "  FAILED");
+    }
+    // Past a black ball without shadow, over the lamp's centre and just beside it: the samples bring what the rays it stops can't
+    shadowless = true, lamp_aimed = true, lamp_soft = false, lamp_pos = V(1.42f, 0, 0), metal.roughness = 0.3f;
+    double without = 0;
+    for (const float y : {NAN, 0.0f, 0.045f}) {
+        scene = {{ZERO, 1, false, metal, 1, false, none}};
+        if (y == y) scene.push_back({V(1.2f, y, 0), 0.04f, false, lambert(0, 0), 1, false, none}), scene[1].unshadowed = true;
+        const double light = furnace(y != y ? "a near lamp of a point's shadow" : y == 0 ? "  past a ball without shadow"
+            : "  past such a ball's edge", V(1.5f, -1, 0), V(1, 0, 0), 0, y != y ? NAN : without, failed);
+        if (y != y) without = light;
+    }
+    shadowless = false;
+    lamp_pos = LAMP, lamp_aimed = lamp_soft = lamp_sampled = false, lamp_radius = lamp_glow = 0;
+    sky = was, cdf = sampled, summing = sums, resampled = kept;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
+    if (argc > 1 && !strcmp(argv[1], "aimed")) return aimedLamp(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "point")) return pointCaustics(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), failed;
@@ -4473,6 +4546,7 @@ int main(int argc, char** argv) {
     widelyScattered(failed);
     clearFilm(failed);
     pastShadowless(failed);
+    aimedLamp(failed);
     anyCount(failed);
     longPaths(failed);
     bumped(failed);
