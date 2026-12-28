@@ -1213,7 +1213,7 @@ public interface IScene {
     public void storePathColor(uint item, float4 color) {}
     // The sum of light's parting past dispersive glass (DISPERSION_EVERY), a host's own beside its picture's: whether it keeps
     // one; sample k's number among a pixel's turns, the same in every pixel, UINT_MAX where k is none; what a turn adds,
-    // its weight in w, and a regenerating launch's by its item, 0 where that is none
+    // its weight in w, and a regenerating launch's by its item, told of turns alone
     public bool partsApart() { return false; }
     public uint partingTurn(uint k) { return UINT_MAX; }
     public void addParting(int2 p, float4 parting) {}
@@ -4999,8 +4999,7 @@ func nextPath<S: IScene>(scene: S, inout sel: Selection, scale: float, seen: flo
         w = select(0.0f, 1.0f, scene.currentDomain(p, dom));
         // The item's sample k of the pixel, as restir_initial's of frame + sample at one path per pixel
         let k: uint = scene.frame() + sel.random_state / (size.x * size.y);
-        if (scene.dispersionUsed() && scene.partsApart() && !again)
-            scene.storeParting(sel.random_state, float4(float3(0.0f), select(0.0f, w, partingDue(scene, k))));
+        if (!again && partingDue(scene, k)) scene.storeParting(sel.random_state, float4(float3(0.0f), w));
         if (w > 0.0f && beginPath(scene, p, pixel, k, dom, scale, r, path, color)) {
             if (again) r.path = part;
             return true;
@@ -5060,8 +5059,7 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
     var dom: Domain = {};
     let pixel: uint = global_invocation_id.x + scene.renderSize().x * global_invocation_id.y;
     let current: bool = scene.currentDomain(p, dom);
-    if (scene.dispersionUsed() && scene.partsApart())
-        scene.storeParting(pixel, float4(float3(0.0f), select(0.0f, 1.0f, current && partingDue(scene, scene.frame()))));
+    if (partingDue(scene, scene.frame())) scene.storeParting(pixel, float4(float3(0.0f), select(0.0f, 1.0f, current)));
     if (!current) { scene.storePathColor(pixel, float4(0.0f)); return; }
     var initial: Selection = emptySelection();
     initial.random_state = pixel;
