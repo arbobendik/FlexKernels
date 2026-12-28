@@ -25,6 +25,7 @@ static const uint BDPT_VERTICES = LAST_VERTEX + 1u;
 static const uint BDPT_LIGHT_ADDRESS = 128u;
 // Surfaces either subpath meets at most, vertices and passes
 static const uint BDPT_SURFACES = 64u;
+static const uint BDPT_COUNTS = 6u; // Bits of a count of them
 // Lamps of this radius or more, the sun's sphere 1e9 away, start no light subpath
 static const float BDPT_SUN = 1.0e4f;
 // Flagging the lobe surfaceAtPath is asked with at a light subpath's vertex, which no camera path reaches: where the
@@ -664,6 +665,12 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
     var skip: Hit = left;
     // The volumes and the volumes alone entered on the way and not left
     var entered: uint2 = uint2(0u);
+    // Of volumes alone that may overlap, how often each: the keys of those whose count has its bit b, as one mesh may be
+    // of several shells; and whether the volume is found, past whose face those that hold it and the start are still to
+    // be left
+    var counts: uint[BDPT_COUNTS];
+    for (var b: uint = 0u; b < BDPT_COUNTS; b++) counts[b] = UINT_MAX;
+    var found: bool = false;
     for (var i: uint = 0u; i < BDPT_SURFACES; i++) {
         let hit: Hit = scene.traverseInstanceBVH(probe, false, POW32, select(on_surface, skip.is_point_light == 0u, i > 0u),
             skip, false, KIND_CAMERA, 0.0f);
@@ -673,17 +680,35 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
         if (!(scene.lampsUsed() && hit.is_point_light == 1u)) {
             let surface: Surface = scene.surfaceAtPath(hit, probe.origin, 0u, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
                 probe.unit_direction, float2(-1.0f));
-            if (surfaceEncloses(surface)) {
+            if (surfaceEncloses(surface) && (surface.alone || !found)) {
                 let kind: uint = uint(surface.alone);
-                if (!(dot(probe.unit_direction, surface.geometry_n) > 0.0f)) {
+                let enters: bool = !(dot(probe.unit_direction, surface.geometry_n) > 0.0f);
+                if (scene.overlapUsed() && surface.alone) {
+                    let own: uint = surfaceFills(surface);
+                    var counted: bool = enters;
+                    for (var b: uint = 0u; b < BDPT_COUNTS; b++)
+                        counted = counted || scene.insideAlone(hit, own, counts[b]) == counts[b];
+                    if (!counted) filling.y = scene.insideAlone(hit, own, filling.y);
+                    // One more or one less, carried through the bits
+                    for (var b: uint = 0u; counted && b < BDPT_COUNTS; b++) {
+                        let held: uint = scene.insideAlone(hit, own, counts[b]);
+                        let there: bool = held == counts[b];
+                        counts[b] = select(held, scene.outsideAlone(hit, counts[b]), there);
+                        if (there != enters) break;
+                    }
+                } else if (enters) {
                     entered[kind]++;
                 } else if (entered[kind] > 0u) {
                     entered[kind]--;
                 } else if (!surface.alone) {
                     medium = surfaceVolume(surface);
-                    filling = uint2(surfaceFills(surface), select(filling.y, scene.outsideAlone(hit),
-                        filling.y == UINT_MAX));
-                    break;
+                    if (!scene.overlapUsed()) {
+                        filling = uint2(surfaceFills(surface), select(filling.y, scene.outsideAlone(hit, filling.y),
+                            filling.y == UINT_MAX));
+                        break;
+                    }
+                    filling.x = surfaceFills(surface);
+                    found = true;
                 } else if (filling.y == UINT_MAX) {
                     filling.y = surfaceFills(surface);
                 }
