@@ -6,3 +6,4 @@ bool fcptVaryingUsed(), fcptHairUsed(), fcptDispersionUsed(), fcptFogSkyUsed(), 
     fcptCameraMediaUsed(), fcptMediaUsed(), fcptManifoldUsed(), fcptReservoirsKept(),
     fcptRoughGlassUsed(), fcptPassesSeen(), fcptVeiledUsed(), fcptReliefUsed(), fcptSubsurfaceUsed(), fcptPassUsed(), fcptShadowlessUsed(), fcptAimUsed(), fcptPartsApart(), fcptForesees(unsigned), fcptClears(float);
 bool fcptManifoldNormalUsed();
+float fcptLampWidth(unsigned);
