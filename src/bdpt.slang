@@ -664,6 +664,10 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
     var skip: Hit = left;
     // The volumes and the volumes alone entered on the way and not left
     var entered: uint2 = uint2(0u);
+    // Of volumes alone that may overlap, the key of those, as a count tells not which, and whether the volume is found,
+    // past whose face those that hold it and the start are still to be left
+    var inner: uint = UINT_MAX;
+    var found: bool = false;
     for (var i: uint = 0u; i < BDPT_SURFACES; i++) {
         let hit: Hit = scene.traverseInstanceBVH(probe, false, POW32, select(on_surface, skip.is_point_light == 0u, i > 0u),
             skip, false, KIND_CAMERA, 0.0f);
@@ -673,17 +677,31 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
         if (!(scene.lampsUsed() && hit.is_point_light == 1u)) {
             let surface: Surface = scene.surfaceAtPath(hit, probe.origin, 0u, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
                 probe.unit_direction, float2(-1.0f));
-            if (surfaceEncloses(surface)) {
+            if (surfaceEncloses(surface) && (surface.alone || !found)) {
                 let kind: uint = uint(surface.alone);
-                if (!(dot(probe.unit_direction, surface.geometry_n) > 0.0f)) {
+                let enters: bool = !(dot(probe.unit_direction, surface.geometry_n) > 0.0f);
+                if (scene.overlapUsed() && surface.alone) {
+                    let held: uint = scene.insideAlone(hit, surfaceFills(surface), inner);
+                    if (enters) {
+                        inner = held;
+                    } else if (held == inner) {
+                        inner = scene.outsideAlone(hit, inner);
+                    } else {
+                        filling.y = scene.insideAlone(hit, surfaceFills(surface), filling.y);
+                    }
+                } else if (enters) {
                     entered[kind]++;
                 } else if (entered[kind] > 0u) {
                     entered[kind]--;
                 } else if (!surface.alone) {
                     medium = surfaceVolume(surface);
-                    filling = uint2(surfaceFills(surface), select(filling.y, scene.outsideAlone(hit),
-                        filling.y == UINT_MAX));
-                    break;
+                    if (!scene.overlapUsed()) {
+                        filling = uint2(surfaceFills(surface), select(filling.y, scene.outsideAlone(hit, filling.y),
+                            filling.y == UINT_MAX));
+                        break;
+                    }
+                    filling.x = surfaceFills(surface);
+                    found = true;
                 } else if (filling.y == UINT_MAX) {
                     filling.y = surfaceFills(surface);
                 }
