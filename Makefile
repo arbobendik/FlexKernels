@@ -58,7 +58,10 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 		build/cuda-restir/wave.cuh build/cuda-restir/bdpt.cuh: \
 		$(SOURCE) $(SLANGC)
 	mkdir -p $(@D)
-	$(SLANGC) $(SLANGFLAGS) $< -target cuda -o $@
+	$(SLANGC) $(SLANGFLAGS) -DFK_PLAIN=1 $< -target cuda -o $@
+	$(SLANGC) $(SLANGFLAGS) $< -target cuda -o $@.bumped
+	diff -D FK_COAT_BUMPED $@ $@.bumped > $@.both; [ $$? = 1 ]
+	mv $@.both $@; rm $@.bumped
 	sed -i 's|^#include ".*/slang-cuda-prelude.h"|#pragma once\n#define Matrix SlangMatrix\n#include "slang-cuda-prelude.h"|' $@
 	sed -i -E 's/^( *)bool (_S[0-9]+ = \(\(FK_COAT_(TINT|PART|APART)\)\);)/\1const bool \2/' $@
 	sed -i -E 's/^__device__ (float3  (reflected|refracted|coat)Half)\(/__device__ __forceinline__ \1(/' $@
@@ -72,10 +75,10 @@ build/cuda/pathtracer.cuh build/cuda-restir/pathtracer.cuh build/cuda-restir/pas
 	sed -i -E 's/^__device__ (void BSDF|SampleBSDF sampleBSDF|bool bouncesOn|float (leavingChance|glassLeaving))\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  sampleHalfVector)\(/__device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^#pragma once$$/#pragma once\n#ifndef FK_WHOLE\n#define FK_WHOLE(otherwise) otherwise\n#endif/; s/^(static )?__device__ (float3  (emissionPass|occluderTransmittance)\()/\1__device__ FK_WHOLE() \2/' $@
-	case $@ in */bdpt.cuh) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|bdpt[A-Za-z]+|metalUnder|layersLight(Slow)?|layersMean|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@; \
+	case $@ in */bdpt.cuh) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|bdpt[A-Za-z]+|metalUnder|layersLight(Slow)?|layersMean|apartShare|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@; \
 		sed -i -E 's/^static __device__ __noinline__ (.* bdpt(Terms|Density|WalkedSky|Onward|Bounced)_0\()/static __device__ FK_WHOLE(__noinline__) \1/; s/^(static )?__device__ (.* bdptSurfaceNee_0\()/\1__device__ FK_WHOLE() \2/' $@; \
 		sed -i -E '/^static __device__.*(bdptSideDensity|bdptDensity|bdptVertexDensities|bdptGrooved|bdptFactor)_0\(/,/^\}/ s/^([ ]*)for\(;;\)/\1#pragma unroll 1\n\1for(;;)/' $@;; \
-		*) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|metalUnder|layersLight(Slow)?|layersMean|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@;; esac
+		*) sed -i -E '/ ((skyColor|skyLit|mixLobes|closures[A-Za-z]+|manifold[A-Za-z]+|metalUnder|layersLight(Slow)?|layersMean|apartShare|reliefOn|reliefToward)_0|bounceOn_[01])\(/!s/^static __device__ __noinline__ /static __device__ /' $@;; esac
 	sed -i -E 's/^static __device__ (TreeSample sampleLightTree_0|float3  lightSeen_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^static __device__ (SkySample sampleSky_0)\(/static __device__ __forceinline__ \1(/' $@
 	sed -i -E 's/^__device__ (float3  manifold_hook|bool manifold_refound_hook)\(/static __device__ \1(/' $@
@@ -255,7 +258,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
 	# surfaces scattering and passing rays straight on
-	build/bdpt-cpu scene=lpqrtwxyz0123689ACDEFGHIKLMNOPQRTVXYZ spp=128 out=
+	build/bdpt-cpu scene=lpqrtwxyz0123689+ACDEFGHIKLMNOPQRTVXYZ spp=128 out=
 	# Glass clear to shadow rays alone: few paths light a pixel, whose errors 128 samples misjudge at 32 of 576, 2048 at 1
 	build/bdpt-cpu scene=B spp=2048 out=
 	build/bdpt-cpu scene=JU spp=2048 out=
