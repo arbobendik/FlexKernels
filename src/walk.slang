@@ -4094,17 +4094,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             && surfaceGroove(surface) > 0.0f;
         // The facets' draw, the lobes toward both samples and the ray that leaves, each from one place for flat faces and
         // grooves. A ray the groove's other side stops comes again as from a next surface, of the side m = smooth_n, met at
-        // the height surface.groove, until it leaves (reliefStops); its pdf as bounceOn's, 0 of a last lobe without spread
+        // the height surface.groove, until it leaves (reliefNext); its pdf as bounceOn's, 0 of a last lobe without spread
         let draws: bool = !hair && scatter && (live || passing);
         let leaves: bool = draws && !(arrived || (replay && b == stop));
         var left: SampleBSDF = SampleBSDF();
         var closure_total: float = 1.0f;
         var grooved: bool = false;  // Whether a groove's sides sent it on
-        var saved_n: float3 = float3(0.0f);
-        var saved_G: float3 = float3(0.0f);
-        var saved_groove: float = 0.0f;
-        var saved_state: uint = 0u;
-        var saved_closures: uint = 0u;
+        let saved_n: float3 = surface.smooth_n;
+        let saved_groove: float = surfaceGroove(surface);
+        let saved_state: uint = surface.random_state;
+        let saved_closures: uint = surfaceClosureCount(surface);
         var in_dir: float3 = ray.unit_direction;
         var at_eta: float2 = eta;
         var carried: float3 = float3(1.0f);
@@ -4165,16 +4164,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             left.throughput *= picked_total;
             if (scene.reliefUsed() && turn > 0u) left.throughput *= carried;
             if (!scene.reliefUsed() || !grooves || all(left.throughput == float3(0.0f))) break;
+            let first: SampleBSDF = left;
             if (turn == 0u) {
-                if (!reliefStops(surface, left.unit_direction)) break;
-                grooved = true;
-                saved_n = surface.smooth_n;
-                saved_G = surfaceRelief(surface);
-                saved_groove = surfaceGroove(surface);
-                saved_state = surface.random_state;
-                saved_closures = surfaceClosureCount(surface);
-                // The world as each lobe's ray sees it takes the sky's further bounces by their kinds, all at once
-                if (kinds) sky_on = false;
                 surface.random_state = stream(surface.random_state, STREAM_RELIEF + 1u);
                 if (surface.material.transmission > 0.0f && dot(surface.smooth_n, surface.relief_n) < 0.0f) {
                     surface.smooth_n = - surface.smooth_n;
@@ -4182,17 +4173,24 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 }
             }
             if (!reliefNext(surface.material.transmission > 0.0f, surface.smooth_n, surface.relief_n, surface.groove,
-                surface.random_state, left, out_side, crossed, turn)) break;
+                surface.random_state, left, out_side, crossed, turn)) {
+                if (turn == 0u) left = first;  // Off the side the view meets alone, as off a flat face
+                break;
+            }
+            grooved = true;
+            // The world as each lobe's ray sees it takes the sky's further bounces by their kinds, all at once
+            if (kinds) sky_on = false;
             in_dir = left.unit_direction;
             carried = left.throughput;
             at_eta = wavelengthEta(surface.material, - out_side * dot(surface.smooth_n, in_dir), wavelength);
         }
-        if (scene.reliefUsed() && grooved) {
+        if (scene.reliefUsed() && grooves) {
             surface.smooth_n = saved_n;
-            surface.relief_n = saved_G;
+            // Turned about with each crossing, else as it was
+            surface.relief_n = select(surface.relief_n, negate(surface.relief_n), crossed);
             surface.groove = saved_groove;
             surface.random_state = saved_state;
-            if (mixed) {
+            if (mixed && grooved) {
                 surface.material = material;
                 surface.closure_count = saved_closures;
             }
