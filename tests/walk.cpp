@@ -1086,10 +1086,11 @@ static void sameMixed(int& failed) {
 }
 
 // Under a wide lamp overhead a ball of half matte, half rough metal is as bright by light samples and rays together as by rays
-// alone, resampled too
-static void metalMixed(int& failed) {
+// alone, resampled too, bare and under a coat
+static void metalMixed(int& failed, float coat = 0) {
     Material metal = lambert(1, 0);
     metal.metallic = 1, metal.roughness = 0.7f;
+    metal.coat = coat, metal.coat_roughness = 0.3f, metal.coat_ior = 1.5f, metal.coat_tint = ONE;
     fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight, closure_count = 2;
     closure_mats[0] = lambert(1, 0), closure_mats[1] = metal, closure_weights[0] = closure_weights[1] = 0.5f;
     sky = 0, cdf = false, bounces = 6, camera_fog = {ZERO, ZERO}, lamp_radius = 1.5f, lamp_glow = 1, furnace_paths = 1 << 19;
@@ -1097,7 +1098,7 @@ static void metalMixed(int& failed) {
     double lit[3], se[3];
     for (int way = 0; way < 3; way++) {
         lamp_sampled = way > 0, resampled = way > 1, summing = !resampled;
-        lit[way] = furnace("matte and rough metal", V(1.4f, 0, 0), ZERO, 0.01f, NAN, failed), se[way] = furnace_se;
+        lit[way] = furnace(coat > 0 ? "matte and coated rough metal" : "matte and rough metal", V(1.4f, 0, 0), ZERO, 0.01f, NAN, failed), se[way] = furnace_se;
     }
     for (int way = 1; way < 3; way++) {
         const bool ok = fabs(lit[way] - lit[0]) < 4 * hypot(se[way], se[0]);
@@ -1822,7 +1823,7 @@ static void thinGlass(int& failed) {
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
-    if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), metalMixed(failed, 1), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "crossed")) return crossedKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
@@ -4430,6 +4431,7 @@ int main(int argc, char** argv) {
     }
     sameMixed(failed);
     metalMixed(failed);
+    metalMixed(failed, 1);
     behindParting(failed);
     hiddenKinds(failed);
     widelyScattered(failed);
