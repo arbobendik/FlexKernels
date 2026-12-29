@@ -267,7 +267,7 @@ static void buildScene(char id) {
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
     deepening = id == 'Q' || id == 'U', volumes = strchr("pqGQU", id), dispersion_on = strchr("rRSJU", id);
     deepened_scatter = id == 'U' ? V(0.2f, 0.7f, 2) : ZERO, deepened_extinction = id == 'U' ? deepened_scatter : ONE;
-    backfacing_black = id == 't', apart = strchr("BDENJ", id), by_path = strchr("HN5", id), passed_seen = id == '5', limited = strchr("WX", id), hairy = id == 'I', relief = id == '0', skipped = id == 'T', aiming = id == '7';
+    backfacing_black = id == 't', apart = strchr("BDENJ", id), by_path = strchr("HN5", id), passed_seen = id == '5', limited = strchr("WX", id), hairy = id == 'I', relief = id == '0' || id == '+', skipped = id == 'T', aiming = id == '7';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -650,7 +650,7 @@ static void buildScene(char id) {
             level(4, 0.7f, 4, 2, metal(V(0.9f, 0.9f, 0.9f), 0), -1);
         }
         if (id == '9') for (Tri& t : tris) if (t.instance == 0 && t.n.x < -0.5f) t.na = t.nb = t.nc = V(0.5f, 0, -0.8660254f);
-        if (relief) {
+        if (id == '0') {
             // Every face of the box leaning by 35 degrees to one side in one half and to the other in the other
             for (Tri& t : tris) if (t.instance == 0) {
                 const V along = unit(fabsf(t.n.y) > 0.5f ? V(1, 0, 0.6f) : crossv(t.n, V(0.4f, 1, 0)));
@@ -660,6 +660,31 @@ static void buildScene(char id) {
                 if (t.n.z < -0.5f) t.m = glass(1.5f), t.m.roughness = 0.4f;
             }
             lamps.push_back({V(0.5f, 0.6f, 0.3f), ZERO, ZERO, 0, 0, V(3, 3, 3)});
+        }
+        if (id == '+') {
+            // Pure rough coat, partial tinted coat, shared-groove bumped coated metal, grooved smooth-coat rough metal,
+            // and coat-bumped metal
+            for (Tri& t : tris) if (t.instance == 0) {
+                if (t.n.x > 0.5f) { t.m = lambert(V(0.1f, 0.1f, 0.1f)); t.m.coat = 1, t.m.coat_roughness = 0.2f, t.m.coat_ior = 2.5f, t.m.coat_tint = ONE; }
+                if (t.n.x < -0.5f) { t.m = lambert(V(0.8f, 0.8f, 0.8f)); t.m.coat = 0.5f, t.m.coat_roughness = 0.1f, t.m.coat_ior = 2.0f, t.m.coat_tint = V(0.9f, 0.4f, 0.2f); }
+                if (t.n.z > 0.5f) {
+                    t.m = metal(V(0.9f, 0.9f, 0.9f), 0.15f); t.m.coat = 1, t.m.coat_roughness = 0.2f, t.m.coat_ior = 1.5f, t.m.coat_tint = ONE;
+                    const V along = unit(crossv(t.n, V(0.4f, 1, 0)));
+                    t.na = t.nb = t.nc = scaled(t.n, 0.8660254f) + scaled(along, t.local % 2 ? 0.5f : -0.5f);
+                }
+                if (t.n.y > 0.5f) {
+                    t.m = metal(V(0.9f, 0.9f, 0.9f), 0.5f); t.m.coat = 1, t.m.coat_roughness = 0.0f, t.m.coat_ior = 1.5f, t.m.coat_tint = ONE;
+                    const V along = unit(crossv(t.n, V(1, 0, 0.4f)));
+                    t.na = t.nb = t.nc = scaled(t.n, 0.8660254f) + scaled(along, t.local % 2 ? 0.5f : -0.5f);
+                }
+            }
+            const uint32_t first = uint32_t(tris.size());
+            addBox(2, V(0.1f, -0.55f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.4f, metal(V(0.9f, 0.85f, 0.7f), 0.15f));
+            for (uint32_t i = first; i < tris.size(); i++) {
+                Tri& t = tris[i]; t.m.coat = 1, t.m.coat_roughness = 0.2f, t.m.coat_ior = 1.5f, t.m.coat_tint = ONE;
+                const V along = unit(fabsf(t.n.y) > 0.5f ? V(1, 0, 0) : crossv(t.n, V(0, 1, 0)));
+                t.m.coat_normal = scaled(t.n, 0.9063078f) + scaled(along, 0.4226183f);
+            }
         }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
@@ -1690,6 +1715,26 @@ static int densities() {
         const bool ok = refracted ? fabs(sum - due) <= 1e-4 * due : (got.x > 0 && got.y > 0 && std::isfinite(sum));
         failed += line(refracted ? "density through glass" : "density under a leaning coat", sum, 0, due, ok);
     }
+    {   // Bumped coated metal (r=0.01, coat_normal tilted 20 deg): peak density at refracted mirror uses n_c and facetsAt
+        Material m = metal(V(0.9f, 0.9f, 0.9f), 0.01f);
+        m.coat = 1, m.coat_roughness = 0.2f, m.coat_ior = 1.5f, m.coat_tint = ONE;
+        const V n_c = unit(V(sinf(20.0f * PI_F / 180), 0, cosf(20.0f * PI_F / 180)));
+        m.coat_normal = n_c;
+        const V in_c = unit(V(0.4f, 0, -0.9165151f));
+        const float ci = -dotv(in_c, n_c), eta = 1.0f / 1.5f;
+        const V x = scaled(in_c, eta) + scaled(n_c, eta * ci - sqrtf(1 - eta * eta * (1 - ci * ci)));
+        const V y = x - scaled(n, 2 * dotv(x, n));
+        const float co = dotv(y, n_c), eo = 1.5f;
+        const V out = scaled(y, eo) + scaled(n_c, sqrtf(1 - eo * eo * (1 - co * co)) - eo * co);
+        const V got = bdptLobesDensity_0(in_c, out, n, &m, V2(1, 1.5f), false, Vector<float, 4>(0, 0, 0, 0));
+        failed += line("density bumped coated metal r=0.01", got.y, 0, 100.0, got.y > 10.0f && std::isfinite(got.y));
+        // Cross-wall exit through opposite coat groove wall n_c1 = 2 (n_c.n) n - n_c
+        const V n_c1 = scaled(n, 2 * dotv(n_c, n)) - n_c;
+        const float co1 = dotv(y, n_c1);
+        const V out1 = scaled(y, eo) + scaled(n_c1, sqrtf(1 - eo * eo * (1 - co1 * co1)) - eo * co1);
+        const V got1 = bdptLobesDensity_0(in_c, out1, n, &m, V2(1, 1.5f), false, Vector<float, 4>(0, 0, 0, 0));
+        failed += line("density bumped coated metal cross-wall", got1.y, 0, 100.0, got1.y > 10.0f && std::isfinite(got1.y));
+    }
     return failed;
 }
 // The emission handed to a renderer's Emission pass is the picture of the box and its lamps with every surface black, by
@@ -1718,7 +1763,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz012345689ABCDEFGHIJKLMNOPQRSTUVWXYZ" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz012345689ABCDEFGHIJKLMNOPQRSTUVWXYZ+" : value;
         else if (key == "apart") parts_apart = atoi(value.c_str());
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
@@ -1747,7 +1792,7 @@ int main(int argc, char** argv) {
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
