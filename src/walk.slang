@@ -3162,9 +3162,8 @@ func manifoldBSDFWeight(HELD st: ManifoldShade, HELD mat: Material, refracting: 
     if (!refracting && (!same_geom || !(n_i_dot_l > 0.0f))) return float3(0.0f);
     if (refracting && st.eta.x * st.eta.x * (1.0f - v_dot_h * v_dot_h) >= st.eta.y * st.eta.y) return float3(0.0f);
     let alpha: float = mat.roughness * mat.roughness; let frame: AnisotropicFrame = anisotropicFrame(mat, st.n_i);
-    let coat_frame: CoatFrame = coatFrame(mat, st.n_i); let coat_h: float3 = select(float3(0.0f), coat_frame.normal, coatUsed() && mat.coat > 0.0f);
-    let w: Weights = lobeWeights(-st.v_p, st.v_p, st.n_i, facetsAt(-st.v_p, st.n_i, st.h, coat_h, mat, coat_frame), st.h, coat_h, frame,
-        sheenProfile(st.v_p, st.n_i, mat), coat_frame, mat, st.eta.x, st.eta.y);
+    let w: Weights = lobeWeights(-st.v_p, st.v_p, st.n_i, facetsAt(-st.v_p, st.n_i, st.h, mat), st.h, frame,
+        sheenProfile(st.v_p, st.n_i, mat), mat, st.eta.x, st.eta.y);
     let g1_v: float = maskingG1(st.v_p, st.n_i, 1.0f, alpha, frame);
     var g1_l: float = maskingG1(st.wo_p, st.n_i, select(1.0f, -1.0f, refracting), alpha, frame);
     var carried: float3 = float3(1.0f);
