@@ -42,6 +42,7 @@ public static const uint LOBE_METAL = 7u;
 public static const uint LOBE_ESCAPE = 8u;
 // Flagging the lobe shadowTransmittanceIn is asked with for light passing surfaces as a path's ray, not as a shadow ray
 public static const uint LOBE_PASSING = 32u;
+static const uint STREAM_COAT = 720u;  // Whether a coat covers, and from 1 on its crossings
 
 // On CUDA the consumer's BSDFMaterial, whose fields a native build folds to constants where its scene lacks their
 // features
@@ -629,14 +630,14 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 }
 
 [CudaDeviceExport] public func fresnel(cos_theta: float, eta_i: float, eta_o: float) -> float {
+    if (eta_i == eta_o) return 0.0f;
     // Compute sini using Snell's law
     let sin_theta = sqrt(max(0.0f, 1.0f - cos_theta * cos_theta));
     let sin_psi = (eta_i / eta_o) * sin_theta;
     // Total internal reflection
     var kr: float = 1.0f;
     if (sin_psi < 1.0f) {
-        // Index-matched: no bend, so cos_psi is cos_theta exactly, lest rounding near grazing reflect
-        let cos_psi = select(sqrt(max(0.0f, 1.0f - sin_psi * sin_psi)), cos_theta, eta_i == eta_o);
+        let cos_psi = sqrt(max(0.0f, 1.0f - sin_psi * sin_psi));
         // cos = abs(cosi);
         let Rs = ((eta_o * cos_theta) - (eta_i * cos_psi)) / ((eta_o * cos_theta) + (eta_i * cos_psi));
         let Rp = ((eta_i * cos_theta) - (eta_o * cos_psi)) / ((eta_i * cos_theta) + (eta_o * cos_psi));
@@ -816,7 +817,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
         if (refracted) {
             // Refraction
             pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o);
-            throughputs[1] = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), material, w);
+            throughputs[1] = refractBSDF(select(maskingG1(out_dir, n_i, -1.0f, alpha, frame), 1.0f, eta_i == eta_o), material, w);
             if (isThin(material)) {
                 pdfs[1] = thinPDF(v, out_dir, n_i, alpha, frame, material, w);
                 if (thinRound(material)) throughputs[1] = thinThroughput(v, out_dir, n_i, alpha, frame, material, w, pdfs[1]);
@@ -2101,9 +2102,55 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
         / (4.0f * n_dot_v)), dot(coat_frame.normal, coat_h) > 0.0f);
 }
 
+// A coat of weight w covers the share w of the surface: at a vertex by that chance
+[ForceInline] public func coatCovers(HELD_MAT material: Material, random_state: uint) -> bool {
+    return coatUsed() && material.coat > 0.0f && pcg(stream(random_state, STREAM_COAT)).value < material.coat;
+}
 // tint^(1 / (2 cos)) a way
 [ForceInline] func coatTint(HELD_MAT material: Material, cosine: float) -> float3 {
     return pow(material.coat_tint, float3(0.5f / max(abs(cosine), BIAS)));
+}
+// A coat's surface met by one facet h of those seen from w, the way light comes from, about the normal m on w's side:
+// o = reflect(-w, h), t = refract(-w, h), F = fresnel(w.h); v, x the ends outside and within, o_v = reflect(-v, h)
+// from outside: mirrored F G1(o), passed (1 - F G1(o)) min(1, G1(x) / G1(v))
+// from within:  passed (1 - F G1(o_v)) min(1, G1(v) / G1(x)), mirrored F G1(o_v) G1(v) G1(o), past critical angle G1(o)
+// the little left off m. Flux through h, n^2 |x.h| dx = |v.h| dv => alike from both ends, and all sum to 1
+[ForceInline] func coatMeets(w: float3, m: float3, alpha: float, eta_i: float, eta_o: float, random_h: float2, u: float,
+    out share: float, out passed: bool, out smooth: bool) -> float3 {
+    if (eta_i == eta_o) {
+        share = 1.0f;
+        passed = true;
+        smooth = false;
+        return negate(w);
+    }
+    var h: float3 = m;
+    if (alpha > 0.0f) h = halfVector(w, m, alpha, AnisotropicFrame(float3(0.0f), float2(0.0f)), random_h);
+    let c: float = min(dot(w, h), 1.0f);
+    let F: float = fresnel(c, eta_i, eta_o);
+    let e: float = eta_i / eta_o;
+    let o: float3 = 2.0f * c * h - w;
+    let t: float3 = (e * c - sqrt(max(1.0f - e * e * (1.0f - c * c), 0.0f))) * h - e * w;
+    let G_w: float = smithG1(alpha, dot(m, w));
+    let G_o: float = select(0.0f, smithG1(alpha, dot(m, o)), dot(m, o) > 0.0f);
+    let G_t: float = select(0.0f, smithG1(alpha, - dot(m, t)), dot(m, t) < 0.0f && F < 1.0f);
+    var mirrored: float = F * G_o;
+    if (eta_i > eta_o) {
+        let o_v: float = dot(m, 2.0f * dot(t, h) * h - t);
+        let G_v: float = select(0.0f, smithG1(alpha, - o_v), o_v < 0.0f);
+        share = (1.0f - F * G_v) * min(G_t / max(G_w, LEAST_NORMAL), 1.0f);
+        mirrored = select(G_o, F * G_v * G_t * G_o, F < 1.0f);
+    } else share = (1.0f - mirrored) * min(G_t / max(G_w, LEAST_NORMAL), 1.0f);
+    passed = u < share;
+    smooth = !passed && !(u < share + mirrored);
+    return normalize(select(select(2.0f * dot(m, w) * m - w, o, !smooth), t, passed));
+}
+// Its mirror toward l, F D G1(v) G1(l) / (4 m.v), the density too by which coatMeets draws l
+[ForceInline] func coatMirror(v: float3, l: float3, m: float3, alpha: float, ior: float) -> float {
+    if (!(alpha > 0.0f && dot(m, l) > 0.0f && dot(m, v) > 0.0f)) return 0.0f;
+    let h: float3 = normalize(v + l);
+    if (!(dot(m, h) > 0.0f)) return 0.0f;
+    return fresnel(min(dot(v, h), 1.0f), 1.0f, ior) * smithG1(alpha, dot(m, l)) * smithG1(alpha, dot(m, v)) * trowbridgeReitz(alpha, m, h)
+        / (4.0f * dot(m, v));
 }
 
 [CudaDeviceExport] public func refractBSDF(G1_l: float, material: Material, w: Weights) -> float3 {
@@ -2193,7 +2240,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 [CudaDeviceExport] public func refractSample(ggx_n: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
     material: Material, w: Weights, pdf_h: float, eta_i: float, eta_o: float, random_state: uint) -> SampleBSDF {
     // Refraction is valid
-    return SampleBSDF(w.refracted, refractBSDF(maskingG1(w.refracted, n_i, -1.0f, alpha, frame), material, w),
+    return SampleBSDF(w.refracted, refractBSDF(select(maskingG1(w.refracted, n_i, -1.0f, alpha, frame), 1.0f, eta_i == eta_o), material, w),
         random_state, true, LOBE_REFRACT, refractPDF(dot(w.refracted, ggx_n), pdf_h, w, eta_i, eta_o));
 }
 
