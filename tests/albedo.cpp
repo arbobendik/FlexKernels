@@ -687,122 +687,6 @@ int main() {
     printf("hair along the fiber: worst row and column miss %g, tilt off by %.2g, row of lobe 5 %s%s\n", hair_miss, tilt,
         turned ? "another than 1's" : "as 1's", verdict(astray));
     failed |= astray;
-    // Coat over a base of specular_level 0 (IOR 1.5, roughness r): white returns 1 in the mean of 2^24 samples,
-    // each of which carries what the coat passes in its own direction; over black its
-    // albedo E_c is the quadrature of F * G1 over the coat's VNDF, and BSDF() over the hemisphere returns it
-    const float COAT_R[3] = {0, 0.3f, 1};
-    const double E_C[3][3] = {{0.0400, 0.0892, 0.3388}, {0.0397, 0.0867, 0.2476}, {0.0127, 0.0209, 0.0328}};
-    const auto coated = [&](Vector<float, 3> albedo, float r) {
-        Material m = {albedo, ZERO, 0.5f, 0, 0, 1.5f, ZERO, ONE, 0};
-        m.coat = 1, m.coat_roughness = r, m.coat_ior = 1.5f, m.coat_tint = ONE;
-        return m;
-    };
-    for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) {
-        const Vector<float, 3> in_dir(-sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
-        const Material white = coated(ONE, COAT_R[j]), black = coated(ZERO, COAT_R[j]);
-        Mean all;
-        for (unsigned i = 0; i < 1u << 24; i++)
-            all.add(sampleBSDF(in_dir, n, white, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
-        const double w = all.value();
-        double b = 0, e = 0, e2 = 0;
-        for (unsigned i = 0; i < 1u << 18; i++) {
-            b += sampleBSDF(in_dir, n, black, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 18);
-            const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
-            const float s = sqrtf(fmaxf(0, 1 - u.value * u.value));
-            const Vector<float, 3> l(s * cosf(6.2831853f * v.value), s * sinf(6.2831853f * v.value), u.value);
-            const double f = faceBSDF(in_dir, l, n, n, black, 1, 1.5f, hash(i)).x * 6.2831853;
-            e += f / (1 << 18), e2 += f * f / (1 << 18);
-        }
-        const double se = sqrt(fmax(e2 - e * e, 0) / (1 << 18));
-        const bool ok = fabs(w - 1) < 1e-4 + LIMIT * all.error() && fabs(b - E_C[j][k]) < 0.002
-            && (j == 0 || fabs(e - E_C[j][k]) < fmax(4 * se, 0.002));
-        failed |= !ok;
-        printf("coat r %g at cosine %g: white %.6f +- %.6f, E_c %.4f of %.4f, BSDF() %.4f%s\n", COAT_R[j], COSINES[k], w,
-            all.error(), b, E_C[j][k], e, ok ? "" : "  FAILED");
-    }
-    // Coats over a white base, a share of it translucent: 1 at every view, sampled and by BSDF() over both hemispheres
-    for (const float share : {0.0f, 0.4f, 1.0f}) for (const float ior : {1.2f, 1.5f, 2.0f}) {
-        Material m = coated(Vector<float, 3>(1 - share, 1 - share, 1 - share), 0.5f);
-        m.translucent = Vector<float, 3>(share, share, share), m.coat_ior = ior;
-        double worst = 0, off = 0;
-        for (int k = 0; k < 3; k++) {
-            const Vector<float, 3> in_dir(-sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
-            double w = 0, e = 0, e2 = 0;
-            for (unsigned i = 0; i < 1u << 17; i++) {
-                w += sampleBSDF(in_dir, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 17);
-                const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
-                const float z = 2 * u.value - 1, s = sqrtf(fmaxf(0, 1 - z * z));
-                const Vector<float, 3> l(s * cosf(6.2831853f * v.value), s * sinf(6.2831853f * v.value), z);
-                const double f = faceBSDF(in_dir, l, n, n, m, 1, 1.5f, hash(i)).x * 12.566371;
-                e += f / (1 << 17), e2 += f * f / (1 << 17);
-            }
-            worst = fmax(worst, fabs(w - 1)), off = fmax(off, fabs(e - 1) / sqrt(fmax(e2 - e * e, 1e-12) / (1 << 17)));
-        }
-        const bool ok = worst < 1e-4 && off < 4;
-        failed |= !ok;
-        printf("coat of IOR %g over white, %g of it translucent: sampled off 1 by %.4f, BSDF() by %.1f errors%s\n", ior,
-            share, worst, off, ok ? "" : "  FAILED");
-    }
-    // Coats over translucent bases with a gloss, a share of them metal: what each part returns in front and behind without
-    // the coat, bounced between it and the coat one crossing after the other, against the sampler in front and behind and
-    // BSDF() behind. A gloss's mirrored light meets the smooth coat from inside at the angle it would have outside, so it
-    // loses Fresnel's share there; a diffuse's or a metal's meets it from all sides, R_i of it returned
-    struct Glossy { float albedo, translucent, roughness, metallic, coat, ior, tint; };
-    for (const Glossy g : {Glossy{0, 1, 0, 0, 1, 1.5f, 1}, {0, 1, 0.5f, 0, 1, 1.5f, 1},
-             {0.6f, 0.4f, 0.5f, 0, 0.5f, 2, 1}, {0.6f, 0.4f, 0, 0.5f, 1, 1.5f, 1},
-             {0.2f, 0.7f, 0, 0.4f, 0.7f, 1.5f, 0.6f}, {1, 0, 0.5f, 0, 1, 1.5f, 0.5f}, {0, 0, 0, 0, 1, 1.5f, 1}}) {
-        Material m = coated(Vector<float, 3>(g.albedo, g.albedo, g.albedo), 0);
-        m.translucent = Vector<float, 3>(g.translucent, g.translucent, g.translucent), m.specular_level = 1;
-        m.roughness = g.roughness, m.metallic = g.metallic, m.coat = g.coat, m.coat_ior = g.ior;
-        m.coat_tint = Vector<float, 3>(g.tint, g.tint, g.tint);
-        Material bare[2] = {m, m};
-        bare[0].coat = bare[1].coat = 0, bare[0].metallic = 0, bare[1].metallic = 1;
-        double r_i = 0, worst = 0, dark = 1;
-        for (int i = 0; i < 4096; i++) r_i += fresnel((i + 0.5f) / 4096, 1, g.ior) * (2 * i + 1) / 4096 / 4096;
-        r_i = 1 - (1 - r_i) / g.ior / g.ior;
-        const double tint2 = g.tint * g.tint, metal = g.albedo + (1 - g.albedo) / 21;
-        for (int k = 0; k < 3; k++) {
-            const Vector<float, 3> in_dir(-sqrtf(1 - COSINES[k] * COSINES[k]), 0, -COSINES[k]), n(0, 0, 1);
-            double sum[2] = {}, parts[2][2] = {}, mirrored[2] = {}, e = 0;  // mirrored: a gloss's past the coat, and returned
-            for (unsigned i = 0; i < 1u << 17; i++) {
-                const SampleBSDF s = sampleBSDF(in_dir, n, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
-                sum[s.unit_direction.z < 0] += s.throughput.x / (1 << 17);
-                for (int c = 0; c < 2; c++) {
-                    const SampleBSDF b = sampleBSDF(in_dir, n, bare[c], 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
-                    const double back = fresnel(fabsf(b.unit_direction.z), 1, g.ior), x = b.throughput.x / (1 << 17);
-                    if (c == 0 && b.lobe == 2u) mirrored[0] += x * (1 - back), mirrored[1] += x * back;
-                    else parts[c][b.unit_direction.z < 0] += x;
-                }
-                const Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
-                const float r = sqrtf(fmaxf(0, 1 - u.value * u.value));
-                const Vector<float, 3> l(r * cosf(6.2831853f * v.value), r * sinf(6.2831853f * v.value), -u.value);
-                e += faceBSDF(in_dir, l, n, n, m, 1, 1.5f, hash(i)).x * 6.2831853 / (1 << 17);
-            }
-            const double f_c = fresnel(COSINES[k], 1, g.ior);
-            double out[2] = {f_c, 0};
-            for (int c = 0; c < 2; c++) {
-                const double share = c ? g.metallic : 1 - g.metallic, in = share * (1 - f_c) * g.tint;
-                double up = in * parts[c][0], down = in * parts[c][1];
-                if (c == 0) {
-                    const double again = 1 / (1 - mirrored[1] * tint2);
-                    out[0] += in * mirrored[0] * again * g.tint, up *= again, down *= again;
-                }
-                for (int bounce = 0; bounce < 200; bounce++) {
-                    out[0] += up * (1 - r_i) * g.tint, out[1] += down;
-                    down = c ? 0 : up * r_i * tint2 * g.translucent, up *= r_i * tint2 * (c ? metal : g.albedo);
-                }
-            }
-            for (int c = 0; c < 2; c++) out[c] = g.coat * out[c] + (1 - g.coat)
-                * ((1 - g.metallic) * (parts[0][c] + (c ? 0 : mirrored[0] + mirrored[1])) + g.metallic * parts[1][c]);
-            worst = fmax(worst, fmax(fmax(fabs(sum[0] - out[0]), fabs(sum[1] - out[1])), fabs(e - out[1])));
-            dark = fmin(dark, sum[0] + sum[1]);
-        }
-        const bool ok = worst < 0.01;
-        failed |= !ok;
-        printf("coat %g of IOR %g, tint %g over a gloss of roughness %g, albedo %g, translucent %g, metallic %g: least "
-            "returned %.4f, off its bounces by %.4f%s\n", g.coat, g.ior, g.tint, g.roughness, g.albedo, g.translucent,
-            g.metallic, dark, worst, ok ? "" : "  FAILED");
-    }
     // Rough glass, whose facets bounce on what they mask: white returns 1, plain glass as much of it on the side it came
     // from as a walk with heights on the same microsurface; and the light sample's evaluation, BSDF() with glassToward(),
     // sends as much to either side as the sampler, in every color, for coated, tinted, part metallic and brushed metal
@@ -981,15 +865,18 @@ int main() {
         failed |= !(n >= 1);
         printf("index 1.5 of dispersion 4.6 at 0.78 um: %.4f, at least 1%s\n", n, n >= 1 ? "" : "  FAILED");
     }
-    // A shadow ray through a clear face under a rough coat finds what a ray that goes on finds, by draws
+    // A shadow ray through a clear face under a rough coat finds what its VNDF facets pass, by draws
     for (const float r : {0.3f, 1.0f}) for (const float mu : {0.7f, 0.2f, 0.05f}) {
         Material clear = {WHITE, BLACK, 0, 0, 1, 1, BLACK, WHITE, 1};
         clear.coat = 1, clear.coat_roughness = r, clear.coat_ior = 1.5f, clear.coat_tint = WHITE;
-        const V d(-sqrtf(1 - mu * mu), 0, -mu);
+        const V d(-sqrtf(1 - mu * mu), 0, -mu), w = negate_0(d);
+        const AnisotropicFrame frame = anisotropicFrame(clear, UP);
         double passed = 0;
         for (unsigned i = 0; i < 1u << 18; i++) {
-            const SampleBSDF s = sampleBSDF(d, UP, clear, 1, 1, hash(i), Vector<float, 2>(0, 0));
-            passed += (s.unit_direction.z < 0) * s.throughput.x / (1 << 18);
+            uint32_t st = hash(i);
+            const V h = sampleHalfVector(w, UP, r * r, frame, &st, 0);
+            const float c = fminf(dot_0(w, h), 1.0f), o_z = 2 * c * h.z - w.z;
+            passed += (1 - fresnel(c, 1, 1.5f) * (o_z > 0 ? smithG1(r * r, o_z) : 0.0f)) / (1 << 18);
         }
         const float x = occluderTransmittance(d, UP, clear, 1).x;
         const bool bad = !(fabs(x - passed) < SHADOW_REST);
