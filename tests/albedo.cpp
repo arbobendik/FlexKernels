@@ -15,7 +15,7 @@ const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
 // A round metal's loss toward a light leaves white in [0.9957, 1 + 2^-22], and its ball loss at most 0.0024
 const double METAL_REST = 0.0043, METAL_OVER = 1.0 / (1 << 22);
 const double METAL_WHOLE_REST = 0.0043, METAL_BALL_REST = 0.0024;  // Toward a view and over a ball
-// How far a white metal under a coat or a sheen, or under a velvet, may lie off 1 of one light, by metalUnder's fits
+// How far a white metal under a sheen, or under a velvet, may lie off 1 of one light, by metalUnder's fits
 const double UNDER_REST = 0.051, VELVET_REST = 0.056;
 const double SKY_REST = 0.011, BRUSHED_SKY_REST = 0.017;  // And of an even sky, as a mean over views
 // What the fits of a layer's return and of its mean leave: everywhere, and wider only at a light of cosine 0.05
@@ -688,14 +688,13 @@ int main() {
     failed |= astray;
     // Rough glass, whose facets bounce on what they mask: white returns 1, plain glass as much of it on the side it came
     // from as a walk with heights on the same microsurface; and the light sample's evaluation, BSDF() with glassToward(),
-    // sends as much to either side as the sampler, in every color, for coated, tinted, part metallic and brushed metal
+    // sends as much to either side as the sampler, in every color, for sheen, tinted, part metallic and brushed metal
     struct Glass { float roughness; bool inside; float cosine; double back; };
     for (const Glass g : {Glass{0.3f, false, 0.0871557f, 0.3691}, {0.3f, true, 0.8660254f, 0.1086},
              {0.6f, false, 0.4226183f, 0.0687}, {0.6f, true, 0.4226183f, 0.8616}, {1, false, 0.0871557f, 0.0720},
              {1, true, 0.8660254f, 0.4357}}) for (int k = 0; k < 5; k++) {
         Material m = {ONE, ZERO, g.roughness, 0, 1, 1.5f, ZERO, ONE, 1};
-        m.coat_ior = 1.5f, m.coat_tint = ONE;
-        if (k == 1) m.coat = 0.7f, m.coat_roughness = 0.2f, m.sheen = Vector<float, 3>(0.5f, 0.3f, 0.1f);
+        if (k == 1) m.sheen = Vector<float, 3>(0.5f, 0.3f, 0.1f);
         if (k == 2) m.specular_tint = Vector<float, 3>(1, 0.5f, 0.1f), m.albedo = Vector<float, 3>(0.9f, 0.5f, 0.2f);
         if (k == 3) m.metallic = 0.5f, m.transmission = 0.6f;
         if (k == 4) m.metallic = 1;
@@ -817,9 +816,8 @@ int main() {
         printf("glass of specular level 2 passes from %s %.4f of 0.8569%s\n", inside ? "inside" : "outside", passed, bad ? "  FAILED" : "");
     }
     {
-        // Behind the face no lobe of an opaque one has a density, nor one below 0, a coat's facets on the normal's far side none
+        // Behind the face no lobe of an opaque one has a density, nor one below 0
         Material m = {WHITE, BLACK, 0.5f, 0, 0, 1.5f, BLACK, WHITE, 1};
-        m.coat = 1, m.coat_roughness = 0.8f, m.coat_ior = 1.5f, m.coat_tint = WHITE;
         const V in(-0.9797959f, 0, -0.2f), behind(0.6f, 0, -0.8f);
         double least = 0, most = 0;
         for (unsigned i = 0; i < 1000; i++) {
@@ -829,7 +827,7 @@ int main() {
         }
         const bool bad = !(least == 0 && most == 0);
         failed |= bad;
-        printf("densities behind a coated face: %.3g to %.3g of 0%s\n", least, most, bad ? "  FAILED" : "");
+        printf("densities behind a face: %.3g to %.3g of 0%s\n", least, most, bad ? "  FAILED" : "");
     }
     {
         // Light straight behind the view has no half vector: 0, to which no lobe has a density, not a number that is none
@@ -837,7 +835,6 @@ int main() {
         int bad = !(::along(h, h) == 0 && ::along(t, t) == 0);
         for (const float metal : {0.0f, 1.0f}) for (const float clear : {0.0f, 1.0f}) for (const bool refracted : {false, true}) {
             Material m = {WHITE, BLACK, 0.3f, metal, clear, 1, BLACK, WHITE, 1};
-            m.coat = 1, m.coat_roughness = 0.3f, m.coat_ior = 1.5f, m.coat_tint = WHITE;
             FixedArray<V, 6> f; FixedArray<float, 6> p;
             BSDF(d, d, UP, m, 1, 1, refracted, drawFacets(d, UP, m, 7), 7, &f, &p);
             for (int k = 0; k < 6; k++) bad += !(p[k] == 0);
@@ -878,55 +875,42 @@ int main() {
     }
     // Light from one side
     // Layers over a white diffuse, and pairs of them
-    struct Layers { const char* name; float roughness, ior, coat, coat_roughness, sheen, sheen_roughness, velvet, anisotropy; double rest; };
+    struct Layers { const char* name; float roughness, ior, sheen, sheen_roughness, velvet, anisotropy; double rest; };
     const Layers LAYERS[] = {
         {"plastic", 0.1f, 1.5f}, {"plastic", 0.3f, 1.5f}, {"plastic", 0.6f, 1.5f}, {"plastic", 1, 1.5f},
-        {"plastic of index 1.05", 0.3f, 1.05f, 0, 0, 0, 0, 0, 0, FAINT_REST}, {"plastic of index 1.2", 0.3f, 1.2f},
-        {"plastic of index 2", 0.3f, 2}, {"brushed plastic, along", 0.6f, 1.5f, 0, 0, 0, 0, 0, 1},
-        {"brushed plastic, across", 0.6f, 1.5f, 0, 0, 0, 0, 0, -1, ACROSS_REST},
-        {"brushed plastic, along", 1, 1.5f, 0, 0, 0, 0, 0, 0.8f}, {"brushed plastic, across", 1, 1.5f, 0, 0, 0, 0, 0, -0.8f},
-        {"brushed plastic, along", 0.8f, 1.5f, 0, 0, 0, 0, 0, 1}, {"brushed plastic, across", 0.8f, 1.5f, 0, 0, 0, 0, 0, -1},
-        {"coat", 1, 1, 1, 0.1f},
-        {"coat", 1, 1, 1, 0.3f}, {"coat", 1, 1, 1, 1}, {"half coat", 1, 1, 0.5f, 0.3f},
-        {"coat over plastic", 0.1f, 1.5f, 1, 0.1f, 0, 0, 0, 0, SHARP_REST}, {"coat over plastic", 0.3f, 1.5f, 1, 0.3f},
-        {"coat over plastic", 0.6f, 1.5f, 1, 0.6f}, {"half coat over plastic", 0.6f, 1.5f, 0.5f, 0.1f},
-        {"sheen", 1, 1, 0, 0, 1, 0.05f}, {"sheen", 1, 1, 0, 0, 1, 0.3f}, {"sheen", 1, 1, 0, 0, 1, 1},
-        {"velvet", 1, 1, 0, 0, 1, 0.05f, 1}, {"velvet", 1, 1, 0, 0, 1, 0.3f, 1}, {"velvet", 1, 1, 0, 0, 1, 1, 1},
-        {"sheen over plastic", 0.3f, 1.5f, 0, 0, 1, 0.3f},
-        {"velvet over plastic", 0.1f, 1.5f, 0, 0, 1, 0.1f, 1, 0, SHARP_REST},
-        {"velvet over plastic", 0.3f, 1.5f, 0, 0, 1, 0.3f, 1}, {"sheen over a coat", 1, 1, 1, 0.3f, 1, 0.3f},
-        {"velvet over a coat", 1, 1, 1, 0.3f, 1, 0.3f, 1}, {"sheen, coat and plastic", 0.3f, 1.5f, 1, 0.3f, 1, 0.3f},
-        {"velvet, coat and plastic", 0.3f, 1.5f, 1, 0.3f, 1, 0.3f, 1}};
+        {"plastic of index 1.05", 0.3f, 1.05f, 0, 0, 0, 0, FAINT_REST}, {"plastic of index 1.2", 0.3f, 1.2f},
+        {"plastic of index 2", 0.3f, 2}, {"brushed plastic, along", 0.6f, 1.5f, 0, 0, 0, 1},
+        {"brushed plastic, across", 0.6f, 1.5f, 0, 0, 0, -1, ACROSS_REST},
+        {"brushed plastic, along", 1, 1.5f, 0, 0, 0, 0.8f}, {"brushed plastic, across", 1, 1.5f, 0, 0, 0, -0.8f},
+        {"brushed plastic, along", 0.8f, 1.5f, 0, 0, 0, 1}, {"brushed plastic, across", 0.8f, 1.5f, 0, 0, 0, -1},
+        {"sheen", 1, 1, 1, 0.05f}, {"sheen", 1, 1, 1, 0.3f}, {"sheen", 1, 1, 1, 1},
+        {"velvet", 1, 1, 1, 0.05f, 1}, {"velvet", 1, 1, 1, 0.3f, 1}, {"velvet", 1, 1, 1, 1, 1},
+        {"sheen over plastic", 0.3f, 1.5f, 1, 0.3f},
+        {"velvet over plastic", 0.1f, 1.5f, 1, 0.1f, 1, 0, SHARP_REST},
+        {"velvet over plastic", 0.3f, 1.5f, 1, 0.3f, 1}};
     for (const float c : LIGHTS) for (const Layers& a : LAYERS) {
         Material m = {WHITE, BLACK, a.roughness, 0, 0, a.ior, BLACK, WHITE, 1, BLACK, a.sheen > 0 ? WHITE : BLACK, a.sheen_roughness,
             a.anisotropy, 0, V(1, 0, 0), a.velvet};
-        m.coat = a.coat, m.coat_roughness = a.coat_roughness, m.coat_ior = 1.5f, m.coat_tint = WHITE;
-        // The lattice spreads its light by the sharper of gloss and coat
-        const float r = a.coat > 0 && (a.ior == 1 || a.coat_roughness < a.roughness) ? a.coat_roughness : a.roughness;
-        failed |= lightRow(a.name, m, r, c, 0, true, false, false, a.rest > 0 ? a.rest : FIT_REST);
+        failed |= lightRow(a.name, m, a.roughness, c, 0, true, false, false, a.rest > 0 ? a.rest : FIT_REST);
     }
     for (const float r : {0.1f, 0.2f, 0.35f, 0.5f, 0.75f, 1.0f}) for (const float c : {1.0f, 0.3f, 0.1f, 0.03f, 0.005f}) failed |= wholeRow(r, c);
     // Over a white metal, even and stretched
-    const Layers METALS_UNDER[] = {{"coat over metal", 0.1f, 1.5f, 1, 0.1f}, {"coat over metal", 0.3f, 1.5f, 1, 0.1f},
-        {"coat over metal", 0.6f, 1.5f, 1, 0.3f}, {"coat over metal", 1, 1.5f, 1, 0.3f}, {"half coat over metal", 1, 1.5f, 0.5f, 0.3f},
-        {"sheen over metal", 0.3f, 1.5f, 0, 0, 1, 0.3f}, {"sheen over metal", 1, 1.5f, 0, 0, 1, 0.3f},
-        {"velvet over metal", 0.3f, 1.5f, 0, 0, 1, 0.3f, 1}, {"velvet over metal", 1, 1.5f, 0, 0, 1, 0.3f, 1},
-        {"sheen, coat and metal", 0.6f, 1.5f, 1, 0.3f, 1, 0.3f}, {"coat over brushed metal, along", 0.6f, 1.5f, 1, 0.3f, 0, 0, 0, 0.8f},
-        {"coat over brushed metal, across", 0.6f, 1.5f, 1, 0.3f, 0, 0, 0, -0.8f},
-        {"sheen over brushed metal, along", 0.6f, 1.5f, 0, 0, 1, 0.3f, 0, 0.8f},
-        {"velvet over brushed metal, along", 0.6f, 1.5f, 0, 0, 1, 0.6f, 1, 0.8f},
-        {"velvet over brushed metal, across", 0.6f, 1.5f, 0, 0, 1, 0.6f, 1, -0.8f}};
+    const Layers METALS_UNDER[] = {
+        {"sheen over metal", 0.3f, 1.5f, 1, 0.3f}, {"sheen over metal", 1, 1.5f, 1, 0.3f},
+        {"velvet over metal", 0.3f, 1.5f, 1, 0.3f, 1}, {"velvet over metal", 1, 1.5f, 1, 0.3f, 1},
+        {"sheen over brushed metal, along", 0.6f, 1.5f, 1, 0.3f, 0, 0.8f},
+        {"velvet over brushed metal, along", 0.6f, 1.5f, 1, 0.6f, 1, 0.8f},
+        {"velvet over brushed metal, across", 0.6f, 1.5f, 1, 0.6f, 1, -0.8f}};
     const auto metalUnderLayers = [](const Layers& a) {
         Material m = {WHITE, BLACK, a.roughness, 1, 0, a.ior, BLACK, WHITE, 1, BLACK, a.sheen > 0 ? WHITE : BLACK, a.sheen_roughness,
             fabsf(a.anisotropy), 0, a.anisotropy < 0 ? V(0, 1, 0) : V(1, 0, 0), a.velvet};
-        m.coat = a.coat, m.coat_roughness = a.coat_roughness, m.coat_ior = 1.5f, m.coat_tint = WHITE;
         return m;
     };
     for (const Layers& a : METALS_UNDER) if (!(a.anisotropy < 0))
         failed |= skyRow(a.name, metalUnderLayers(a), a.anisotropy > 0 ? BRUSHED_SKY_REST : SKY_REST);
     for (const float c : LIGHTS) for (const Layers& a : METALS_UNDER) {
         const Material m = metalUnderLayers(a);
-        failed |= lightRow(a.name, m, a.coat > 0 ? fminf(a.coat_roughness, a.roughness) : a.roughness, c, 0, true, false, false,
+        failed |= lightRow(a.name, m, a.roughness, c, 0, true, false, false,
             a.velvet > 0 ? VELVET_REST : UNDER_REST);
     }
     for (const float c : LIGHTS) {
@@ -1030,24 +1014,20 @@ int main() {
     {
         // A rough diffuse of no gloss: its BSDF that of Portsmouth, Kutz and Hill 2024 (eq. 15 to 20) in doubles and
         // alike from both sides, its integral and its samples' mean the albedo they give, white's 1 toward every view, no
-        // more, of one light too; under a gloss, and a coat and a sheen over it, white returns at most what a smooth
-        // diffuse does and 0.025 less, whatever the gloss' index, and under the gloss it is as many times the smooth one's BSDF from both sides; none through a black coat
+        // more, of one light too; under a gloss, and a sheen over it, white returns at most what a smooth
+        // diffuse does and 0.025 less, whatever the gloss' index, and under the gloss it is as many times the smooth one's BSDF from both sides
         const Vector<float, 3> COLOR(1, 0.5f, 0.1f), up(0, 0, 1);
         for (const float r : {0.0f, 0.1f, 0.5f, 1.0f}) for (const float mu : {1.0f, 0.5f, 0.1f, 0.01f}) {
             Material rough = {COLOR, ZERO, 1, 0, 0, 1, ZERO, ONE, 1};
             const Material glossy = {ONE, ZERO, 0.3f, 0, 0, 1.5f, ZERO, ONE, 1};
             Material over[4] = {glossy, glossy, glossy, glossy};
             for (int k = 0; k < 4; k++) {
-                over[k].diffuse_roughness = k & 1 ? r : 0;  // Of each two the smooth first, then the coated
+                over[k].diffuse_roughness = k & 1 ? r : 0;  // Of each two the smooth first, then the sheened
                 if (k < 2) continue;
-                over[k].coat = 1, over[k].coat_roughness = 0.3f, over[k].coat_ior = 1.5f, over[k].coat_tint = ONE;
                 over[k].sheen = Vector<float, 3>(0.5f, 0.5f, 0.5f), over[k].sheen_roughness = 0.5f;
             }
-            Material black = over[3];
-            black.coat_tint = ZERO;
             rough.diffuse_roughness = r;
             const Vector<float, 3> v(sqrtf(1 - mu * mu), 0, mu);
-            const float dark = faceBSDF(-v, up, up, up, black, 1, 1.5f, 0).x;
             const double a = 1 / (1 + r * (0.5 - 2 / (3 * M_PI))), mean = a * (1 + r * (2.0 / 3 - 28 / (15 * M_PI)));
             const float INV_PI = 1 / M_PI;
             const auto single = [&](double c) {
@@ -1085,20 +1065,19 @@ int main() {
                 const double due = p * (single(mu) + again);
                 worst = fmax(worst, fmax(fabs(sum[c] - due), fabs(drawn[c] - due)));
             }
-            const bool ok = dark >= 0 && off < 1e-4 && swapped < 1e-3 && worst < 5e-3
+            const bool ok = off < 1e-4 && swapped < 1e-3 && worst < 5e-3
                 && sum[0] < 1 + 5e-4 && under[1] - under[0] < 5e-4 && under[1] - under[0] > -0.025
                 && under[3] - under[2] < 5e-4 && under[3] - under[2] > -0.025;
             failed |= !ok;
             printf("diffuse roughness %g at cosine %g: returns %.4f, %.4f, %.4f, off its form by %.2g, swapped %.2g, "
-                "its albedo %.2g; under a gloss %.4f, smooth %.4f, coated %.4f, smooth %.4f, its reflections among them%s\n", r, mu, sum[0], sum[1],
+                "its albedo %.2g; under a gloss %.4f, smooth %.4f, sheened %.4f, smooth %.4f, its reflections among them%s\n", r, mu, sum[0], sum[1],
                 sum[2], off, swapped, worst, under[1], under[0], under[3], under[2], ok ? "" : "  FAILED");
         }
         // White of roughness 1 less the smooth one, less the bare one's excess, 0 over the hemisphere, which steadies it
         double most = -1, least = 1;
-        for (const float index : {1.2f, 1.5f, 2.0f}) for (const float gloss : {0.1f, 0.4f, 1.0f}) for (const float coat : {0.0f, 0.1f, 0.8f})
+        for (const float index : {1.2f, 1.5f, 2.0f}) for (const float gloss : {0.1f, 0.4f, 1.0f})
             for (const float sheen : {0.0f, 0.3f, 1.0f}) for (const float mu : {1.0f, 0.6f, 0.2f, 0.02f}) {
             Material smooth = {ONE, ZERO, gloss, 0, 0, index, ZERO, ONE, 1}, bare = {ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 1};
-            if (coat > 0) smooth.coat = 1, smooth.coat_roughness = coat, smooth.coat_ior = 1.5f, smooth.coat_tint = ONE;
             if (sheen > 0) smooth.sheen = ONE, smooth.sheen_roughness = sheen;
             Material rough = smooth;
             rough.diffuse_roughness = bare.diffuse_roughness = 1;
@@ -1114,7 +1093,7 @@ int main() {
             most = fmax(most, more), least = fmin(least, more);
         }
         failed |= !(most < 1e-3 && least > -0.04);
-        printf("rough white under 81 mixes of layers: %+.4f to %+.4f of a smooth one's%s\n", least, most,
+        printf("rough white under 27 mixes of layers: %+.4f to %+.4f of a smooth one's%s\n", least, most,
             most < 1e-3 && least > -0.04 ? "" : "  FAILED");
         for (const float r : {0.1f, 0.5f, 1.0f}) {
             Material rough = {ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 1};
@@ -1124,21 +1103,6 @@ int main() {
             Material leaf = rough;
             leaf.albedo = Vector<float, 3>(0.4f, 0.4f, 0.4f), leaf.translucent = Vector<float, 3>(0.6f, 0.6f, 0.6f);
             for (const float c : LIGHTS) failed |= lightRow("white rough leaf", leaf, 1, c, 0, true, true);
-            // Coated, its mean over even light 2 * integral E(mu) mu dmu of the form above, by its middles
-            rough.albedo = COLOR, rough.coat = 1, rough.coat_roughness = 0, rough.coat_ior = 1.5f, rough.coat_tint = ONE;
-            Material smooth = rough;
-            smooth.diffuse_roughness = 0;
-            const double a = 1 / (1 + r * (0.5 - 2 / (3 * M_PI)));
-            double one = 0;
-            for (int i = 0; i < 1 << 12; i++) {
-                const double t = acos(sqrt((i + 0.5) / (1 << 12))), s = sin(t), c = cos(t);
-                one += a * (1 + r / M_PI * (s * (t - s * c) + 2.0 / 3 * (s / c * (1 - s * s * s) - s))) / (1 << 12);
-            }
-            for (int c = 0; c < 3; c++) (&smooth.albedo.x)[c] = (&COLOR.x)[c] * one / (1 - (&COLOR.x)[c] * (1 - one));
-            const Vector<float, 3> x = normalWeights(-up, up, rough, 1, 1).diffuse_weight, y = normalWeights(-up, up, smooth, 1, 1).diffuse_weight;
-            const float off = fmaxf(fabsf(x.x / y.x - 1), fmaxf(fabsf(x.y / y.y - 1), fabsf(x.z / y.z - 1)));
-            failed |= !(off < 1e-4f);
-            printf("rough diffuse %g between coats' bounces: off its mean by %.2g%s\n", r, off, off < 1e-4f ? "" : "  FAILED");
         }
     }
     return failed;
