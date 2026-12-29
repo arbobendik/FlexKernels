@@ -28,14 +28,10 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     const float n_i_dot_l = dot_0(n_i, out_dir), n_i_dot_v = fabsf(n_dot_v);
     const AnisotropicFrame frame = anisotropicFrame(m, n_i);
     const SheenProfile sheen_profile = sheenProfile(v, n_i, m);
-    const CoatFrame coat_frame = coatFrame(m, n_i);
     TermsV h = reflectedHalf(in_dir, out_dir);
     if (lobe == 1) h = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
     const Facets facets = drawFacets(in_dir, n, m, random_init);
-    // The coat's own microfacet out_dir's reflective one, over the vertex's half vector
-    const TermsV coat_n = dot_0(facets.coat_h, facets.coat_h) > 0 ? reflectedHalf(in_dir, out_dir) : TermsV{};
-    const Weights w = lobeWeights(in_dir, v, n_i, facets, h, coat_n, frame, sheen_profile, coat_frame,
-        m, eta_i, eta_o);
+    const Weights w = lobeWeights(in_dir, v, n_i, facets, h, frame, sheen_profile, m, eta_i, eta_o);
     float pdf;
     TermsV throughput;
     if (lobe == 0 || lobe == 7) {
@@ -44,9 +40,6 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     } else if (lobe == 1) {
         pdf = refractPDF(dot_0(out_dir, h), vndfPDF(v, h, n_i, n_i_dot_v, alpha, frame, w.v_dot_h), w, eta_i, eta_o);
         throughput = refractBSDF(maskingG1(out_dir, n_i, -1.0f, alpha, frame), m, w);
-    } else if (lobe == 5) {
-        pdf = coatPDF(v, coat_n, coat_frame, w);
-        throughput = coatBSDF(w);
     } else if (lobe == 4) {
         pdf = sheenVelvetPDF(n_i_dot_l, n_i_dot_v, w);
         throughput = sheenVelvetBSDF(out_dir, v, h, n_i, m, w);
