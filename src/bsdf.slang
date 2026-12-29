@@ -2834,7 +2834,7 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
 }
 
 // Covered share straight through at IOR 1, else blocked; the uncovered rest passes
-// A coat crossed once: coatPass (glossReturn reflection and path-length Beer-Lambert tint^(1 / (2 cos_t)))
+// A coat's covered share is walked across its own crossings (coatOn), not passed straight: only 1 - coat passes
 // The sheen and the toon over it take lobeWeights' scale off it, as off the refraction the walk passes straight:
 // through *= 1 - sheen * min(albedo(v), 1), v = -toward; through *= 1 - min(|w|, 1)
 [CudaDeviceExport] public func occluderTransmittance(toward: float3, n: float3, material: Material, coverage: float) -> float3 {
@@ -2852,8 +2852,7 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
         }
 #endif
         if (coatUsed() && material.coat > 0.0f) {
-            let n_c: float3 = coatNormal(material, n);
-            through *= coatPass(v, facing(n, v), n_c, abs(dot(n_c, toward)), sheenRow(material), material);
+            through *= max(1.0f - material.coat, 0.0f);
         }
     }
     return through * coverage + (1.0f - coverage);
@@ -2929,6 +2928,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
     }
     for (var k: uint = 0u; k < count; k++) {
         let material: Material = closureMaterial(offset, k);
+        if (coatCovers(material, random_state)) continue;
         let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
         float3 throughputs[6];
         float lp[6];
