@@ -638,8 +638,8 @@ int main() {
         failed |= bad;
     }
     // White metal balls in a white world of 1 by roughness and anisotropy: the 1 they receive, as they absorb nothing
-    for (int k = 0; k < 12; k++) {
-        const float r[] = {0.3f, 0.6f, 1}, a[] = {0, 0.5f, 0.8f, 1};
+    for (int k = 0; k < 16; k++) {
+        const float r[] = {0.3f, 0.6f, 0.92f, 1}, a[] = {0, 0.5f, 0.8f, 1};
         const Material ball = {ONE, ZERO, r[k / 4], 1, 0, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, a[k % 4], 0, X};
         Mean mean;
         for (unsigned i = 0; i < 1u << 20; i++) {
@@ -647,7 +647,7 @@ int main() {
             mean.add(sampleBSDF(Vector<float, 3>(s * cosf(phi), s * sinf(phi), -mu), n, ball, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x);
         }
         const double off = mean.value() - 1, noise = LIMIT * mean.error() + ROUNDING + (k % 4 ? 0 : METAL_OVER);
-        const bool bad = !(off <= noise && -off <= noise + (k % 4 ? 0 : METAL_REST));
+        const bool bad = !(off <= noise && -off <= noise + (k % 4 ? 0 : METAL_BALL_REST));
         printf("white metal ball, roughness %g, anisotropy %g: %.4f +- %.4f, due 1%s\n", r[k / 4], a[k % 4], mean.value(), mean.error(),
             bad ? " FAILED" : "");
         failed |= bad;
@@ -1109,7 +1109,7 @@ int main() {
         const float r = a.coat > 0 && (a.ior == 1 || a.coat_roughness < a.roughness) ? a.coat_roughness : a.roughness;
         failed |= lightRow(a.name, m, r, c, 0, true, false, false, a.rest > 0 ? a.rest : FIT_REST);
     }
-    for (const float r : {0.1f, 0.2f, 0.35f, 0.5f, 0.75f, 1.0f}) for (const float c : {1.0f, 0.3f, 0.1f, 0.03f}) failed |= wholeRow(r, c);
+    for (const float r : {0.1f, 0.2f, 0.35f, 0.5f, 0.75f, 1.0f}) for (const float c : {1.0f, 0.3f, 0.1f, 0.03f, 0.005f}) failed |= wholeRow(r, c);
     // Over a white metal, even and stretched
     const Layers METALS_UNDER[] = {{"coat over metal", 0.1f, 1.5f, 1, 0.1f}, {"coat over metal", 0.3f, 1.5f, 1, 0.1f},
         {"coat over metal", 0.6f, 1.5f, 1, 0.3f}, {"coat over metal", 1, 1.5f, 1, 0.3f}, {"half coat over metal", 1, 1.5f, 0.5f, 0.3f},
@@ -1153,6 +1153,78 @@ int main() {
             failed |= lightRow("white metal", {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1}, r, c, 0, true, false, false, METAL_REST);
         for (const bool inside : {false, true}) for (const float r : {0.0f, 0.1f, 0.3f, 0.6f, 1.0f})
             failed |= clearRow({WHITE, BLACK, r, 0, 1, r > 0 ? 1 : 1.5f, BLACK, WHITE, 1}, c, inside);
+    }
+    for (const float r : {0.05f, 0.1f, 0.2f, 0.35f, 0.5f, 0.75f, 0.92f, 1.0f})
+        failed |= lightRow("white metal", {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1}, r, 0.005f, 0, true, false, false, METAL_REST);
+    // Tinted metal (brass, copper, dark): RGB sampler vs faceBSDF quadrature, <= 1 + 2^-22, and reciprocity
+    for (int k = 0; k < 3; k++) {
+        const V A[] = {V(0.9f, 0.6f, 0.3f), V(0.95f, 0.64f, 0.54f), V(0.05f, 0.02f, 0)};
+        const V T[] = {WHITE, V(0.9f, 0.5f, 0.1f), BLACK};
+        for (const float r : {0.2f, 0.7f, 1.0f}) for (const float c : {0.8f, 0.05f}) {
+            const Material m = {A[k], BLACK, r, 1, 0, 1.5f, BLACK, T[k], 1};
+            const V d(sqrtf(1 - c * c), 0, c);
+            Mean drawn[3], seen[3];
+            for (int i = 0; i < DRAWS; i++) {
+                const V t = sampleBSDF(-d, UP, m, 1, 1.5f, hash(i), Vector<float, 2>(0, 0)).throughput;
+                drawn[0].add(t.x), drawn[1].add(t.y), drawn[2].add(t.z);
+            }
+            const float w = r * r;
+            for (int l = 0; l < 16; l++) {
+                const Random u0 = pcg(hash(l)), v0 = pcg(u0.state);
+                double s[3] = {};
+                for (int kind : {0, 2}) for (int i = 0; i < 1024; i++) {
+                    const float u = (i + u0.value) / 1024, phi = TAU * fmod(i * 0.6180339887498949 + v0.value, 1);
+                    V x(sqrtf(1 - u * u * u * u) * cosf(phi), sqrtf(1 - u * u * u * u) * sinf(phi), u * u);
+                    if (kind) {
+                        const float t = sqrtf(u / fmaxf(1 - u, 1e-12f));
+                        V h = normalize_0(V(w * t * cosf(phi), w * t * sinf(phi), 1));
+                        if (dot_0(d, h) < 0) h = -h;
+                        x = normalize_0(h * V(2 * dot_0(d, h)) - d);
+                    }
+                    if (x.z <= 0) continue;
+                    const V sum = d + x, h = normalize_0(sum);
+                    const double kx = h.x / w, ky = h.y / w, hk = kx * kx + ky * ky + double(h.z) * h.z;
+                    const double D = 2 * fabs(h.z) / (TAU * w * w * hk * hk);
+                    const double q = (1 / (2 * TAU * sqrt(fabs(x.z))) + (dot_0(sum, d) > 0 ? D / (4 * dot_0(d, h)) : 0)) * 1024;
+                    const V f = faceBSDF(-d, x, UP, UP, m, 1, 1.5f, hash(4 * (l * 1024 + i) + kind));
+                    s[0] += f.x / q, s[1] += f.y / q, s[2] += f.z / q;
+                }
+                for (int j = 0; j < 3; j++) seen[j].add(s[j]);
+            }
+            double recip = 0;
+            for (int i = 0; i < 64; i++) {
+                const float c1 = 0.05f + 0.9f * (i % 8) / 7, c2 = 0.05f + 0.9f * (i / 8) / 7;
+                const V v(sqrtf(1 - c1 * c1), 0, c1), l(sqrtf(1 - c2 * c2) * 0.6f, sqrtf(1 - c2 * c2) * 0.8f, c2);
+                const V f1 = faceBSDF(-v, l, UP, UP, m, 1, 1.5f, hash(i)), f2 = faceBSDF(-l, v, UP, UP, m, 1, 1.5f, hash(i));
+                recip = fmax(recip, fabs(f1.x / c2 - f2.x / c1) + fabs(f1.y / c2 - f2.y / c1) + fabs(f1.z / c2 - f2.z / c1));
+            }
+            bool bad = recip >= 1e-4;
+            for (int j = 0; j < 3; j++) {
+                const double err = LIMIT * hypot(drawn[j].error(), seen[j].error()) + ROUNDING;
+                bad |= fabs(drawn[j].value() - seen[j].value()) > err || seen[j].value() > 1 + METAL_OVER + LIMIT * seen[j].error();
+            }
+            failed |= bad;
+            printf("tinted metal %d, r %g, c %g: drawn (%.4f,%.4f,%.4f) seen (%.4f,%.4f,%.4f) recip %.2e%s\n", k, r, c,
+                drawn[0].value(), drawn[1].value(), drawn[2].value(), seen[0].value(), seen[1].value(), seen[2].value(),
+                recip, bad ? "  FAILED" : "");
+        }
+    }
+    // White metal normalWeights albedo stays in [0.999, 1.001], and low-angle retro-reflection matches Heitz's walk
+    {
+        float low = 9, high = 0;
+        for (const float r : {0.0f, 0.3f, 0.7f, 1.0f}) for (const float c : {0.005f, 0.01f, 0.05f, 0.2f, 0.5f, 1.0f}) {
+            const Material m = {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1};
+            const V f = normalWeights(-V(sqrtf(1 - c * c), 0, c), UP, m, 1, 1.5f).F;
+            low = fminf(low, fminf(f.x, fminf(f.y, f.z))), high = fmaxf(high, fmaxf(f.x, fmaxf(f.y, f.z)));
+        }
+        const float v7 = float(7 * M_PI / 180), l20 = float(20 * M_PI / 180);
+        const V vd(cosf(v7), 0, sinf(v7)), ld(cosf(l20), 0, sinf(l20));
+        const float f2 = faceBSDF(-vd, ld, UP, UP, {WHITE, BLACK, 0.2f, 1, 0, 1.5f, BLACK, WHITE, 1}, 1, 1.5f, 0).x;
+        const float f3 = faceBSDF(-vd, ld, UP, UP, {WHITE, BLACK, 0.3f, 1, 0, 1.5f, BLACK, WHITE, 1}, 1, 1.5f, 0).x;
+        const bool bad = !(low >= 0.999f && high <= 1.001f && fabs(f2 / 0.002342 - 1) <= 0.1 && fabs(f3 / 0.009654 - 1) <= 0.1);
+        printf("white metal normalWeights F in [%.5f, %.5f], 7/20 deg r=0.2 %.6f (due 0.002342), r=0.3 %.6f (due 0.009654)%s\n",
+            low, high, f2, f3, bad ? "  FAILED" : "");
+        failed |= bad;
     }
     for (const float r : WIDTHS) for (const float a : {0.5f, 1.0f}) {
         Material metal = {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1};

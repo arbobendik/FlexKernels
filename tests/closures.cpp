@@ -499,6 +499,59 @@ int main() {
     ok = albedo("gold, silver, blue", 3) && ok;
     MIX[0] = material(ONE, 0.6f, 0, 0), MIX[1] = material(ONE, 0.2f, 1, 0), WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.3f;
     ok = albedo("rough dielectric and metal", 2) && ok;
+    // Half diffuse, half rough metal (white r=0.7, r=1 and brass r=0.7): mixed albedo, energy and reciprocity
+    for (int k = 0; k < 3; k++) {
+        const V col = k == 2 ? V(0.9f, 0.6f, 0.3f) : ONE;
+        const float r = k == 1 ? 1.0f : 0.7f;
+        MIX[0] = Material{ONE, ZERO, 1, 0, 0, 1, ZERO, ONE, 0, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+        MIX[1] = material(col, r, 1, 0), WEIGHTS[0] = WEIGHTS[1] = 0.5f;
+        const char* label = k == 2 ? "half diffuse, half brass r 0.7" : r == 1 ? "half diffuse, half metal r 1"
+            : "half diffuse, half metal r 0.7";
+        ok = albedo(label, 2) && ok;
+        double worst_rec = 0, low = 9, high = 0, over_err = 0;
+        for (int i = 0; i < 64; i++) {
+            const float c1 = 0.05f + 0.9f * (i % 8) / 7, c2 = 0.05f + 0.9f * (i / 8) / 7;
+            const V v(sqrtf(1 - c1 * c1), 0, c1), l(sqrtf(1 - c2 * c2) * 0.6f, sqrtf(1 - c2 * c2) * 0.8f, c2);
+            float d1, d2;
+            const V f1 = closuresBSDF(V(-v.x, -v.y, -v.z), l, n, 0, 2, 0, false, hash(i), &d1);
+            const V f2 = closuresBSDF(V(-l.x, -l.y, -l.z), v, n, 0, 2, 0, false, hash(i), &d2);
+            worst_rec = fmax(worst_rec, fabs(f1.x / c2 - f2.x / c1) + fabs(f1.y / c2 - f2.y / c1)
+                + fabs(f1.z / c2 - f2.z / c1));
+        }
+        if (k < 2) for (const float mu : {1.0f, 0.5f, 0.05f, 0.005f}) {
+            const V d(sqrtf(1 - mu * mu), 0, mu);
+            const double a = r * r;
+            double seen = 0, seen2 = 0;
+            for (int l = 0; l < 16; l++) {
+                double pass = 0;
+                for (int kind = 0; kind < 2; kind++) for (int i = 0; i < 1024; i++) {
+                    const float u = (i + 0.5f) / 1024, phi = 6.2831853f * fmod((l * 1024 + i) * 0.6180339887498949 + 0.1 * l, 1);
+                    V x(sqrtf(1 - u * u * u * u) * cosf(phi), sqrtf(1 - u * u * u * u) * sinf(phi), u * u);
+                    if (kind) {
+                        const float t = sqrtf(u / fmaxf(1 - u, 1e-12f));
+                        V h = normalize_0(V(a * t * cosf(phi), a * t * sinf(phi), 1));
+                        if (dotv(d, h) < 0) h = -h;
+                        x = normalize_0(h * V(2 * dotv(d, h)) - d);
+                    }
+                    if (x.z <= 0) continue;
+                    const V sum = d + x, h = normalize_0(sum);
+                    const double hx = h.x / a, hy = h.y / a, hk = hx * hx + hy * hy + double(h.z) * h.z;
+                    const double D = 2 * fabs(h.z) / (6.283185307179586 * a * a * hk * hk);
+                    const double q = (1 / (12.566370614359172 * sqrt(fabs(x.z))) + (dotv(sum, d) > 0 ? D / (4 * dotv(d, h)) : 0)) * 1024;
+                    float density;
+                    pass += closuresBSDF(V(-d.x, -d.y, -d.z), x, n, 0, 2, 0, false, hash(l * 2048 + kind * 1024 + i), &density).x / q;
+                }
+                seen += pass / 16, seen2 += pass * pass / 16;
+            }
+            const double se = sqrt(fmax(seen2 - seen * seen, 0) / 16);
+            over_err = fmax(over_err, seen - (1 + 1.0 / (1 << 22)) - 5 * se);
+            low = fmin(low, seen + 5 * se), high = fmax(high, seen);
+        }
+        const bool mix_ok = worst_rec < 1e-4 && (k == 2 || (low >= 1 - 0.5 * 0.0043 && over_err <= 0));
+        if (k == 2) printf("%s: reciprocity %.2e%s\n", label, worst_rec, mix_ok ? "" : "  FAILED");
+        else printf("%s: reciprocity %.2e, white high %.5f%s\n", label, worst_rec, high, mix_ok ? "" : "  FAILED");
+        ok = mix_ok && ok;
+    }
     // Rough glass mixed with itself takes as much of a light sample no sampled ray competes with as rough glass alone
     MIX[0] = MIX[1] = Material{ONE, ZERO, 0.8f, 0, 1, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO}, WEIGHTS[0] = 0.6f, WEIGHTS[1] = 0.4f;
     double off = 0, onward = 0, whole = 0;
