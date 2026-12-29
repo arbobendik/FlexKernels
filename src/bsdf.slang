@@ -152,26 +152,6 @@ struct HalfTerms {
 }
 
 // Tangent and roughness along tangent and bitangent, 0 when isotropic
-// The coat at one microfacet coat_h: its own weight, and what it leaves each lobe under it
-struct CoatLayer {
-    float3 coat;
-    float3 gloss;
-    float3 metal;
-    float3 diffuse;
-    float3 through;
-    float3 down;
-}
-
-// The coat's values at a vertex: its normal on n's side (the shading normal where coat_normal is 0), alpha_c =
-// coat_roughness^2 and its index max(coat_ior, 1.01); zero without coat
-__extern_cpp public struct CoatFrame {
-    __extern_cpp public float3 normal;
-    __extern_cpp public float alpha;
-    __extern_cpp public float ior;
-    // What its inner face returns of a diffuse base's light
-    __extern_cpp public float inner;
-}
-
 __extern_cpp public struct AnisotropicFrame {
     __extern_cpp public float3 tangent;
     __extern_cpp public float2 alphas;
@@ -937,26 +917,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return facing(select(n, normalize(material.coat_normal), dot(material.coat_normal, material.coat_normal) > 0.0f), n);
 }
 
-// Without what its inner face returns, which the weights alone read
-[ForceInline] func coatFace(HELD_MAT material: Material, n: float3) -> CoatFrame {
-    var frame: CoatFrame = CoatFrame(float3(0.0f), 0.0f, 0.0f, 0.0f);
-    if (coatUsed() && material.coat > 0.0f) {
-        let given: bool = dot(material.coat_normal, material.coat_normal) > 0.0f;
-        var n_c: float3 = n;
-        if (given) {
-            n_c = normalize(material.coat_normal);
-        }
-        let ior: float = max(material.coat_ior, 1.01f);
-        frame = CoatFrame(facing(n_c, n), material.coat_roughness * material.coat_roughness, ior, 0.0f);
-    }
-    return frame;
-}
-[CudaDeviceExport] public func coatFrame(material: Material, n: float3) -> CoatFrame {
-    var frame: CoatFrame = coatFace(material, n);
-    if (coatUsed() && material.coat > 0.0f) frame.inner = coatInner(frame.ior);
-    return frame;
-}
-
 // A layer returns r of the light on it, of which what lies above passes o and sends the rest back to it:
 // out = r * o * A, below = (1 - r) * A, A = sum_k (r * (1 - o))^k = 1 / (1 - r * (1 - o)), out + below = 1
 [ForceInline] func layerAgain(r: float3, o: float3) -> float3 {
@@ -1136,11 +1096,6 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     let m: float = 0.5f * (alphas.x + alphas.y);
     let s: float = min(m * sqrt(alphas.x * alphas.y), 1.0f) * (0.3f + mu * (4.0f + 12.0f * mu));
     return a + (m - a) * s / (1.0f + s);
-}
-
-// sqrt(F0) of a coat
-[ForceInline] func coatR(coat_frame: CoatFrame) -> float {
-    return (coat_frame.ior - 1.0f) / (coat_frame.ior + 1.0f);
 }
 
 // The light at cosine mu that a sheen or a velvet passes
@@ -1784,22 +1739,6 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 }
 #endif
 
-// The light the coat's microfacet coat_h returns
-// l_c = reflect(in_dir, coat_h), n = max(coat_ior, 1.01)
-// f_c = F(v_dot_h_c, 1, n) * G1_c_l, 0 where l_c falls below n_c
-// Behind, eta_i > eta_o, the coat's inner face: f_c = F(cos_c, n, 1) * G1_c_l
-// sin_c = eta_i / n * sqrt(1 - v_dot_h_c^2), cos_c = sqrt(1 - sin_c^2)
-[CudaDeviceExport] public func coatFresnel(in_dir: float3, v: float3, coat_h: float3, coat_frame: CoatFrame,
-    eta_i: float, behind: bool) -> float {
-    let n: float = coat_frame.ior;
-    let n_dot_l_c: float = dot(coat_frame.normal, reflect(in_dir, coat_h));
-    let v_dot_h_c: float = abs(dot(v, coat_h));
-    let sin_c: float = eta_i / n * sqrt(max(1.0f - v_dot_h_c * v_dot_h_c, 0.0f));
-    let cos_c: float = sqrt(max(1.0f - sin_c * sin_c, 0.0f));
-    return select(0.0f, fresnel(select(v_dot_h_c, cos_c, behind), select(1.0f, n, behind), select(n, 1.0f, behind))
-        * smithG1(coat_frame.alpha, n_dot_l_c), n_dot_l_c > 0.0f);
-}
-
 // A metal's F averaged over the cosine-weighted hemisphere, F_metal as facetWeights reflects it
 // F = 2 * integral_0^1 mu * F_metal(mu) dmu, 2 * integral_0^1 mu * (1 - mu)^5 dmu = 2 * B(2, 6) = 1 / 21
 // 2 * integral_0^1 mu * g(mu) dmu = 2 * B(3, 7) * 7^7 / 6^6 = 823543 / 5878656
@@ -1854,44 +1793,6 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     return (metalFresnelOf(albedo, tint, v_dot_h) + exp(METAL_SCALE.x * a) * Q * Q / (2.0f - smithG1(a, c1)) * lo / c1
         * metalFresnelOf(albedo, tint, 0.5f * sqrt(t2 + d2)) * metalFresnelOf(albedo, tint, min(c1, 1.0f))
         + round.y * metalShare(round.x, ln) * f_half * f_half) / max(gv + G1_l - gv * G1_l, LEAST_NORMAL);
-}
-
-// What the coat's inner face of IOR n returns of the base's diffuse light
-// R_e = 2 * integral_0^1 F(x, 1, n) * x dx
-//     = 1/2 + (n - 1)(3n + 1) / (6 (n + 1)^2) + n^2 (n^2 - 1)^2 / (n^2 + 1)^3 * ln((n - 1) / (n + 1))
-//       - 2 n^3 (n^2 + 2n - 1) / ((n^2 + 1)(n^4 - 1)) + 8 n^4 (n^4 + 1) / ((n^2 + 1)(n^4 - 1)^2) * ln(n)
-// R_i = 1 - (1 - R_e) / n^2
-[ForceInline] func coatInner(n: float) -> float {
-    let n2: float = n * n;
-    let n4: float = n2 * n2;
-    let r_e: float = 0.5f + (n - 1.0f) * (3.0f * n + 1.0f) / (6.0f * (n + 1.0f) * (n + 1.0f))
-        + n2 * (n2 - 1.0f) * (n2 - 1.0f) / ((n2 + 1.0f) * (n2 + 1.0f) * (n2 + 1.0f))
-        * log((n - 1.0f) / (n + 1.0f))
-        - 2.0f * n2 * n * (n2 + 2.0f * n - 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f))
-        + 8.0f * n4 * (n4 + 1.0f) / ((n2 + 1.0f) * (n4 - 1.0f) * (n4 - 1.0f)) * log(n);
-    return 1.0f - (1.0f - r_e) / n2;
-}
-
-// What a diffuse under a coat returns of even light
-[ForceInline] func coatDiffuse(material: Material) -> float3 {
-    var diffuse: float3 = material.albedo;
-#ifdef FK_TOON
-    // Rough: of even light albedo * (1 - lost) / (1 - albedo * lost), roughDiffuse's cosine mean
-    if (roughDiffuseUsed() && material.diffuse_roughness > 0.0f) {
-        let lost: float = roughLost(material.diffuse_roughness);
-        diffuse *= (1.0f - lost) / (1.0f - roughColor(material) * lost);
-    }
-#endif
-    return diffuse;
-}
-
-// A base's light between it and the coat, summed over its bounces: it crosses the coat in, is returned by base, R_i of that by
-// the coat's inner face, across the coat and back each time, and leaves across it
-// series = coat_tint * sum_k (base * R_i * coat_tint^2)^k * (1 - R_i) * coat_tint, k = 0 -> inf
-// => series = coat_tint^2 * (1 - R_i) / (1 - coat_tint^2 * base * R_i)
-[ForceInline] func coatSeries(coat_frame: CoatFrame, material: Material, base: float3) -> float3 {
-    let tint2: float3 = material.coat_tint * material.coat_tint;
-    return tint2 * (1.0f - coat_frame.inner) / (1.0f - tint2 * base * coat_frame.inner);
 }
 
 // A coat of weight w covers the share w of the surface: at a vertex by that chance
