@@ -200,7 +200,27 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
 [noinline] func bdptTerms(HELD surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3x3 {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    if (bdptRelief() && reliefStops(faced, out_dir)) return float3x3(0.0f);
+    var f: float3x3 = float3x3(0.0f);
+    var covered: bool = false;
+    if (coatUsed()) {
+        var material: Material = faced.material;
+        var total: float = 1.0f;
+        if (fullTarget() && surfaceClosureCount(faced) >= 2u) {
+            let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
+                surfaceClosureCount(faced), wavelength, faced.random_state);
+            material = picked.material;
+            total = picked.total;
+        }
+        covered = total > 0.0f && coatCovers(material, faced.random_state);
+        if (covered) {
+            let to: Toward[2] = {Toward(out_dir, 1.0f, false, false, float3(0.0f)), Toward(out_dir, 0.0f, false, false, float3(0.0f))};
+            var c_lit: float3x3[2];
+            var coat_flags: uint;
+            coatOn(faced, material, in_dir, wavelength, uint2(0u), to, c_lit, coat_flags, false, 1u);
+            f = c_lit[0] * total;
+        }
+    }
+    if ((covered && !(fullTarget() && surfaceClosureCount(faced) >= 2u)) || (bdptRelief() && reliefStops(faced, out_dir))) return f;
     let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
     var terms: float3[6];
     var pdfs: float[6];
@@ -216,7 +236,6 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
         for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
         metalGlossy(faced.material, terms, pdfs);
     }
-    var f: float3x3 = float3x3(0.0f);
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) f[bdptSlotKind(i, refracted)] += terms[i];
     }
@@ -224,11 +243,66 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
 }
 
 // A material's MIS densities toward out_dir by the kind of bounce: its lobes' with the pair's own half vector as the
-// facets, the coat's the reflective one, 0 for delta lobes
+// facets, a coat's mirror and refracted underlay summed by its share, 0 for delta lobes
 // One function in SPIR-V, as passWalk: copied into 92 calls it made most of the program
 [noinline] func bdptLobesDensity<S: IScene>(scene: S, in_dir: float3, out_dir: float3, n: float3, HELD material: Material,
-    eta: float2, refracted: bool, aim: float4 = float4(0.0f)) -> float3 {
+    eta: float2, refracted: bool, aim: float4 = float4(0.0f), gn: float3 = float3(0.0f)) -> float3 {
     let n_i: float3 = select(n, - n, dot(n, in_dir) > 0.0f);
+    if (coatUsed() && material.coat > 0.0f) {
+        let ior: float = max(material.coat_ior, 1.0f);
+        let thick: bool = material.transmission > 0.0f && !isThin(material);
+        let g_n: float3 = select(n, gn, any(gn != float3(0.0f)));
+        let in_glass: bool = thick && dot(g_n, in_dir) > 0.0f;
+        let out_air: bool = select(dot(n_i, out_dir) > 0.0f, dot(g_n, out_dir) > 0.0f, thick);
+        let n_air: float3 = select(n_i, - n_i, in_glass);
+        let n_c0: float3 = select(n_air, coatNormal(material, n_air), ior > 1.0f);
+        let over: float3 = 2.0f * dot(n_c0, n_air) * n_air;
+        let own_groove: bool = ior > 1.0f && dot(material.coat_normal, material.coat_normal) > 0.0f && dot(over, over) < 4.0f * (1.0f - BIAS);
+        let sides: uint = select(1u, 2u, own_groove);
+        var lobes: float3 = float3(0.0f);
+        var throughputs: float3[6];
+        var pdfs: float[6];
+        if (!in_glass) for (var s: uint = 0u; s < sides; s++) {
+            let n_c: float3 = select(n_c0, over - n_c0, s == 1u);
+            lobes.y += select(1.0f, 0.5f, own_groove) * material.coat
+                * coatMirror(- in_dir, out_dir, n_c, material.coat_roughness * material.coat_roughness, ior);
+        }
+        let both: bool = (material.transmission > 0.0f && isThin(material)) || (!(material.transmission > 0.0f) && isTranslucent(material));
+        for (var p: uint = 0u; p < 2u; p++) {
+            let w: float = select(material.coat, 1.0f - material.coat, p == 1u);
+            if (!(w > 0.0f) || (refracted && !(material.transmission > 0.0f || isTranslucent(material)))) continue;
+            let n_in: uint = select(1u, sides, p == 0u && !in_glass);
+            let flip_out: bool = both && dot(n_i, out_dir) < 0.0f;
+            let coat_out: bool = p == 0u && (out_air || flip_out);
+            let n_out: uint = select(1u, sides, coat_out);
+            let share_s: float = w / float(n_in * n_out);
+            let n_g: float = max(eta.x, eta.y);
+            let net_eta: float2 = select(eta, select(float2(1.0f, n_g), float2(n_g, 1.0f), in_glass), thick);
+            let eta_b: float2 = select(eta, select(net_eta, select(float2(ior, n_g), float2(n_g, ior), in_glass), refracted || !in_glass), p == 0u && thick);
+            var mat_b: Material = material;
+            if (p == 0u && thick && mat_b.roughness > 0.0f && material.coat_roughness > 0.0f)
+                mat_b.roughness = min(1.0f, sqrt(mat_b.roughness * mat_b.roughness + material.coat_roughness * material.coat_roughness));
+            for (var si: uint = 0u; si < n_in; si++) {
+                let n_ci: float3 = select(n_c0, over - n_c0, si == 1u);
+                if (p == 0u && !in_glass && !(dot(n_ci, in_dir) < 0.0f)) continue;
+                let x: float3 = select(refract(in_dir, n_ci, 1.0f / ior), in_dir, p == 1u || in_glass);
+                if (dot(x, x) == 0.0f || (p == 0u && !in_glass && !(dot(n_air, x) < 0.0f))) continue;
+                for (var so: uint = 0u; so < n_out; so++) {
+                    let n_co: float3 = select(n_c0, over - n_c0, so == 1u) * select(1.0f, -1.0f, flip_out);
+                    if (coat_out && !(dot(n_co, out_dir) > 0.0f)) continue;
+                    let y: float3 = select(- refract(- out_dir, n_co, 1.0f / ior), out_dir, !coat_out);
+                    let n_out_air: float3 = n_air * select(1.0f, -1.0f, flip_out);
+                    if (dot(y, y) == 0.0f || (coat_out && !(dot(n_out_air, y) > 0.0f))) continue;
+                    let flux: float = select(1.0f, coatFlux(n_out_air, ior, y, out_dir), coat_out);
+                    let h_xy: float3 = select(reflectedHalf(x, y), crossedHalf(- x, y, n_i, eta_b.x, eta_b.y, mat_b), refracted);
+                    BSDF(x, y, n, mat_b, eta_b.x, eta_b.y, refracted, facetsAt(x, n_i, h_xy, float3(0.0f), mat_b, coatFace(mat_b, n_i)), 0u, throughputs, pdfs);
+                    metalGlossy(mat_b, throughputs, pdfs);
+                    for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) lobes[bdptSlotKind(i, refracted)] += share_s * pdfs[i] * flux;
+                }
+            }
+        }
+        return max(lobes, float3(BDPT_LEAST_DENSITY));
+    }
     let h: float3 = select(reflectedHalf(in_dir, out_dir), crossedHalf(- in_dir, out_dir, n_i, eta.x, eta.y, material),
         refracted);
     let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted),
@@ -269,7 +343,8 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
 [noinline] func bdptOnward(HELD surface: Surface, in_dir: float3, out_dir: float3, wavelength: float, direct: float) -> float3 {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    if (bdptRelief() && reliefStops(faced, out_dir)) return float3(0.0f);
+    if ((!(fullTarget() && surfaceClosureCount(faced) >= 2u) && coatCovers(faced.material, faced.random_state))
+        || (bdptRelief() && reliefStops(faced, out_dir))) return float3(0.0f);
     let refracted: bool = dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, out_dir) <= 0.0f;
     return facetsToward(in_dir, out_dir, faced, wavelength, eta, refracted,
         pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength),
@@ -296,7 +371,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     let count: uint = surfaceClosureCount(faced);
     if (!(fullTarget() && count >= 2u)) {
         return bdptLobesDensity(scene, in_dir, out_dir, faced.smooth_n, faced.material,
-            wavelengthEta(faced.material, dot(faced.smooth_n, - in_dir), wavelength), refracted, aim);
+            wavelengthEta(faced.material, dot(faced.smooth_n, - in_dir), wavelength), refracted, aim, faced.geometry_n);
     }
     let offset: uint = surfaceClosureOffset(faced);
     var total: float = 0.0f;
@@ -307,7 +382,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
         total += weight;
         // Each closure refracts by its own IOR
         let eta: float2 = wavelengthEta(closure, dot(faced.smooth_n, - in_dir), wavelength);
-        density += weight * bdptLobesDensity(scene, in_dir, out_dir, faced.smooth_n, closure, eta, refracted);
+        density += weight * bdptLobesDensity(scene, in_dir, out_dir, faced.smooth_n, closure, eta, refracted, float4(0.0f), faced.geometry_n);
     }
     return select(float3(0.0f), density / total, total > 0.0f);
 }
@@ -1531,7 +1606,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                     direct) * light.radiance * bdptStrategy(1.0f, 2u);
             }
         }
-        if (bdptRelief() && !medium) color += beta * bdptBounced(surface, in_dir, light.dir, hero, light.density)
+        if ((bdptRelief() || coatUsed()) && !medium) color += beta * bdptBounced(surface, in_dir, light.dir, hero, light.density)
             * light.radiance * bdptStrategy(1.0f, 2u);
     }
     // The sky's sample by its CDF, the path tracer's at a surface
@@ -1545,13 +1620,13 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
         if (hair) f = bdptHair(scene, surface, in_dir, dir, forward);
         else f = bdptVertexTerms(surface, medium, g, in_dir, dir, hero);
         var bounced: float3 = float3(0.0f);
-        if (bdptRelief() && !medium && pdf > 0.0f) bounced = bdptBounced(surface, in_dir, dir, hero, pdf);
+        if ((bdptRelief() || coatUsed()) && !medium && pdf > 0.0f) bounced = bdptBounced(surface, in_dir, dir, hero, pdf);
         var radiance: float3 = float3(0.0f);
         var onward: float3 = float3(0.0f);
         if (roughGlassUsed() && !medium && !hair && pdf > 0.0f) onward = bdptOnward(surface, in_dir, dir, hero, pdf);
         if (pdf > 0.0f && (any(f[0] != float3(0.0f)) || any(f[1] != float3(0.0f)) || any(f[2] != float3(0.0f))
             || (roughGlassUsed() && any(onward != float3(0.0f)))
-            || (bdptRelief() && any(bounced != float3(0.0f))))) {
+            || ((bdptRelief() || coatUsed()) && any(bounced != float3(0.0f))))) {
             let inside: bool = is_inside != wrongSide(is_inside, false, dir, surface.geometry_n);
             let front: bool = dot(context.side, dir) > 0.0f;
             var left: Hit = noHit();
@@ -1607,11 +1682,13 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                 if (scene.worldReadsPath()) onward *= bdptWorld(scene, dir, b, select(1u, 2u, far), bdptCrossing(surface));
                 color += beta * onward * radiance / pdf * bdptStrategy(1.0f, 2u);
             }
-            if (bdptRelief() && any(bounced != float3(0.0f))) {
+            if ((bdptRelief() || coatUsed()) && any(bounced != float3(0.0f))) {
                 if (scene.worldReadsPath()) {
-                    let glossy: float3 = bdptBounced(surface, in_dir, dir, hero, pdf, 1u);
-                    bounced = (bounced - glossy) * bdptWorld(scene, dir, b, 0u, bdptCrossing(surface))
-                        + glossy * bdptWorld(scene, dir, b, 1u, bdptCrossing(surface));
+                    let glossy: float3 = bdptBounced(surface, in_dir, dir, hero, pdf, 5u);
+                    let trans: float3 = bdptBounced(surface, in_dir, dir, hero, pdf, 3u);
+                    bounced = max(bounced - glossy - trans, float3(0.0f)) * bdptWorld(scene, dir, b, 0u, bdptCrossing(surface))
+                        + glossy * bdptWorld(scene, dir, b, 1u, bdptCrossing(surface))
+                        + trans * bdptWorld(scene, dir, b, 2u, bdptCrossing(surface));
                 }
                 color += beta * bounced * radiance / pdf * bdptStrategy(1.0f, 2u);
             }
@@ -2061,10 +2138,17 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             facets = pathFacets(in_dir, joining.surface.smooth_n, material, joining.surface.random_state, hero);
         }
         var sampled: SampleBSDF = SampleBSDF();
-        if (total > 0.0f) sampled = sampleBSDF(in_dir, joining.surface.smooth_n, material, eta.x, eta.y, facets,
+        let coated: bool = total > 0.0f && coatCovers(material, joining.surface.random_state);
+        var coat_flags: uint = 0u;
+        if (coated) {
+            let none: Toward[2] = {};
+            var drop: float3x3[2];
+            sampled = coatOn(joining.surface, material, in_dir, hero, uint2(0u), none, drop, coat_flags);
+            sampled.pdf = abs(sampled.pdf);
+        } else if (total > 0.0f) sampled = sampleBSDF(in_dir, joining.surface.smooth_n, material, eta.x, eta.y, facets,
             joining.surface.random_state, float2(0.0f));
         let coplanar: bool = scene.mediaUsed() && isCoplanar(cop, hit.distance, raw_gn);
-        if (total > 0.0f && sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
+        if (!coated && total > 0.0f && sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass, no vertex, as the path tracer's
             if (bdptPassed(prev_delta, counts, limits)) {
                 finished = true;
@@ -2132,7 +2216,16 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         var unsolved: bool = false;  // Whether its ray leaves by a way no SMS solution takes
         var aimed_here: bool = false;
         var grooved: bool = false;
-        if (t + 1u <= last && total > 0.0f && bdptRelief() && reliefStops(joining.surface, sampled.unit_direction)) {
+        if (t + 1u <= last && total > 0.0f && coated && (coat_flags & 8u) != 0u) {
+            bounced = sampled.pdf;
+            if (fullTarget() && surfaceClosureCount(joining.surface) >= 2u) bounced *= closureShare(surfaceClosureOffset(joining.surface),
+                surfaceClosureCount(joining.surface), joining.surface.random_state, total);
+            sampled.pdf = 0.0f;
+            zero_dvc = true;
+            unsolved = true;
+            grooved = true;
+        }
+        if (t + 1u <= last && total > 0.0f && bdptRelief() && !coated && reliefStops(joining.surface, sampled.unit_direction)) {
             sampled.throughput *= total;
             total = 1.0f;
             var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
@@ -2143,7 +2236,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             unsolved = true;
             grooved = true;
         }
-        if (t + 1u <= last && total > 0.0f && scene.aimUsed() && surface_aim.w > 0.0f
+        if (t + 1u <= last && total > 0.0f && scene.aimUsed() && !coated && surface_aim.w > 0.0f
             && dot(surface_aim.xyz, joining.surface.smooth_n) * dot(joining.surface.smooth_n, - in_dir) > 0.0f) {
             let u: float = draw(address, NOISE_AIM).value / scene.aimShare();
             var toward: float3 = sampled.unit_direction;
@@ -2212,7 +2305,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             shift_pending = true; shift_first = 0.0f; shift_scale = select(cos_out, 0.0f, zero_dvc);
             dvcm = 0.0f;
         }
-        if ((roughGlassUsed() || bdptRelief()) && bounced > 0.0f) {
+        if ((roughGlassUsed() || bdptRelief() || coatUsed()) && bounced > 0.0f) {
             dvcm = 1.0f / max(bounced, LEAST_NORMAL);
             apart = true;
         }
@@ -2234,7 +2327,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 || sampled.lobe == LOBE_METAL;
             let roughness: float = select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT);
             let refracting: bool = material.transmission > 0.0f && material.ior != 1.0f;
-            if (unsolved || bounced > 0.0f) manifold_state = 0u;
+            if (unsolved || bounced > 0.0f || (coatUsed() && coated && ((coat_flags & 1u) != 0u || mixed))) manifold_state = 0u;
             else if (at_caster) {
                 if (manifold_state >= 1u && manifold_state <= MANIFOLD_CHAIN && material.roughness == 0.0f
                     && sampled.lobe == select(LOBE_REFLECT, LOBE_REFRACT, refracting)) {
