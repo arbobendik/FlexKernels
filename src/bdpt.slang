@@ -280,7 +280,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
                     if (dot(y, y) == 0.0f) continue;
                     let flux: float = select(1.0f, coatFlux(n_co, ior, y, out_dir), p == 0u && dot(n_i, out_dir) > 0.0f);
                     let h_xy: float3 = select(reflectedHalf(x, y), crossedHalf(- x, y, n_i, eta.x, eta.y, material), refracted);
-                    BSDF(x, y, n, material, eta.x, eta.y, refracted, facetsAt(x, n_i, h_xy, float3(0.0f), material, coatFace(material, n_i)), 0u, throughputs, pdfs);
+                    BSDF(x, y, n, material, eta.x, eta.y, refracted, facetsAt(x, n_i, h_xy, material), 0u, throughputs, pdfs);
                     metalGlossy(material, throughputs, pdfs);
                     for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) lobes[bdptSlotKind(i, refracted)] += share_s * pdfs[i] * flux;
                 }
@@ -290,13 +290,10 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     }
     let h: float3 = select(reflectedHalf(in_dir, out_dir), crossedHalf(- in_dir, out_dir, n_i, eta.x, eta.y, material),
         refracted);
-    let coat_h: float3 = select(float3(0.0f), select(h, n_i, refracted),
-        dot(coatFrame(material, n_i).normal, in_dir) < 0.0f);
     // Rough glass's facets stand by one number at every vertex, alike for all strategies
     var throughputs: float3[6];
     var pdfs: float[6];
-    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, facetsAt(in_dir, n_i, h, coat_h, material,
-        coatFace(material, n_i)), 0u, throughputs, pdfs);
+    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, facetsAt(in_dir, n_i, h, material), 0u, throughputs, pdfs);
     let aiming: bool = scene.aimUsed() && aim.w > 0.0f && !refracted && dot(aim.xyz, n) * dot(n, - in_dir) > 0.0f;
     if (aiming) for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) throughputs[i] *= pdfs[i];
     metalGlossy(material, throughputs, pdfs);
@@ -1177,8 +1174,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
             let n_i: float3 = faced.smooth_n * sign(dot(faced.smooth_n, v));
             let facets: Facets = drawFacets(in_dir, faced.smooth_n, closure, state);
             if (!coatCovers(closure, state)) passing += weight * lobeWeights(in_dir, v, n_i, facets, facets.h,
-                facets.coat_h, anisotropicFrame(closure, n_i), sheenProfile(v, n_i, closure), coatFrame(closure, n_i),
-                closure, 1.0f, 1.0f).p_refract;
+                anisotropicFrame(closure, n_i), sheenProfile(v, n_i, closure), closure, 1.0f, 1.0f).p_refract;
         }
     }
     // Exactly 1 where none passes, under fast math too
