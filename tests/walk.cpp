@@ -1795,6 +1795,78 @@ static void coated(int& failed) {
             printf("coated tinted groove reciprocity ch%d: %.5f vs %.5f (%.2f SE)%s\n", k, av, al, (av - al) / se, ok ? "" : "  FAILED");
         }
     }
+    {   // Full walkPaths furnace on bumped coated glass (1.5/c2.0), bumped leaning coat, and shared-groove coat+sheen
+        sky = 1, lamp_radius = lamp_glow = 0, lamp_sampled = false, closure_count = 0, bounces = 32, cdf = true, summing = true, resampled = false;
+        bumps = 20.0f / 57.29578f;
+        for (const int k : {0, 1, 2}) {
+            Material m = k == 0 ? mk(0.3f, 0, 0.3f, 1.5f) : mk(0.3f, 0, 1, 1);
+            if (k == 0) m.transmission = 1, m.specular_level = 1, m.coat_ior = 2.0f;
+            else if (k == 1) m.coat_normal = V(0.5f, 0, 0.8660254f);
+            else m.sheen = ONE, m.sheen_roughness = 0.3f;
+            scene = {{ZERO, 1, false, m, 1, false, Medium{ZERO, ZERO}}};
+            const char* label = k == 0 ? "bumped coated glass 1.5/c2" : k == 1 ? "bumped leaning coat" : "bumped coat+sheen";
+            furnace(label, V(0, 0, 3), ZERO, 0.33f, 1, failed);
+        }
+        bumps = 0;
+    }
+    fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
+    for (const int order : {0, 1}) {
+        closure_mats[order] = lambert(0.8f, 0), closure_mats[1 - order] = mk(0.3f, 1, 0.3f);
+        closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+        sky = 0, cdf = false, bounces = 4, lamp_radius = 0.8f, lamp_glow = 5, summing = true, resampled = false;
+        scene = {{ZERO, 1, false, closure_mats[0], 1, false, Medium{ZERO, ZERO}}};
+        double lit[2], lse[2];
+        for (const bool drawn : {false, true}) lamp_sampled = drawn, lit[drawn] = furnace("  ", V(2, 2, 0), ZERO, 0.2f, NAN, failed), lse[drawn] = furnace_se;
+        const bool mix_ok = lit[0] > 0 && fabs(lit[0] - lit[1]) < 4 * hypot(lse[0], lse[1]);
+        failed += !mix_ok;
+        printf("coated mix order %d MIS before a lamp: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", order, lit[1], lse[1], lit[0], lse[0], mix_ok ? "" : "  FAILED");
+    }
+    // Rough coat (r=1, ior=2) over black diffuse: residual macronormal mirror keeps pdf=0 so sky MIS matches unsampled
+    {   sky = 1, lamp_radius = lamp_glow = 0, lamp_sampled = false, closure_count = 0, bounces = 1, summing = true, resampled = false;
+        Material m = lambert(0, 0); m.coat = 1, m.coat_roughness = 1.0f, m.coat_ior = 2.0f, m.coat_tint = ONE;
+        scene = {{ZERO, 1, false, m, 1, false, Medium{ZERO, ZERO}}};
+        double got[2], gse[2];
+        for (const bool drawn : {false, true}) cdf = drawn, got[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed), gse[drawn] = furnace_se;
+        const bool ok = got[0] > 0.05 && fabs(got[0] - got[1]) < 4 * hypot(gse[0], gse[1]) + 0.002;
+        failed += !ok;
+        printf("rough coat r=1 residual sky MIS: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", got[1], gse[1], got[0], gse[0], ok ? "" : "  FAILED");
+    }
+    // ReSTIR self-replay on coated+sheen and coated glass: outer sheen & glass-interior exits marked bounced
+    for (const int kind : {0, 1}) {
+        sky = 1, lamp_radius = lamp_glow = 0, lamp_sampled = false, closure_count = 0, bounces = 16, cdf = true, summing = false, resampled = true;
+        Material m = kind == 0 ? mk(0.3f, 0, 1, 1) : mk(0.3f, 0, 0.3f, 1.5f);
+        if (kind == 0) m.sheen = ONE, m.sheen_roughness = 0.3f;
+        else m.transmission = 1, m.specular_level = 1, m.coat_ior = 2.0f;
+        scene = {{ZERO, 1, false, m, 1, false, Medium{ZERO, ZERO}}};
+        std::vector<std::pair<Domain, Reservoir>> kept;
+        keeping = &kept;
+        const double mean = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+        keeping = nullptr;
+        const int bad = misreplayed(kept);
+        const bool ok = !kept.empty() && bad == 0 && fabs(mean - 1) < 0.02;
+        failed += !ok;
+        printf("coated ReSTIR replay (%s): mean=%.4f, %d/%zu differ%s\n", kind ? "glass 1.5/c2.0" : "sheen", mean, bad, kept.size(), ok ? "" : "  FAILED");
+    }
+    bounces = 4, summing = true, resampled = false;
+    sky = 1, lamp_radius = lamp_glow = 0, lamp_sampled = false, closure_count = 0, lobe_world = true;
+    scene = {{ZERO, 1, false, mk(0.3f, 0, 1, 1), 1, false, Medium{ZERO, ZERO}}};
+    double by[2], bse[2];
+    for (const bool drawn : {false, true}) cdf = drawn, by[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed), bse[drawn] = furnace_se;
+    const bool sky_ok = by[0] > 0 && fabs(by[0] - by[1]) < 4 * hypot(bse[0], bse[1]) + 0.001;
+    failed += !sky_ok;
+    printf("coated matte, a world by the ray's kind: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", by[1], bse[1], by[0], bse[0], sky_ok ? "" : "  FAILED");
+    lobe_world = false, veils = true, cdf = true;
+    double v_got[2], v_se[2];
+    for (const bool drawn : {false, true}) {
+        cdf = drawn;
+        scene = {{ZERO, 1, false, mk(0.3f, 1, 0.3f), 1, false, Medium{ZERO, ZERO}}, {ZERO, 5, false, lambert(0, 0), 1, false, Medium{ZERO, ZERO}}};
+        scene[1].veiled = 2u, scene[1].unshadowed = true;
+        v_got[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed), v_se[drawn] = furnace_se;
+    }
+    const bool veil_ok = v_got[0] > 0.5 && fabs(v_got[0] - v_got[1]) < 4 * hypot(v_se[0], v_se[1]) + 0.002;
+    failed += !veil_ok;
+    printf("coated metal, shell hidden from glossy: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", v_got[1], v_se[1], v_got[0], v_se[0], veil_ok ? "" : "  FAILED");
+    veils = summing = resampled = false, cdf = true, bounces = 64;
 }
 
 static void thinGlass(int& failed) {
