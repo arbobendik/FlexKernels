@@ -2093,6 +2093,22 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     ray.refracted = crossed;
     return ray;
 }
+// Sheen over a ray leaving a coat: true if scattered back down into it
+[ForceInline] func sheenBack(inout ray: SampleBSDF, m_s: float3, material: Material, state: uint) -> bool {
+    let sp: SheenProfile = sheenProfile(ray.unit_direction, m_s, material);
+    let p: float = min(rgb_to_greyscale(material.sheen) * sp.albedo, 1.0f);
+    if (pcg(stream(state, STREAM_COAT + 8u)).value < p) {
+        var sw: Weights = {};
+        sw.sheen = material.sheen * sp.most;
+        sw.p_sheen_velvet = max(p, LEAST_NORMAL);
+        let back: SampleBSDF = sheenVelvetSample(ray.unit_direction, m_s, dot(m_s, ray.unit_direction), material, sw, stream(state, STREAM_COAT + 9u));
+        ray.unit_direction = negate(back.unit_direction);
+        ray.throughput *= back.throughput;
+        return true;
+    }
+    ray.throughput *= (1.0f - material.sheen * sp.albedo) / max(1.0f - p, LEAST_NORMAL);
+    return false;
+}
 // Drawn-crossing walk between air (n=1), optional sheen, coat dielectric (n=ior, tint^(1/(2 |n_t.d|)) per crossing), and bare base:
 // m, G, g, over, c always face air; flux ratio |over.l| / (n^2 |over.y|) converts base exit density to air solid angle, preserving
 // reciprocity and energy across coat/base bounces and grooves; lit[k] holds NEE/sky by bounce kind (rows 0 diffuse, 1 glossy, 2 trans)
@@ -2108,6 +2124,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     let leaf: bool = isTranslucent(bare);
     let ior: float = max(material.coat_ior, 1.0f);
     let alpha_c: float = material.coat_roughness * material.coat_roughness;
+    let sheened: bool = sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f;
     let grooved: bool = surfaceGroove(surface) > 0.0f;
     let own: bool = dot(material.coat_normal, material.coat_normal) > 0.0f;
     let started_in: bool = glass && !thin && dot(in_dir, surface.geometry_n) > 0.0f;
@@ -2131,6 +2148,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     var drop_other: bool;
     var within: bool = started_in;
     var in_glass: bool = started_in;
+    var above_sheen: bool = sheened && !started_in;
     var out_side: float = 1.0f;
     var crossed: bool = false;
     var first_delta: bool = false;
@@ -2139,9 +2157,50 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
         let c: float3 = select(m, n_c, own);
         let over: float3 = select(2.0f * m, 2.0f * dot(n_c, g) * g, own);
+        let m_s: float3 = select(m, g, own);
         let n_t: float3 = select(m, g, own);
         state = pcg(state).state;
         if (!within) {
+            if (above_sheen) {
+                above_sheen = false;
+                let w: float3 = negate(ray.unit_direction);
+                let sp: SheenProfile = sheenProfile(w, m_s, material);
+                let p_s: float = min(rgb_to_greyscale(material.sheen) * sp.albedo, 1.0f);
+                var sw: Weights = {};
+                sw.sheen = material.sheen * sp.most;
+                sw.p_sheen_velvet = max(p_s, LEAST_NORMAL);
+                [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
+                    let h: uint = select(hidden.x, hidden.y, k == 1u);
+                    if (!(to[k].density > 0.0f) || (!own && reliefAhead(m, G, height, to[k].l) > 0.0f) || ((h >> (BOUNCE_DIFFUSE / 6u)) & 1u) != 0u) continue;
+                    let m_l: float = dot(m_s, to[k].l);
+                    let m_w: float = dot(m_s, w);
+                    if (!(m_l > 0.0f && m_w > 0.0f)) continue;
+                    let pdf_s: float = sheenVelvetPDF(m_l, m_w, sw);
+                    if (pdf_s > 0.0f) {
+                        let ratio: float = select(0.0f, pdf_s / to[k].density, to[k].competing && metAlso(h >> 4u, BOUNCE_DIFFUSE));
+                        lit[k][0] += ray.throughput * sheenVelvetBSDF(to[k].l, w, normalize(to[k].l + w), m_s, material, sw)
+                            * (pdf_s / select(1.0f + ratio * ratio, to[k].density * (1.0f + ratio), to[k].sky));
+                    }
+                }
+                if (pcg(stream(state, STREAM_COAT + 7u)).value < p_s) {
+                    first_delta = false;
+                    let hit_s: SampleBSDF = sheenVelvetSample(w, m_s, dot(m_s, w), material, sw, state);
+                    ray.unit_direction = hit_s.unit_direction;
+                    ray.throughput *= hit_s.throughput;
+                    ray.lobe = LOBE_SHEEN_VELVET;
+                    ray.pdf = hit_s.pdf;
+                    if (own || !reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) {
+                        flags = 1u | select(0u, 2u, first_delta) | select(select(0u, 4u, flipped), own_out, own);
+                        ray.refracted = started_in;
+                        ray.pdf = - abs(ray.pdf);
+                        return ray;
+                    }
+                    flipped = !flipped;
+                    above_sheen = sheened;
+                    continue;
+                }
+                ray.throughput *= (1.0f - material.sheen * sp.albedo) / max(1.0f - p_s, LEAST_NORMAL);
+            }
             var to_c: Toward[2] = to;
             [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) if (!own && reliefAhead(m, G, height, to_c[k].l) > 0.0f) to_c[k].density = 0.0f;
             var c_lit: float3[2];
@@ -2149,6 +2208,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
             let met: SampleBSDF = coatThrough(ray.unit_direction, true, false, !symmetric && i == 0u, c, over, alpha_c, ior, stream(state, STREAM_COAT + 4u), ray.throughput, hidden, to_c, c_lit, met_other);
             if (own) own_out = select(0u, 4u, met_other);
             [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
+                if (sheened) c_lit[k] *= sheenPass(max(dot(m_s, to[k].l), 0.0f), sheenRow(material), material);
                 lit[k][1] += c_lit[k];
             }
             ray.unit_direction = met.unit_direction;
@@ -2157,15 +2217,17 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
             if (!within) {
                 ray.pdf = abs(met.pdf);
                 if (i == 0u) first_delta = !(ray.pdf > 0.0f);
+                if (sheened && sheenBack(ray, m_s, material, state)) { first_delta = false; continue; }
                 let smooth_hit: bool = !(ray.pdf > 0.0f);
                 if (own || !reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) {
-                    let is_bounced: bool = own || i > 0u || (alpha_c > 0.0f && smooth_hit);
+                    let is_bounced: bool = own || sheened || i > 0u || (alpha_c > 0.0f && smooth_hit);
                     flags = select(0u, 1u, is_bounced) | select(0u, 2u, first_delta) | select(select(0u, 4u, flipped), own_out, own);
                     ray.refracted = started_in;
                     ray.pdf = select(abs(ray.pdf), - abs(ray.pdf), is_bounced);
                     return ray;
                 }
                 flipped = !flipped;
+                above_sheen = sheened;
                 continue;
             }
             ray.throughput *= coatTint(material, dot(n_t, ray.unit_direction));
@@ -2190,6 +2252,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 let y: float3 = negate(way.unit_direction);
                 if (!way.refracted || !(dot(m, y) > 0.0f) || (own && grooved && reliefAhead(m, G, height, y) > 0.0f)) continue;
                 var w_nee: float3 = carried * coatTint(material, dot(n_t, y)) * way.throughput;
+                if (sheened) w_nee *= sheenPass(max(dot(m_s, to[k].l), 0.0f), sheenRow(material), material);
                 var r0: float3;
                 var r1: float3;
                 var r2: float3;
@@ -2258,6 +2321,11 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
             continue;
         }
         ray.pdf = abs(ray.pdf) * coatFlux(over, ior, along_up, ray.unit_direction);
+        if (sheened && sheenBack(ray, m_s, material, state)) {
+            first_delta = false;
+            within = false;
+            continue;
+        }
         if (own || !reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) {
             flags = 1u | select(0u, 2u, first_delta) | select(select(0u, 4u, flipped), own_out, own);
             ray.refracted = started_in;
@@ -2266,6 +2334,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         }
         flipped = !flipped;
         within = false;
+        above_sheen = sheened;
     }
     flags = 1u | select(0u, 2u, first_delta) | select(select(0u, 4u, flipped), own_out, own);
     ray.unit_direction = g;
