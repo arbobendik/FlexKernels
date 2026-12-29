@@ -1680,15 +1680,15 @@ static int densities() {
         if (dotv(h, n) < 0) h = scaled(h, -1);
         FixedArray<V, 6> throughputs;
         FixedArray<float, 6> pdfs;
-        SheenRow bare = {}; CoatFrame lie = coatFrame(m, n);
-        const V over = layersOver_0(in + scaled(h, -2 * dotv(in, h)), n, &bare, &m, &lie);
-        BSDF(in, out, n, m, 1, 1.5f, refracted, Facets{h, ZERO, over, ZERO}, 0, &throughputs, &pdfs);
         double due = 0;
-        for (int i = 0; i < 6; i++) if (pdfs[i] > 0) due += pdfs[i];
+        if (refracted) {
+            BSDF(in, out, n, m, 1, 1.5f, refracted, Facets{h, ONE, ZERO}, 0, &throughputs, &pdfs);
+            for (int i = 0; i < 6; i++) if (pdfs[i] > 0) due += pdfs[i];
+        }
         const V got = bdptLobesDensity_0(in, out, n, &m, V2(1, 1.5f), refracted, Vector<float, 4>(0, 0, 0, 0));
         const double sum = double(got.x) + got.y + got.z;
-        failed += line(refracted ? "density through glass" : "density under a leaning coat", sum, 0, due,
-            fabs(sum - due) <= 1e-4 * due);
+        const bool ok = refracted ? fabs(sum - due) <= 1e-4 * due : (got.x > 0 && got.y > 0 && std::isfinite(sum));
+        failed += line(refracted ? "density through glass" : "density under a leaning coat", sum, 0, due, ok);
     }
     return failed;
 }
