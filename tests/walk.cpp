@@ -1656,6 +1656,147 @@ static void bumped(int& failed) {
     bumps = 0, veils = resampled = summing = false, cdf = true, seen = false;
 }
 
+// Coated surfaces drawn across the coat layer: energy conservation over all bases, path-length tinting, bent base angles,
+// grazing leaning coats, bumped bases under leaning coats, tinted-groove reciprocity, mixed MIS and skyShared
+static void coated(int& failed) {
+    const auto mk = [](float cr, float metal, float r, float ior = 1.5f) {
+        Material m = lambert(1, 0);
+        m.metallic = metal, m.roughness = r, m.ior = ior;
+        m.coat = 1, m.coat_roughness = cr, m.coat_ior = 1.5f, m.coat_tint = ONE;
+        return m;
+    };
+    const auto checkCoat = [&](const char* name, Material m, int B, int C, bool inside, float up, int N, bool nee, double due, double tol) {
+        const float P = 57.29578f;
+        const V l(cosf(up / P), 0, sinf(up / P)), n(0, 0, 1);
+        double s = 0, q = 0, fm = 0;
+        uint32_t st = 99u + uint32_t(up * 10);
+        auto u = [&] { const Random r = pcg(st); st = r.state; return r.value; };
+        for (int i = 0; i < N; i++) {
+            const float z = sqrtf(1 - u()), p = 6.2831853f * u(), y = sqrtf(1 - z * z);
+            const V v(y * cosf(p), y * sinf(p), inside ? -z : z);
+            const float b = B ? (u() < 0.5f ? B : -B) / P : 0, c = C ? (u() < 0.5f ? C : -C) / P : 0;
+            Surface S = {V(sinf(b), 0, cosf(b)), n, 0, m, false, st = pcg(st).state, 1.0f, false, 0, 0xFFFFFFFFu};
+            if (C) S.material.coat_normal = V(sinf(c), 0, cosf(c));
+            if (B) S.relief_n = V(0, 0, (inside ? -2 : 2) * cosf(b)), S.groove = inside ? 0.5f : 1.0f;
+            FixedArray<Toward_0, 2> to = {{{l, nee ? 1.0f : 0.0f, false, false, ZERO}, {l, 0, false, true, ZERO}}};
+            FixedArray<Matrix<float, 3, 3>, 2> clit;
+            Material mm = S.material; uint32_t cf = 0;
+            const SampleBSDF o = coatOn_0(&S, &mm, scaled(v, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false);
+            if (!std::isfinite(o.throughput.x) || !std::isfinite(o.unit_direction.x)) { failed++; printf("coated %s: NaN  FAILED\n", name); return; }
+            const double val = nee ? (clit[0].rows[0].x + clit[0].rows[1].x + clit[0].rows[2].x) * M_PI / l.z : double(o.throughput.x);
+            s += val, q += val * val, fm += o.throughput.x;
+        }
+        const double a = s / N, se = sqrt(fmax(0.0, q / N - a * a) / N);
+        const bool ok = fabs(a - due) < 4 * se + tol;
+        failed += !ok;
+        printf("coated %s: %.5f +- %.5f of %.5f (furnace %.5f)%s\n", name, a, se, due, fm / N, ok ? "" : "  FAILED");
+    };
+    checkCoat("matte, bumps 15 lean 30 sun 5", mk(0.3f, 0, 1, 1), 15, 30, false, 5, 1 << 18, true, 1, 0.004);
+    checkCoat("metal 0.3, bumps 15 lean 30 sun 5", mk(0.3f, 1, 0.3f), 15, 30, false, 5, 1 << 19, true, 1, 0.005);
+    checkCoat("metal 0.3, bumps 15 lean 30 sun 45", mk(0.3f, 1, 0.3f), 15, 30, false, 45, 1 << 19, true, 1, 0.005);
+    { Material m = mk(0.3f, 0, 0.3f, 1.5f); m.transmission = 1, m.specular_level = 1;
+      checkCoat("glass 1.5/c1.5 out", m, 0, 0, false, 45, 1 << 17, false, 1, 1e-4);
+      checkCoat("glass 1.5/c1.5 in", m, 0, 0, true, 45, 1 << 17, false, 1, 1e-4);
+      m.coat_ior = 2.0f;
+      checkCoat("glass 1.5/c2.0 out", m, 0, 0, false, 45, 1 << 17, false, 1, 1e-4);
+      checkCoat("glass 1.5/c2.0 in", m, 0, 0, true, 45, 1 << 17, false, 1, 1e-4);
+      checkCoat("glass 1.5/c2.0 in grooved shared", m, 15, 0, true, 45, 1 << 17, false, 1, 1e-3);
+      checkCoat("glass 1.5/c2.0 in grooved own", m, 15, 20, true, 45, 1 << 17, false, 1, 1e-3);
+      m.coat_ior = 1.5f, m.dispersion = -1;
+      checkCoat("thin glass", m, 0, 0, false, 45, 1 << 17, false, 1, 1e-4); }
+    { Material m = mk(0.3f, 0, 1, 1); m.albedo = scaled(ONE, 0.6f), m.translucent = scaled(ONE, 0.4f);
+      checkCoat("leaf 0.6/0.4", m, 0, 0, false, 45, 1 << 17, false, 1, 1e-4); }
+    { Material m = mk(0.3f, 1, 0.3f, 1.5f); m.anisotropy = 0.6f, m.tangent = V(1, 0, 0);
+      checkCoat("brushed metal", m, 0, 0, false, 45, 1 << 17, false, 1, 1e-4); }
+    { Material m = mk(0.3f, 0, 1, 1); m.sheen = ONE, m.sheen_roughness = 0.3f;
+      checkCoat("sheen over coat", m, 0, 0, false, 45, 1 << 18, true, 1, 0.004); }
+    for (const auto& [deg, due] : {std::pair{0.0f, 0.2082}, {60.0f, 0.2368}, {80.0f, 0.4836}}) {
+        Material m = lambert(0.8f, 0); m.coat = 1, m.coat_roughness = 0, m.coat_ior = 1.5f, m.coat_tint = scaled(ONE, 0.5f);
+        const float th = deg / 57.29578f; const V v(sinf(th), 0, cosf(th)), n(0, 0, 1);
+        double sum = 0; uint32_t st = 7u;
+        for (int i = 0; i < 1 << 17; i++) {
+            Surface S = {n, n, 0, m, false, st = pcg(st).state, 1.0f, false, 0, 0xFFFFFFFFu};
+            FixedArray<Toward_0, 2> to = {}; FixedArray<Matrix<float, 3, 3>, 2> clit; uint32_t cf = 0;
+            sum += coatOn_0(&S, &m, scaled(v, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false).throughput.x / (1 << 17);
+        }
+        const bool ok = fabs(sum - due) < 0.005;
+        failed += !ok;
+        printf("coated matte tint 0.5 at %g deg: %.4f of %.4f%s\n", deg, sum, due, ok ? "" : "  FAILED");
+    }
+    for (const auto& [name, alb, r, lean, view, due] : {
+        std::tuple{"car paint", 0.5f, 0.1f, 0.0f, 0.0f, 0.5102},
+        std::tuple{"lean -15 at 85 deg", 1.0f, 0.05f, -15.0f, 85.0f, 1.0000},
+        std::tuple{"lean -5 at 89 deg", 1.0f, 0.05f, -5.0f, 89.0f, 1.0000}}) {
+        Material m = lambert(alb, 0); m.metallic = 1, m.roughness = r, m.coat = 1, m.coat_roughness = 0.1f, m.coat_ior = 1.5f, m.coat_tint = ONE;
+        const float th = view / 57.29578f, c = lean / 57.29578f; const V v(sinf(th), 0, cosf(th)), n(0, 0, 1);
+        if (lean != 0) m.coat_normal = V(sinf(c), 0, cosf(c));
+        double sum = 0; uint32_t st = 23u;
+        for (int i = 0; i < 1 << 17; i++) {
+            Surface S = {n, n, 0, m, false, st = pcg(st).state, 1.0f, false, 0, 0xFFFFFFFFu};
+            FixedArray<Toward_0, 2> to = {}; FixedArray<Matrix<float, 3, 3>, 2> clit; uint32_t cf = 0;
+            sum += coatOn_0(&S, &m, scaled(v, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false).throughput.x / (1 << 17);
+        }
+        const bool ok = fabs(sum - due) < 0.005;
+        failed += !ok;
+        printf("coated %s: %.4f of %.4f%s\n", name, sum, due, ok ? "" : "  FAILED");
+    }
+    {
+        Material m = lambert(0.163f, 0); m.roughness = 0.438f, m.ior = 1.5f, m.specular_level = 0.5f;
+        m.coat = 0.976f, m.coat_roughness = 0, m.coat_ior = 1.5f, m.coat_tint = scaled(ONE, 0.857f);
+        const float cv = 0.381f, cl = 0.085f, sv = sqrtf(1 - cv * cv), sl = sqrtf(1 - cl * cl), phi = 172.0f / 57.29578f;
+        const V v(sv, 0, cv), l(sl * cosf(phi), sl * sinf(phi), cl), n(0, 0, 1);
+        double f_vl = 0, f_lv = 0; uint32_t st = 17u;
+        for (int i = 0; i < 1 << 17; i++) {
+            st = pcg(st).state;
+            const bool cov = pcg(stream(st, 720u)).value < m.coat;
+            Surface S = {n, n, 0, m, false, st, 1.0f, false, 0, 0xFFFFFFFFu};
+            auto eval = [&](V a, V b) {
+                if (cov) {
+                    FixedArray<Toward_0, 2> to = {{{b, 1, false, false, ZERO}, {}}}; FixedArray<Matrix<float, 3, 3>, 2> clit; uint32_t cf = 0;
+                    coatOn_0(&S, &m, scaled(a, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false);
+                    return double(clit[0].rows[0].x + clit[0].rows[1].x + clit[0].rows[2].x) / b.z;
+                }
+                FixedArray<V, 6> th; FixedArray<float, 6> pdf; Material bare = m; bare.coat = 0;
+                BSDF(scaled(a, -1), b, n, bare, 1, 1.5f, false, pathFacets(scaled(a, -1), n, bare, st, 0), st, &th, &pdf);
+                double r = 0; for (int k = 0; k < 6; k++) if (pdf[k] > 0) r += th[k].x * pdf[k];
+                return r / b.z;
+            };
+            f_vl += eval(v, l) / (1 << 17), f_lv += eval(l, v) / (1 << 17);
+        }
+        const bool ok = f_vl > 0.025 && f_vl < 0.045 && fabs(f_vl - f_lv) < 0.001;
+        failed += !ok;
+        printf("coated gloss bent angles: v->l %.5f, l->v %.5f%s\n", f_vl, f_lv, ok ? "" : "  FAILED");
+    }
+    {
+        const float b15 = 15.0f / 57.29578f, c30 = 30.0f / 57.29578f;
+        Material m = mk(0.3f, 1, 0.3f); m.coat_tint = V(0.8f, 0.6f, 0.4f);
+        const V v = normv(V(-0.8f, 0.2f, 0.5f)), l = normv(V(0.9f, -0.1f, 0.2f)), n(0, 0, 1);
+        const int NR = 1 << 19;
+        double sv[3] = {}, qv[3] = {}, sl[3] = {}, ql[3] = {}; uint32_t st = 31u;
+        for (int i = 0; i < NR; i++) {
+            const Random rb = pcg(st), rc = pcg(rb.state); st = rc.state;
+            const float b = rb.value < 0.5f ? b15 : -b15, c = rc.value < 0.5f ? c30 : -c30;
+            Surface S = {V(sinf(b), 0, cosf(b)), n, 0, m, false, st = pcg(st).state, 1.0f, false, 0, 0xFFFFFFFFu};
+            S.material.coat_normal = V(sinf(c), 0, cosf(c)), S.relief_n = V(0, 0, 2 * cosf(b)), S.groove = 1;
+            Material mm = S.material;
+            auto run = [&](V a, V d, double* s, double* q) {
+                FixedArray<Toward_0, 2> to = {{{d, 1, false, false, ZERO}, {}}}; FixedArray<Matrix<float, 3, 3>, 2> clit; uint32_t cf = 0;
+                coatOn_0(&S, &mm, scaled(a, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false);
+                const V r = clit[0].rows[0] + clit[0].rows[1] + clit[0].rows[2];
+                const double x[3] = {r.x / d.z, r.y / d.z, r.z / d.z};
+                for (int k = 0; k < 3; k++) s[k] += x[k], q[k] += x[k] * x[k];
+            };
+            run(v, l, sv, qv); S.random_state = st = pcg(st).state; run(l, v, sl, ql);
+        }
+        for (int k = 0; k < 3; k++) {
+            const double av = sv[k] / NR, al = sl[k] / NR, se = sqrt((qv[k] / NR - av * av + ql[k] / NR - al * al) / NR);
+            const bool ok = fabs(av - al) < 4 * se;
+            failed += !ok;
+            printf("coated tinted groove reciprocity ch%d: %.5f vs %.5f (%.2f SE)%s\n", k, av, al, (av - al) / se, ok ? "" : "  FAILED");
+        }
+    }
+}
+
 static void thinGlass(int& failed) {
     // 5l. Thin glass walls (2, 4, and 6 faces) separated by air gaps: flat analytic, ultra-thin det stability,
     // curved smooth, and rippled (mapped-normal) walls
@@ -1861,6 +2002,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "point")) return pointCaustics(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "coated")) return coated(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "crossed")) return crossedKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "hidden")) return hiddenKinds(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "behind")) return behindParting(failed), failed;
@@ -4476,5 +4618,6 @@ int main(int argc, char** argv) {
     anyCount(failed);
     longPaths(failed);
     bumped(failed);
+    coated(failed);
     return failed;
 }
