@@ -1934,6 +1934,41 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     return true;
 }
 
+// What a side m sends of light arriving along in_dir toward a light sample, met there along l and its flux by over of toward's,
+// split into scalar register outputs by bounce kind (d_out diffuse, g_out glossy, t_out transmission)
+[ForceInline] func reliefSeen(in_dir: float3, l: float3, m: float3, material: Material, eta: float2, beyond: bool, past: bool,
+    facets: Facets, state: uint, throughput: float3, over: float, hidden: uint, toward: Toward,
+    out d_out: float3, out g_out: float3, out t_out: float3) {
+    let density: float = toward.density / over;
+    d_out = float3(0.0f);
+    g_out = float3(0.0f);
+    t_out = float3(0.0f);
+    var terms: float3[6];
+    var pdfs: float[6];
+    BSDF(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, terms, pdfs);
+    let metal: bool = diffuseLobe(material) == LOBE_METAL;
+    let bent: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
+    if (bouncesOn(material, eta.x, eta.y) && ((hidden >> (bent / 6u)) & 1u) == 0u) {
+        let g_lit: float3 = throughput * glassToward(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, density,
+            toward.competing && metAlso(hidden >> 4u, bent), toward.sky);
+        if (past) t_out += g_lit;
+        else g_out += g_lit;
+    }
+    for (var k: uint = 0u; k < 6u; k++) {
+        let kind: uint = select(bent, BOUNCE_DIFFUSE, !past && (k == 3u || k == 4u || (k == 0u && !metal)));
+        if (!(pdfs[k] > 0.0f) || ((hidden >> (kind / 6u)) & 1u) != 0u) continue;
+        let ratio: float = select(0.0f, pdfs[k] / density, toward.competing && metAlso(hidden >> 4u, kind));
+        let add: float3 = throughput * terms[k] * (pdfs[k] / select(1.0f + ratio * ratio, density * (1.0f + ratio), toward.sky));
+        if (kind == BOUNCE_DIFFUSE) d_out += add;
+        else if (kind == BOUNCE_GLOSSY) g_out += add;
+        else t_out += add;
+    }
+    let s: float = select(over, 1.0f, toward.sky);
+    d_out *= s;
+    g_out *= s;
+    t_out *= s;
+}
+
 // A ray off a groove that its other side stops, bounced on until it leaves, and what each bounce sends toward a light sample
 // by the way; its pdf as bounceOn's, 0 of a last lobe without spread
 [noinline] func reliefOn(HELD_WGSL_SURF surface: Surface, first: SampleBSDF, wavelength: float, inout toward: Toward,
@@ -1965,24 +2000,11 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         let beyond: bool = glass && dot(m, toward.l) < 0.0f;
         let side: float = select(1.0f, -1.0f, beyond);
         if (toward.density > 0.0f && !(reliefAhead(side * m, side * G, select(height, 1.0f - height, beyond), toward.l) > 0.0f)) {
-            var terms: float3[6];
-            var pdfs: float[6];
-            BSDF(ray.unit_direction, toward.l, m, material, eta.x, eta.y, beyond, facets, state, terms, pdfs);
-            // By the kind it leaves by: through glass where it ends past the face, else glossy, a metal's wide lobe too, or
-            // diffuse
-            let past: bool = crossed != beyond;
-            let metal: bool = diffuseLobe(material) == LOBE_METAL;
-            let bent: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
-            if (bouncesOn(material, eta.x, eta.y) && ((hidden >> (bent / 6u)) & 1u) == 0u) toward.lit += throughput
-                * glassToward(ray.unit_direction, toward.l, m, material, eta.x, eta.y, beyond, facets, state, toward.density,
-                    toward.competing && metAlso(hidden >> 4u, bent), toward.sky);
-            for (var k: uint = 0u; k < 6u; k++) {
-                let kind: uint = select(bent, BOUNCE_DIFFUSE, !past && (k == 3u || k == 4u || (k == 0u && !metal)));
-                if (!(pdfs[k] > 0.0f) || ((hidden >> (kind / 6u)) & 1u) != 0u) continue;
-                let ratio: float = select(0.0f, pdfs[k] / toward.density, toward.competing && metAlso(hidden >> 4u, kind));
-                toward.lit += throughput * terms[k] * (pdfs[k] / select(1.0f + ratio * ratio, toward.density * (1.0f + ratio),
-                    toward.sky));
-            }
+            var s0: float3;
+            var s1: float3;
+            var s2: float3;
+            reliefSeen(ray.unit_direction, toward.l, m, material, eta, beyond, crossed != beyond, facets, state, throughput, 1.0f, hidden, toward, s0, s1, s2);
+            toward.lit += s0 + s1 + s2;
         }
         ray = sampleBSDF(ray.unit_direction, m, material, eta.x, eta.y, facets, state, float2(0.0f));
         ray.throughput *= throughput;
@@ -1991,6 +2013,67 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     return ray;
 }
 
+// The side of a groove that light along d meets, and how high: painted texel's first, else any one's; advances state,
+// returns true if the opposite wall was drawn
+[ForceInline] func reliefPick(d: float3, inout state: uint, painted: bool, inout m: float3, G: float3, out height: float) -> bool {
+    let side: Random = pcg(state);
+    let up: Random = pcg(side.state);
+    var shown: float = 2.0f * dot(m, d) / dot(G, d);
+    let other: bool = side.value >= select(0.5f * shown, min(shown, 1.0f), painted);
+    if (other) {
+        m = G - m;
+        shown = 2.0f - shown;
+    }
+    height = 1.0f - up.value * min(1.0f, 2.0f / max(shown, LEAST_NORMAL));
+    state = pcg(up.state).state;
+    return other;
+}
+// Flux within a coat along y over that outside along l: |g.l| / (n^2 |g.y|)
+[ForceInline] func coatFlux(over: float3, ior: float, y: float3, l: float3) -> float {
+    return abs(dot(over, l) / (ior * ior * dot(over, y)));
+}
+// Light at a coat's surface along d, from outside or within, until it leaves on either side: bumped coat as a glass groove;
+// on_other is true when the ray exits from the opposite groove wall
+[ForceInline] func coatThrough(d: float3, outside: bool, sure: bool, painted: bool, c: float3, over: float3, alpha: float, ior: float,
+    random_state: uint, throughput: float3, hidden: uint2, to: Toward[2], out lit: float3[2], out on_other: bool) -> SampleBSDF {
+    lit = {};
+    on_other = false;
+    let level: bool = dot(over, over) >= 4.0f * (1.0f - BIAS);
+    var ray: SampleBSDF = SampleBSDF(d, float3(1.0f), random_state, true, LOBE_COAT, 0.0f);
+    var m: float3 = select(-c, c, outside);
+    var G: float3 = select(-over, over, outside);
+    var height: float = 1.0f;
+    var state: uint = random_state;
+    if (!level) on_other = reliefPick(d, state, painted, m, G, height);
+    var out_side: float = 1.0f;
+    var crossed: bool = false;
+    for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
+        let from: bool = outside != crossed;
+        let w: float3 = negate(ray.unit_direction);
+        if (from) {
+            [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
+                let h: uint = select(hidden.x, hidden.y, k == 1u);
+                if (!(to[k].density > 0.0f) || reliefAhead(m, G, height, to[k].l) > 0.0f || ((h >> (BOUNCE_GLOSSY / 6u)) & 1u) != 0u) continue;
+                let f: float = coatMirror(w, to[k].l, m, alpha, ior);
+                let ratio: float = select(0.0f, f / to[k].density, to[k].competing && metAlso(h >> 4u, BOUNCE_GLOSSY));
+                lit[k] += throughput * (f / select(1.0f + ratio * ratio, to[k].density * (1.0f + ratio), to[k].sky));
+            }
+        }
+        let r1: Random = pcg(stream(state, STREAM_COAT + 1u));
+        let r2: Random = pcg(r1.state);
+        var share: float;
+        var smooth: bool;
+        ray.unit_direction = coatMeets(w, m, alpha, select(ior, 1.0f, from), select(1.0f, ior, from), float2(r1.value, r2.value),
+            select(pcg(r2.state).value, 0.0f, sure && level), share, ray.refracted, smooth);
+        if (sure && level) ray.throughput = float3(share);
+        ray.pdf = select(0.0f, coatMirror(w, ray.unit_direction, m, alpha, ior), from && !ray.refracted && !smooth);
+        ray.lobe = LOBE_COAT;
+        if (!reliefNext(true, m, G, height, state, ray, out_side, crossed, i)) break;
+        on_other = !on_other;
+    }
+    ray.refracted = crossed;
+    return ray;
+}
 // What a groove's further bounces send toward a light sample, over its density, as facetsToward of rough glass: by the
 // numbers the ray leaves with
 [noinline] func reliefToward(in_dir: float3, l: float3, HELD_WGSL_SURF surface: Surface, wavelength: float, eta: float2, facets: Facets,
