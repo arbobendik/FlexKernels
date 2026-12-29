@@ -2919,6 +2919,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
     }
     for (var k: uint = 0u; k < count; k++) {
         let material: Material = closureMaterial(offset, k);
+        if (coatCovers(material, random_state)) continue;
         let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
         float3 throughputs[6];
         float lp[6];
