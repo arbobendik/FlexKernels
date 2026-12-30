@@ -1510,6 +1510,34 @@ static void crossedKinds(int& failed) {
             printf("  %s, the lamp hidden from kinds %u%s\n", resampled ? "resampled" : "summed", veiled, ok ? "" : ", not the glossy rays' alone  FAILED");
         }
     }
+    Material leaf = lambert(0, 0); leaf.translucent = ONE;
+    bumps = atanf(4.0f / 3.0f);
+    scene = {{LAMP - V(0, 0, 3), 0.5f, false, leaf, 1, false, Medium{ZERO, ZERO}}};
+    for (const bool chosen : {false, true}) {
+        resampled = chosen, summing = !resampled;
+        double open = 0;
+        for (const uint32_t veiled : {0u, 4u, 1u}) {
+            lamp_veiled = veiled;
+            const double lit = furnace("bumped translucent before a lamp", LAMP + V(0, 2.5f, -3), scene[0].center + V(0, 0, 0.41f), 0.03f, NAN, failed);
+            if (!veiled) open = lit;
+            const bool ok = open > 0.01 && lit == (veiled == 1 ? 0 : open);
+            failed += !ok;
+            printf("  %s, the lamp hidden from kinds %u%s\n", resampled ? "resampled" : "summed", veiled, ok ? "" : ", not the diffuse rays' alone  FAILED");
+        }
+    }
+    bounces = 1, resampled = false, summing = true, scene[0].veiled = 4u;
+    for (const uint32_t veiled : {0u, 4u, 1u}) {
+        lamp_veiled = veiled;
+        double got[2], se[2];
+        for (const bool drawn : {false, true}) {
+            lamp_sampled = drawn;
+            got[drawn] = furnace("  ", LAMP + V(0, 2.5f, -3), scene[0].center + V(0, 0, 0.41f), 0.03f, NAN, failed), se[drawn] = furnace_se;
+        }
+        const bool ok = (veiled == 1 ? got[0] == 0 && got[1] == 0 : got[0] > 0.01 && fabs(got[1] - got[0]) < 4 * hypot(se[1], se[0]) + 1e-4);
+        failed += !ok;
+        printf("bumped translucent 1-bounce lamp veiled %u: bsdf %.5f +- %.5f, nee %.5f +- %.5f%s\n",
+            veiled, got[0], se[0], got[1], se[1], ok ? "" : "  FAILED");
+    }
     bumps = 0, veils = resampled = summing = lamp_sampled = false, cdf = true, sky = 1, bounces = 64, lamp_veiled = 0, lamp_radius = lamp_glow = 0;
 }
 

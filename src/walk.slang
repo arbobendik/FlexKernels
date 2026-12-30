@@ -941,9 +941,9 @@ static const uint STREAM_RELIEF = 704u;
 static const uint RELIEF_BOUNCES = 32u;
 static const uint RELIEF_MOST = 1024u;
 
-// Past glass the same groove from within: m, G and s to -m, -G and 1 - s (reliefPast).
+// Past glass or a translucent face the same groove from within: m, G and s to -m, -G and 1 - s (reliefPast).
 // Whether a surface faced is a groove to a ray along dir, glass from either side where clear, but for one that bends
-// nothing: what is translucent keeps its bump's normal as it is, and a strand of hair has none; shown x_n
+// nothing, and translucent surfaces; a strand of hair has none; shown x_n
 [ForceInline] func reliefShown(HELD_SURF surface: Surface, dir: float3, out G: float3, out shown: float, clear: bool = false) -> bool {
     let g: float3 = surfaceRelief(surface);
     G = float3(0.0f);
@@ -955,7 +955,7 @@ static const uint RELIEF_MOST = 1024u;
         if (glass && dot(G, dir) > 0.0f) G = -G;
         let up: float = - dot(G, dir);
         shown = - 2.0f * dot(surface.smooth_n, dir) / up * select(1.0f, sign(dot(surface.smooth_n, G)), glass);
-        ok = up > 0.0f && !((glass && !(clear && surface.material.ior != 1.0f)) || isTranslucent(surface.material)
+        ok = up > 0.0f && !((glass && !(clear && surface.material.ior != 1.0f))
             || (dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f && !(coatUsed() && surface.material.coat > 0.0f))
             || dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f);
     }
@@ -1007,14 +1007,14 @@ func reliefAhead(m: float3, G: float3, height: float, d: float3) -> float {
     let ahead: float = height * max(dot(m, d), 0.0f) / max(toward, LEAST_NORMAL);
     return select(0.0f, max(ahead, LEAST_NORMAL), toward > 0.0f && ahead <= 1.0f);
 }
-// Whether it meets it at all, past glass from within
-[ForceInline] func reliefStopsAt(smooth_n: float3, relief_n: float3, groove: float, transmission: float, d: float3) -> bool {
+// Whether it meets it at all, past glass or a translucent face from within
+[ForceInline] func reliefStopsAt(smooth_n: float3, relief_n: float3, groove: float, passes: bool, d: float3) -> bool {
     var stops: bool = false;
     if (groove != 0.0f) {
         var along: float = dot(smooth_n, d);
         var over: float = dot(relief_n, d);
         var above: float = 1.0f - abs(groove);
-        if (transmission > 0.0f) {
+        if (passes) {
             if (dot(smooth_n, relief_n) < 0.0f) along = -along;
             if (along < 0.0f) { along = -along; over = -over; above = 1.0f - above; }
         }
@@ -1027,12 +1027,14 @@ func reliefAhead(m: float3, G: float3, height: float, d: float3) -> float {
     return liftNormalAt(scene, surface.smooth_n, surfaceRelief(surface), surfaceGroove(surface));
 }
 [ForceInline] func reliefStops(HELD surface: Surface, d: float3) -> bool {
-    return reliefStopsAt(surface.smooth_n, surfaceRelief(surface), surfaceGroove(surface), surface.material.transmission, d);
+    return reliefStopsAt(surface.smooth_n, surfaceRelief(surface), surfaceGroove(surface),
+        surface.material.transmission > 0.0f || isTranslucent(surface.material), d);
 }
 #ifndef FK_HELD
 #define reliefNormal(s) reliefNormalAt((s).smooth_n, surfaceRelief(s))
 #define liftNormal(scene, s) liftNormalAt(scene, (s).smooth_n, surfaceRelief(s), surfaceGroove(s))
-#define reliefStops(s, d) reliefStopsAt((s).smooth_n, surfaceRelief(s), surfaceGroove(s), (s).material.transmission, d)
+#define reliefStops(s, d) reliefStopsAt((s).smooth_n, surfaceRelief(s), surfaceGroove(s), \
+    (s).material.transmission > 0.0f || isTranslucent((s).material), d)
 #endif
 
 func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3) -> bool {
@@ -2000,16 +2002,17 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     hidden: uint) -> SampleBSDF {
     var G: float3 = surfaceRelief(surface);
     let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
-    let glass: bool = surface.material.transmission > 0.0f;
+    let passes: bool = surface.material.transmission > 0.0f || isTranslucent(surface.material);
     var ray: SampleBSDF = first;
     var m: float3 = surface.smooth_n;
     var out_side: float = 1.0f;  // Which side of the face m is on, glass' indices by it; crossed: the ray's not the view's
     var crossed: bool = false;
-    if (glass && dot(m, G) < 0.0f) { m = -m; out_side = -1.0f; }
+    let started_in: bool = surface.material.transmission > 0.0f && dot(m, G) < 0.0f;
+    if (passes && dot(m, G) < 0.0f) { m = -m; out_side = -1.0f; }
     var height: float = surfaceGroove(surface);
     var state: uint = stream(surface.random_state, STREAM_RELIEF + 1u);
     for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
-        if (!reliefNext(glass, m, G, height, state, ray, out_side, crossed, i)) return ray;
+        if (!reliefNext(passes, m, G, height, state, ray, out_side, crossed, i)) return ray;
         var material: Material = surface.material;
         var eta: float2 = wavelengthEta(surface.material, - out_side * dot(m, ray.unit_direction), wavelength);
         var facets: Facets;
@@ -2022,9 +2025,10 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
             eta = wavelengthEta(material, - out_side * dot(m, ray.unit_direction), wavelength);
             throughput *= picked.total;
         } else facets = pathFacets(ray.unit_direction, m, material, state, wavelength);
-        let beyond: bool = glass && dot(m, toward.l) < 0.0f;
+        let beyond: bool = passes && dot(m, toward.l) < 0.0f;
         let side: float = select(1.0f, -1.0f, beyond);
-        if (toward.density > 0.0f && !(reliefAhead(side * m, side * G, select(height, 1.0f - height, beyond), toward.l) > 0.0f)) {
+        if (toward.density > 0.0f && !wrongSide(started_in, crossed != beyond, toward.l, surface.geometry_n)
+            && !(reliefAhead(side * m, side * G, select(height, 1.0f - height, beyond), toward.l) > 0.0f)) {
             var s0: float3;
             var s1: float3;
             var s2: float3;
@@ -2302,7 +2306,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 lit[k][2] += r2;
             } else if (glass || leaf) {
                 BDPT_ONLY(if (mode != 0u && select(!multi, multi, mode == 1u)) continue;)
-                if (grooved && glass && reliefAhead(-m, -G, 1.0f - height, to[k].l) > 0.0f) continue;
+                if (grooved && reliefAhead(-m, -G, 1.0f - height, to[k].l) > 0.0f) continue;
                 var r0: float3;
                 var r1: float3;
                 var r2: float3;
@@ -2325,7 +2329,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 height = 1.0f - height;
             } else {
                 // Leaving toward the back / glass interior
-                if (grooved && glass) {
+                if (grooved) {
                     var mb: float3 = -m;
                     var Gb: float3 = -G;
                     var hb: float = 1.0f - height;
@@ -2402,7 +2406,8 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
 // numbers the ray leaves with
 [noinline] func reliefToward(in_dir: float3, l: float3, HELD_WGSL_SURF surface: Surface, wavelength: float, eta: float2, facets: Facets,
     density: float, competing: bool, sky: bool, hidden: uint = 0u) -> float3 {
-    if (!(surfaceGroove(surface) > 0.0f) || !(surface.material.transmission > 0.0f || dot(surfaceRelief(surface), l) > 0.0f))
+    let passes: bool = surface.material.transmission > 0.0f || isTranslucent(surface.material);
+    if (!(surfaceGroove(surface) > 0.0f) || !(passes || dot(surfaceRelief(surface), l) > 0.0f))
         return float3(0.0f);
     var toward: Toward = Toward(l, density, competing, sky, float3(0.0f));
     var mat: Material = surface.material; var at_eta: float2 = eta; var at_facets: Facets = facets; var total: float = 1.0f;
@@ -2478,8 +2483,9 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
                 if (fullTarget() && hidden != 0u) {
                     // A metal's slot 0 is glossy; a groove's further bounce by the kind it leaves by: through glass where it
                     // ends past the face, glossy where glass lets it back out
-                    var kind: uint = bounceKind(select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !refracted),
-                        i == 0u && refracted);
+                    let net_past: bool = select(refracted, past, further);
+                    var kind: uint = bounceKind(select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !net_past),
+                        i == 0u && net_past);
                     if (further && (past || i == 1u)) kind = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
                     rival = competing && metAlso(hidden >> 4u, kind);
                     hide = ((hidden >> (kind / 6u)) & 1u) != 0u;
@@ -2498,12 +2504,13 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
             addLobe(more, select(2u, 1u, refracted), f, terms, pdfs);
         }
     }
+    let passes: bool = surface.material.transmission > 0.0f || isTranslucent(surface.material);
     if (relief && bounces && surfaceGroove(surface) > 0.0f
-        && (surface.material.transmission > 0.0f || dot(surfaceRelief(surface), dir) > 0.0f)) {
-        for (var kind: uint = 0u; kind < select(1u, select(2u, 3u, surface.material.transmission > 0.0f), apart); kind++) {
+        && (passes || dot(surfaceRelief(surface), dir) > 0.0f)) {
+        for (var kind: uint = 0u; kind < select(1u, select(2u, 3u, passes), apart); kind++) {
             let more: float3 = reliefToward(in_dir, dir, surface, wavelength, eta, facets, select(1.0f, density, sky || density > 0.0f),
                 competing && (sky || density > 0.0f), sky, select(0u, 7u & ~(1u << kind), apart) | hidden);
-            addLobe(more, select(2u * kind, 1u, kind == 2u), f, terms, pdfs);
+            addLobe(more, select(2u * kind, select(0u, 1u, surface.material.transmission > 0.0f), kind == 2u), f, terms, pdfs);
         }
     }
     return f;
@@ -4723,6 +4730,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 sky_on = sky_on && mixed;
             }
         }
+        let groove_passes: bool = surface.material.transmission > 0.0f || isTranslucent(surface.material);
         for (var turn: uint = 0u; turn <= RELIEF_MOST; turn++) {
             var at_facets: Facets = facets;
             if (mixed && turn > 0u) {
@@ -4744,7 +4752,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 let further: bool = scene.reliefUsed() && turn > 0u;
                 var refracted: bool = select(dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, dir) <= 0.0f,
                     wrongSide(is_inside, false, dir, surface.geometry_n), upward);
-                if (further) refracted = surface.material.transmission > 0.0f && dot(surface.smooth_n, dir) < 0.0f;
+                if (further) {
+                    refracted = groove_passes && dot(surface.smooth_n, dir) < 0.0f;
+                    if (wrongSide(is_inside, crossed != refracted, dir, surface.geometry_n)) continue;
+                }
                 var terms: float3[6];
                 var pdfs: float[6];
                 let seen: float3 = towardLobes(upward, scene.reliefUsed(), !further && upward && kinds, upward && kinds,
@@ -4789,12 +4800,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // The world as each lobe's ray sees it takes the sky's further bounces by their kinds, all at once
                 if (kinds) sky_on = false;
                 surface.random_state = stream(surface.random_state, STREAM_RELIEF + 1u);
-                if (surface.material.transmission > 0.0f && dot(surface.smooth_n, surface.relief_n) < 0.0f) {
+                if (groove_passes && dot(surface.smooth_n, surface.relief_n) < 0.0f) {
                     surface.smooth_n = - surface.smooth_n;
                     out_side = -1.0f;
                 }
             }
-            if (!reliefNext(surface.material.transmission > 0.0f, surface.smooth_n, surface.relief_n, surface.groove,
+            if (!reliefNext(groove_passes, surface.smooth_n, surface.relief_n, surface.groove,
                 surface.random_state, left, out_side, crossed, turn)) break;
             in_dir = left.unit_direction;
             carried = left.throughput;
