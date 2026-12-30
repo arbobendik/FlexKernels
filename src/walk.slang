@@ -1199,6 +1199,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     XC(Domain, centerDomain, (int2 p, bool previous), "fcptCenterDomain($0, $1)") \
     XC(void, storeTemporalNeighbor, (int2 p, int2 q), "fcptStoreTemporalNeighbor($0, $1)") \
     XC(int2, loadTemporalNeighbor, (int2 p), "fcptLoadTemporalNeighbor($0)") \
+    XC(void, storeTemporalRadiance, (int2 p, float3 radiance), "fcptStoreTemporalRadiance($0, $1)") \
+    XC(float3, loadTemporalRadiance, (int2 p), "fcptLoadTemporalRadiance($0)") \
     XB(bool, temporalQueued, (), true, "fcptTemporalQueued()") \
     XC(Shift, shiftPrevious, (Domain dom, Reservoir r), "fcptShiftPrevious($0, $1)") \
     XC(Shift, walkCallable, (Domain dom, Reservoir r, bool replay, float scale, inout Selection sel), \
@@ -3783,6 +3785,9 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
             if (spared > SUBSURFACE_MOST) return true;
         }
         if (b > last_b || !withinLimits(counts, limits)) return true;
+#ifndef FK_WAVE
+        if (replay && scale > 0.0f && rc == RC_SURFACE && b > extractBits(r.path, PATH_END, 5u)) return true;
+#endif
         ray.origin += along * ray.unit_direction;
         let seen_length: float = select(along, distance(nee_vertex.origin, ray.origin), scene.passesSeen());
         throughput *= select(flightWeight(scatter_in, extinction_in, along, true, shares), weight, varying);
@@ -3790,8 +3795,15 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
         if (fullTarget()) { width += spread * along; spread += PI; }
         var aim: float4 = float4(0.0f);
         if (scene.aimUsed() && !subsurface) aim = scene.aim(ray.origin);
-        // Light sampled at a scattering vertex generating, or replaying at the stop a path its light sample ends
+        // Light sampled at a scattering vertex generating, or replaying at the stop or suffix end a path its light sample ends
+#ifdef FK_WAVE
         let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
+#else
+        let end_type: uint = extractBits(r.path, PATH_TYPE, 3u);
+        let suffix_end: bool = replay && scale > 0.0f && rc == RC_SURFACE && b > extractBits(r.path, PATH_K, 5u)
+            && b == extractBits(r.path, PATH_END, 5u) && (end_type == END_NEE || end_type == END_SKY);
+        let sampled: bool = !replay || ((b == stop || suffix_end) && end_type == END_NEE);
+#endif
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
         var f: float3 = float3(0.0f);
         let ctx: ShadowContext = ShadowContext(extinction_in, extinction_in, uint4(filling, filling), ray.unit_direction,
@@ -3812,8 +3824,13 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
         // The sky sampled too, or replaying a path that sample ends, by its CDF as at a surface, through what is clear
         // to shadow rays: sky_f = throughput * T * L * p(mu) / (PDF_env + p(mu)), what escapeWeight leaves it
         var sky_f: float3 = float3(0.0f);
+#ifdef FK_WAVE
         if (scene.fogSkyUsed() && environmentMapped(scene)
             && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
+#else
+        if (scene.fogSkyUsed() && environmentMapped(scene)
+            && (!replay || ((b == stop || suffix_end) && end_type == END_SKY))) {
+#endif
             let address: uint = noiseAddress(r.seed, b);
             let dir: float3 = skyDirection(scene, address);
             let transmitted: float3 = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
@@ -3827,11 +3844,25 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
             }
             if (replay) f = sky_f;
         }
+#ifdef FK_WAVE
         if (replay && b == stop) {
             f = pathColor(f, spectral_weight, wavelength);
             if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
             return true;
         }
+#else
+        if (replay && (b == stop || suffix_end)) {
+            if (suffix_end) {
+                if (scene.dispersionUsed() && (extractBits(r.path, PATH_SPECTRAL, 1u) == 1u) != (wavelength > 0.0f))
+                    return true;
+                sel.r.radiance = safeDivide(f, chain_throughput);
+            }
+            f = pathColor(f, spectral_weight, wavelength);
+            if (suffix_end && resamplingTarget(f) > 0.0f) ended = Shift(f / r.jac, density / r.jac);
+            else if (b == stop && rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
+            return true;
+        }
+#endif
         let manifolds: bool = !subsurface && b < last_b && withinLimits(taken(counts, BOUNCE_VOLUME), limits);
         if (scene.manifoldUsed()) {
             manifold_state = select(0u, select(17u, 1u, scene.fogSkyUsed()), manifolds);
@@ -3927,6 +3958,21 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
     offerEnd<S, RESAMPLE>(scene, sel, candidate, end_type, b, pathColor(f, spectral_weight, wavelength), scale, density);
 }
 
+[ForceInline] func hasPreviousScenes<S: IScene>(scene: S) -> bool {
+#ifdef FK_RESTIR_PASSES
+    return scene.previousScenes();
+#else
+    return false;
+#endif
+}
+
+// Twice a triangle's world-space area for cross-frame reconnection Jacobians (dA = 2 A du dv)
+[ForceInline] func triangleScale<S: IScene>(scene: S, hit: Hit, hair: bool) -> float {
+    if (!hasPreviousScenes(scene) || hair) return 1.0f;
+    let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
+    return length(cross(tri[1] - tri[0], tri[2] - tri[0]));
+}
+
 [ForceInline] func toHit<S: IScene>(scene: S, hit: Hit, replay: bool, filling: uint2, scatter_in: float3,
     extinction_in: float3, g_in: float, weight: float3, glowed: float3, spread: float, density: float, spectral_weight: float3,
     wavelength: float, inout ray: Ray, inout throughput: float3, inout width: float, inout sel: Selection) {
@@ -4000,9 +4046,22 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     let met: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, counts, spared);
     let f: float3 = pathColor(met, spectral_weight, wavelength);
     if (replay) {
+#ifdef FK_WAVE
         if (b == stop && rc == RC_ENV) {
             return Shift(f * weight / r.jac, density / r.jac);
         }
+#else
+        if (b == stop && rc == RC_ENV) {
+            return Shift(f * weight / r.jac, density / r.jac);
+        }
+        if (scale > 0.0f && rc == RC_SURFACE && end_type == END_ENV && b == end) {
+            if (scene.dispersionUsed() && (extractBits(r.path, PATH_SPECTRAL, 1u) == 1u) != (wavelength > 0.0f))
+                return fail;
+            sel.r.radiance = safeDivide(met * select(weight, 1.0f, extractBits(r.path, PATH_K, 5u) == b),
+                chain_throughput);
+            return Shift(f * weight / r.jac, density / r.jac);
+        }
+#endif
         if (rc == RC_NONE && end_type == END_ENV && b == end && !(prev.pdf > 0.0f)) {
             return Shift(f * weight, 1.0f);
         }
@@ -4158,6 +4217,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #endif
     ) -> Shift {
     let replay: bool = REPLAY && replay;
+#ifdef FK_WAVE
+    let full_suffix: bool = false;
+#else
+    let full_suffix: bool = replay && scale > 0.0f;
+#endif
     var dom: Domain = first;
     var r: Reservoir = first_r;
     // Of a path not replayed its jac: 0, 1 once it met dispersive glass and drew no wavelength, 2 where its colours parted
@@ -4352,9 +4416,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let point_light_lighting: bool = scene.lampsUsed() && hit.is_point_light == 1u;
         if (replay && b == end && !withinSubsurface(scene, g_in)
             && end > lastVertex(scene, counts, reservoirs) + spared
-            + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT)) {
+            + select(0u, 1u, end_type == END_EMIT || end_type == END_POINT || end_type == END_ENV)) {
             return fail;
         }
+        if (full_suffix && rc == RC_SURFACE && b > end) return fail;
         // A reconnection ray meeting another surface first is not in the image of the shift
         if (replay && rc == RC_SURFACE && b == k
             && (hit.instance_index != rc_hit.instance_index || hit.triangle_index != rc_hit.triangle_index)) {
@@ -4520,9 +4585,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let spectral: uint = select(select(0u, 2u, any(parting != float3(0.0f))), 1u, wavelength > 0.0f);
         let chain_found: bool = RESAMPLE && extractBits(chain.path, PATH_RC, 2u) == RC_SURFACE;
         let arrived: bool = replay && rc == RC_SURFACE && b == k;
+        let suffix_end: bool = full_suffix && rc == RC_SURFACE && b > k && b == end && (end_type == END_NEE || end_type == END_SKY);
         // Light sampled once: for the replayed sample at the reconnection vertex, the forced reconnection, or the walk
         let forced: bool = b == stop && rc == RC_LIGHT && !footprint && end_type != END_SKY;
-        let replayed: bool = select(forced, k == end && end_type == END_NEE && footprint, arrived);
+        let replayed: bool = select(forced || (suffix_end && end_type == END_NEE), k == end && end_type == END_NEE && footprint, arrived);
         let samples_light: bool = nee && select(scatter, replayed, replay);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
         var lit: float3 = float3(0.0f);
@@ -4544,8 +4610,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         // Then the sky's, sampled by its CDF: a walk's own; replaying, the stored direction at x_k or a forced reconnection to the
         // one drawn independently of the vertex (unit Jacobian). Both toward the lobes from one place (towardLobes)
-        let skies: bool = nee && select(scatter && !hair && environmentMapped(scene), end_type == END_SKY && select(b == stop && !hair
-            && rc == RC_LIGHT && !footprint, k == end && footprint, arrived), replay);
+        let skies: bool = nee && select(scatter && !hair && environmentMapped(scene), end_type == END_SKY && select((b == stop && !hair
+            && rc == RC_LIGHT && !footprint) || (suffix_end && !hair), k == end && footprint, arrived), replay);
         var sky: SkySample = SkySample(float3(0.0f), float3(0.0f), float3(0.0f));
         let kinds: bool = scene.veiledUsed() || scene.worldReadsPath();
         var lamp_on: bool = false;
@@ -4568,12 +4634,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (skies) {
             sky.radiance = r.radiance;
             sky.dir = r.dir;
-            if (!arrived) sky.dir = skyDirection(scene, noiseAddress(r.seed, b));
+            if (!arrived || full_suffix) sky.dir = skyDirection(scene, noiseAddress(r.seed, b));
             sky_pdf = environmentPdf(scene, sky.dir);
-            sky_on = arrived || sky_pdf > 0.0f;
+            sky_on = (arrived && !full_suffix) || sky_pdf > 0.0f;
             // Whether it is seen before what shadow rays pass on the way, which most rays of a room never get to; where its
             // light may reach the surface: of a groove what lies over the mesh alone, as all else a side stops
-            if (!arrived && sky_on) {
+            if ((!arrived || full_suffix) && sky_on) {
                 sky_on = around || (dot(facing(lit_n, negate(ray.unit_direction)), sky.dir) > 0.0f
                     && ((scene.reliefUsed() && surfaceGroove(surface) != 0.0f)
                         || !wrongSide(is_inside, false, sky.dir, surface.geometry_n)));
@@ -4591,7 +4657,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // grooves. A ray the groove's other side stops comes again as from a next surface, of the side m = smooth_n, met at
         // the height surface.groove, until it leaves (reliefStops); its pdf as bounceOn's, 0 of a last lobe without spread
         let draws: bool = !hair && scatter && (live || passing);
-        var leaves: bool = draws && !(arrived || (replay && b == stop));
+        var leaves: bool = draws && !(arrived || (replay && b == stop) || suffix_end);
         var left: SampleBSDF = SampleBSDF();
         var closure_total: float = 1.0f;
         var grooved: bool = false;  // Whether a groove's sides sent it on
@@ -4740,11 +4806,19 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         sky.color *= sky.radiance;
         // A replayed path that ends by the sky's sample
         var skyward: bool = false;
+        var rc_area: float = 1.0f;
+        if (hasPreviousScenes(scene) && (arrived || (RESAMPLE && !replay && !sel.sums && !chain_found && footprint))) {
+            rc_area = triangleScale(scene, hit, hair);
+        }
         if (arrived) {
             // The stored path takes over at the reconnection vertex
             if (!footprint) return fail;
             // The stored path goes on as it did only from the same spectral state at x_k
             if (scene.dispersionUsed() && extractBits(r.path, PATH_SPECTRAL, 2u) % 3u != spectral) return fail;
+            if (hasPreviousScenes(scene)) {
+                if (!(rc_area > 0.0f) || !(r.jac > 0.0f)) return fail;
+                throughput *= rc_area; density *= rc_area;
+            }
             throughput *= geometry_density; density *= geometry_density;
             if (k == end && end_type == END_EMIT)
                 return Shift(pathColor(throughput * emission, spectral_weight, wavelength) / r.jac, density / r.jac);
@@ -4754,10 +4828,20 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 return Shift(pathColor(throughput * lit, spectral_weight, wavelength) / r.jac, density / r.jac);
             }
             if (k == end && end_type == END_SKY) {
-                if (!nee || (scene.passesSeen() && extractBits(counts, BOUNCE_TRANSPARENT, 5u)
+                if (!nee || (full_suffix && !sky_on) || (!full_suffix && scene.passesSeen() && extractBits(counts, BOUNCE_TRANSPARENT, 5u)
                     != extractBits(r.bounces, BOUNCE_TRANSPARENT, 5u))) return fail;
                 skyward = true;
             } else if (nee != (extractBits(r.path, PATH_NEE, 1u) == 1u)) return fail;
+        } else if (suffix_end) {
+            if (scene.dispersionUsed() && (extractBits(r.path, PATH_SPECTRAL, 1u) == 1u) != (wavelength > 0.0f))
+                return fail;
+            if (end_type == END_NEE) {
+                if (!nee || !(rgb_to_greyscale(light.radiance) > 0.0f)) return fail;
+                sel.r.radiance = safeDivide(throughput * lit, chain_throughput);
+                return Shift(pathColor(throughput * lit, spectral_weight, wavelength) / r.jac, density / r.jac);
+            }
+            if (!nee || !sky_on) return fail;
+            skyward = true;
         } else if (replay && b == stop && (!scatter || (rc != RC_SURFACE && rc != RC_ENV))) {
             if (rc == RC_LIGHT && nee && !footprint && end_type == END_SKY) {
                 if (hair) return fail;
@@ -4782,6 +4866,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (RESAMPLE && !sel.sums && !chain_found && footprint) {
                     here.path = reconnectPath(chain.path, b, prev, spectral);
                     here.jac = prev.pdf * geometry_density;
+                    if (hasPreviousScenes(scene)) here.jac *= rc_area;
                     // The sky stored there came past shadows that may read the passes before it
                     if (scene.passesSeen()) here.bounces = counts & ~BOUNCE_GUARDS;
                     withReservoirHit(here, hit);
@@ -4809,8 +4894,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
         }
         if (replay && skyward) {
+            if (full_suffix && arrived) sel.r.radiance = sky.radiance;
+            else if (suffix_end) sel.r.radiance = safeDivide(throughput * sky.color, chain_throughput);
             let f: float3 = pathColor(throughput * sky.color, spectral_weight, wavelength);
-            if (arrived) return Shift(f / r.jac, density / r.jac);
+            if (arrived || suffix_end) return Shift(f / r.jac, density / r.jac);
             return Shift(f, 1.0f);
         }
         if (scatter && (live || passing)) {
@@ -4980,7 +5067,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (arrived) {
                 if (!inverse_footprint) return fail;
-                if (end_type != END_EMIT && end_type != END_POINT) {
+                if (!full_suffix && end_type != END_EMIT && end_type != END_POINT) {
                     // An escape right after x_k is weighted against next event estimation with its new incoming direction
                     var weight: float = 1.0f;
                     if (k == end && end_type == END_ENV) weight = escapeWeight(scene, select(0.0f, mis_pdf, nee), r.dir);
@@ -4999,10 +5086,17 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if ((replay && b <= stop && footprint && inverse_footprint) || (connect && !rough)) return fail;
             if (connect) { throughput *= lobe.throughput * lobe.pdf; density = lobe.pdf; }
             else throughput *= max(lobe.throughput, float3(0.0f));
+#ifndef FK_WAVE
+            if (full_suffix && arrived) {
+                throughput = max(throughput, float3(0x1p-64f * max(throughput.x, max(throughput.y, throughput.z))));
+                chain_throughput = throughput;
+            }
+#endif
             if (RESAMPLE && !replay && !sel.sums && !chain_found && footprint && inverse_footprint) {
                 chain.path = insertBits(insertBits(reconnectPath(chain.path, b, prev, spectral), lobe_index, PATH_LOBE, 3u),
                     select(0u, 1u, nee), PATH_NEE, 1u);
                 chain.jac = prev.pdf * geometry_density * lobe.pdf;
+                if (hasPreviousScenes(scene)) chain.jac *= rc_area;
                 chain.dir = dir;
                 withReservoirHit(chain, hit);
                 // A colour the way here takes whole goes on at 2^-64 of the most, lost in every sum, so that a pixel whose own
@@ -5339,14 +5433,19 @@ public func temporalJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout jo
     return job.r.w > 0.0f && (scene.previousScenes()
         || !(scene.storedDomainInitial(p, job.r.seed, own) && sameDomain(job.dom, own)));
 }
-func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint) -> Shift {
+func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint, out radiance: float3) -> Shift {
+    radiance = float3(0.0f);
     var job: ShiftJob = emptyShiftJob();
     if (!temporalJob(scene, p, q, t, job, true)) return Shift(float3(0.0f), 0.0f);
     // On wgsl job 1 too in this frame's scene, the one it keeps
     __target_switch {
     case wgsl: return passShift(scene, job.dom, job.r);
     default: if (t == 1u) return scene.shiftPrevious(job.dom, job.r);
-        return passShift(scene, job.dom, job.r);
+        var sel: Selection = emptySelection();
+        if (job.r.w <= 0.0f) return Shift(float3(0.0f), 0.0f);
+        let shifted: Shift = passWalk(scene, job.dom, job.r, true, select(0.0f, 1.0f, scene.previousScenes()), sel);
+        radiance = sel.r.radiance;
+        return shifted;
     }
 }
 
@@ -5652,12 +5751,16 @@ public func restir_initial_regen<S: IScene>(scene: S, global_invocation_id: uint
     }
 }
 
-func roundShift<S: IScene>(scene: S, p: int2, q: int2, t: uint, queued: bool) -> float4 {
+func roundShift<S: IScene>(scene: S, p: int2, q: int2, t: uint, queued: bool, out radiance: float3) -> float4 {
+    radiance = float3(0.0f);
     __target_switch {
     case wgsl: return asfloat(scene.temporalShift(p, t));
     default:
-        if (queued) return asfloat(scene.temporalShift(p, t));
-        let shifted: Shift = temporalShiftAt(scene, p, q, t);
+        if (queued) {
+            if (t == 0u) radiance = scene.loadTemporalRadiance(p);
+            return asfloat(scene.temporalShift(p, t));
+        }
+        let shifted: Shift = temporalShiftAt(scene, p, q, t, radiance);
         return float4(shifted.f, shifted.jac);
     }
 }
@@ -5685,12 +5788,14 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         // Unchanged view: both samples keep their domains; else the round's shifts, zero where none ran
         let unchanged: bool = scene.sceneUnchanged();
         var to_current: float4 = float4(temporal.f, 1.0f);
-        if (!unchanged) to_current = roundShift(scene, p, q, 0u, queued);
+        var radiance: float3 = temporal.radiance;
+        if (!unchanged) to_current = roundShift(scene, p, q, 0u, queued, radiance);
         var own: Domain = {};
         let previous_identity: bool = unchanged || (!scene.previousScenes() && r.w > 0.0f
             && scene.storedDomainInitial(p, r.seed, own) && sameDomain(scene.previousDomain(q, r.seed), own));
         var to_previous: float4 = float4(r.f, 1.0f);
-        if (!previous_identity) to_previous = roundShift(scene, p, q, 1u, queued);
+        var ignored: float3 = float3(0.0f);
+        if (!previous_identity) to_previous = roundShift(scene, p, q, 1u, queued, ignored);
         let p_c: float = resamplingTarget(r.f);
         let p_t: float = resamplingTarget(temporal.f);
         var sel: Selection = emptySelection();
@@ -5699,8 +5804,16 @@ public func restir_temporal<S: IScene>(scene: S, global_invocation_id: uint3) {
         // m_c = c * p_c / (c * p_c + c_t * p_t->c)
         // m_t = c_t * p_t / (c_t * p_t + c * p_c->t)
         let weights: float2 = float2(r.c * p_c / (r.c * p_c + c_t * resamplingTarget(to_previous.xyz)), c_t * p_t / (c_t * p_t + r.c * resamplingTarget(to_current.xyz)));
+        var temp_r: Reservoir = temporal;
+        if (!unchanged && scene.previousScenes() && extractBits(temp_r.path, PATH_RC, 2u) == RC_SURFACE) {
+            temp_r.radiance = radiance;
+            let tk: uint = extractBits(temp_r.path, PATH_K, 5u);
+            if (environmentMapped(scene) && tk == extractBits(temp_r.path, PATH_END, 5u)
+                && extractBits(temp_r.path, PATH_TYPE, 3u) == END_SKY)
+                temp_r.dir = skyDirection(scene, noiseAddress(temp_r.seed, tk));
+        }
         offerShifted(sel, r, Shift(r.f, 1.0f), weights.x);
-        offerShifted(sel, temporal, Shift(to_current.xyz, to_current.w), weights.y);
+        offerShifted(sel, temp_r, Shift(to_current.xyz, to_current.w), weights.y);
         r = finalize(sel, r.c + c_t);
     }
     scene.storeReservoirTemporal(p, r, dom.hit);
@@ -5729,8 +5842,13 @@ public func restir_temporal_shift<S: IScene>(scene: S, workgroup_id: uint3, loca
     let job: uint = queuedShift(scene, workgroup_id, local_invocation_index);
     if (job != UINT_MAX) {
         let p: int2 = int2(uint2(job, job >> 14u) & uint2(16383u));
-        let shifted: Shift = temporalShiftAt(scene, p, storedNeighbor(scene, p), job >> 28u);
+        var radiance: float3 = float3(0.0f);
+        let shifted: Shift = temporalShiftAt(scene, p, storedNeighbor(scene, p), job >> 28u, radiance);
         scene.storeTemporalShift(p, job >> 28u, uint4(asuint(shifted.f), asuint(shifted.jac)));
+        __target_switch {
+        case wgsl: break;
+        default: if ((job >> 28u) == 0u && scene.previousScenes()) scene.storeTemporalRadiance(p, radiance);
+        }
     }
 }
 
