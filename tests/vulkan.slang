@@ -162,6 +162,8 @@ struct TestScene : IScene {
     Domain centerDomain(int2 p, bool previous) { return previousDomain(p + int(previous), 0u); }
     void storeTemporalNeighbor(int2 p, int2 q) { queue[uint(p.x)] = uint(q.y); }
     int2 loadTemporalNeighbor(int2 p) { return int2(p.y, int(queue[uint(p.x)])); }
+    void storeTemporalRadiance(int2 p, float3 radiance) { queue[uint(p.x)] = asuint(radiance.x); }
+    float3 loadTemporalRadiance(int2 p) { return float3(asfloat(queue[uint(p.x)]), 0.0f, 0.0f); }
     bool temporalQueued() { return true; }
     Shift shiftPrevious(Domain dom, Reservoir r) { return Shift(dom.x1 * r.w, r.c); }
     Shift walkCallable(Domain dom, Reservoir r, bool replay, float scale, inout Selection sel) {
