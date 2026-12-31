@@ -1852,12 +1852,11 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
 // Takes a ray off the side m, met at the height, to the groove's other side, or false where it leaves,
 // glass' lobe then by the side it ends on; at its bounce turn roulette, or RELIEF_MOST, may end it
 [ForceInline] func reliefNext(glass: bool, inout m: float3, inout G: float3, inout height: float, inout state: uint,
-    inout ray: SampleBSDF, inout out_side: float, inout crossed: bool, turn: uint) -> bool {
+    inout ray: SampleBSDF, inout crossed: bool, turn: uint) -> bool {
     if (glass && ray.refracted) {
         m = -m;
         G = negate(G);  // A call, which a consumer whose scene has no relief gives its constant
         height = 1.0f - height;
-        out_side = -out_side;
         crossed = !crossed;
     }
     let ahead: float = reliefAhead(m, G, height, ray.unit_direction);
@@ -1877,6 +1876,11 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     m = G - m;
     state = pcg(state).state;
     return turn < RELIEF_BOUNCES || grooveRoulette(ray.throughput, state, 1.0f);
+}
+[ForceInline] func reliefNext(inout m: float3, inout G: float3, inout height: float, inout state: uint,
+    inout ray: SampleBSDF, turn: uint) -> bool {
+    var crossed: bool = false;
+    return reliefNext(false, m, G, height, state, ray, crossed, turn);
 }
 
 // What a side m sends of light arriving along in_dir toward a light sample, met there along l and its flux by over of toward's,
@@ -1915,13 +1919,14 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     let glass: bool = surface.material.transmission > 0.0f;
     var ray: SampleBSDF = first;
     var m: float3 = surface.smooth_n;
-    var out_side: float = 1.0f;  // Which side of the face m is on, glass' indices by it; crossed: the ray's not the view's
+    // Which side of the face m starts on, glass' indices by it; crossed: the ray's not the view's
+    let init_side: float = select(1.0f, -1.0f, glass && dot(m, G) < 0.0f);
     var crossed: bool = false;
-    if (glass && dot(m, G) < 0.0f) { m = -m; out_side = -1.0f; }
+    if (init_side < 0.0f) m = -m;
     var height: float = surfaceGroove(surface);
     var state: uint = stream(surface.random_state, STREAM_RELIEF + 1u);
     for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
-        if (!reliefNext(glass, m, G, height, state, ray, out_side, crossed, i)) return ray;
+        if (!reliefNext(glass, m, G, height, state, ray, crossed, i)) return ray;
         var material: Material = surface.material;
         var facets: Facets;
         var throughput: float3 = ray.throughput;
@@ -1932,7 +1937,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
             facets = picked.facets;
             throughput *= picked.total;
         } else facets = pathFacets(ray.unit_direction, m, material, state, wavelength);
-        let eta: float2 = wavelengthEta(material, - out_side * dot(m, ray.unit_direction), wavelength);
+        let eta: float2 = wavelengthEta(material, - select(init_side, -init_side, crossed) * dot(m, ray.unit_direction), wavelength);
         [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
             let beyond: bool = glass && dot(m, to[k].l) < 0.0f;
             let side: float = select(1.0f, -1.0f, beyond);
@@ -1988,7 +1993,6 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     var height: float = 1.0f;
     var state: uint = random_state;
     if (!level) on_other = reliefPick(d, state, painted, m, G, height);
-    var out_side: float = 1.0f;
     var crossed: bool = false;
     for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
         let from: bool = outside != crossed;
@@ -2010,11 +2014,17 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         if (sure && level) ray.throughput = float3(share);
         ray.pdf = select(0.0f, coatMirror(w, ray.unit_direction, m, alpha, ior), from && !ray.refracted && !smooth);
         ray.lobe = LOBE_COAT;
-        if (!reliefNext(true, m, G, height, state, ray, out_side, crossed, i)) break;
+        if (!reliefNext(true, m, G, height, state, ray, crossed, i)) break;
         on_other = !on_other;
     }
     ray.refracted = crossed;
     return ray;
+}
+[ForceInline] func coatCross(d: float3, outside: bool, sure: bool, c: float3, over: float3, alpha: float, ior: float,
+    random_state: uint, hidden: uint2, out on_other: bool) -> SampleBSDF {
+    let none: Toward[2] = {};
+    var drop: float3[2];
+    return coatThrough(d, outside, sure, false, c, over, alpha, ior, random_state, float3(0.0f), hidden, none, drop, on_other);
 }
 [ForceInline] func sheenWeights(w: float3, m_s: float3, HELD material: Material, out sp: SheenProfile, out p: float) -> Weights {
     sp = sheenProfile(w, m_s, material);
@@ -2075,14 +2085,9 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     let n_c: float3 = facing(normalize(select(m, material.coat_normal, own)), g);
     var state: uint = stream(surface.random_state, STREAM_COAT + 2u);
     var ray: SampleBSDF = SampleBSDF(in_dir, float3(1.0f), state, false, LOBE_COAT, 0.0f);
-    let none: Toward[2] = {};
-    var drop: float3[2];
-    var drop_other: bool;
     var within: bool = started_in;
     var in_glass: bool = started_in;
     var above_sheen: bool = sheened && !started_in;
-    var out_side: float = 1.0f;
-    var crossed: bool = false;
     var first_delta: bool = false;
     var flipped: bool = false;
     var own_out: uint = 0u;
@@ -2094,8 +2099,8 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         let over: float3 = select(2.0f * m, 2.0f * dot(n_c, g) * g, own);
         let m_s: float3 = select(m, g, own);
         state = pcg(state).state;
+        var bounce_out: bool = false;
         if (!within) {
-            var bounce_out: bool = false;
             if (above_sheen) {
                 above_sheen = false;
                 let w: float3 = negate(ray.unit_direction);
@@ -2144,91 +2149,82 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                     bounce_out = true;
                 }
             }
-            if (bounce_out) {
-                if (own || !reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) { exited = true; break; }
-                is_bounced = true;
-                flipped = !flipped;
-                above_sheen = sheened;
-                continue;
-            }
-            ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
-            if (own && grooved) reliefPick(ray.unit_direction, state, !symmetric && i == 0u, m, G, height);
-        }
-        // The bare base, met from within the coat or from inside glass
-        let along: float3 = ray.unit_direction;
-        let m_base: float3 = select(m, -m, in_glass);
-        let n_g: float = wavelengthIor(bare, wavelength);
-        let eta: float2 = select(wavelengthEta(bare, - dot(m_base, along), wavelength), select(float2(ior, n_g), float2(n_g, ior), in_glass), glass && !thin);
-        let facets: Facets = pathFacets(along, m_base, bare, state, wavelength);
-        let carried: float3 = ray.throughput;
-        [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
-            if (!(to[k].density > 0.0f)) continue;
-            let air_light: bool = dot(over, to[k].l) > 0.0f;
-            let beyond: bool = air_light == in_glass;
-            let past: bool = started_in != !air_light;
-            let h_k: uint = select(hidden.x, hidden.y, k == 1u);
-            if (air_light) {
-                if (!own && reliefAhead(m, G, height, to[k].l) > 0.0f) continue;
-                let way: SampleBSDF = coatThrough(negate(to[k].l), true, true, false, c, over, alpha_c, ior, stream(state, STREAM_COAT + 3u), float3(0.0f), hidden, none, drop, drop_other);
-                let y: float3 = negate(way.unit_direction);
-                if (!way.refracted || !(dot(m, y) > 0.0f) || (own && grooved && reliefAhead(m, G, height, y) > 0.0f)) continue;
-                var w_nee: float3 = carried * coatTint(material, dot(m_s, y)) * way.throughput;
-                if (sheened) w_nee *= sheenPass(max(dot(m_s, to[k].l), 0.0f), sheenRow(material), material);
-                reliefSeen(along, y, m_base, bare, eta, beyond, past, facets, state, w_nee, coatFlux(over, ior, y, to[k].l), h_k, to[k], lit[k]);
-            } else if (glass || leaf) {
-                if (grooved && glass && reliefAhead(-m, -G, 1.0f - height, to[k].l) > 0.0f) continue;
-                reliefSeen(along, to[k].l, m_base, bare, eta, beyond, past, facets, state, carried, 1.0f, h_k, to[k], lit[k]);
+            if (!bounce_out) {
+                ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
+                if (own && grooved) reliefPick(ray.unit_direction, state, !symmetric && i == 0u, m, G, height);
             }
         }
-        ray = sampleBSDF(along, m_base, bare, eta.x, eta.y, facets, state, float2(0.0f));
-        ray.throughput *= carried;
-        if (i == 0u) first_delta = !(abs(ray.pdf) > 0.0f);
-        if (all(ray.throughput == float3(0.0f))) return ray;
-        if ((glass || leaf) && (in_glass != ray.refracted)) {
-            // Leaving toward the back / glass interior
-            if (grooved && glass) {
-                var mb: float3 = -m;
-                var Gb: float3 = -G;
-                var hb: float = 1.0f - height;
-                if (reliefNext(false, mb, Gb, hb, state, ray, out_side, crossed, i)) {
-                    m = -mb;
-                    G = -Gb;
-                    height = 1.0f - hb;
-                    in_glass = true;
-                    flipped = !flipped;
-                    continue;
+        if (!bounce_out) {
+            // The bare base, met from within the coat or from inside glass
+            let along: float3 = ray.unit_direction;
+            let m_base: float3 = select(m, -m, in_glass);
+            let n_g: float = wavelengthIor(bare, wavelength);
+            let eta: float2 = select(wavelengthEta(bare, - dot(m_base, along), wavelength), select(float2(ior, n_g), float2(n_g, ior), in_glass), glass && !thin);
+            let facets: Facets = pathFacets(along, m_base, bare, state, wavelength);
+            let carried: float3 = ray.throughput;
+            [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
+                if (!(to[k].density > 0.0f)) continue;
+                let air_light: bool = dot(over, to[k].l) > 0.0f;
+                let beyond: bool = air_light == in_glass;
+                let past: bool = started_in != !air_light;
+                let h_k: uint = select(hidden.x, hidden.y, k == 1u);
+                if (air_light) {
+                    if (!own && reliefAhead(m, G, height, to[k].l) > 0.0f) continue;
+                    var drop_other: bool;
+                    let way: SampleBSDF = coatCross(negate(to[k].l), true, true, c, over, alpha_c, ior, stream(state, STREAM_COAT + 3u), hidden, drop_other);
+                    let y: float3 = negate(way.unit_direction);
+                    if (!way.refracted || !(dot(m, y) > 0.0f) || (own && grooved && reliefAhead(m, G, height, y) > 0.0f)) continue;
+                    var w_nee: float3 = carried * coatTint(material, dot(m_s, y)) * way.throughput;
+                    if (sheened) w_nee *= sheenPass(max(dot(m_s, to[k].l), 0.0f), sheenRow(material), material);
+                    reliefSeen(along, y, m_base, bare, eta, beyond, past, facets, state, w_nee, coatFlux(over, ior, y, to[k].l), h_k, to[k], lit[k]);
+                } else if (glass || leaf) {
+                    if (grooved && glass && reliefAhead(-m, -G, 1.0f - height, to[k].l) > 0.0f) continue;
+                    reliefSeen(along, to[k].l, m_base, bare, eta, beyond, past, facets, state, carried, 1.0f, h_k, to[k], lit[k]);
                 }
             }
-            exited_back = true;
-            exited = true;
-            break;
-        }
-        in_glass = false;
-        if (own && grooved) {
-            if (reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) continue;
+            ray = sampleBSDF(along, m_base, bare, eta.x, eta.y, facets, state, float2(0.0f));
+            ray.throughput *= carried;
+            if (i == 0u) first_delta = !(abs(ray.pdf) > 0.0f);
             if (all(ray.throughput == float3(0.0f))) return ray;
-        }
-        ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
-        var up_other: bool;
-        let up: SampleBSDF = coatThrough(ray.unit_direction, false, false, false, c, over, alpha_c, ior, stream(state, STREAM_COAT + 5u), float3(0.0f), hidden, none, drop, up_other);
-        if (own) own_out = select(0u, 4u, up_other);
-        let along_up: float3 = ray.unit_direction;
-        ray.unit_direction = up.unit_direction;
-        within = !up.refracted;
-        if (within) {
+            if ((glass || leaf) && (in_glass != ray.refracted)) {
+                // Leaving toward the back / glass interior
+                if (grooved && glass) {
+                    m = -m; G = -G; height = 1.0f - height;
+                    if (reliefNext(m, G, height, state, ray, i)) {
+                        m = -m; G = -G; height = 1.0f - height;
+                        in_glass = true;
+                        flipped = !flipped;
+                        continue;
+                    }
+                }
+                exited_back = true;
+                exited = true;
+                break;
+            }
+            in_glass = false;
+            if (own && grooved) {
+                if (reliefNext(m, G, height, state, ray, i)) continue;
+                if (all(ray.throughput == float3(0.0f))) return ray;
+            }
             ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
-            if (i >= RELIEF_BOUNCES && !grooveRoulette(ray.throughput, state, 0.90f)) return ray;
-            if (own && grooved) reliefPick(ray.unit_direction, state, false, m, G, height);
-            continue;
+            var up_other: bool;
+            let up: SampleBSDF = coatCross(ray.unit_direction, false, false, c, over, alpha_c, ior, stream(state, STREAM_COAT + 5u), hidden, up_other);
+            if (own) own_out = select(0u, 4u, up_other);
+            let along_up: float3 = ray.unit_direction;
+            ray.unit_direction = up.unit_direction;
+            within = !up.refracted;
+            if (within) {
+                ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
+                if (i >= RELIEF_BOUNCES && !grooveRoulette(ray.throughput, state, 0.90f)) return ray;
+                if (own && grooved) reliefPick(ray.unit_direction, state, false, m, G, height);
+                continue;
+            }
+            ray.pdf = abs(ray.pdf) * coatFlux(over, ior, along_up, ray.unit_direction);
+            if (sheened && sheenBack(ray, m_s, material, state)) continue;
         }
-        ray.pdf = abs(ray.pdf) * coatFlux(over, ior, along_up, ray.unit_direction);
-        if (sheened && sheenBack(ray, m_s, material, state)) {
-            within = false;
-            continue;
-        }
-        if (own || !reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) { exited = true; break; }
+        if (own || !reliefNext(m, G, height, state, ray, i)) { exited = true; break; }
+        is_bounced = true;
         flipped = !flipped;
-        within = false;
         above_sheen = sheened;
     }
     if (!exited) { ray.unit_direction = g; ray.pdf = 0.0f; }
