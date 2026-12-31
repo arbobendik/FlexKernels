@@ -632,7 +632,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [CudaDeviceExport] public func sampleGGXVNDF(Ve: float3, alpha: float, U1: float, U2: float) -> float3 {
     // The Ve argument is the view direction in tangent space, where the normal is (0, 0, 1).
     // Section 3.2: transforming the view direction to the hemisphere configuration.
-    let Vh: float3 = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    let stretched: float3 = float3(alpha * Ve.x, alpha * Ve.y, Ve.z);
+    if (!(dot(stretched, stretched) > 0.0f)) return float3(0.0f, 0.0f, 1.0f);
+    let Vh: float3 = normalize(stretched);
     // Section 4.1: orthonormal basis (with special case if cross product is zero).
     let lensq: float = Vh.x * Vh.x + Vh.y * Vh.y;
     let T1: float3 = select(float3(1.0f, 0.0f, 0.0f), float3(-Vh.y, Vh.x, 0.0f) * inverseSqrt(lensq), lensq > 0.0f);
@@ -812,8 +814,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             }
             pdfs[1] *= leaves;
             pdfs[2] *= leaves;
-            throughputs[1] = refractBSDF(1.0f, material, w);
-            if (refracted && thinBrushed(material) && thinLayered(material))
+            if (w.p_refract > 0.0f) throughputs[1] = refractBSDF(1.0f, material, w);
+            if (refracted && w.p_refract > 0.0f && thinBrushed(material) && thinLayered(material))
                 throughputs[1] *= metalUnder(v, out_dir - 2.0f * dot(out_dir, n_i) * n_i, n_i, n, w.mean, coldCopy(material));
             throughputs[2] = reflectBSDF(1.0f, w) * carried;
             if (!refracted && w.p_reflect > 0.0f && metalLayered(material, w.gloss < 0.0f))
@@ -1759,8 +1761,8 @@ func lobeWeightsSide(in_dir: float3, v: float3, n_i: float3, facets: Facets,
 
 // G1 = 2 * n_dot_w / (n_dot_w + sqrt(alpha_x^2 * w.x^2 + alpha_y^2 * w.y^2 + n_dot_w^2))
 [CudaDeviceExport] public func anisotropicG1(w: float3, alphas: float2) -> float {
-    let n_dot_w: float = max(w.z, 0.0f);
-    return 2.0f * n_dot_w / (n_dot_w + length(float3(alphas.x * w.x, alphas.y * w.y, n_dot_w)));
+    if (!(w.z > 0.0f)) return 0.0f;
+    return 2.0f * w.z / (w.z + length(float3(alphas.x * w.x, alphas.y * w.y, w.z)));
 }
 
 // G1_l, the masking toward l on side of n_i, 1 above and -1 below: the reflection's and the refraction's
