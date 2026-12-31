@@ -96,6 +96,7 @@ struct Tri {
     uint32_t closures;
     uint32_t closure_offset = 0;  // Its first closure in fkClosureMaterial's
     bool encloses = false;
+    bool alone = false;
     Medium volume = Medium{ZERO, ZERO};
     uint32_t fills = NONE;
 };
@@ -108,6 +109,8 @@ static float at = 0;                // The scene's triangles and its camera move
 static bool deepening = false;      // Whether fog of key 0 fills the scene, absorbing deepened(z) (Q)
 static float deepened(float z) { return 0.1f * (4 - z); }
 static V deepened_scatter = ZERO, deepened_extinction = ONE;  // Of 1 each by channel (U's scatters, coloured)
+static bool alone_fog = false;      // Whether a volume alone of key 1 encloses a surface-volume (&)
+static Medium alone_medium = Medium{ZERO, ZERO, 0};
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scenes r's, R's and S's
 static bool apart = false;          // Whether a shadow ray passes what a path's ray doesn't (scenes B, D, E)
@@ -265,9 +268,9 @@ static float lift = 1e-4f;  // Of a ray's start off its surface, below 0 the ker
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f, single = strchr("LMPY_~{}", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    deepening = id == 'Q' || id == 'U', volumes = strchr("pqGQU^_~{}", id), dispersion_on = strchr("rRSJU", id);
+    deepening = id == 'Q' || id == 'U', alone_fog = id == '%' || id == '&', volumes = strchr("pqGQU^_~{}%&", id), dispersion_on = strchr("rRSJU", id);
     deepened_scatter = id == 'U' ? V(0.2f, 0.7f, 2) : ZERO, deepened_extinction = id == 'U' ? deepened_scatter : ONE;
-    backfacing_black = id == 't', apart = strchr("BDENJ", id), by_path = strchr("HN5", id), passed_seen = id == '5', limited = strchr("WX", id), hairy = id == 'I', relief = id == '0' || id == '+', skipped = id == 'T', aiming = id == '7';
+    backfacing_black = id == 't' || id == '&', apart = strchr("BDENJ", id), by_path = strchr("HN5", id), passed_seen = id == '5', limited = strchr("WX", id), hairy = id == 'I', relief = id == '0' || id == '+', skipped = id == 'T', aiming = id == '7';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
     // s: Principled walls (a dielectric coat of roughness 0.5 and IOR 1.5 over the diffuse), as Blender's defaults
     const auto wall = [&](V albedo) {
@@ -331,7 +334,7 @@ static void buildScene(char id) {
         addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
         addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
         const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
-        if (!open && id != 's' && id != 'y' && id != '8' && id != '4')
+        if (!open && id != 's' && id != 'y' && id != '8' && id != '4' && id != '&')
             addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits), V(0, -1, 0));
         if (id == 's') {
             // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
@@ -764,12 +767,32 @@ static void buildScene(char id) {
             addBox(3, V(0, -0.75f, 0), V(0.8f, 0.1f, 0.8f), 0, glass(1.0f));
             for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true;
         }
-        if (id == 'p' || id == 'q' || id == 'G') {
+        if (id == '&') {
+            // Emitter inside an ordinary surface-volume box enclosed inside an independent volume-alone box
+            addQuad(1, V(-0.25f, 0.95f, -0.25f), V(0.25f, 0.95f, -0.25f), V(0.25f, 0.95f, 0.25f), V(-0.25f, 0.95f, 0.25f),
+                lambert(ZERO, 30), V(0, -1, 0));
+            alone_medium = Medium{V(0.6f, 0.6f, 0.6f), V(1.2f, 1.2f, 1.2f), 0.0f};
+            const uint32_t s0 = uint32_t(tris.size());
+            addBox(uint32_t(offsets.size()), V(0, 0.56f, 0), V(0.55f, 0.41f, 0.55f), 0, glass(1.0f));
+            for (uint32_t i = s0; i < tris.size(); i++)
+                tris[i].encloses = true, tris[i].volume = Medium{V(0.15f, 0.15f, 0.15f), V(0.3f, 0.3f, 0.3f), 0.0f};
+            const uint32_t a0 = uint32_t(tris.size());
+            addBox(uint32_t(offsets.size()), V(0, 0.195f, 0), V(0.95f, 0.795f, 0.95f), 0, glass(1.0f));
+            for (uint32_t i = a0; i < tris.size(); i++) tris[i].encloses = true, tris[i].alone = true, tris[i].fills = 1;
+        }
+        if (id == 'p' || id == 'q' || id == 'G' || id == '%') {
             // A homogeneous medium filling the box and the camera: a closed volume of IOR 1 faces just inside the
             // walls, the light within it, reaching past the camera at z = 3.5; past its faces no medium
-            const V extinction = id != 'q' ? V(0.4f, 0.4f, 0.4f) : V(0.2f, 0.4f, 0.6f);
-            Medium medium = Medium{id != 'q' ? V(0.3f, 0.3f, 0.3f) : scaled(extinction, 0.5f), extinction};
-            medium.g = id != 'q' ? 0.3f : -0.5f;
+            const V extinction = id == '%' ? V(0.8f, 0.8f, 0.8f) : id != 'q' ? V(0.4f, 0.4f, 0.4f) : V(0.2f, 0.4f, 0.6f);
+            Medium medium = Medium{id == '%' ? V(0.75f, 0.75f, 0.75f) : id != 'q' ? V(0.3f, 0.3f, 0.3f) : scaled(extinction, 0.5f), extinction};
+            medium.g = id == '%' ? 0.85f : id != 'q' ? 0.3f : -0.5f;
+            if (id == '%') {
+                for (Tri& t : tris) if (t.instance == 0) t.m = lambert(V(0.05f, 0.05f, 0.05f));
+                alone_medium = Medium{V(0.9f, 0.9f, 0.9f), V(0.95f, 0.95f, 0.95f), -0.85f};
+                const uint32_t a0 = uint32_t(tris.size());
+                addBox(uint32_t(offsets.size()), V(0, 0, 0.4f), V(0.75f, 0.75f, 0.75f), 0, glass(1.0f));
+                for (uint32_t i = a0; i < tris.size(); i++) tris[i].encloses = true, tris[i].alone = true, tris[i].fills = 1;
+            }
             const uint32_t first = uint32_t(tris.size());
             addBox(uint32_t(offsets.size()), V(0, 0, 1.501f), V(0.998f, 0.998f, 2.499f), 0, glass(1.0f));
             for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = medium;
@@ -1092,20 +1115,26 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2 filling, 
     const auto fog = [&](double end) {
         if (filling.x == 0) extinction = scaled(deepened_extinction, deepened(float(o[2] + d[2] * (before + end) / 2)));
     };
+    const auto totalExt = [&]() {
+        return filling.y == 1 ? extinction + alone_medium.extinction : extinction;
+    };
     for (const auto& [at, i] : crossed) {
         fog(at);
-        through = attenuated(through, extinction, at - before);
+        through = attenuated(through, totalExt(), at - before);
         const V t = occluder(tris[i], lobe & 32u);
         through = V(through.x * t.x, through.y * t.y, through.z * t.z);
         if (tris[i].encloses) {
             const bool leaving = dotv(tris[i].n, ray.unit_direction) > 0;
-            extinction = leaving ? ZERO : tris[i].volume.extinction;
-            filling.x = leaving ? (deepening && !lengthv(deepened_scatter) ? 0 : NONE) : tris[i].fills;
+            if (tris[i].alone) filling.y = leaving ? NONE : tris[i].fills;
+            else {
+                extinction = leaving ? ZERO : tris[i].volume.extinction;
+                filling.x = leaving ? (deepening && !lengthv(deepened_scatter) ? 0 : NONE) : tris[i].fills;
+            }
         }
         before = at;
     }
     fog(l);
-    return attenuated(through, extinction, l - before);
+    return attenuated(through, totalExt(), l - before);
 }
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t lobe, V dir, V2) {
     crooked_surfaces += dotv(dir, dir) != 0 && !(fabsf(lengthv(dir) - 1) < 1e-3f);
@@ -1137,7 +1166,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     s.coverage = t.coverage;
     if (relief && t.instance == 0) s.relief_n = t.n;
     s.closure_offset = t.closure_offset, s.closure_count = t.closures;
-    s.encloses = t.encloses, s.volume = t.volume, s.fills = t.fills;
+    s.encloses = t.encloses, s.alone = t.alone, s.volume = t.volume, s.fills = t.fills;
     return s;
 }
 Surface sceneSurfaceAt(Hit hit, V origin, uint32_t state) {
@@ -1208,9 +1237,13 @@ Medium HookScene_cameraMedium_0(V, float, U2* filling) {
     *filling = U2(deepening && !lengthv(deepened_scatter) ? 0 : NONE, NONE);
     return camera_medium;
 }
-bool fcptVaryingUsed() { return deepening; }
-float HookScene_majorant_0(uint32_t) { return deepened(-2) * std::max({deepened_extinction.x, deepened_extinction.y, deepened_extinction.z}); }
-Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay, V* glow) {
+bool fcptVaryingUsed() { return deepening || alone_fog; }
+float HookScene_majorant_0(uint32_t key) {
+    if (key == 1) return -std::max({alone_medium.extinction.x, alone_medium.extinction.y, alone_medium.extinction.z});
+    return deepened(-2) * std::max({deepened_extinction.x, deepened_extinction.y, deepened_extinction.z});
+}
+Medium HookScene_mediumAt_0(uint32_t key, V p, V, MediumRay, V* glow) {
+    if (key == 1) return *glow = ZERO, alone_medium;
     return *glow = ZERO, Medium{scaled(deepened_scatter, deepened(p.z)), scaled(deepened_extinction, deepened(p.z))};
 }
 uint32_t HookScene_outsideFills_0(Hit) { return deepening && !lengthv(deepened_scatter) ? 0 : NONE; }
@@ -1818,7 +1851,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz012345689ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz012345689ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}%&" : value;
         else if (key == "apart") parts_apart = atoi(value.c_str());
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
@@ -1848,7 +1881,7 @@ int main(int argc, char** argv) {
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}%&", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -1994,6 +2027,31 @@ int main(int argc, char** argv) {
                     failed += line(image == &pt ? "pt L of its geometry" : "bdpt L of its geometry", mean, error, truth,
                         fabs(mean - truth) < 0.005 * truth + 3 * error);
                 }
+            }
+            if (scene == '&') {
+                Ray probe = {V(0.1f, 0.9f, 0.0f), V(0, -1, 0)};
+                Hit none = {}; none.instance_index = NONE;
+                U2 fill = U2(NONE, NONE);
+                Medium sm = bdptStartMedium_0(&probe, &none, false, &fill);
+                failed += line("bdptStartMedium enclosing volume-alone", double(fill.y), 0, 1.0, fill.y == 1);
+                failed += line("bdptStartMedium inner ordinary extinction", sm.extinction.x, 0, 0.3,
+                    fabsf(sm.extinction.x - 0.3f) < 1e-5f);
+                // Nested ordinary volumes inside the volume-alone: must keep innermost ordinary and still find volume-alone
+                const uint32_t m0 = uint32_t(tris.size());
+                addBox(uint32_t(offsets.size()), V(0, 0.39f, 0), V(0.75f, 0.59f, 0.75f), 0, glass(1.0f));
+                for (uint32_t i = m0; i < tris.size(); i++)
+                    tris[i].encloses = true, tris[i].fills = 2, tris[i].volume = Medium{V(1, 1, 1), V(5, 5, 5), 0};
+                for (Tri& t : tris) if (t.instance == 2) t.fills = 0;
+                offsets.push_back(uint32_t(tris.size()));
+                boxes.clear();
+                for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+                offsets.pop_back();
+                fill = U2(NONE, NONE);
+                sm = bdptStartMedium_0(&probe, &none, false, &fill);
+                failed += line("bdptStartMedium nested ordinary key", double(fill.x), 0, 0.0, fill.x == 0);
+                failed += line("bdptStartMedium nested ordinary extinction", sm.extinction.x, 0, 0.3,
+                    fabsf(sm.extinction.x - 0.3f) < 1e-5f);
+                failed += line("bdptStartMedium nested enclosing volume-alone", double(fill.y), 0, 1.0, fill.y == 1);
             }
             if (scene == 'Q') {
                 // The plate's light by the lamp's points, each way's fog by its integral but in the body, from z = 2 to 2.5
