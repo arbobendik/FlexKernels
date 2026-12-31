@@ -2514,7 +2514,7 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
                     // A metal's slot 0 is glossy; a groove's further bounce by the kind it leaves by: through glass where it
                     // ends past the face, glossy where glass lets it back out
                     let net_past: bool = select(refracted, past, further);
-                    var kind: uint = bounceKind(select(slotLobe(i), diffuseLobe(surface.material), i == 0u && !net_past),
+                    var kind: uint = bounceKind(select(slotLobe(i), select(diffuseLobe(surface.material), LOBE_DIFFUSE, mixed), i == 0u && !net_past),
                         i == 0u && net_past);
                     if (further && (past || i == 1u)) kind = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
                     rival = competing && metAlso(hidden >> 4u, kind);
@@ -2593,7 +2593,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
 // What of the sky's light toward dir reaches each lobe, by the switch its rays obey: a diffuse one's by the shadow
 // rays', a glossy or transmitted one's by its own, as the ray it would send there
 [noinline] func skyPassed<S: IScene>(scene: S, origin: float3, HELD_SURF surface: Surface, is_inside: bool, dir: float3,
-    HELD context: ShadowContext, random_state: uint, inout terms: float3[6], pdfs: float[6]) {
+    HELD context: ShadowContext, random_state: uint, inout terms: float3[6], pdfs: float[6], slot0: uint) {
     let far: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
     let ray: Ray = Ray(origin + surface.geometry_offset * select(1.0f, -1.0f, is_inside != far) * liftNormal(scene, surface),
         dir);
@@ -2608,7 +2608,7 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
         kinds[i] = 3u;
         if (pdfs[i] > 0.0f && any(terms[i] != float3(0.0f))) {
             // A metal's slot 0 is glossy; translucent transmission past the face is diffuse transmission
-            let lobe: uint = select(slotLobe(i), select(diffuseLobe(surface.material), LOBE_DIFFUSE_TRANSMISSION, far), i == 0u);
+            let lobe: uint = select(slotLobe(i), select(slot0, LOBE_DIFFUSE_TRANSMISSION, far), i == 0u);
             // A diffuse lobe reaches past the face by its translucent share alone
             kinds[i] = select(bounceKind(lobe, i == 0u && far), BOUNCE_DIFFUSE, skin) / 6u;
             if (((due >> kinds[i]) & 1u) == 0u) lobes[kinds[i]] = lobe;
@@ -2664,21 +2664,26 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD_SURF surface
         surface, wavelength, eta, wrongSide(is_inside, false, dir, surface.geometry_n), facets, pdf, competing, skip_slot,
         met << 4u, terms, pdfs);
     return skyShared(scene, false, float3(0.0f), f, dir, surface, is_inside, depth, ShadowContext(float3(0.0f),
-        float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false, 0.0f, 0.0f, noHit(), false), 0u, terms, pdfs);
+        float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false, 0.0f, 0.0f, noHit(), false), 0u, terms, pdfs,
+        select(diffuseLobe(surface.material), LOBE_DIFFUSE, fullTarget() && surfaceClosureCount(surface) >= 2u));
 }
 // What of them reaches the sky, f their sum
 [ForceInline] func skyShared<S: IScene>(scene: S, past: bool, origin: float3, sum: float3, dir: float3, HELD_SURF surface: Surface, is_inside: bool,
-    depth: uint, HELD context: ShadowContext, random_state: uint, inout terms: float3[6], inout pdfs: float[6]) -> float3 {
+    depth: uint, HELD context: ShadowContext, random_state: uint, inout terms: float3[6], inout pdfs: float[6], slot0: uint) -> float3 {
     var f: float3 = sum;
     if (past) { // Last, of all a lobe brings
-        skyPassed(scene, origin, surface, is_inside, dir, context, random_state, terms, pdfs);
+        skyPassed(scene, origin, surface, is_inside, dir, context, random_state, terms, pdfs, slot0);
         f = float3(0.0f);
         for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) f += terms[i];
     }
     // Where the world reads Light Path, the world as each lobe's ray sees it, before the shadow ray
     if (scene.worldReadsPath() && !all(f == float3(0.0f))) {
         let far: bool = wrongSide(is_inside, false, dir, surface.geometry_n);
-        if (!far) metalGlossy(surface.material, terms, pdfs);
+        if (!far && slot0 == LOBE_METAL) {
+            terms[2] = select(float3(0.0f), terms[2], pdfs[2] > 0.0f) + select(float3(0.0f), terms[0], pdfs[0] > 0.0f);
+            pdfs[2] += pdfs[0];
+            pdfs[0] = 0.0f;
+        }
         f = skyColor(scene, dir, terms, pdfs, depth, far);
     }
     return f;
@@ -4883,15 +4888,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 let cs: float3x3 = coat_lit[1] * (closure_total / coat_part);
                 var csum: float3 = cs[0] + cs[1] + cs[2];
                 if (kinds && any(csum != float3(0.0f))) {
-                    let d0: bool = diffuseLobe(surface.material) == LOBE_DIFFUSE;
-                    let dt: bool = isTranslucent(surface.material) && !(surface.material.transmission > 0.0f)
+                    let slot0: uint = diffuseLobe(material);
+                    let d0: bool = slot0 == LOBE_DIFFUSE;
+                    let dt: bool = isTranslucent(material) && !(material.transmission > 0.0f)
                         && wrongSide(is_inside, false, sky.dir, surface.geometry_n);
                     var cterms: float3[6] = {select(float3(0.0f), cs[0], d0) + select(float3(0.0f), cs[2], dt), select(cs[2], float3(0.0f), dt),
                         cs[1], select(cs[0], float3(0.0f), d0), float3(0.0f), float3(0.0f)};
                     var cpdfs: float[6] = {float(any(cterms[0] != float3(0.0f))), float(any(cterms[1] != float3(0.0f))),
                         float(any(cs[1] != float3(0.0f))), float(!d0 && any(cs[0] != float3(0.0f))), 0.0f, 0.0f};
                     csum = skyShared(scene, scene.veiledUsed(), ray.origin, csum, sky.dir, surface, is_inside,
-                        seen_b, context, noiseAddress(r.seed, b), cterms, cpdfs);
+                        seen_b, context, noiseAddress(r.seed, b), cterms, cpdfs, slot0);
                 }
                 sky.color = csum;
                 grooves = false;
@@ -4936,7 +4942,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     if (upward) sky.color += carried * seen;
                     else lit += carried * seen;
                 } else if (upward) sky.color += skyShared(scene, scene.veiledUsed(), ray.origin, seen, dir, surface, is_inside,
-                    seen_b, context, noiseAddress(r.seed, b), terms, pdfs);
+                    seen_b, context, noiseAddress(r.seed, b), terms, pdfs,
+                    select(diffuseLobe(surface.material), LOBE_DIFFUSE, mixed));
                 else lit += seen;
             }
             if (!leaves && !(grooves && (lamp_on || sky_on))) break;
