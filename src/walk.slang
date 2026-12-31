@@ -553,13 +553,13 @@ func flightThrough(scatter: float3, extinction: float3, distance: float, passing
 }
 // z = 1 - 2 * u uniform in [-1, 1], phi = 2 * PI * v
 // => uniform on the sphere, PDF = 1 / (4 * PI)
-func isotropic(random_state: uint) -> float3 {
-    let uv: float2 = drawPair(random_state, NOISE_PHASE_1);
+[ForceInline] func uniformSphere(uv: float2) -> float3 {
     let z: float = 1.0f - 2.0f * uv.x;
     let r: float = sqrt(max(1.0f - z * z, 0.0f));
     let angle: float = 2.0f * PI * uv.y;
     return float3(r * cos(angle), r * sin(angle), z);
 }
+func isotropic(random_state: uint) -> float3 { return uniformSphere(drawPair(random_state, NOISE_PHASE_1)); }
 // Henyey-Greenstein phase function, mu = cos(theta) between the ray before and after scattering
 // p(mu) = (1 - g^2) / (4 * PI * (1 + g^2 - 2 * g * mu)^(3/2))
 func phaseHG(g: float, mu: float) -> float {
@@ -1502,6 +1502,10 @@ func sceneSize<S: IScene>(scene: S) -> float {
 // A leaf's triangle, rectangle or ellipse about t[0], half axes t[1] - t[0] and t[2] - t[0]; a soft lamp's (shape 3)
 // its disk facing p, sampled and weighed as an ellipse: emitting its radiance toward p, the pdf alone carrying the
 // disk's cosine, as Cycles' (Ng = -D)
+[ForceInline] func leafTriangle<S: IScene>(scene: S, leaf: uint4, lamp: bool) -> uint {
+    if (lamp) return UINT_MAX;
+    return scene.triangleOffset(leaf.y) + leaf.z;
+}
 func lightShape<S: IScene>(scene: S, leaf: uint4, triangle_index: uint, shape: uint, p: float3) -> float3x3 {
     if (shape == 3u) {
         let light: Light = scene.light(leaf.y);
@@ -1631,8 +1635,7 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
             if (sided) lift_n = smooth_n * sign(dot(geometry_n, sample.dir));
         }
     } else {
-        var triangle_index: uint = UINT_MAX;
-        if (!lamp) triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
+        let triangle_index: uint = leafTriangle(scene, leaf, lamp);
         let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
         // Uniform point on the triangle: (1 - sqrt(u), sqrt(u) * (1 - v), sqrt(u) * v); about t[0] on a rectangle at
         // (2 * u - 1, 2 * v - 1), on an ellipse at sqrt(u) (cos, sin)(2 * PI * v)
@@ -1750,11 +1753,7 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
         let light: Light = scene.light(leaf.y);
         return probability * sphereDensity(light.position, light.variance, start);
     }
-    var triangle_index: uint = UINT_MAX;
-    if (!lamp) {
-        triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-    }
-    let t: float3x3 = lightShape(scene, leaf, triangle_index, shape, start);
+    let t: float3x3 = lightShape(scene, leaf, leafTriangle(scene, leaf, lamp), shape, start);
     return solidAngle(probability, cross(t[1] - t[0], t[2] - t[0]) * areaOver(shape), light_point - start);
 }
 
@@ -2628,6 +2627,13 @@ func manifoldFrameRef(ref: float3, vn: float3x3) -> float3 {
 func unitDeriv(u: float3, d_raw: float3, inv_l: float) -> float3 {
     return inv_l * (d_raw - u * dot(u, d_raw));
 }
+[ForceInline] func manifoldDeriv(n_s: float3, n_i: float3, side: float, inv_nl: float, dn_raw: float3, r_dot_n: float,
+    ref_t: float3, s: float3, t: float3, inv_sl: float, h: float3, dh: float3) -> float2 {
+    let dni: float3 = unitDeriv(n_s, dn_raw, inv_nl) * side;
+    let ds: float3 = unitDeriv(s, -dni * r_dot_n - n_i * dot(ref_t, dni), inv_sl);
+    let dt: float3 = cross(dni, s) + cross(n_i, ds);
+    return float2(dot(ds, h) + dot(s, dh), dot(dt, h) + dot(t, dh));
+}
 
 // Half-vector constraint C(p) = (s.h - m.x, t.h - m.y), 2x2 diagonal Jacobian and off-diagonal chain blocks
 func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float3x3, L_vec: float3, is_distant: bool,
@@ -2660,8 +2666,6 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
     let n_dot_v: float = dot(n_s, v_p); let side: float = select(-1.0f, 1.0f, n_dot_v >= 0.0f);
     let n_i: float3 = n_s * side;
     let eta: float2 = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
-    let dni_du: float3 = unitDeriv(n_s, dn_raw_du, inv_nl) * side;
-    let dni_dv: float3 = unitDeriv(n_s, dn_raw_dv, inv_nl) * side;
     let dv_du: float3 = unitDeriv(v_p, -r.dp_du, inv_d1); let dv_dv: float3 = unitDeriv(v_p, -r.dp_dv, inv_d1);
     var wo_p: float3; var d2: float = 0.0f; var dwo_du: float3 = float3(0.0f); var dwo_dv: float3 = float3(0.0f);
     if (is_distant) {
@@ -2685,36 +2689,29 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
     let s_len2: float = dot(s_raw, s_raw);
     if (!(s_len2 > 1e-8f)) return false;
     let inv_sl: float = rsqrt(s_len2); let s: float3 = s_raw * inv_sl; let t: float3 = cross(n_i, s);
-    let ds_du: float3 = unitDeriv(s, -dni_du * r_dot_n - n_i * dot(ref_t, dni_du), inv_sl);
-    let ds_dv: float3 = unitDeriv(s, -dni_dv * r_dot_n - n_i * dot(ref_t, dni_dv), inv_sl);
-    let dt_du: float3 = cross(dni_du, s) + cross(n_i, ds_du);
-    let dt_dv: float3 = cross(dni_dv, s) + cross(n_i, ds_dv);
     r.C = float2(dot(s, h) - m_local.x, dot(t, h) - m_local.y);
-    r.dC_du = float2(dot(ds_du, h) + dot(s, dh_du), dot(dt_du, h) + dot(t, dh_du));
-    r.dC_dv = float2(dot(ds_dv, h) + dot(s, dh_dv), dot(dt_dv, h) + dot(t, dh_dv));
+    r.dC_du = manifoldDeriv(n_s, n_i, side, inv_nl, dn_raw_du, r_dot_n, ref_t, s, t, inv_sl, h, dh_du);
+    r.dC_dv = manifoldDeriv(n_s, n_i, side, inv_nl, dn_raw_dv, r_dot_n, ref_t, s, t, inv_sl, h, dh_dv);
     r.area = select(area_scale, -area_scale, dot(ng_raw, n_i) < 0.0f); // Its sign frees det J's from the facet's winding
     facing = dot(n_i, h) > 0.0f;
     let det_uv: float = r.dC_du.x * r.dC_dv.y - r.dC_dv.x * r.dC_du.y;
     if (!(has_prev || has_next) && det_uv == 0.0f) return false;
     // d(s.h)/dx = c_v / d1 (a - v (v.a)), a = (s - h (h.s)) / |h_raw|, c_v = select(1, sgn eta.x, refracting);
     // d/dL alike by wo, d2, eta.y; dC_i / d(u, v)_j = (gs, gt) . (dp_j/du, dp_j/dv): b_prev (j = i - 1), b_next (j = i + 1)
-    let a_s: float3 = (s - h * dot(h, s)) * inv_hl; let a_t: float3 = (t - h * dot(h, t)) * inv_hl;
+    let a_s: float3 = unitDeriv(h, s, inv_hl); let a_t: float3 = unitDeriv(h, t, inv_hl);
     if (has_prev) {
-        let c_v: float = select(1.0f, sgn * eta.x, refracting);
-        var gx_s: float3 = c_v * inv_d1 * (a_s - v_p * dot(v_p, a_s));
-        var gx_t: float3 = c_v * inv_d1 * (a_t - v_p * dot(v_p, a_t));
+        let c_v: float = select(1.0f, sgn * eta.x, refracting) * inv_d1;
+        var gx_s: float3 = unitDeriv(v_p, a_s, c_v); var gx_t: float3 = unitDeriv(v_p, a_t, c_v);
         if (scene.manifoldNormalUsed()) {
             // And by the normal's length d1, d d1 / dx = v_p
-            let dni_dl: float3 = unitDeriv(n_s, dn_dl, inv_nl) * side;
-            let ds_dl: float3 = unitDeriv(s, -dni_dl * r_dot_n - n_i * dot(ref_t, dni_dl), inv_sl);
-            gx_s += dot(ds_dl, h) * v_p; gx_t += dot(cross(dni_dl, s) + cross(n_i, ds_dl), h) * v_p;
+            let dC_dl: float2 = manifoldDeriv(n_s, n_i, side, inv_nl, dn_dl, r_dot_n, ref_t, s, t, inv_sl, h, float3(0.0f));
+            gx_s += dC_dl.x * v_p; gx_t += dC_dl.y * v_p;
         }
         r.b_prev = float4(dot(gx_s, pdu), dot(gx_s, pdv), dot(gx_t, pdu), dot(gx_t, pdv));
     }
     if (has_next) {
-        let c_w: float = select(1.0f, sgn * eta.y, refracting);
-        let gl_s: float3 = c_w / d2 * (a_s - wo_p * dot(wo_p, a_s));
-        let gl_t: float3 = c_w / d2 * (a_t - wo_p * dot(wo_p, a_t));
+        let c_w: float = select(1.0f, sgn * eta.y, refracting) / d2;
+        let gl_s: float3 = unitDeriv(wo_p, a_s, c_w); let gl_t: float3 = unitDeriv(wo_p, a_t, c_w);
         r.b_next = float4(dot(gl_s, ndu), dot(gl_s, ndv), dot(gl_t, ndu), dot(gl_t, ndv));
     }
     return true;
@@ -3062,8 +3059,7 @@ func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws:
         c.wavelength = drawn.x; c.spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
     }
     let refr: bool = surf.material.transmission > 0.0f && surf.material.ior != 1.0f;
-    c.ior[i] = select(surf.material.ior, dispersedIor(surf.material.ior, surf.material.dispersion,
-        c.wavelength), c.wavelength > 0.0f);
+    c.ior[i] = wavelengthIor(surf.material, c.wavelength);
     c.alpha[i] = surf.material.roughness * surf.material.roughness;
     let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
     let inv: bool = dot(surf.geometry_n, cross(tri[1] - tri[0], tri[2] - tri[0])) < 0.0f;
@@ -3268,8 +3264,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
         let wi_x: float3 = -sh.v_p;
         let seg1: float3 = p - p_start;
         let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, p, shading, wi_x, length(seg1));
-        let ior_p: float = select(surf_p.material.ior, dispersedIor(surf_p.material.ior, surf_p.material.dispersion,
-            c.wavelength), c.wavelength > 0.0f);
+        let ior_p: float = wavelengthIor(surf_p.material, c.wavelength);
         if (surf_p.skip || (surf_p.material.transmission > 0.0f && surf_p.material.ior != 1.0f) != refr
             || ior_p != c.ior[i] || surf_p.material.roughness * surf_p.material.roughness != c.alpha[i]) return float3(0.0f);
         let w_p: float3 = manifoldBSDFWeight(sh, surf_p.material, refr, shading) * surfaceCoverage(surf_p);
@@ -3402,8 +3397,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
             if (prob > 0.0f) {
                 let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
                 let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-                var tri_idx: uint = UINT_MAX;
-                if (!lamp) tri_idx = scene.triangleOffset(leaf.y) + leaf.z;
+                let tri_idx: uint = leafTriangle(scene, leaf, lamp);
                 if (scene.veiledUsed()) hidden = scene.lightHidden(Hit(float2(0.0f), leaf.y, select(tri_idx, 0u, lamp), uint(lamp), 0.0f));
                 // Soft lamp (3): y ~ its sphere, kept iff rayLight(p_k, wo_k) meets its disk
                 if (lamp && (shape == 0u || shape == 3u)) {
@@ -3420,8 +3414,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
                             L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f); ok = true;
                         }
                     } else {
-                        let z: float = 1.0f - 2.0f * random(rng); let r: float = sqrt(max(1.0f - z * z, 0.0f));
-                        let a: float = 2.0f * PI * random(rng); let sn: float3 = float3(r * cos(a), r * sin(a), z);
+                        let u1: float = random(rng); let sn: float3 = uniformSphere(float2(u1, random(rng)));
                         L_vec = light.position + light.variance * sn; L_n = -sn; one_sided = true; ok = true;
                         radius = light.variance; L_rad = float3(4.0f * PI * radius * radius / prob);
                         L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
