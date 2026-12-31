@@ -1963,9 +1963,18 @@ static int densities() {
         const V d_t0 = bdptLobesDensity_0(in_d, out_off, n, &t0, V2(1, 1.5f), false, z4, ZERO);
         const V d_t0b = bdptLobesDensity_0(in_d, out_back, n, &t0, V2(1, 1.5f), false, z4, ZERO);
         const V d_t1 = bdptLobesDensity_0(in_d, out_off, n, &t1, V2(1, 1.5f), false, z4, ZERO);
-        failed += line("density rc toonGloss(0) broadened", d_t0.x, 0, 5.0, d_t0.x > 1.0f && std::isfinite(d_t0.x));
-        failed += line("density rc toonGloss(0) stays glossy", d_t0b.x, 0, 1e-6, d_t0b.x <= 2e-6f);
-        failed += line("density rc toonGloss(0.01) broadened", d_t1.x, 0, 5.0, d_t1.x > 1.0f && std::isfinite(d_t1.x));
+        failed += line("density rc toonGloss(0) broadened", d_t0.y, 0, 5.0, d_t0.y > 1.0f && d_t0.x <= 2e-6f && std::isfinite(d_t0.y));
+        failed += line("density rc toonGloss(0) stays glossy", d_t0b.y, 0, 0.01, d_t0b.x <= 2e-6f && d_t0b.y < 0.05f && std::isfinite(d_t0b.y));
+        failed += line("density rc toonGloss(0.01) broadened", d_t1.y, 0, 5.0, d_t1.y > 1.0f && d_t1.x <= 2e-6f && std::isfinite(d_t1.y));
+        // FK #336: bare glossy toon lands in glossy row (.y / f[1]), diffuse toon in diffuse row (.x / f[0])
+        Material gt = lambert(ONE), dt = lambert(ONE); gt.toon = V(-1.0f, -0.5f, -0.1f), dt.toon = V(1.0f, 0.5f, 0.1f);
+        const V dg = bdptLobesDensity_0(in_d, out_off, n, &gt, V2(1, 1.5f), false, z4, ZERO);
+        const V dd = bdptLobesDensity_0(in_d, out_off, n, &dt, V2(1, 1.5f), false, z4, ZERO);
+        Surface sg = Surface{n, n, 1e-4f, gt, false, 1u, 1, false, Medium{ZERO, ZERO}, NONE};
+        Surface sd = Surface{n, n, 1e-4f, dt, false, 1u, 1, false, Medium{ZERO, ZERO}, NONE};
+        const Matrix<float, 3, 3> fg = bdptTerms_0(&sg, in_d, out_off, 0.0f), fd = bdptTerms_0(&sd, in_d, out_off, 0.0f);
+        failed += line("density bare glossy toon in glossy", dg.y, 0, 0.5, dg.y > 0.1f && dg.x == 0.0f && fg.rows[1].x > 0.05f && fg.rows[0].x == 0.0f);
+        failed += line("density bare diffuse toon in diffuse", dd.x, 0, 0.5, dd.x > 0.1f && dd.y == 0.0f && fd.rows[0].x > 0.05f && fd.rows[1].x == 0.0f);
         Material met1 = metal(ONE, 0.005f), c1 = met1; c1.coat = 1, c1.coat_ior = 1.0f, c1.coat_roughness = 0.2f, c1.coat_tint = ONE;
         const V out_mir = unit(V(0.4f, 0, 0.9165151f));
         const V d_m1 = bdptLobesDensity_0(in_d, out_mir, n, &met1, V2(1, 1), false, z4, ZERO);
