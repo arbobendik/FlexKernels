@@ -499,8 +499,10 @@ EMPTY(public, Reservoir, emptyReservoir, "Reservoir{}")
     return dispersive(surface.material);
 }
 
-// A ray's lobe as a renderer reads it: LOBE_METAL a reflection
-[ForceInline] func lobeRead(lobe: uint) -> uint { return select(lobe, LOBE_REFLECT, lobe == LOBE_METAL); }
+// A ray's lobe as a renderer reads it: LOBE_METAL and LOBE_TOON_GLOSSY a reflection
+[ForceInline] func lobeRead(lobe: uint) -> uint {
+    return select(lobe, LOBE_REFLECT, lobe == LOBE_METAL || lobe == LOBE_TOON_GLOSSY);
+}
 // Lobe the ray arriving at vertex b left by, LOBE_NONE for camera rays
 func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
     return select(LOBE_NONE, lobeRead(prev_lobe), b > 0u);
@@ -2003,6 +2005,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     var pdfs: float[6];
     BSDF(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, terms, pdfs);
     let metal: bool = diffuseLobe(material) == LOBE_METAL;
+    let glossy_toon: bool = toonLobe(material) == LOBE_TOON_GLOSSY;
     let bent: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
     if (bouncesOn(material, eta.x, eta.y) && ((hidden >> (bent / 6u)) & 1u) == 0u BDPT_ONLY(&& (slot_mask & 6u) != 0u)) {
         let g_lit: float3 = throughput * glassToward(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, density,
@@ -2011,7 +2014,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         else g_out += g_lit;
     }
     for (var k: uint = 0u; k < 6u; k++) {
-        let kind: uint = select(bent, BOUNCE_DIFFUSE, !past && (k == 3u || k == 4u || (k == 0u && !metal)));
+        let kind: uint = select(bent, BOUNCE_DIFFUSE, !past && (k == 3u || (k == 4u && !glossy_toon) || (k == 0u && !metal)));
         if (!(pdfs[k] > 0.0f) || ((hidden >> (kind / 6u)) & 1u) != 0u BDPT_ONLY(|| ((slot_mask >> k) & 1u) == 0u)) continue;
         let ratio: float = select(0.0f, pdfs[k] / density, toward.competing && metAlso(hidden >> 4u, kind));
         let add: float3 = throughput * terms[k] * (pdfs[k] / select(1.0f + ratio * ratio, density * (1.0f + ratio), toward.sky));
@@ -2541,11 +2544,12 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
                 var rival: bool = competing;
                 var hide: bool = false;
                 if (fullTarget() && hidden != 0u) {
-                    // A metal's slot 0 is glossy; a groove's further bounce by the kind it leaves by: through glass where it
-                    // ends past the face, glossy where glass lets it back out
+                    // A metal's slot 0 and glossy toon's slot 4 are glossy; a groove's further bounce by the kind it leaves by:
+                    // through glass where it ends past the face, glossy where glass lets it back out
                     let net_past: bool = select(refracted, past, further);
-                    var kind: uint = bounceKind(select(slotLobe(i), select(diffuseLobe(surface.material), LOBE_DIFFUSE, mixed), i == 0u && !net_past),
-                        i == 0u && net_past);
+                    let i_lobe: uint = select(select(slotLobe(i), toonLobe(surface.material), i == 4u && !mixed),
+                        diffuseLobe(surface.material), i == 0u && !net_past && !mixed);
+                    var kind: uint = bounceKind(i_lobe, i == 0u && net_past);
                     if (further && (past || i == 1u)) kind = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
                     rival = competing && metAlso(hidden >> 4u, kind);
                     hide = ((hidden >> (kind / 6u)) & 1u) != 0u;
@@ -2634,11 +2638,13 @@ func searchCDF<S: IScene>(scene: S, start: uint2, step: uint2, count: uint, u: f
     var kinds: uint[6];
     var lobes: uint[3];
     var due: uint = 0u;
+    let is_mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
     for (var i: uint = 0u; i < 6u; i++) {
         kinds[i] = 3u;
         if (pdfs[i] > 0.0f && any(terms[i] != float3(0.0f))) {
-            // A metal's slot 0 is glossy; translucent transmission past the face is diffuse transmission
-            let lobe: uint = select(slotLobe(i), select(slot0, LOBE_DIFFUSE_TRANSMISSION, far), i == 0u);
+            // A metal's slot 0 and glossy toon's slot 4 are glossy; translucent transmission past the face is diffuse transmission
+            let base_lobe: uint = select(slotLobe(i), toonLobe(surface.material), i == 4u && !is_mixed);
+            let lobe: uint = select(base_lobe, select(slot0, LOBE_DIFFUSE_TRANSMISSION, far), i == 0u);
             // A diffuse lobe reaches past the face by its translucent share alone
             kinds[i] = select(bounceKind(lobe, i == 0u && far), BOUNCE_DIFFUSE, skin) / 6u;
             if (((due >> kinds[i]) & 1u) == 0u) lobes[kinds[i]] = lobe;
@@ -2713,6 +2719,11 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD_SURF surface
             terms[2] = select(float3(0.0f), terms[2], pdfs[2] > 0.0f) + select(float3(0.0f), terms[0], pdfs[0] > 0.0f);
             pdfs[2] += pdfs[0];
             pdfs[0] = 0.0f;
+        }
+        if (!far && !(fullTarget() && surfaceClosureCount(surface) >= 2u) && toonLobe(surface.material) == LOBE_TOON_GLOSSY) {
+            terms[2] = select(float3(0.0f), terms[2], pdfs[2] > 0.0f) + select(float3(0.0f), terms[4], pdfs[4] > 0.0f);
+            pdfs[2] += pdfs[4];
+            pdfs[4] = 0.0f;
         }
         f = skyColor(scene, dir, terms, pdfs, depth, far);
     }
@@ -2840,7 +2851,7 @@ func lastVertex<S: IScene>(scene: S, counts: uint, resampled: bool) -> uint {
     return select(depth, depth + 65535u * extractBits(counts, BOUNCE_TRANSPARENT, 5u), scene.passesSeen());
 }
 
-// Kind of a sampled lobe's bounce: diffuse and sheen reflection, transmission through the surface, else glossy
+// Kind of a sampled lobe's bounce: diffuse, sheen and diffuse toon reflection, transmission through the surface, else glossy
 [CudaDeviceExport] public func bounceKind(lobe: uint, through: bool) -> uint {
     let spread_out: bool = lobe == LOBE_DIFFUSE || lobe == LOBE_SHEEN_VELVET || lobe == LOBE_TOON;
     let kind: uint = select(BOUNCE_GLOSSY, BOUNCE_DIFFUSE, spread_out);
@@ -3473,7 +3484,8 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     // A mixed x's closures summed per slot: its slots by kind alone
     let rough: uint = uint(v.mixed || v.material.roughness >= MANIFOLD_ROUGH);
     let slots: uint = select(kinds.x, kinds.z, !v.mixed && diffuseLobe(v.material) == LOBE_METAL)
-        | kinds.x * MANIFOLD_SLOTS.x | kinds.y * rough * MANIFOLD_SLOTS.y | kinds.z * rough * MANIFOLD_SLOTS.z
+        | kinds.x * (MANIFOLD_SLOTS.x - 16u) | select(kinds.x, kinds.z, !v.mixed && toonLobe(v.material) == LOBE_TOON_GLOSSY) * 16u
+        | kinds.y * rough * MANIFOLD_SLOTS.y | kinds.z * rough * MANIFOLD_SLOTS.z
         | kinds.z * uint(v.mixed || v.material.coat_roughness >= MANIFOLD_ROUGH) * MANIFOLD_SLOTS.w;
     if (!(walked && ((v.is_surface && slots != 0u) || (!v.is_surface && manifoldLive(v, c, BOUNCE_VOLUME)))))
         return float3(0.0f);
@@ -3784,7 +3796,8 @@ func sampleAim(aim: float4, uv: float2) -> float3 {
 // The slot of BSDF() a lobe is
 [ForceInline] func lobeSlot(lobe: uint) -> uint {
     return select(lobe - select(0u, 1u, lobe == LOBE_SHEEN_VELVET) - select(0u, 2u, lobe == LOBE_TOON),
-        0u, lobe == LOBE_DIFFUSE_TRANSMISSION || lobe == LOBE_METAL);
+        select(0u, 4u, lobe == LOBE_TOON_GLOSSY),
+        lobe == LOBE_DIFFUSE_TRANSMISSION || lobe == LOBE_METAL || lobe == LOBE_TOON_GLOSSY);
 }
 // An opaque surface's rays aimed alike. Along dir its lobes have f_i = throughput_i PDF_i, an aimed ray is of lobe i by the
 // chance S_i = f_i / sum f
@@ -3806,7 +3819,7 @@ func aimLobe<S: IScene>(scene: S, aim: float4, HELD throughputs: float3[6], HELD
     if (lobe.pdf > 0.0f) lobe.pdf *= more;
 }
 // An aimed ray of an opaque surface, u uniform in [0, 1) picking its lobe, without throughput where no lobe sends any
-func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HELD pdfs: float[6], random_state: uint, u: float)
+func sampleAimLobe(toward: float3, metal: uint, toon: uint, HELD throughputs: float3[6], HELD pdfs: float[6], random_state: uint, u: float)
     -> SampleBSDF {
     var all: float = 0.0f;
     for (var i: uint = 0u; i < 6u; i++) all += select(0.0f, rgb_to_greyscale(throughputs[i]) * pdfs[i], i != 1u && pdfs[i] > 0.0f);
@@ -3817,7 +3830,8 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
         past += f;
     }
     if (slot == 6u) return SampleBSDF(toward, float3(0.0f), random_state, false, LOBE_DIFFUSE, 0.0f);
-    return SampleBSDF(toward, throughputs[slot], random_state, false, select(slotLobe(slot), metal, slot == 0u), pdfs[slot]);
+    return SampleBSDF(toward, throughputs[slot], random_state, false,
+        select(select(slotLobe(slot), toon, slot == 4u), metal, slot == 0u), pdfs[slot]);
 }
 
 // Subsurface scattering's flights are drawn by each channel in proportion to what it carries, P(c) = T_c / sum T
@@ -5188,7 +5202,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     BSDF(ray.unit_direction, toward, surface.smooth_n, material, eta.x, eta.y, false, facets,
                         surface.random_state, throughputs, pdfs);
                     if (u < 1.0f) {
-                        lobe = sampleAimLobe(toward, diffuseLobe(material), throughputs, pdfs, surface.random_state, u);
+                        lobe = sampleAimLobe(toward, diffuseLobe(material), toonLobe(material), throughputs, pdfs, surface.random_state, u);
                         if (scene.reliefUsed() && reliefStops(surface, toward)) lobe.throughput = float3(0.0f);
                         aimed_here = any(lobe.throughput > float3(0.0f)); grooved = false;
                     }
@@ -5215,6 +5229,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (connect || arrived) {
                 if (!hair && (lobe_index == LOBE_DIFFUSE || lobe_index == LOBE_METAL))
                     lobe_index = diffuseLobe(material);
+                if (!hair && (lobe_index == LOBE_TOON || lobe_index == LOBE_TOON_GLOSSY))
+                    lobe_index = toonLobe(material);
                 if (hair) {
                     lobe = scene.connectHair(surfaceHair(surface), material.albedo, material.specular_tint, ray.unit_direction,
                         dir);
@@ -5249,7 +5265,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // Delta lobes have no competing light sample, straight transmission keeps the preceding vertex's weights
             // Diffuse, sheen and toon lobes are never delta
             let spread_out: bool = lobe_index == LOBE_DIFFUSE || lobe_index == LOBE_DIFFUSE_TRANSMISSION
-                || lobe_index == LOBE_SHEEN_VELVET || lobe_index == LOBE_TOON || lobe_index == LOBE_METAL;
+                || lobe_index == LOBE_SHEEN_VELVET || lobe_index == LOBE_TOON || lobe_index == LOBE_TOON_GLOSSY || lobe_index == LOBE_METAL;
             let roughness: float = select(material.roughness, material.coat_roughness, lobe_index == LOBE_COAT);
             // Off a groove's sides by the last of them alone
             let delta: bool = select(!hair && !spread_out && (roughness == 0.0f
