@@ -3198,6 +3198,12 @@ func manifoldBSDFWeight(HELD st: ManifoldShade, HELD mat: Material, refracting: 
     return w.F * carried * (g1_v * g1_l / (4.0f * n_i_dot_v));
 }
 
+[ForceInline] func lightHeld<S: IScene>(scene: S, hit: Hit) -> bool {
+    let slot: uint = scene.lightSlot(hit); var held: bool = false;
+    if (slot != UINT_MAX && scene.lightBounds(0u).phi > 0.0f) lightLeaf(scene, slot, held);
+    return held;
+}
+
 public struct ManifoldVertex {
     public float3 x, in_dir; public bool is_surface, is_inside, mixed; public float g_in, wavelength;
     public Surface surface; public Material material; public float2 eta; public Facets facets;
@@ -4563,16 +4569,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         // Its light past casters: SMS's where a trial finds it again, else this path's at full weight, unresampled
         var unfound: bool = false;
-        if (scene.manifoldUsed() && m_count >= 2u) {
-            let slot: uint = scene.lightSlot(hit); var held: bool = false;
-            if (slot != UINT_MAX && scene.lightBounds(0u).phi > 0.0f) lightLeaf(scene, slot, held);
-            if (held) {
-                if (!replay && rgb_to_greyscale(emission) > 0.0f) {
-                    trail.kind = (trail.kind & 3u) | ((m_count - 1u) << 2u); trail.wavelength = wavelength;
-                    unfound = !scene.manifoldRefound(trail, ray.origin, hit, hash(stream(r.seed, b + STREAM_MANIFOLD)));
-                }
-                if (!unfound) emission = float3(0.0f);
+        if (scene.manifoldUsed() && m_count >= 2u && lightHeld(scene, hit)) {
+            if (!replay && rgb_to_greyscale(emission) > 0.0f) {
+                trail.kind = (trail.kind & 3u) | ((m_count - 1u) << 2u); trail.wavelength = wavelength;
+                unfound = !scene.manifoldRefound(trail, ray.origin, hit, hash(stream(r.seed, b + STREAM_MANIFOLD)));
             }
+            if (!unfound) emission = float3(0.0f);
         }
         // A replay uses emission and light sampling from its stop on alone
         let used: bool = !replay || b >= stop;
