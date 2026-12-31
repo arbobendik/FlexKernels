@@ -56,15 +56,6 @@ static const float BDPT_LEAST_DENSITY = 1e-12f;
     return select(select(0.0f, 1.0f, kind == uint(FK_BDPT_STRATEGY)), w, FK_BDPT_STRATEGY == 0);
 }
 
-// The path tracer's limits of bounces by kind, the transparent's T - 1 (T = 0 as 1): it scatters at a vertex as the
-// kinds of the lobes sampled at the vertices before it allow, the last scattering vertex, next to the light, by every
-// lobe. A path's kinds labelling its vertices but the last scattering one, and its transparent passes on every edge but
-// the last, the light's, are within the limits for every strategy sampling it or for none
-func bdptLimits<S: IScene>(scene: S) -> uint {
-    let limits: uint = scene.bounceLimits();
-    return limits - select(0u, 1u << BOUNCE_TRANSPARENT, extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u);
-}
-
 // Whether a camera's path may pass no further: past the limit of transparent passes emission is met alone; past a
 // vertex sampling light, no delta, its next vertex tells, as its shadow rays pass without limit
 [ForceInline] func bdptPassed(prev_delta: bool, counts: uint, limits: uint) -> bool {
@@ -97,7 +88,6 @@ public struct BdptVertex {
     return scene.aim(p);
 }
 [ForceInline] func bdptAimOf(HELD v: BdptVertex) -> float4 { return float4(v.uv, v.distance, asfloat(v.triangle_index)); }
-[ForceInline] func bdptMixed(HELD s: Surface) -> bool { return fullTarget() && surfaceClosureCount(s) >= 2u; }
 // Light sampled all around the surface
 [ForceInline] func bdptSided(HELD m: Material) -> bool { return isTranslucent(m) || m.transmission > 0.0f; }
 [ForceInline] func bdptCrosses(gn: float3, in_dir: float3, out_dir: float3) -> bool {
@@ -105,7 +95,7 @@ public struct BdptVertex {
 }
 // Where the camera's rays aim from an opaque surface vertex (aimLobe), matching walkPaths where neeDecision holds: of its lifted point alone
 [ForceInline] func bdptSurfaceAim<S: IScene>(scene: S, HELD surface: Surface, HELD nee: BdptNee) -> float4 {
-    if (!scene.aimUsed() || bdptMixed(surface) || bdptHairy(scene, surface) || bdptSided(surface.material))
+    if (!scene.aimUsed() || isMixed(surface) || isHairy(scene, surface) || bdptSided(surface.material))
         return float4(0.0f);
     return scene.aim(nee.p + nee.offset * nee.smooth_n);
 }
@@ -178,7 +168,7 @@ extern public bool fkReliefUsed();
 // Pick one closure of a mixed surface (or its sole material) and draw its facets and eta
 [ForceInline] func bdptPickClosure<let WEIGHT: bool = false>(HELD surface: Surface, in_dir: float3, wavelength: float,
     state: uint, out picked_weight: float) -> ClosurePick {
-    if (bdptMixed(surface)) {
+    if (isMixed(surface)) {
         let offset: uint = surfaceClosureOffset(surface);
         let pick: ClosurePick = closuresPick(in_dir, surface.smooth_n, offset, surfaceClosureRaw(surface), wavelength,
             state);
@@ -225,7 +215,7 @@ extern public bool fkReliefUsed();
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
     var f: float3x3 = float3x3(0.0f);
     var covered: bool = false;
-    let mixed: bool = bdptMixed(faced);
+    let mixed: bool = isMixed(faced);
     if (coatUsed()) {
         var material: Material = faced.material;
         var total: float = 1.0f;
@@ -426,7 +416,7 @@ extern public bool fkReliefUsed();
     aim: float4 = float4(0.0f)) -> float3 {
     let refracted: bool = bdptCrosses(faced.geometry_n, in_dir, out_dir);
     let count: uint = surfaceClosureCount(faced);
-    if (!bdptMixed(faced)) {
+    if (!isMixed(faced)) {
         return bdptLobesDensity(scene, in_dir, out_dir, faced.smooth_n, faced.material,
             wavelengthEta(faced.material, dot(faced.smooth_n, - in_dir), wavelength), refracted, aim, faced.geometry_n);
     }
@@ -576,15 +566,9 @@ func bdptTreeShare<S: IScene>(scene: S, j: uint, out leaf: uint4, out n: uint) -
     if (j == UINT_MAX) return 0.0f;
     let share: float = scene.bdptShare(j);
     if (!(share > 0.0f)) return 0.0f;
-    let trail_texel: uint4 = scene.lightTrail(j);
-    var trail: uint2 = trail_texel.xy;
-    leaf = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
-        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
-        leaf = scene.lightNode(n);
-    }
-    if (!scene.slotLeaf(n, j, trail_texel)) return 0.0f;
+    var unused_prob: float; var held: bool;
+    leaf = descendLightTrail<S, false>(scene, j, float3(0.0f), float3(0.0f), unused_prob, held, n);
+    if (!held) return 0.0f;
     let lights: uint4 = scene.bdptLights();
     return (1.0f - asfloat(lights.y) - asfloat(lights.z)) * share;
 }
@@ -628,8 +612,7 @@ func bdptSkyEmission<S: IScene>(scene: S, p: float3, omega: float3) -> float {
 // An emitter's shape, area, and unit face normal (a lamp's (c, c + a, c + b) or a triangle's corners)
 [ForceInline] func bdptFlatFace<S: IScene>(scene: S, leaf: uint4, lamp: bool, shape: uint, out t: float3x3,
     out area: float) -> float3 {
-    if (lamp) t = scene.worldTriangle(leaf.y, UINT_MAX);
-    else t = scene.worldTriangle(leaf.y, scene.triangleOffset(leaf.y) + leaf.z);
+    t = scene.worldTriangle(leaf.y, leafTriangle(scene, leaf, lamp));
     let face: float3 = cross(t[1] - t[0], t[2] - t[0]);
     area = length(face) * areaOver(shape) * 0.5f;
     return normalize(face);
@@ -913,10 +896,7 @@ static const float BDPT_ARC = 0.0875f;
 // phi = 2 PI v) and a uniform twist about it, a uniformly random rotation: any pattern about +z it turns lands uniform
 // on the sphere
 func bdptTurn(address: uint) -> float3x3 {
-    let random_c: float2 = drawPair(address, NOISE_PHASE_1);
-    let z: float = 1.0f - 2.0f * random_c.x;
-    let r: float = sqrt(max(1.0f - z * z, 0.0f));
-    let c: float3 = float3(r * cos(2.0f * PI * random_c.y), r * sin(2.0f * PI * random_c.y), z);
+    let c: float3 = isotropic(address);
     let e1: float3 = bdptPolar(1.0f, 0.0f, draw(address, NOISE_SELECT).value, c);
     return float3x3(e1, cross(c, e1), c);
 }
@@ -1134,12 +1114,8 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
             normal = select(normal, - normal, draw(shared, NOISE_LOBE).value < 0.5f);
             pdf_dir *= 0.5f;
         }
-        var triangle_index: uint = UINT_MAX;
-        start.size = sceneSize(scene);
-        if (!lamp) {
-            triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-            start.size = largest(t);
-        }
+        let triangle_index: uint = leafTriangle(scene, leaf, lamp);
+        start.size = select(largest(t), sceneSize(scene), lamp);
         emitter = Hit(uv, leaf.y, triangle_index, uint(lamp), 0.0f);
         dir = tangentToWorld(local, normal);
     }
@@ -1174,7 +1150,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     var eta: float2 = bdptFace(camera, - o, wavelength, camera_other);
     var material: Material = camera.material;
     var reweigh: float = 1.0f;
-    if (bdptMixed(camera)) {
+    if (isMixed(camera)) {
         material = closureAt(surfaceClosureOffset(camera), picked, surfaceFlipped(camera));
         eta = wavelengthEta(material, dot(camera.smooth_n, o), wavelength);  // The picked closure's own IOR's
         reweigh = select(0.0f, closureWeight(surfaceClosureOffset(camera), picked) / picked_weight,
@@ -1230,7 +1206,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
 // where no closure passes. No weight holds P: every strategy ending at the vertex has it alike
 [noinline] func bdptScattered(HELD faced: Surface, in_dir: float3, state: uint) -> float {
     let count: uint = surfaceClosureCount(faced);
-    let mixed: bool = bdptMixed(faced);
+    let mixed: bool = isMixed(faced);
     let offset: uint = surfaceClosureOffset(faced);
     var total: float = 0.0f;
     var passing: float = 0.0f;
@@ -1254,10 +1230,6 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     return select(1.0f, total / (total - passing), passing > 0.0f && passing < total);
 }
 
-[ForceInline] func bdptWideLobe(lobe: uint) -> bool {
-    return lobe == LOBE_DIFFUSE || lobe == LOBE_DIFFUSE_TRANSMISSION || lobe == LOBE_SHEEN_VELVET
-        || lobe == LOBE_TOON || lobe == LOBE_TOON_GLOSSY || lobe == LOBE_METAL;
-}
 [ForceInline] func bdptSurvives(inout beta: float3, survival: float, state: uint) -> bool {
     if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(state, NOISE_RR).value)) return false;
     beta /= survival;
@@ -1270,7 +1242,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
 func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir: float3, sampled: SampleBSDF,
     is_inside: bool, eta: float2, material: Material) -> bool {
     if ((hero > 0.0f && hero < 1.0f) || (!any(parting != float3(0.0f)) && !dispersive(material))) return false;
-    let wide: bool = bdptWideLobe(sampled.lobe) || sampled.pdf < 0.0f
+    let wide: bool = isWideLobe(sampled.lobe) || sampled.pdf < 0.0f
         || (sampled.pdf > 0.0f && select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT)
         >= RESTIR_ROUGHNESS);
     if (wide) parting = float3(LEAST_NORMAL);
@@ -1347,7 +1319,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     let most: uint = min(min(last - 2u, BDPT_VERTICES - 1u),
         min(start.limit, scene.lightBounces())) + 1u;
     // The bounces by kind of the vertices past y_1 and the passes from y_1 on, labelled by the lobes sampled
-    let limits: uint = bdptLimits(scene);
+    let limits: uint = bounceLimitsOf(scene);
     var counts: uint = 0u;
     var count: uint = 0u;
     var surface: Surface;
@@ -1465,7 +1437,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             if (!bdptLightPass(count, true, counts, limits, p, hit, true, ray, left, on_surface)) break;
             continue;
         }
-        if (bdptHairy(scene, surface)) break;
+        // Whether a surface is hair, which ends light subpaths: a camera's goes on by the path tracer's strategies, s = 0 and s = 1,
+        // alone
+        if (isHairy(scene, surface)) break;
         // The light's side samples the next direction, which also tells a straight pass from a vertex
         let in_dir: float3 = ray.unit_direction;
         if (scene.dispersionUsed() && surfaceDispersive(surface)) parts = max(parts, 1u);
@@ -1565,12 +1539,6 @@ func bdptVertexTerms(HELD surface: Surface, medium: bool, g: float, in_dir: floa
     return bdptTerms(surface, in_dir, out_dir, wavelength);
 }
 
-// Whether a surface is hair, which ends light subpaths: a camera's goes on by the path tracer's strategies, s = 0 and s = 1,
-// alone
-[ForceInline] func bdptHairy<S: IScene>(scene: S, HELD surface: Surface) -> bool {
-    return scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
-}
-
 // The light tree's sample at a camera vertex by the path tracer's own weight, and the sky's sample's BSDF over its
 // density alike
 [noinline] func bdptWalked<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, in_dir: float3, HELD light: TreeSample,
@@ -1583,7 +1551,7 @@ func bdptVertexTerms(HELD surface: Surface, medium: bool, g: float, in_dir: floa
         return light.radiance * phase * powerHeuristic(light.density, select(0.0f, pdf, competing
             && light.density > 0.0f));
     }
-    if (bdptHairy(scene, surface)) {
+    if (isHairy(scene, surface)) {
         if ((hidden & 2u) != 0u) return float3(0.0f);
         return hairLight(scene, surface, in_dir, light, competing);
     }
@@ -1718,7 +1686,7 @@ func bdptLit<S: IScene>(scene: S, HELD j: BdptJoining, dvc: float, hero: float, 
     let p: float3 = j.nee.p;
     let b: uint = j.context.depth;
     let competing: bool = j.t + 2u <= last;
-    let hair: bool = !j.medium && bdptHairy(scene, j.surface);
+    let hair: bool = !j.medium && isHairy(scene, j.surface);
     let weighed: bool = passing || !scene.shadowsApart();
     var crossing: ShadowContext = j.context;
     if (passing) crossing.lobe |= LOBE_PASSING;
@@ -2014,7 +1982,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     // The bounces by kind up to z_t-1 and the passes up to here (counts), those but z_t-1's and the passes past it
     // (counts_left): z_t-1's label, the lobe it sampled, and the last edge's passes uncounted where it is the last
     // scattering vertex
-    let limits: uint = bdptLimits(scene);
+    let limits: uint = bounceLimitsOf(scene);
     var counts: uint = 0u;
     var counts_left: uint = 0u;
     // A vertex's connections, s = 1 and s >= 2, made from one place, at the loop's next turn (the module's compile
@@ -2039,7 +2007,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 default: color += bdptLit(scene, joining, dvc_lit, hero, share, k == 1u, last);
                 }
             }
-            let joined: uint = select(count, 0u, !joining.medium && bdptHairy(scene, joining.surface));
+            let joined: uint = select(count, 0u, !joining.medium && isHairy(scene, joining.surface));
             for (var j: uint = 0u; j < joined && joining.t + j <= min(last - 2u, start.limit); j++) {
                 let dvcm_j: float = select(j + 2u <= reach, joining.dvcm, 0.0f);
                 let dvc_j: float = bdptParts(dvc, int(reach) - int(j) - 2);
@@ -2178,7 +2146,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             bdptCameraPass(scene, prev_delta, counts, limits, ray, true, hit, viewed, gone, finished);
             continue;
         }
-        if (bdptHairy(scene, joining.surface)) {
+        if (isHairy(scene, joining.surface)) {
             // A hair's vertex as the path tracer's, no light subpath's strategy reaching it or the paths up to it
             if (!withinLimits(counts, limits)) { finished = true; continue; }
             viewed = false;
@@ -2275,7 +2243,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             pending = true;
         }
         let at_caster: bool = scene.manifoldUsed() && scene.isManifoldCaster(hit) && manifoldEligible(joining.surface.material);
-        let mixed: bool = bdptMixed(joining.surface);
+        let mixed: bool = isMixed(joining.surface);
         var solved: bool = scene.manifoldUsed() && !at_caster && total > 0.0f && t + 2u <= last && dvcm == 0.0f;
         for (var i: uint = 0u; i < reach && solved; i++) solved = dvc[i] == 0.0f;
         if (solved) {
@@ -2362,7 +2330,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         // Nor what rough glass's facets bounced on, but for the light samples, by its last bounce's density (bdptOnward)
         if (roughGlassUsed() && sampled.pdf < 0.0f) {
             bounced = - sampled.pdf;
-            if (bdptMixed(joining.surface)) bounced *= closureShare(surfaceClosureOffset(joining.surface),
+            if (isMixed(joining.surface)) bounced *= closureShare(surfaceClosureOffset(joining.surface),
                 surfaceClosureCount(joining.surface), joining.surface.random_state, total);
             sampled.pdf = 0.0f;
             zero_dvc = true;
@@ -2412,7 +2380,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                     manifold_state++;
                 } else manifold_state = 0u;
             } else {
-                manifold_state = select(0u, 1u, solved && (bdptWideLobe(sampled.lobe) || select(roughness >= MANIFOLD_ROUGH,
+                manifold_state = select(0u, 1u, solved && (isWideLobe(sampled.lobe) || select(roughness >= MANIFOLD_ROUGH,
                     roughness > 0.0f && !(sampled.lobe == LOBE_REFRACT && eta.x == eta.y), mixed)));
                 if (manifold_state == 1u) trail = {};
             }
