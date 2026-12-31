@@ -1119,6 +1119,40 @@ static void metalMixed(int& failed) {
     resampled = summing = lamp_sampled = false, closure_count = 0, lamp_radius = lamp_glow = 0, cdf = true, sky = 1, furnace_paths = 1 << 17;
 }
 
+// FK #312: mixed closures containing dispersive glass must trigger spectral splitting in PT and ReSTIR even when
+// the merged surface.material.dispersion is <= 0 (e.g. blended with a thin-walled -1 closure)
+static void mixedDispersion(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    const V saved_lamp = lamp_pos;
+    fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
+    sky = 0, cdf = false, bounces = 6, lamp_pos = V(-1.50f, 0, -4.0f), lamp_radius = 0.28f, lamp_glow = 50, lamp_sampled = false, furnace_paths = 1 << 15;
+    for (const float rough : {0.0f, 0.25f}) {
+        Material c_thin = dielectric(1.5f); c_thin.roughness = 0.25f, c_thin.dispersion = -1.0f;
+        Material c_disp = dielectric(1.5f); c_disp.roughness = rough, c_disp.dispersion = 0.1f;
+        Material blended = c_disp; blended.dispersion = -0.45f;
+        closure_mats[0] = c_thin, closure_mats[1] = c_disp, closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+        double rgb[4][3], se[4][3];
+        for (int mode = 0; mode < 4; mode++) {
+            const bool is_ctrl = (mode & 1) == 0, is_restir = (mode & 2) != 0;
+            resampled = is_restir, summing = !is_restir;
+            scene = {{ZERO, 1, false, is_ctrl ? c_disp : blended, 1, true, none}};
+            furnace("  ", V(0, 0, 3), V(0.55f, 0, 0), 0.02f, NAN, failed);
+            for (int c = 0; c < 3; c++) rgb[mode][c] = furnace_rgb[c], se[mode][c] = furnace_rgb_se[c];
+        }
+        for (int is_restir : {0, 1}) {
+            const int ctrl = is_restir * 2, got = ctrl + 1;
+            const double br_ctrl = rgb[ctrl][2] - rgb[ctrl][0], br_got = rgb[got][2] - rgb[got][0];
+            const double br_se = hypot(hypot(se[ctrl][2], se[ctrl][0]), hypot(se[got][2], se[got][0]));
+            bool ok = br_ctrl > 0.015 && br_got > 0.015 && fabs(br_got - br_ctrl) < 4 * br_se + 0.005;
+            for (int c = 0; c < 3; c++) ok = ok && fabs(rgb[got][c] - rgb[ctrl][c]) < 4 * hypot(se[got][c], se[ctrl][c]) + 0.01;
+            failed += !ok;
+            printf("mixed dispersion r=%g %s: B-R %.4f vs ctrl %.4f (RGB %.4f,%.4f,%.4f)%s\n", rough,
+                is_restir ? "ReSTIR" : "PT", br_got, br_ctrl, rgb[got][0], rgb[got][1], rgb[got][2], ok ? "" : "  FAILED");
+        }
+    }
+    lamp_pos = saved_lamp, resampled = summing = lamp_sampled = false, closure_count = 0, lamp_radius = lamp_glow = 0, cdf = true, sky = 1, furnace_paths = 1 << 17;
+}
+
 // Skin, fog of it, a body that only absorbs and glass of two tints, a white sky about them, seen through a ball of glass that
 // parts light: as through one that parts none, for no tint and no medium is another past it, but for what the ball itself
 // reflects, of its index at each wavelength, some 0.013 more of blue. A body that stops all light tells that share
@@ -1481,10 +1515,10 @@ static double sendsOut(const Material& material, float degrees, double& error, i
     scene = {{scaled(g, -1000), 1000, false, material, 1, false, Medium{ZERO, ZERO}}};
     scene[0].axis = g, scene[0].cap = 0.999f;
     double sum = 0, squares = 0;
-    const bool clear = material.transmission > 0;
+    const bool clear = material.transmission > 0, leaf = material.translucent.x + material.translucent.y + material.translucent.z > 0;
     for (int i = 0; i < N; i++) {
         Random u = pcg(hash(3 * i + 1)), v = pcg(u.state);
-        const float s = sqrtf(1 - u.value), phi = 6.2831853f * v.value, side = clear && i % 2 ? -1 : 1;
+        const float s = sqrtf(1 - u.value), phi = 6.2831853f * v.value, side = (clear || leaf) && i % 2 ? -1 : 1;
         const V to = scaled(g, side * sqrtf(u.value)) + scaled(along, s * cosf(phi)) + scaled(across, s * sinf(phi));
         const V from = scaled(to, 2), dir = scaled(to, -1);
         const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
@@ -1494,7 +1528,7 @@ static double sendsOut(const Material& material, float degrees, double& error, i
         Selection sel = {};
         sel.sums = true;
         walk_hook(dom, r, false, 1, &sel);
-        const double y = sel.color[0] * 3.14159265 / sin(up) * (clear ? side < 0 && material.dispersion >= 0 ? 2 * 1.5 * 1.5 : 2 : 1);  // Within glass, no
+        const double y = sel.color[0] * 3.14159265 / sin(up) * (clear ? side < 0 && material.dispersion >= 0 ? 2 * 1.5 * 1.5 : 2 : leaf ? 2 : 1);  // Within glass, no
             // thin sheet, radiance is n^2 of what the walk tells
         sum += y / N, squares += y * y / N;
     }
@@ -1571,7 +1605,42 @@ static void bumped(int& failed) {
             clear ? "clear glass of roughness" : rough > 0 ? "metal of roughness" : "matte", fabsf(rough), degrees, sum, error,
             ok ? "" : "  FAILED");
     }
+    // Bumped translucent surfaces enter the two-sided groove walk, conserving energy at low and high sun and under even sky
+    for (const float bump_deg : {15.0f, 45.0f}) for (const float degrees : {5.0f, 45.0f}) for (int split = 0; split < 2; split++) {
+        Material leaf = lambert(split ? 0.5f : 0.0f, 0);
+        leaf.translucent = scaled(ONE, split ? 0.5f : 1.0f);
+        double error;
+        bumps = bump_deg * 3.14159265f / 180.0f;
+        const double sum = sendsOut(leaf, degrees, error, 1 << 17);
+        const bool ok = fabs(sum - 1) < 4 * error + 0.005;
+        failed += !ok;
+        printf("white %s bumps %.0f deg, sun %g deg send out %.4f +- %.4f of 1%s\n",
+            split ? "half-translucent" : "translucent", bump_deg, degrees, sum, error, ok ? "" : "  FAILED");
+    }
     sky = 1, sun = false, bounces = 64;
+    for (int coated = 0; coated < 2; coated++) {
+        Material leaf = lambert(coated ? 0.0f : 0.2f, 0);
+        leaf.translucent = scaled(ONE, coated ? 1.0f : 0.5f);
+        if (coated) leaf.coat = 1, leaf.coat_roughness = 0.2f, leaf.coat_ior = 1.5f, leaf.coat_tint = ONE;
+        bumps = 0.5235988f;  // 30 degrees
+        double base = 0, base_se = 0;
+        for (int way = 0; way < 4; way++) {
+            resampled = way % 2, summing = !resampled, cdf = way < 2;
+            scene = {{ZERO, 1, false, leaf, 1, false, Medium{ZERO, ZERO}}};
+            char name[96];
+            snprintf(name, sizeof name, "bumped %stranslucent 30 deg, sky %ssampled%s", coated ? "coated white " : "grey ",
+                cdf ? "" : "un", resampled ? ", resampled" : "");
+            const double got = furnace(name, V(0, 0, 3), ZERO, 0.3f, coated ? 1.0 : NAN, failed);
+            if (!coated) {
+                if (way == 0) base = got, base_se = furnace_se;
+                else {
+                    const bool ok = fabs(got - base) < 4 * hypot(furnace_se, base_se) + 0.002;
+                    failed += !ok;
+                    if (!ok) printf("  off sky-sampled %.4f  FAILED\n", base);
+                }
+            }
+        }
+    }
     fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
     closure_mats[0] = closure_mats[1] = lambert(1, 0), closure_weights[0] = 0.7f, closure_weights[1] = 0.3f;
     // furnace sees the ball by the cone of its angle, 0.3 about the center: out to 62 degrees off the face
@@ -1610,10 +1679,13 @@ static void bumped(int& failed) {
     mirror.metallic = gloss_metal.metallic = brushed.metallic = 1, mirror.roughness = 0, gloss_metal.roughness = 0.5f;
     thin.roughness = brushed.roughness = 0.4f, thin.dispersion = -1, brushed.anisotropy = 0.8f, brushed.tangent = V(0, 0, 1);
     fine.roughness = 0.3f, coarse.roughness = 0.6f;
-    Material stretched = brushed;
-    stretched.roughness = 1, stretched.anisotropy = 0.9f;
+    Material stretched = brushed, half_leaf = lambert(0.5f, 0);
+    stretched.roughness = 1, stretched.anisotropy = 0.9f, half_leaf.translucent = scaled(ONE, 0.5f);
+    Material white_leaf = lambert(0, 0);
+    white_leaf.translucent = ONE;
     const Mixed kinds[] = {{"mostly smooth metal mixed with rough", mirror, gloss_metal, 0.8f, 1.5f}, {"two glasses mixed", fine, coarse, 0.5f, 0.5f},
         {"thin rough glass", thin, thin, 1, 0.5f}, {"brushed metal", brushed, brushed, 1, 0.5f}, {"wide brushed metal", stretched, stretched, 1, 1.2f},
+        {"leaf mixed with matte", white_leaf, lambert(1, 0), 0.5f, 1.43f}, {"leaf mixed with rough metal", white_leaf, gloss_metal, 0.5f, 1.43f},
         {"white in grooves 30 times as deep as wide", lambert(1, 0), lambert(1, 0), 1, 30}};
     for (const Mixed& kind : kinds) {
         closure_mats[0] = kind.first, closure_mats[1] = kind.second, closure_weights[0] = kind.share, closure_weights[1] = 1 - kind.share;
@@ -1649,14 +1721,14 @@ static void bumped(int& failed) {
     closure_count = 0;
     // A world by the ray's kind lights a bump alike through its sky samples and its escapes
     lobe_world = true;
-    for (const Material& material : {gloss_metal, coarse, thin}) {
+    for (const Material& material : {gloss_metal, coarse, thin, half_leaf}) {
         double by[2], error[2];
         scene = {{ZERO, 1, false, material, 1, false, Medium{ZERO, ZERO}}};
         for (const bool drawn : {false, true}) cdf = drawn, by[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed), error[drawn] = furnace_se;
         const bool ok = fabs(by[0] - by[1]) < 4 * hypot(error[0], error[1]) + 0.001;
         failed += !ok;
         printf("bumped %s, a world by the ray's kind: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", material.metallic > 0 ? "metal"
-            : material.dispersion < 0 ? "thin glass" : "glass", by[1], error[1], by[0], error[0], ok ? "" : "  FAILED");
+            : material.translucent.x > 0 ? "translucent" : material.dispersion < 0 ? "thin glass" : "glass", by[1], error[1], by[0], error[0], ok ? "" : "  FAILED");
     }
     lobe_world = false, cdf = true;
     // Bumps that lean behind the face, whose mesh's smooth normal leans from it already: rays leave by the face's own side
@@ -1665,6 +1737,16 @@ static void bumped(int& failed) {
     furnace("bumps leaning behind the face", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
     sides_checked = false, failed += sides == 0 || side_misfits > 0;
     printf("bumps leaning behind the face: %d rays, %d from its other side%s\n", sides, side_misfits, sides == 0 || side_misfits > 0 ? "  FAILED" : "");
+    // Leaning smooth normal on a bumped white half-leaf: no wrong-side lift explosion and unit energy
+    for (const auto& [lean, bump] : {std::pair{0.3f, 0.3f}, std::pair{0.9f, 0.9f}}) {
+        scene = {{ZERO, 1, false, half_leaf, 1, false, Medium{ZERO, ZERO}}}, scene[0].tilt = lean, bumps = bump;
+        sides_checked = true, sides = side_misfits = 0;
+        const double got = furnace("leaning smooth normal leaf", V(0, 0, 3), ZERO, 0.3f, 1.0, failed);
+        sides_checked = false;
+        const bool side_ok = sides > 0 && side_misfits * 1000 < sides;
+        failed += !side_ok;
+        printf("leaning leaf (%.1f, %.1f): %.4f, %d/%d wrong side%s\n", lean, bump, got, side_misfits, sides, side_ok ? "" : "  FAILED");
+    }
     // A flat face seen from 60 degrees off its normal alone, across the bumps, which lean along x, and along them
     closure_count = 0, resampled = false, summing = cdf = true;
     scene = {{V(0, 0, -1000), 1000, false, lambert(0.5f, 0), 1, false, Medium{ZERO, ZERO}}};
@@ -2555,7 +2637,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "scaled")) return scaledReconnection(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "point")) return pointCaustics(failed), failed;
-    if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), mixedDispersion(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "coated")) return coated(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "crossed")) return crossedKinds(failed), failed;
@@ -5166,6 +5248,7 @@ int main(int argc, char** argv) {
     }
     sameMixed(failed);
     metalMixed(failed);
+    mixedDispersion(failed);
     behindParting(failed);
     hiddenKinds(failed);
     widelyScattered(failed);
