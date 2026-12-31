@@ -789,7 +789,7 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
             var leaves: float;
             if (refracted && thinBrushed(material)) {
                 leaves = leavingChance(facetHeight(random_state, maskingG1(v, n_i, 1.0f, alpha, frame), false),
-                    out_dir - 2.0f * dot(out_dir, n_i) * n_i, n_i, alpha, frame);
+                    thinMirror(out_dir, n_i), n_i, alpha, frame);
             } else {
                 leaves = glassLeaving(w, random_state, v, out_dir, n_i, alpha, frame, refracted, carried);
             }
@@ -797,10 +797,10 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
             pdfs[2] *= leaves;
             if (w.p_refract > 0.0f) throughputs[1] = refractBSDF(1.0f, material, w);
             if (refracted && w.p_refract > 0.0f && thinBrushed(material) && thinLayered(material))
-                throughputs[1] *= metalUnder(v, out_dir - 2.0f * dot(out_dir, n_i) * n_i, n_i, n, w.mean, coldCopy(material));
+                throughputs[1] *= metalUnder(v, thinMirror(out_dir, n_i), n_i, n, coldCopy(material));
             throughputs[2] = reflectBSDF(1.0f, w) * carried;
             if (!refracted && w.p_reflect > 0.0f && metalLayered(material, w.gloss < 0.0f))
-                throughputs[2] += w.brushed * ((metalUnder(v, out_dir, n_i, n, w.mean, coldCopy(material)) - 1.0f) / w.p_reflect);
+                throughputs[2] += w.brushed * ((metalUnder(v, out_dir, n_i, n, coldCopy(material)) - 1.0f) / w.p_reflect);
             // Exterior sheen over rough thick glass when leaving into air (matches sampleToward's sheen exit)
             if (sheen_profile.on && !isThin(material) && material.transmission > 0.0f && eta_i != eta_o && refracted == behind) {
                 let sp: SheenProfile = sheenProfile(out_dir, select(n_i, negate(n_i), behind), material);
@@ -1478,7 +1478,7 @@ func glossAnisoReturn(w_loc: float3, alphas: float2, r: float) -> float {
     t = saturate((mu - METAL_N.x) / (METAL_N.y - METAL_N.x));
     return 0u;
 }
-func metalKernel(r: float, out k0: float4, out k1: float4, out k2: float4, out k3: float4) {
+func metalKernel(r: float) -> float4x4 {
     let rc: float = clamp(r, 0.0f, 1.0f);
     var idx: uint = 0u;
     var r0: float = 0.0f;
@@ -1491,19 +1491,14 @@ func metalKernel(r: float, out k0: float4, out k1: float4, out k2: float4, out k
     let rt: float = saturate((rc - r0) / (r1 - r0));
     let m0: MetalK = metalK(idx);
     let m1: MetalK = metalK(idx + 1u);
-    k0 = lerp(m0.k0, m1.k0, rt);
-    k1 = lerp(m0.k1, m1.k1, rt);
-    k2 = lerp(m0.k2, m1.k2, rt);
-    k3 = lerp(m0.k3, m1.k3, rt);
+    return float4x4(lerp(m0.k0, m1.k0, rt), lerp(m0.k1, m1.k1, rt),
+        lerp(m0.k2, m1.k2, rt), lerp(m0.k3, m1.k3, rt));
 }
-func metalResidual(s: float, a_n: float4, k0: float4, k1: float4, k2: float4, k3: float4) -> float4 {
+func metalResidual(s: float, a_n: float4, K: float4x4) -> float4 {
     let p: float4 = max(float4(1.0f) - s * a_n, float4(LEAST_NORMAL));
     let sq: float4 = sqrt(p);
-    var u: float4 = max(float4(dot(k0, sq), dot(k1, sq), dot(k2, sq), dot(k3, sq)), float4(1e-4f));
-    for (var it: uint = 0u; it < 2u; it++) {
-        let q: float4 = p / u;
-        u = max(0.5f * (u + float4(dot(k0, q), dot(k1, q), dot(k2, q), dot(k3, q))), float4(1e-4f));
-    }
+    var u: float4 = max(mul(K, sq), float4(1e-4f));
+    for (var it: uint = 0u; it < 2u; it++) u = max(0.5f * (u + mul(K, p / u)), float4(1e-4f));
     return u - sq;
 }
 [ForceInline] func metalEvalHat(r: float4, k: uint, t: float) -> float {
@@ -1559,7 +1554,7 @@ func metalResidual(s: float, a_n: float4, k0: float4, k1: float4, k2: float4, k3
     return max(u_sum * (1.0f / 64.0f) + (1.0f - e1) * u_multi, float3(1e-4f));
 }
 // p(l) / (u(v) * u(l)) for a metal under a sheen or velvet, whose weights already hold p(v)
-[noinline] func metalUnder(v: float3, l: float3, n_i: float3, n: float3, known: float3, material: Material) -> float3 {
+[noinline] func metalUnder(v: float3, l: float3, n_i: float3, n: float3, material: Material) -> float3 {
     let row: SheenRow = sheenRow(material);
     let frame: AnisotropicFrame = anisotropicFrame(material, n);
     let brushed: bool = frame.alphas.x > 0.0f;
@@ -1567,23 +1562,17 @@ func metalResidual(s: float, a_n: float4, k0: float4, k1: float4, k2: float4, k3
     let ac: float2 = max(al, float2(1e-4f));
     let delta: float = abs(ac.x - ac.y) / (ac.x + ac.y);
     let aniso: bool = brushed && delta > 1e-5f;
-    var k0: float4; var k1: float4; var k2: float4; var k3: float4;
-    metalKernel(select(material.roughness, sqrt(max(al.x, al.y)), aniso), k0, k1, k2, k3);
-    var a_n: float4 = float4(0.0f);
-    for (var i: uint = 0u; i < 4u; i++) {
-        let node: float = select(select(METAL_N.x, METAL_N.y, i == 1u), select(METAL_N.z, METAL_N.w, i == 3u), i >= 2u);
-        let ai: float = sheenAlbedo(node, row);
-        if (i == 0u) a_n.x = ai; else if (i == 1u) a_n.y = ai; else if (i == 2u) a_n.z = ai; else a_n.w = ai;
-    }
-    let mv: float = clamp(dot(n_i, v), 0.0f, 1.0f);
-    let ml: float = clamp(dot(n_i, l), 0.0f, 1.0f);
+    let K: float4x4 = metalKernel(select(material.roughness, sqrt(max(al.x, al.y)), aniso));
+    let a_n: float4 = float4(sheenAlbedo(METAL_N.x, row), sheenAlbedo(METAL_N.y, row),
+        sheenAlbedo(METAL_N.z, row), sheenAlbedo(METAL_N.w, row));
+    let mv: float = clamp(dot(n_i, v), 0.0f, 1.0f); let ml: float = clamp(dot(n_i, l), 0.0f, 1.0f);
     let sheen: float3 = max(material.sheen, float3(0.0f));
-    let rx: float4 = metalResidual(sheen.x, a_n, k0, k1, k2, k3);
+    let rx: float4 = metalResidual(sheen.x, a_n, K);
     var ry: float4 = rx; var rz: float4 = rx;
     let colored: bool = sheen.x != sheen.y || sheen.x != sheen.z;
     if (colored) {
-        ry = metalResidual(sheen.y, a_n, k0, k1, k2, k3);
-        rz = metalResidual(sheen.z, a_n, k0, k1, k2, k3);
+        ry = metalResidual(sheen.y, a_n, K);
+        rz = metalResidual(sheen.z, a_n, K);
     }
     let pv_raw: float3 = float3(1.0f) - sheen * sheenAlbedo(mv, row);
     let pl_raw: float3 = float3(1.0f) - sheen * sheenAlbedo(ml, row);
@@ -1595,13 +1584,12 @@ func metalResidual(s: float, a_n: float4, k0: float4, k1: float4, k2: float4, k3
     let rv: float3 = float3(metalEvalHat(rx, kv, tv), metalEvalHat(ry, kv, tv), metalEvalHat(rz, kv, tv));
     let rl: float3 = float3(metalEvalHat(rx, kl, tl), metalEvalHat(ry, kl, tl), metalEvalHat(rz, kl, tl));
     if (aniso) {
-        var j0: float4; var j1: float4; var j2: float4; var j3: float4;
-        metalKernel(sqrt(min(al.x, al.y)), j0, j1, j2, j3);
-        let sx: float4 = metalResidual(sheen.x, a_n, j0, j1, j2, j3);
+        let J: float4x4 = metalKernel(sqrt(min(al.x, al.y)));
+        let sx: float4 = metalResidual(sheen.x, a_n, J);
         var sy: float4 = sx; var sz: float4 = sx;
         if (colored) {
-            sy = metalResidual(sheen.y, a_n, j0, j1, j2, j3);
-            sz = metalResidual(sheen.z, a_n, j0, j1, j2, j3);
+            sy = metalResidual(sheen.y, a_n, J);
+            sz = metalResidual(sheen.z, a_n, J);
         }
         // Multi-bounce exit mean of p / u_0 weighted by Smith G1 masking over the cosine hemisphere
         var u_multi: float3 = float3(0.0f);
@@ -1715,7 +1703,7 @@ func metalResidual(s: float, a_n: float4, k0: float4, k1: float4, k2: float4, k3
         if (layered && sheen_behind && !rough_glass && length(ht.refracted) > 0.0f)
             ht.over = sheenExitPass(max(-dot(n_i, ht.refracted), 0.0f), sheen_profile.row, coldCopy(material));
         var lit: float3 = float3(1.0f);
-        if (under) lit = metalUnder(v, reflect(in_dir, half_v), n_i, n_i, facets.mean, coldCopy(material));
+        if (under) lit = metalUnder(v, reflect(in_dir, half_v), n_i, n_i, coldCopy(material));
         var F_metal: float3 = float3(0.0f);
         if (material.metallic > 0.0f) {
             if (BOUNCE && round.x > 0.0f) {
@@ -1911,7 +1899,7 @@ func diffuseOf(l: float3, v: float3, n_i: float3, n: float3, HELD_MAT material: 
     // A round metal's even bounce in front: + rebound * S(l, r)
     if (!through && w.round.x > 0.0f) {
         var lit: float3 = float3(1.0f);
-        if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, n, w.mean, coldCopy(material));
+        if (metalLayered(material, w.gloss < 0.0f)) lit = metalUnder(v, l, n_i, n, coldCopy(material));
         f += w.rebound * lit * (metalShare(w.round.x, dot(n_i, l)) / side);
     }
     return f / w.p_diffuse;
@@ -2270,6 +2258,10 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 [ForceInline] public func isThin(material: Material) -> bool {
     return thinUsed() && material.dispersion < 0.0f;
 }
+[ForceInline] func thinMirror(l: float3, n_i: float3) -> float3 { return l - 2.0f * dot(l, n_i) * n_i; }
+[ForceInline] func thinCosShare(r: float, vn: float) -> float {
+    return clamp(metalShare(r, vn) * METAL_SCALE.y * r, 0.0f, 0.99f);
+}
 [ForceInline] func thinRound(HELD_MAT material: Material) -> bool {
     return isThin(material) && material.transmission > 0.0f && material.roughness > 0.0f && material.ior != 1.0f
         && !(anisotropyUsed() && material.anisotropy != 0.0f);
@@ -2281,23 +2273,15 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // The refraction's half vector of out_dir, a thin sheet's the reflection's toward out_dir mirrored
 [ForceInline] public func crossedHalf(v: float3, out_dir: float3, n_i: float3, eta_i: float, eta_o: float,
     material: Material) -> float3 {
-    if (isThin(material)) {
-        return normalize(v + out_dir - 2.0f * dot(out_dir, n_i) * n_i);
-    }
-    return refractedHalf(v, out_dir, n_i, eta_i, eta_o);
-}
-// l behind n_i's sheet, on whichever side of it: l - (n_i_dot_l + |n_i_dot_l|) * n_i
-[ForceInline] func thinned(l: float3, n_i: float3) -> float3 {
-    return l - (dot(l, n_i) + abs(dot(l, n_i))) * n_i;
+    return select(refractedHalf(v, out_dir, n_i, eta_i, eta_o), normalize(v + thinMirror(out_dir, n_i)), isThin(material));
 }
 // Sampling PDF of a thin sheet behind n_i: defensive mixture of folded GGX + view-only cosine for round, mirrored GGX for brushed
 [CudaDeviceExport] public func thinPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
     material: Material, w: Weights) -> float {
     if (!(dot(l, n_i) < 0.0f)) return 0.0f;
-    let l_m: float3 = l - 2.0f * dot(l, n_i) * n_i;
+    let l_m: float3 = thinMirror(l, n_i);
     if (thinRound(material)) {
-        let r: float = material.roughness;
-        let q_cos: float = clamp(metalShare(r, dot(n_i, v)) * METAL_SCALE.y * r, 0.0f, 0.99f);
+        let q_cos: float = thinCosShare(material.roughness, dot(n_i, v));
         let p_ggx: float = reflectedPDF(v, l_m, n_i, alpha, frame) + reflectedPDF(v, l, n_i, alpha, frame);
         return w.p_refract * ((1.0f - q_cos) * p_ggx + q_cos * (-dot(l, n_i)) * INV_PI);
     }
@@ -2319,7 +2303,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     let k: float = metalReflected(vn, dot(n_i, h), dot(v, h), G1_l, float3(1.0f), float3(1.0f), float2(r, s_v)).x;
     let f_nl: float = k * G1_l * reflectedPDF(v, l_m, n_i, alpha, frame) + s_v * s_l * METAL_SCALE.y * r * ln * INV_PI;
     var lit: float3 = float3(1.0f);
-    if (thinLayered(material)) lit = metalUnder(v, l_m, n_i, n_i, w.mean, coldCopy(material));
+    if (thinLayered(material)) lit = metalUnder(v, l_m, n_i, n_i, coldCopy(material));
     return w.refract_weight * lit * sqrt(material.albedo) * (f_nl / pdf);
 }
 // PDF_VNDF(h) / (4 * v_dot_h), h the half vector of v and l, 0 where it lies below n_i's plane
@@ -2476,26 +2460,24 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
             let base_w: float3 = refractBSDF(1.0f, material, w);
             if (random_g.value < leaves) {
                 var w_out: float3 = base_w;
-                if (thinLayered(material)) w_out *= metalUnder(v, r_dir, n_i, n, w.mean, coldCopy(material));
-                return SampleBSDF(r_dir - 2.0f * dot(r_dir, n_i) * n_i, w_out, random_state, true, LOBE_REFRACT,
+                if (thinLayered(material)) w_out *= metalUnder(v, r_dir, n_i, n, coldCopy(material));
+                return SampleBSDF(thinMirror(r_dir, n_i), w_out, random_state, true, LOBE_REFRACT,
                     base_pdf * leaves);
             }
             var white: Material = coldCopy(material);
-            white.albedo = float3(1.0f);
-            white.specular_tint = float3(1.0f);
+            white.albedo = float3(1.0f); white.specular_tint = float3(1.0f);
             var up_to: Toward = toward;
-            if (up_to.density > 0.0f) up_to.l = up_to.l - 2.0f * dot(up_to.l, n_i) * n_i;
+            if (up_to.density > 0.0f) up_to.l = thinMirror(up_to.l, n_i);
             var first_up: SampleBSDF = SampleBSDF(r_dir, base_w, random_state, false, LOBE_REFLECT, -base_pdf);
             let before: float3 = up_to.lit;
             var out_s: SampleBSDF = bounceOn<true>(first_up, height, random_g, n_i, alpha, frame, white, eta_i, eta_o, up_to);
             if (thinLayered(material)) {
-                out_s.throughput *= metalUnder(v, out_s.unit_direction, n_i, n, w.mean, coldCopy(material));
+                out_s.throughput *= metalUnder(v, out_s.unit_direction, n_i, n, coldCopy(material));
                 if (up_to.density > 0.0f)
-                    up_to.lit = before + (up_to.lit - before) * metalUnder(v, up_to.l, n_i, n, w.mean, coldCopy(material));
+                    up_to.lit = before + (up_to.lit - before) * metalUnder(v, up_to.l, n_i, n, coldCopy(material));
             }
-            out_s.unit_direction -= 2.0f * dot(out_s.unit_direction, n_i) * n_i;
-            out_s.refracted = true;
-            out_s.lobe = LOBE_REFRACT;
+            out_s.unit_direction = thinMirror(out_s.unit_direction, n_i);
+            out_s.refracted = true; out_s.lobe = LOBE_REFRACT;
             toward.lit = up_to.lit;
             return out_s;
         }
@@ -2516,7 +2498,7 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
         if (!stopped) {
             if (!refracts && metalLayered(material, w.gloss < 0.0f))
                 sampled.throughput += w.brushed
-                    * ((metalUnder(v, sampled.unit_direction, n_i, n, w.mean, coldCopy(material)) - 1.0f) / w.p_reflect);
+                    * ((metalUnder(v, sampled.unit_direction, n_i, n, coldCopy(material)) - 1.0f) / w.p_reflect);
             // Exterior sheen over rough thick glass when leaving into air: exit or scatter back down into bounceOn
             if (sheen_profile.on && !isThin(material) && material.transmission > 0.0f && eta_i != eta_o && refracts == behind) {
                 let n_air: float3 = select(n_i, negate(n_i), behind);
@@ -2537,8 +2519,8 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
             let before: float3 = toward.lit;
             sampled = bounceOn<true>(sampled, height, random_g, n_i, alpha, frame, coldCopy(material), eta_i, eta_o, toward);
             if (metalLayered(material, w.gloss < 0.0f)) {
-                sampled.throughput *= metalUnder(v, sampled.unit_direction, n_i, n, w.mean, coldCopy(material));
-                if (toward.density > 0.0f) toward.lit = before + (toward.lit - before) * metalUnder(v, toward.l, n_i, n, w.mean, coldCopy(material));
+                sampled.throughput *= metalUnder(v, sampled.unit_direction, n_i, n, coldCopy(material));
+                if (toward.density > 0.0f) toward.lit = before + (toward.lit - before) * metalUnder(v, toward.l, n_i, n, coldCopy(material));
             }
             return sampled;
         }
@@ -2547,11 +2529,9 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
     // Refractive case
     if (u - toon_share < w.p_diffuse + w.p_refract) {
         if (thinRound(material)) {
-            let r: float = material.roughness;
-            let q_cos: float = clamp(metalShare(r, n_i_dot_v) * METAL_SCALE.y * r, 0.0f, 0.99f);
             let pick_t: Random = pcg(stream(random_state, STREAM_FACETS + 4u));
             var dir: float3 = w.refracted;
-            if (pick_t.value < q_cos) {
+            if (pick_t.value < thinCosShare(material.roughness, n_i_dot_v)) {
                 let r1: Random = pcg(pick_t.state);
                 let r2: Random = pcg(r1.state);
                 let c: float3 = sampleCosWeightedHemisphere(r1.value, r2.value);
