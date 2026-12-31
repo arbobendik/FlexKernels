@@ -276,7 +276,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
             let coat_out: bool = p == 0u && (out_air || flip_out);
             let n_out: uint = select(1u, sides, coat_out);
             let share_s: float = w / float(n_in * n_out);
-            let n_g: float = max(eta.x, eta.y);
+            let n_g: float = select(eta.y, eta.x, dot(n, in_dir) > 0.0f && material.transmission > 0.0f);
             let net_eta: float2 = select(eta, select(float2(1.0f, n_g), float2(n_g, 1.0f), in_glass), thick);
             let eta_b: float2 = select(eta, select(net_eta, select(float2(ior, n_g), float2(n_g, ior), in_glass), refracted || !in_glass), p == 0u && thick);
             var mat_b: Material = material;
