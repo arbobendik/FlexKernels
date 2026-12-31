@@ -1194,5 +1194,32 @@ int main() {
                 failed |= lightRow(tc.name, m, tc.r, c, 0, true, true, false, tc.rest);
         }
     }
+    // FK #317: rough thin-walled glass at IOR 1.0 must pass straight through, matching occluderTransmittance
+    {
+        const V in_ob = V(0.5f, 0.0f, -0.8660254f), off_dir = V(-0.5f, 0.3f, -0.8124038f);
+        struct Thin1Case { const char* name; float aniso, metal; };
+        const Thin1Case CASES[] = {{"thinRound ior=1", 0.0f, 0.0f}, {"thinBrushed ior=1", 0.8f, 0.0f}, {"thinBrushed+metal ior=1", 0.8f, 0.5f}};
+        for (const Thin1Case& tc : CASES) {
+            Material m = {V(0.64f, 0.81f, 0.49f), BLACK, 0.5f, tc.metal, 1.0f, 1.0f, BLACK, WHITE, 1, BLACK, BLACK, 0.5f, tc.aniso, 0, V(1, 0, 0)};
+            m.dispersion = -1.0f;
+            const V occ = occluderTransmittance(in_ob, UP, m, 1.0f);
+            double max_defl = 0, max_pdf = 0, max_off = 0, sum_x = 0;
+            for (unsigned i = 0; i < 4096; i++) {
+                const unsigned s = hash(i);
+                const SampleBSDF sp = sampleBSDF(in_ob, UP, m, 1.0f, 1.0f, s, Vector<float, 2>(0, 0));
+                if (sp.lobe == 1u) {
+                    const double d = sp.unit_direction.x * in_ob.x + sp.unit_direction.y * in_ob.y + sp.unit_direction.z * in_ob.z;
+                    max_defl = fmax(max_defl, acos(fmin(fmax(d, -1.0), 1.0)) * 57.29578);
+                    max_pdf = fmax(max_pdf, fabs(double(sp.pdf)));
+                    sum_x += sp.throughput.x / 4096;
+                }
+                max_off = fmax(max_off, double(faceBSDF(in_ob, off_dir, UP, UP, m, 1.0f, 1.0f, s).x));
+            }
+            const bool bad = !(max_defl < 1e-3 && max_pdf == 0.0 && max_off == 0.0 && fabs(sum_x - occ.x) < 0.02);
+            printf("%s: occ %.4f, mean %.4f, maxDefl %.2f deg, maxPdf %.3g, offBSDF %.3g%s\n",
+                tc.name, occ.x, sum_x, max_defl, max_pdf, max_off, verdict(bad));
+            failed |= bad;
+        }
+    }
     return failed;
 }

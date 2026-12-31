@@ -2307,6 +2307,20 @@ static void coated(int& failed) {
             furnace("tinted coated IOR 1 pane, occluders", V(0, 0, 3), ZERO, 0.3f, unsampled, failed);
         }
     }
+    // FK #317: rough thin-walled glass at IOR 1.0 with occluder_rule: exact furnace = 1.000 and unsampled == occluders
+    for (const float aniso : {0.0f, 0.8f}) {
+        Material m = dielectric(1.0f);
+        m.roughness = 0.5f, m.dispersion = -1.0f, m.anisotropy = aniso, m.tangent = V(1, 0, 0);
+        scene = {{ZERO, 0.5f, false, lambert(1, 0), 1, false, Medium{ZERO, ZERO}}, {ZERO, 1, false, m, 1, false, Medium{ZERO, ZERO}}};
+        cdf = true;
+        furnace(aniso > 0 ? "thinBrushed IOR 1 furnace, occluders" : "thinRound IOR 1 furnace, occluders", V(0, 0, 3), ZERO, 0.3f, 1, failed);
+        m.albedo = scaled(ONE, 0.49f);
+        scene[1].material = m;
+        cdf = false;
+        const double unsampled = furnace(aniso > 0 ? "tinted thinBrushed IOR 1, unsampled" : "tinted thinRound IOR 1, unsampled", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+        cdf = true;
+        furnace(aniso > 0 ? "tinted thinBrushed IOR 1, occluders" : "tinted thinRound IOR 1, occluders", V(0, 0, 3), ZERO, 0.3f, unsampled, failed);
+    }
     occluder_rule = false;
 }
 
