@@ -134,6 +134,8 @@ public static const uint LOBE_NONE = 3u;
 public static const uint KIND_CAMERA = 30u;
 // No path's ray, but one that needs meet what shadow rays pass otherwise than paths alone (shadowless)
 public static const uint KIND_PASSING = 36u;
+// Bit 31 tags a homogeneous medium key carried for shadow rays alone, never tracked as varying
+public static const uint FILL_HOMOG = 0x80000000u;
 
 // Dispersion apart: a path keeps its three colors, F, through glass of its d line's index, and the light's parting is
 // added on the same random numbers s, P_l the path at wavelength l's indices and P_d the one at the d line's, F(l) the
@@ -504,6 +506,10 @@ func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
     return select(LOBE_NONE, lobeRead(prev_lobe), b > 0u);
 }
 
+[ForceInline] func fillVarying(slot: uint) -> bool { return (slot & FILL_HOMOG) == 0u; }
+[ForceInline] func anyFillVarying(filling: uint2) -> bool { return fillVarying(filling.x) || fillVarying(filling.y); }
+[ForceInline] func fillingTracked<S: IScene>(scene: S) -> bool { return scene.varyingUsed() || scene.shadowlessUsed(); }
+
 // A volume alone's face: the second slot alone, leaving into the volume alone around it
 func mediumSides<S: IScene>(scene: S, HELD surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3,
     hit: Hit) -> MediumSides {
@@ -519,7 +525,7 @@ func mediumSides<S: IScene>(scene: S, HELD surface: Surface, n: float3, medium: 
         if (dot(dir, n) > 0.0f) {
             sides.front = scene.outsideMedium(hit);
             sides.fillings.z = UINT_MAX;
-            if (scene.varyingUsed()) sides.fillings.z = scene.outsideFills(hit);
+            if (fillingTracked(scene)) sides.fillings.z = scene.outsideFills(hit);
         }
     }
     return sides;
@@ -592,7 +598,7 @@ func shadowContext<S: IScene>(scene: S, HELD surface: Surface, turned: bool, ext
             let front: bool = dot(step_dir, bs.geometry_n) > 0.0f;
             medium = sides.behind; filling = sides.fillings.xy;
             if (front) { medium = sides.front; filling = sides.fillings.zw; }
-            if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+            if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
             crossed = true;
         }
     }
@@ -1435,8 +1441,8 @@ float2 cellsSpan(float4 c, float3 d) {
 float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 origin, float3 direction, float distance,
     inout uint state, inout float3 weight, inout float3 glowed, MediumRay ray, bool passing = false,
     bool absorbing = false) {
-    const uint material = materials.x;
-    const bool alone = materials.y != UINT_MAX;
+    const uint material = select(UINT_MAX, materials.x, fillVarying(materials.x));
+    const bool alone = fillVarying(materials.y);
     const bool apart = material == UINT_MAX;  // The medium around constant
     float limit = distance, stored = 0;
     if (apart && !passing && any(medium.scatter > 0))
@@ -1567,7 +1573,7 @@ public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 
 }
 public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 origin, float3 direction, float from,
     float to, inout uint state, MediumRay ray, bool absorbing, inout float3 glowed) {
-    if (!scene.mediaUsed() || !scene.varyingUsed() || all(material == UINT_MAX))
+    if (!scene.mediaUsed() || !scene.varyingUsed() || !anyFillVarying(material))
         return exp(select(medium.extinction * (from - to), (medium.scatter - medium.extinction) * (to - from),
             absorbing));
     float3 passed = float3(1, 1, 1);
@@ -3842,13 +3848,15 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
     spectral_weight: float3, inout last_b: uint, limits: uint, inout counts: uint, inout manifold_state: uint,
     inout trail: ManifoldTrail, inout spared: uint, out ended: Shift) -> bool {
     ended = Shift(float3(0.0f), 0.0f);
-    let varying: bool = scene.varyingUsed() && any(filling != UINT_MAX);
+    let x_varying: bool = scene.varyingUsed() && fillVarying(filling.x);
+    let y_varying: bool = scene.varyingUsed() && fillVarying(filling.y);
+    let varying: bool = x_varying || y_varying;
     let subsurface: bool = withinSubsurface(scene, g_in);
     // What subsurface scattering sends out is diffuse light by its kind, as the diffuse surface it stands for
     let kind: uint = select(BOUNCE_VOLUME, BOUNCE_DIFFUSE, subsurface);
-    var collides: bool = any(scatter_in > 0.0f) && filling.x == UINT_MAX;
-    if (filling.x != UINT_MAX) collides = abs(scene.majorant(filling.x)) > 0.0f;
-    if (varying && filling.y != UINT_MAX) collides = collides || abs(scene.majorant(filling.y)) > 0.0f;
+    var collides: bool = any(scatter_in > 0.0f) && !x_varying;
+    if (x_varying) collides = abs(scene.majorant(filling.x)) > 0.0f;
+    if (y_varying) collides = collides || abs(scene.majorant(filling.y)) > 0.0f;
     if (replay && b == stop && (rc == RC_SURFACE || rc == RC_ENV) && collides) return true;
     if (collides) prev.pdf = 0.0f;
     // Tracking weight and emission up to the next collision
@@ -4085,7 +4093,7 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
     ray.origin += hit.distance * ray.unit_direction;
     if (scene.mediaUsed()) {
         // Medium transmittance to the hit, and a varying medium's emission
-        if (scene.varyingUsed() && any(filling != UINT_MAX)) {
+        if (scene.varyingUsed() && anyFillVarying(filling)) {
             if (!replay) {
                 sel.glow += finite(pathColor(throughput * glowed, spectral_weight, wavelength) / density);
             }
@@ -4329,9 +4337,10 @@ func pathWavelength(r: Reservoir) -> float2 {
     if (!from_camera && scene.mediaUsed() && (hit.instance_index == UINT_MAX || hit.distance > COPLANAR_EPS)) {
         crossed_n = float3(0.0f);
     }
+    let varying_fill: bool = scene.varyingUsed() && anyFillVarying(filling);
     let in_medium: bool = select(
-        scene.mediaUsed() && (any(scatter_in > float3(0.0f)) || any(filling != uint2(UINT_MAX))),
-        scene.cameraMediaUsed() && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX))),
+        scene.mediaUsed() && (any(scatter_in > float3(0.0f)) || varying_fill),
+        scene.cameraMediaUsed() && (any(extinction_in != float3(0.0f)) || varying_fill),
         from_camera);
     if (in_medium) {
         let b_before: uint = b;
@@ -4451,7 +4460,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         // Constant where the scene has no volume or dispersion, a resumed path's too
         if (!scene.mediaUsed()) { scatter_in = float3(0.0f); extinction_in = float3(0.0f); g_in = 0.0f; }
-        if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+        if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
         if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight = float3(1.0f); }
         else if (wavelength == 0.0f) { parting = spectral_weight; fail.jac = select(0.0f, 1.0f, any(parting != float3(0.0f))); }
     } else
@@ -4541,7 +4550,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     b = UINT_MAX;
                     let camera: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
                     scatter_in = camera.scatter; extinction_in = camera.extinction; g_in = camera.g;
-                    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+                    if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
                 } else {
                     b--;
                 }
@@ -4561,7 +4570,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             camera_pending = false;
             if (scene.passesSeen()) nee_vertex.origin = ray.origin;
             b = UINT_MAX;
-            if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+            if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
             toHit(scene, hit, replay, filling, scatter_in, extinction_in, g_in, weight, glowed, spread, density,
                 spectral_weight, wavelength, ray, throughput, width, sel);
             camera_b = b;
@@ -5350,7 +5359,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced_n) > 0.0f);
                     cur_m = sides.behind; filling = sides.fillings.xy;
                     if (front) { cur_m = sides.front; filling = sides.fillings.zw; }
-                    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+                    if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
                 }
                 if (!straight) {
                     let reflects: bool = dot(dir, faced_n) * dot(ray.unit_direction, faced_n) < 0.0f;

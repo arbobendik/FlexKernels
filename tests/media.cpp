@@ -12,18 +12,25 @@ static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
 static Medium outside = {V(0.3f, 0.3f, 0.3f), V(0.7f, 0.7f, 0.7f)};  // Medium outside all volumes
 static Medium cam_fog = {ZERO, ZERO, 0.0f};
 static uint32_t max_bounces = 4;
-static bool mapped_sky = false;
-struct Ball { V center; float radius; Material mat; bool encloses; Medium vol; };
+static bool mapped_sky = false, shadowless_used = false, varying_used = false;
+static uint32_t out_fills = 0xFFFFFFFFu, cam_fills = 0xFFFFFFFFu, expected_shadow_filling = 0u;
+static int majorant_calls = 0, medium_at_calls = 0, shadow_calls = 0, shadow_filling_mismatch = 0;
+struct Ball { V center; float radius; Material mat; bool encloses; Medium vol; uint32_t fills = 0xFFFFFFFFu; };
 static std::vector<Ball> balls;
 
 Medium HookScene_outsideMedium_0(Hit) { return outside; }
+uint32_t HookScene_outsideFills_0(Hit) { return out_fills; }
 bool fcptMediaUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptFogSkyUsed() { return true; }
+bool fcptShadowlessUsed() { return shadowless_used; }
+bool fcptVaryingUsed() { return varying_used; }
+float HookScene_majorant_0(uint32_t) { majorant_calls++; return 1.0f; }
+Medium HookScene_mediumAt_0(uint32_t, V, V, MediumRay, V*) { medium_at_calls++; return {}; }
 bool HookScene_restirUsed_0() { return true; }
 uint32_t HookScene_maxBounces_0() { return max_bounces; }
 Medium HookScene_cameraMedium_0(V, float, Vector<uint32_t, 2>* filling) {
-    *filling = Vector<uint32_t, 2>(0xFFFFFFFFu, 0xFFFFFFFFu);
+    *filling = Vector<uint32_t, 2>(cam_fills, 0xFFFFFFFFu);
     return cam_fog;
 }
 V HookScene_hitPosition_0(Hit hit) {
@@ -57,7 +64,7 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t, V, Vector<float, 2>) {
     const Ball& b = balls[hit.instance_index];
     const V n = scaled(origin - b.center, 1.0f / b.radius);
-    return Surface{n, n, 1e-4f, b.mat, false, state, 1.0f, b.encloses, b.vol, 0xFFFFFFFFu};
+    return Surface{n, n, 1e-4f, b.mat, false, state, 1.0f, b.encloses, b.vol, b.fills};
 }
 V HookScene_env_map_sample_0(V, uint32_t, uint32_t) { return ONE; }
 Vector<uint32_t, 2> HookScene_environmentMapSize_0() { return Vector<uint32_t, 2>(4, 2); }
@@ -65,8 +72,10 @@ Vector<uint32_t, 2> HookScene_environmentCdfSize_0() { return mapped_sky ? Vecto
 Vector<float, 4> HookScene_environmentCdf_0(Vector<uint32_t, 2> cell) {
     return cell.x == 4 ? Vector<float, 4>((cell.y + 1) / 2.0f, 0.5f, 0, 0) : Vector<float, 4>((cell.x + 1) / 4.0f, 0.25f, 0, 0);
 }
-V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2>, uint32_t, uint32_t, uint32_t,
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2> filling, uint32_t, uint32_t, uint32_t,
     bool surface, float, float, Hit left, Hit) {
+    shadow_calls++;
+    if (expected_shadow_filling != 0u && filling.x != expected_shadow_filling) shadow_filling_mismatch++;
     const Hit first = HookScene_traverseInstanceBVH_0(ray, false, l, surface, left, false);
     const float inside = first.instance_index == 0xFFFFFFFFu ? 0.0f : fminf(first.distance, l);
     for (float along = 0;; surface = true, left = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0}) {
@@ -191,6 +200,85 @@ static int testFogSuffixReplay() {
     return failed;
 }
 
+static int testHomogFillingTag() {
+    const uint32_t NONE = 0xFFFFFFFFu, FILL_HOMOG = 0x80000000u, INNER = 42u | FILL_HOMOG, OUTER = 7u | FILL_HOMOG;
+    const Material diffuse = {scaled(ONE, 0.8f), ZERO, 1, 0, 0, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    const Material clear = {ONE, ZERO, 0, 0, 1, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    const V down(0, 0, -1);
+    int failed = 0;
+    auto makeDomain = [&](V cam) {
+        const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, down}, true, 1e30f, false,
+            {Vector<float, 2>(0, 0), NONE, 0, 0, 0}, false);
+        return Domain{cam, cam + scaled(down, h.distance), h, 0.0f};
+    };
+    auto runCase = [&](const char* label, V cam, bool enter, Medium vol) {
+        auto setup = [&](bool tagged, bool varying) {
+            balls.clear();
+            const uint32_t k_in = tagged ? INNER : NONE, k_out = tagged ? OUTER : NONE;
+            if (enter) {
+                balls.push_back({V(0, 0, -2), 1.5f, clear, true, vol, k_in});
+                balls.push_back({V(0, 0, -2), 0.5f, diffuse, false, {ZERO, ZERO, 0}});
+                cam_fog = {ZERO, ZERO, 0}, outside = {ZERO, ZERO, 0}, cam_fills = NONE, out_fills = NONE;
+            } else {
+                balls.push_back({ZERO, 1.0f, clear, true, vol, k_in});
+                balls.push_back({V(0, 0, -3), 0.5f, diffuse, false, {ZERO, ZERO, 0}});
+                cam_fog = vol, outside = {ZERO, V(0.2f, 0.3f, 0.4f), 0}, cam_fills = k_in, out_fills = k_out;
+            }
+            max_bounces = 1, mapped_sky = true, shadowless_used = tagged, varying_used = varying;
+        };
+        const int N = 64;
+        V ref[N];
+        setup(false, false);
+        const Domain dom = makeDomain(cam);
+        expected_shadow_filling = 0u;
+        for (int i = 0; i < N; i++) {
+            Reservoir sr = {}; sr.seed = hash(700000u + uint32_t(i));
+            Selection sel = {}; sel.random_state = hash(800000u + uint32_t(i));
+            walk_hook(dom, sr, false, 1.0f, &sel);
+            ref[i] = sel.r.f;
+        }
+        for (const bool varying : {false, true}) {
+            setup(true, varying);
+            majorant_calls = medium_at_calls = shadow_calls = shadow_filling_mismatch = 0;
+            expected_shadow_filling = enter ? INNER : OUTER;
+            int bit_diff = 0, nonzero = 0;
+            for (int i = 0; i < N; i++) {
+                Reservoir sr = {}; sr.seed = hash(700000u + uint32_t(i));
+                Selection sel = {}; sel.random_state = hash(800000u + uint32_t(i));
+                walk_hook(dom, sr, false, 1.0f, &sel);
+                if (sel.r.f.x > 0.0f) nonzero++;
+                if (sel.r.f.x != ref[i].x || sel.r.f.y != ref[i].y || sel.r.f.z != ref[i].z) bit_diff++;
+            }
+            const bool ok = shadow_calls > 10 && shadow_filling_mismatch == 0 && majorant_calls == 0
+                && medium_at_calls == 0 && bit_diff == 0 && nonzero > 0;
+            failed += !ok;
+            printf("homog filling tag %s (varying=%d): shadows=%d wrong=%d track=%d/%d diff=%d%s\n",
+                label, int(varying), shadow_calls, shadow_filling_mismatch, majorant_calls, medium_at_calls,
+                bit_diff, ok ? "" : "  FAILED");
+        }
+    };
+    runCase("enter absorb", V(0, 0, 1), true, {ZERO, V(0.5f, 1.0f, 1.5f), 0.0f});
+    runCase("leave outsideFills", ZERO, false, {ZERO, V(0.4f, 0.8f, 1.2f), 0.0f});
+    runCase("enter scatter", V(0, 0, 1), true, {V(0.6f, 0.8f, 0.7f), V(0.9f, 1.2f, 1.4f), 0.2f});
+    for (const bool varying : {false, true}) {
+        shadowless_used = true, varying_used = varying, majorant_calls = medium_at_calls = 0;
+        const Medium m = {V(0.3f, 0.5f, 0.4f), V(0.7f, 1.1f, 1.5f), 0.0f};
+        uint32_t s0 = 12345u, s1 = 12345u;
+        V g0 = ZERO, g1 = ZERO;
+        const V p_ref = passing_hook(m, Vector<uint32_t, 2>(NONE, NONE), ZERO, down, 0.25f, 1.75f, &s0, MediumRay{}, false, &g0);
+        const V p_tag = passing_hook(m, Vector<uint32_t, 2>(INNER, NONE), ZERO, down, 0.25f, 1.75f, &s1, MediumRay{}, false, &g1);
+        const bool ok = p_tag.x == p_ref.x && p_tag.y == p_ref.y && p_tag.z == p_ref.z
+            && majorant_calls == 0 && medium_at_calls == 0 && s0 == s1;
+        failed += !ok;
+        printf("homog filling tag passing (varying=%d): track=%d/%d%s\n", int(varying), majorant_calls,
+            medium_at_calls, ok ? "" : "  FAILED");
+    }
+    shadowless_used = varying_used = mapped_sky = false;
+    out_fills = cam_fills = NONE, expected_shadow_filling = 0u;
+    cam_fog = {ZERO, ZERO, 0.0f}, outside = {V(0.3f, 0.3f, 0.3f), V(0.7f, 0.7f, 0.7f)};
+    return failed;
+}
+
 int main() {
     using V = Vector<float, 3>;
     const V up(0, 0, 1), ZERO(0, 0, 0), ONE(1, 1, 1);
@@ -240,5 +328,6 @@ int main() {
     printf("media: %d of %d sides left into differ from flex-cuda-pt's, %d of 32 faces rebuilt wrong%s\n", differ,
         cases, turns, differ || turns ? "  FAILED" : "");
     const int suffix_failed = testFogSuffixReplay();
-    return differ != 0 || turns != 0 || suffix_failed != 0;
+    const int homog_failed = testHomogFillingTag();
+    return differ != 0 || turns != 0 || suffix_failed != 0 || homog_failed != 0;
 }
