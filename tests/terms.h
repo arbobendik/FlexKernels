@@ -26,7 +26,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     const float n_dot_v = dot_0(n, v), alpha = m.roughness * m.roughness;
     const TermsV n_i = n * splat(float((n_dot_v > 0) - (n_dot_v < 0)));
     const float n_i_dot_l = dot_0(n_i, out_dir), n_i_dot_v = fabsf(n_dot_v);
-    const AnisotropicFrame frame = anisotropicFrame(m, n_i);
+    const AnisotropicFrame frame = anisotropicFrame(m, n);
     const SheenProfile sheen_profile = sheenProfile(v, n_i, m);
     TermsV h = reflectedHalf(in_dir, out_dir);
     if (lobe == 1) h = refractedHalf(v, out_dir, n_i, eta_i, eta_o);
