@@ -1962,6 +1962,27 @@ static int densities() {
         failed += line("bdptBounced bumped uncoated sibling kept", k_bn, 0, 0.02, k_bn > 0.005);
         closure_materials = saved_mats, closure_weights = saved_weights, relief = saved_relief;
     }
+    {   // FK #315: IOR=1+sheen behind matches bdptScattered, and SMS brushed metal avoids double sheen attenuation
+        Material m1 = glass(1.0f); m1.roughness = 0.5f, m1.transmission = 0.9f, m1.sheen = ONE, m1.sheen_roughness = 0.5f;
+        const V vb(sqrtf(1 - 0.3f * 0.3f), 0, -0.3f), in_d = scaled(vb, -1);
+        double p_draw = 0, p_told = 0; const int N = 16384;
+        for (int i = 0; i < N; i++) {
+            const uint32_t st = uint32_t(i * 747796405u + 1u);
+            const SampleBSDF s = sampleBSDF(in_d, n, m1, 1, 1, drawFacets(in_d, n, m1, st), st, V2(0, 0));
+            p_draw += (s.refracted && dotv(s.unit_direction, in_d) > 0.9999f) ? 1.0 / N : 0.0;
+            Surface sf = Surface{n, n, 1e-4f, m1, false, st, 1, false, Medium{ZERO, ZERO}, NONE};
+            p_told += (1.0 - 1.0 / bdptScattered_0(&sf, in_d, st)) / N;
+        }
+        const double fac = (1.0 - p_draw) / (1.0 - p_told);
+        failed += line("bdptScattered ior=1 sheen behind factor", fac, 0, 1.0, fabsf(float(fac) - 1.0f) < 0.02f);
+        Material bm0 = metal(ONE, 0.4f); bm0.anisotropy = 0.5f, bm0.tangent = V(1, 0, 0);
+        Material bm1 = bm0; bm1.sheen = ONE, bm1.sheen_roughness = 0.5f;
+        const V vp = unit(V(0.5f, 0.2f, 0.8426f)), wo = unit(V(-0.4f, 0.3f, 0.866f)), h = unit(vp + wo);
+        ManifoldShade_0 ms{n, n, n, vp, wo, h, V2(1, 1)};
+        const float w0 = manifoldBSDFWeight_0(&ms, &bm0, false, 7).x, w1 = manifoldBSDFWeight_0(&ms, &bm1, false, 7).x;
+        const float due_s = 1.0f - sheenProfile(vp, n, bm1).albedo;
+        failed += line("sms brushed metal sheen ratio", w1 / w0, 0, due_s, fabsf(w1 / w0 - due_s) < 1e-4f);
+    }
     return failed;
 }
 // FK #310: BDPT+SMS must not enter manifold_state=1 (and suppress camera SDS caustics via bdptRefound) on coated
