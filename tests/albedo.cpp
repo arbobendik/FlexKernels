@@ -921,6 +921,40 @@ int main() {
             a.anisotropy, 0, V(1, 0, 0), a.velvet};
         failed |= lightRow(a.name, m, a.roughness, c, 0, true, false, false, a.rest > 0 ? a.rest : FIT_REST);
     }
+    {   // FK #320: high-IOR (5..60) and high-specular_level (8) round and brushed dielectrics stay finite, energy-conserving, and smooth across r = 0.43
+        const V v(sqrtf(0.75f), 0, 0.5f), l(sqrtf(0.64f), 0, 0.6f);
+        int bad_nf = 0;
+        double worst = 0, worst_jump = 0;
+        for (const float aniso : {0.0f, 0.8f}) for (const float r : {0.2f, 0.4f}) {
+            const float cases[][2] = {{5, 1}, {8, 1}, {10, 1}, {20, 1}, {60, 1}, {2, 8}, {3, 8}};
+            for (const auto& cs : cases) {
+                Material m = {WHITE, BLACK, r, 0, 0, cs[0], BLACK, WHITE, cs[1], BLACK, BLACK, 0, aniso, 0, V(1, 0, 0), 0};
+                double sum = 0;
+                for (int i = 0; i < 8192; i++) {
+                    const SampleBSDF s = sampleBSDF(-v, UP, m, 1, cs[0], hash(uint32_t(i) * 17u + 3u), Vector<float, 2>(0, 0));
+                    if (!std::isfinite(s.throughput.x)) bad_nf++; else sum += s.throughput.x / 8192;
+                }
+                worst = fmax(worst, fabs(sum - 1));
+            }
+        }
+        const float ior_lo = (1 + 0.429f) / (1 - 0.429f), ior_hi = (1 + 0.431f) / (1 - 0.431f);
+        for (const float aniso : {0.0f, 0.8f}) for (const float r : {0.0f, 0.2f, 0.5f, 1.0f}) {
+            Material m0 = {WHITE, BLACK, r, 0, 0, ior_lo, BLACK, WHITE, 1, BLACK, BLACK, 0, aniso, 0, V(1, 0, 0), 0};
+            Material m1 = m0; m1.ior = ior_hi;
+            const float f0 = faceBSDF(-v, l, UP, UP, m0, 1, ior_lo, 13u).x;
+            const float f1 = faceBSDF(-v, l, UP, UP, m1, 1, ior_hi, 13u).x;
+            if (!std::isfinite(f0) || !std::isfinite(f1)) bad_nf++;
+            else worst_jump = fmax(worst_jump, fabs(f1 - f0) / fmax(fabs(f0), 1e-6));
+        }
+        const bool ok320 = bad_nf == 0 && worst <= 0.015 && worst_jump <= 0.008;
+        failed |= !ok320;
+        printf("high-IOR/SL dielectrics (round+brushed, IOR 5..60 & SL 8): nonfinite %d, worst off 1 %.4f, r=0.43 jump %.4f%s\n",
+            bad_nf, worst, worst_jump, verdict(!ok320));
+        for (const float aniso : {0.0f, 0.8f}) {
+            Material m = {WHITE, BLACK, 0.2f, 0, 0, 10, BLACK, WHITE, 1, BLACK, BLACK, 0, aniso, 0, V(1, 0, 0), 0};
+            failed |= lightRow(aniso > 0 ? "brushed plastic of index 10" : "plastic of index 10", m, 0.2f, 0.5f, 0, true, false, false, FIT_REST);
+        }
+    }
     for (const float r : {0.1f, 0.2f, 0.35f, 0.5f, 0.75f, 1.0f}) for (const float c : {1.0f, 0.3f, 0.1f, 0.03f, 0.005f}) failed |= wholeRow(r, c);
     // Over a white metal, even and stretched
     const Layers METALS_UNDER[] = {
