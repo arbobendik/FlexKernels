@@ -115,6 +115,7 @@ static Medium alone_medium = Medium{ZERO, ZERO, 0};
 static bool volumes = false;        // Whether the scene has volumes (p, q)
 static bool dispersion_on = false;  // fcptDispersionUsed(), scenes r's, R's and S's
 static bool apart = false;          // Whether a shadow ray passes what a path's ray doesn't (scenes B, D, E)
+static bool media_used = true;      // False tests absorptiveUsed() coloured-glass absorption without volumes
 static bool covered = true;         // Whether D and E have their pane
 static bool skipped = false;        // Whether instances 2 and 3 are no surface to their shader (T)
 static bool hairy = false;          // Whether instance 2 is hair scattering alike all round (I)
@@ -1175,7 +1176,9 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2 filling, 
             const bool leaving = dotv(tris[i].n, ray.unit_direction) > 0;
             if (tris[i].alone) filling.y = leaving ? NONE : tris[i].fills;
             else {
-                extinction = leaving ? ZERO : tris[i].volume.extinction;
+                const V a = tris[i].m.absorption;
+                const V g_ext(-logf(fmaxf(a.x, 1e-4f)), -logf(fmaxf(a.y, 1e-4f)), -logf(fmaxf(a.z, 1e-4f)));
+                extinction = leaving ? ZERO : (!media_used && tris[i].m.transmission > 0 ? g_ext : tris[i].volume.extinction);
                 filling.x = leaving ? (deepening && !lengthv(deepened_scatter) ? 0 : NONE) : tris[i].fills;
             }
         }
@@ -1369,6 +1372,7 @@ V HookScene_manifoldCallable_0(ManifoldVertex_0, uint32_t, V, V) { return ZERO; 
 bool HookScene_manifoldRefound_0(ManifoldTrail_0, V, Hit, uint32_t) { manifold_refound_hits++; return manifold_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
 bool fcptShadowsApart() { return apart; }
+bool fcptMediaUsed() { return media_used; }
 // The slab, that shadow rays pass otherwise than paths: a light past it is its light samples' alone
 bool fcptShadowlessUsed() { return apart; }
 uint32_t HookScene_passingKind_0(Hit) { return 30; }
@@ -2238,6 +2242,62 @@ static int bdptVeils() {
     camera_medium = saved_med;
     return failed;
 }
+// FK #333: CPU BDPT must apply Beer-Lambert absorption on coloured-glass interior segments ending at opaque/emitters
+static int interiorAbsorb() {
+    int failed = 0;
+    const Camera saved_cam = camera;
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths;
+    const bool saved_media = media_used, saved_vol = volumes;
+    W = H = 4, bounces = 4, light_bounces = 2, light_paths = 1;
+    media_used = false, volumes = false, sky_w = sky_h = 0, environment_color = ZERO;
+    camera = {V(0, 0, 2.0f), V(0.05f, 0, 0), V(0, 0.05f, 0), V(0, 0, -1)};
+    const V tint(0.9f, 0.5f, 0.1f);
+    struct Case { const char* name; V absorb; float ior; int mode; };
+    // mode: 0 = embedded emitter z=0; 1 = embedded opaque z=-0.5 + emitter z=0.5; 2 = exterior emitter z=-2 (no double absorb)
+    const Case CASES[] = {
+        {"interior absorb ctrl clear ior=1", ONE, 1.0f, 0},
+        {"interior absorb embedded emit ior=1", tint, 1.0f, 0},
+        {"interior absorb embedded emit ior=1.5", tint, 1.5f, 0},
+        {"interior absorb embedded opaque+emit", tint, 1.0f, 1},
+        {"interior absorb exit glass no double", tint, 1.0f, 2},
+    };
+    for (const Case& tc : CASES) {
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear(), sun = NONE;
+        Material g = glass(tc.ior); g.absorption = tc.absorb;
+        Material emit = lambert(ZERO, 4.0f);
+        offsets.push_back(0);
+        // Closed glass slab z in [-1, 1] with outward normals
+        addQuad(0, V(-4, -4, 1), V(4, -4, 1), V(4, 4, 1), V(-4, 4, 1), g, V(0, 0, 1));
+        addQuad(0, V(-4, -4, -1), V(-4, 4, -1), V(4, 4, -1), V(4, -4, -1), g, V(0, 0, -1));
+        for (Tri& t : tris) t.encloses = true;
+        offsets.push_back(uint32_t(tris.size()));
+        if (tc.mode == 0) {
+            addQuad(1, V(-3, -3, 0), V(3, -3, 0), V(3, 3, 0), V(-3, 3, 0), emit, V(0, 0, 1));
+        } else if (tc.mode == 1) {
+            addQuad(1, V(-3, -3, -0.5f), V(3, -3, -0.5f), V(3, 3, -0.5f), V(-3, 3, -0.5f), lambert(ONE), V(0, 0, 1));
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(2, V(0.4f, -0.6f, 0.5f), V(0.4f, 0.6f, 0.5f), V(1.6f, 0.6f, 0.5f), V(1.6f, -0.6f, 0.5f), emit, V(0, 0, -1));
+        } else {
+            addQuad(1, V(-4, -4, -2), V(4, -4, -2), V(4, 4, -2), V(-4, 4, -2), emit, V(0, 0, 1));
+        }
+        offsets.push_back(uint32_t(tris.size()));
+        for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+        offsets.pop_back();
+        buildLightTree();
+        start_center = ZERO, start_extent = 10, start_camera = camera.origin, bundle_dirs.clear();
+        const Image pt = render(0, 256), bd = render(1, 256);
+        bool ok = true;
+        for (int c = 0; c < 3; c++) {
+            const double pm = pt.whole[1 + c].mean(), bm = bd.whole[1 + c].mean();
+            const double se = hypot(pt.whole[1 + c].se(), bd.whole[1 + c].se());
+            if (!(pm > 1e-4) || fabs(bm - pm) > 4.5 * se + 1e-3 * pm) ok = false;
+        }
+        failed += line(tc.name, bd.whole[3].mean(), hypot(pt.whole[3].se(), bd.whole[3].se()), pt.whole[3].mean(), ok);
+    }
+    camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp;
+    media_used = saved_media, volumes = saved_vol;
+    return failed;
+}
 // The emission handed to a renderer's Emission pass is the picture of the box and its lamps with every surface black, by
 // both methods
 static int heard(uint32_t spp) {
@@ -2607,7 +2667,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() + coatRoughness() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() + interiorAbsorb() + coatRoughness() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {

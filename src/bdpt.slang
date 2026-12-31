@@ -758,7 +758,12 @@ func bdptFlight<S: IScene>(scene: S, ray: Ray, distance: float, inout medium: Me
 // tracer switches media
 func bdptCross<S: IScene>(scene: S, HELD surface: Surface, raw_gn: float3, hit: Hit, in_dir: float3, out_dir: float3,
     inout medium: Medium, inout filling: uint2) {
-    if (!surfaceEncloses(surface)) {
+    if (absorbs(scene, surface)) {
+        if (dot(out_dir, raw_gn) < 0.0f) medium.extinction = glassExtinction(surface.material);
+        else if (dot(in_dir, raw_gn) > 0.0f) medium.extinction = float3(0.0f);
+        return;
+    }
+    if (!scene.mediaUsed() || !surfaceEncloses(surface)) {
         return;
     }
     let sides: MediumSides = mediumSides(scene, surface, raw_gn, medium, filling, in_dir, hit);
@@ -796,7 +801,7 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
         if (!(scene.lampsUsed() && hit.is_point_light == 1u)) {
             let surface: Surface = scene.surfaceAtPath(hit, probe.origin, 0u, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
                 probe.unit_direction, float2(-1.0f));
-            if (surfaceEncloses(surface)) {
+            if (surfaceEncloses(surface) && (scene.mediaUsed() || absorbs(scene, surface))) {
                 let kind: uint = uint(surface.alone);
                 if (!(dot(probe.unit_direction, surface.geometry_n) > 0.0f)) {
                     entered[kind]++;
@@ -804,7 +809,8 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
                     entered[kind]--;
                 } else if (!surface.alone) {
                     if (!found_ordinary) {
-                        medium = surfaceVolume(surface);
+                        if (absorbs(scene, surface)) medium.extinction = glassExtinction(surface.material);
+                        else medium = surfaceVolume(surface);
                         filling.x = surfaceFills(surface);
                         found_ordinary = true;
                         if (!scene.varyingUsed() || filling.y != UINT_MAX) break;
@@ -1299,7 +1305,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     // The medium it starts in where the scene has volumes, the host's flag
     var filling: uint2 = uint2(UINT_MAX);
     var medium: Medium = Medium(float3(0.0f), float3(0.0f), 0.0f);
-    if ((scene.bdptLights().w & 1u) != 0u) medium = bdptStartMedium(scene, ray, left, on_surface, filling);
+    if ((scene.bdptLights().w & 1u) != 0u || (absorptiveUsed() && !scene.mediaUsed()))
+        medium = bdptStartMedium(scene, ray, left, on_surface, filling);
     let start_medium: float3 = medium.extinction;
     let start_filling: uint2 = filling;
     // The last vertex's sample, its throughput and weights awaiting its neighbour toward the camera
@@ -1452,7 +1459,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         if (scene.dispersionUsed() && surfaceDispersive(surface)) parts = max(parts, 1u);
         let is_inside: bool = surface.material.transmission > 0.0f && dot(in_dir, surface.geometry_n) > 0.0f;
         // The way through coloured glass, as the path tracer's
-        if (is_inside) beta *= beerLambert(hit.distance, surface.material.absorption);
+        if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(medium.extinction == float3(0.0f))))
+            beta *= beerLambert(hit.distance, surface.material.absorption);
         let raw_gn: float3 = surface.geometry_n;
         var faced_base: Surface = surface;
         facingRay(faced_base, in_dir);
@@ -2161,7 +2169,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (scene.dispersionUsed() && !joining.surface.skip && surfaceDispersive(joining.surface)) parts = max(parts, 1u);
         let is_inside: bool = joining.surface.material.transmission > 0.0f && dot(in_dir, raw_gn) > 0.0f;
         // The way through coloured glass, as the path tracer's
-        if (is_inside) beta *= beerLambert(hit.distance, joining.surface.material.absorption);
+        if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(medium.extinction == float3(0.0f))))
+            beta *= beerLambert(hit.distance, joining.surface.material.absorption);
         // Emission met: s = 0
         let emission: float3 = emitted(scene, joining.surface.material.emissive, in_dir, joining.surface.smooth_n);
         if (any(emission > float3(0.0f)) && !(t <= last && lit && bdptRefound(scene, hit, ray.origin, manifold_state, trail,
