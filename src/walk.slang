@@ -4194,6 +4194,7 @@ func pathWavelength(r: Reservoir) -> float2 {
 
 // A path's end in walkPaths: its shift returned, or where the walk regenerates the next path begun at the loop's head
 #define END_PATH(S) { if (!REGEN || replay) return S; path_done = true; continue; }
+#define END_WALK(S) { if (scene.dispersionUsed() && !replay) END_PATH(fail); END_PATH(S); }
 func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY: bool = RESAMPLE>(scene: S,
     first: Domain, first_r: Reservoir, replay: bool, scale: float, inout sel: Selection
 #ifdef FK_WAVE
@@ -4361,15 +4362,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
                 width, spread, prev, nee_vertex, sel, wavelength, spectral_weight,
                 camera_last, limits, counts, manifold_state, trail, spared, ended)) {
-                if (scene.dispersionUsed() && !replay) END_PATH(fail);
-                END_PATH(ended);
+                END_WALK(ended);
             }
             if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
                 let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale,
                     chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, spectral_weight,
                     wavelength, counts, spared, sel);
-                if (scene.dispersionUsed() && !replay) END_PATH(fail);
-                END_PATH(escaped);
+                END_WALK(escaped);
             }
             toHit(scene, hit, replay, filling, scatter_in, extinction_in, g_in, weight, glowed, spread, density,
                 spectral_weight, wavelength, ray, throughput, width, sel);
@@ -4650,17 +4649,21 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var coat_part: float = 1.0f;
         var up: SampleBSDF = {};
         var coat_flags: uint = 0u;
+        if (mixed && draws && (!suffix_end || ((coatUsed() || grooves) && (lamp_on || sky_on)))) {
+            let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
+                surfaceClosureCount(surface), wavelength, surface.random_state);
+            closure_total = picked.total;
+            if (closure_total > 0.0f) {
+                material = picked.material;
+                facets = picked.facets;
+                eta = picked.eta;
+            }
+        }
         if (coatUsed() && draws && (leaves || lamp_on || sky_on)) {
-            if (mixed) {
-                let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, surface.random_state);
-                if (picked.total > 0.0f && coatCovers(picked.material, surface.random_state)) {
-                    material = picked.material;
-                    closure_total = picked.total;
-                    coat_part = closureShare(surfaceClosureOffset(surface), surfaceClosureCount(surface), surface.random_state, closure_total);
-                    coated = true;
-                }
-            } else coated = coatCovers(material, surface.random_state);
+            coated = (!mixed || closure_total > 0.0f) && coatCovers(material, surface.random_state);
             if (coated) {
+                if (mixed) coat_part = closureShare(surfaceClosureOffset(surface), surfaceClosureCount(surface),
+                    surface.random_state, closure_total);
                 let coat_to: Toward[2] = {
                     Toward(light.dir, select(0.0f, select(1.0f, light.density / coat_part, light.density > 0.0f), lamp_on), b < last_b && light.density > 0.0f, false, float3(0.0f)),
                     Toward(sky.dir, select(0.0f, sky_pdf / coat_part, sky_on), b < last_b, true, float3(0.0f))};
@@ -4691,26 +4694,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 seen_b, context, noiseAddress(r.seed, b), terms, pdfs);
             else lit = seen;
         }
-        if (leaves || (grooves && (lamp_on || sky_on))) {
-            var at_mat: Material = surface.material;
-            var at_facets: Facets = facets;
-            var at_eta: float2 = eta;
-            var picked_total: float = 1.0f;
-            if (mixed) {
-                let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, surface.random_state);
-                at_mat = picked.material;
-                at_facets = picked.facets;
-                at_eta = picked.eta;
-                picked_total = picked.total;
-                if (!grooves) {
-                    closure_total = picked_total;
-                    if (closure_total > 0.0f) { material = at_mat; facets = at_facets; eta = at_eta; }
-                }
-            }
-            left = sampleBSDF(ray.unit_direction, surface.smooth_n, at_mat, at_eta.x, at_eta.y, at_facets,
+        if ((leaves || (grooves && (lamp_on || sky_on))) && closure_total > 0.0f) {
+            left = sampleBSDF(ray.unit_direction, surface.smooth_n, material, eta.x, eta.y, facets,
                 surface.random_state, float2(0.0f));
-            left.throughput *= picked_total;
+            left.throughput *= closure_total;
             if (scene.reliefUsed() && grooves && any(left.throughput != float3(0.0f)) && reliefStops(surface, left.unit_direction)) {
                 grooved = true;
                 // The world as each lobe's ray sees it takes the sky's further bounces by their kinds, all at once
@@ -4740,12 +4727,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (!hair) lit *= light.radiance;
         sky.color *= sky.radiance;
-        // A replayed path that ends by the sky's sample
-        var skyward: bool = false;
         var rc_area: float = 1.0f;
         if (hasPreviousScenes(scene) && (arrived || (RESAMPLE && !replay && !sel.sums && !chain_found && footprint))) {
             rc_area = triangleScale(scene, hit, hair);
         }
+        // A replayed path ending at this vertex (emission, light sample, or sky sample)
+        var replayed_end: bool = false;
+        var replayed_f: float3 = float3(0.0f);
         if (arrived) {
             // The stored path takes over at the reconnection vertex
             if (!footprint) return fail;
@@ -4756,43 +4744,32 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 throughput *= rc_area; density *= rc_area;
             }
             throughput *= geometry_density; density *= geometry_density;
-            if (k == end && end_type == END_EMIT)
-                return Shift(pathColor(throughput * emission, spectral_weight, wavelength) / r.jac, density / r.jac);
+            if (k == end && end_type == END_EMIT) { replayed_end = true; replayed_f = emission; }
             // Light sampling at the reconnection vertex replays its random numbers, as the light may have moved
-            if (k == end && end_type == END_NEE) {
+            else if (k == end && end_type == END_NEE) {
                 if (!nee || !(rgb_to_greyscale(light.radiance) > 0.0f)) return fail;
-                return Shift(pathColor(throughput * lit, spectral_weight, wavelength) / r.jac, density / r.jac);
-            }
-            if (k == end && end_type == END_SKY) {
+                replayed_end = true; replayed_f = lit;
+            } else if (k == end && end_type == END_SKY) {
                 if (!nee || (full_suffix && !sky_on) || (!full_suffix && scene.passesSeen() && extractBits(counts, BOUNCE_TRANSPARENT, 5u)
                     != extractBits(r.bounces, BOUNCE_TRANSPARENT, 5u))) return fail;
-                skyward = true;
+                replayed_end = true; replayed_f = sky.color;
             } else if (nee != (extractBits(r.path, PATH_NEE, 1u) == 1u)) return fail;
         } else if (suffix_end) {
             if (scene.dispersionUsed() && (extractBits(r.path, PATH_SPECTRAL, 1u) == 1u) != (wavelength > 0.0f))
                 return fail;
-            if (end_type == END_NEE) {
-                if (!nee || !(rgb_to_greyscale(light.radiance) > 0.0f)) return fail;
-                sel.r.radiance = safeDivide(throughput * lit, chain_throughput);
-                return Shift(pathColor(throughput * lit, spectral_weight, wavelength) / r.jac, density / r.jac);
-            }
-            if (!nee || !sky_on) return fail;
-            skyward = true;
+            if (!nee || !select(sky_on, rgb_to_greyscale(light.radiance) > 0.0f, end_type == END_NEE)) return fail;
+            replayed_end = true; replayed_f = select(sky.color, lit, end_type == END_NEE);
         } else if (replay && b == stop && (!scatter || (rc != RC_SURFACE && rc != RC_ENV))) {
-            if (rc == RC_LIGHT && nee && !footprint && end_type == END_SKY) {
-                if (hair) return fail;
-                skyward = true;
-            } else if (rc == RC_LIGHT && nee && !footprint) {
-                // Forced reconnection to the light vertex of next event estimation (Sec. 6.2.3), the point its replayed
-                // random numbers pick again (unit Jacobian)
-                if (!(rgb_to_greyscale(light.radiance) > 0.0f)) return fail;
-                return Shift(pathColor(throughput * lit, spectral_weight, wavelength), 1.0f);
+            // Forced reconnection to the light vertex of next event estimation (Sec. 6.2.3), the point its replayed
+            // random numbers pick again (unit Jacobian)
+            if (rc == RC_LIGHT && nee && !footprint) {
+                if (select(!(rgb_to_greyscale(light.radiance) > 0.0f), hair, end_type == END_SKY)) return fail;
+                replayed_end = true; replayed_f = select(lit, sky.color, end_type == END_SKY);
             }
             // A point light met, or emission seen right after a vertex, against its next event estimation
-            if (rc == RC_NONE && ((end_type == END_POINT && point_light_lighting)
-                || (end_type == END_EMIT && scatter && !footprint)))
-                return Shift(pathColor(throughput * emission, spectral_weight, wavelength), 1.0f);
-            if (!skyward) return fail;
+            else if (rc == RC_NONE && ((end_type == END_POINT && point_light_lighting)
+                || (end_type == END_EMIT && scatter && !footprint))) { replayed_end = true; replayed_f = emission; }
+            else return fail;
         } else if (!replay && scatter) {
             if (scene.passUsed()) view<S, REGEN>(scene, r, nee_vertex, sel, pathColor(throughput * emission,
                 spectral_weight, wavelength) * scale / density);
@@ -4829,10 +4806,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight);
             }
         }
-        if (replay && skyward) {
-            if (full_suffix && arrived) sel.r.radiance = sky.radiance;
-            else if (suffix_end) sel.r.radiance = safeDivide(throughput * sky.color, chain_throughput);
-            let f: float3 = pathColor(throughput * sky.color, spectral_weight, wavelength);
+        if (replay && replayed_end) {
+            if (full_suffix && arrived && end_type == END_SKY) sel.r.radiance = sky.radiance;
+            else if (suffix_end) sel.r.radiance = safeDivide(throughput * replayed_f, chain_throughput);
+            let f: float3 = pathColor(throughput * replayed_f, spectral_weight, wavelength);
             if (arrived || suffix_end) return Shift(f / r.jac, density / r.jac);
             return Shift(f, 1.0f);
         }
@@ -4855,16 +4832,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 if (!(dot(aim.xyz, surface.smooth_n) * n_dot_v > 0.0f)) aim.w = 0.0f;
             }
             if (coatUsed() && coated) aim = float4(0.0f);
-            if (mixed && !hair && (grooves || connect || arrived)) {
-                let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, surface.random_state);
-                closure_total = picked.total;
-                if (closure_total > 0.0f) {
-                    material = picked.material;
-                    facets = picked.facets;
-                    eta = picked.eta;
-                }
-            }
             if (connect) {
                 if (is_inside != (extractBits(r.path, PATH_INSIDE, 1u) == 1u)) return fail;
                 if (rc == RC_SURFACE) reconnection = scene.hitPosition(rc_hit);
@@ -5207,8 +5174,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, trail, spared,
                 ended)) {
-                if (scene.dispersionUsed() && !replay) END_PATH(fail);
-                END_PATH(ended);
+                END_WALK(ended);
             }
             if (b != b_before) crossed_n = float3(0.0f);
         }
@@ -5239,8 +5205,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain, chain_throughput, b,
                     ray, throughput, density, prev, nee_vertex, spectral_weight, wavelength, counts, spared, sel);
             }
-            if (scene.dispersionUsed() && !replay) END_PATH(fail);
-            END_PATH(escaped);
+            END_WALK(escaped);
         }
         toHit(scene, hit, replay, filling, scatter_in, extinction_in, g_in, weight,
             select(glowed, float3(0.0f), b >= last_b), spread, density, spectral_weight, wavelength, ray,
