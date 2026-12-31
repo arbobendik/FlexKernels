@@ -1930,6 +1930,20 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     return f;
 }
 
+[ForceInline] func misDiv(pdf: float, density: float, competing: bool, sky: bool) -> float {
+    let ratio: float = select(0.0f, pdf / density, competing && density != 0.0f);
+    return select(1.0f + ratio * ratio, select(0.0f, pdf, competing) + density, sky);
+}
+[ForceInline] func grooveRoulette(inout throughput: float3, state: uint, cap: float) -> bool {
+    let stays: float = min(max(throughput.x, max(throughput.y, throughput.z)), cap);
+    if (!(pcg(stream(state, STREAM_RELIEF + 2u)).value < stays)) {
+        throughput = float3(0.0f);
+        return false;
+    }
+    throughput /= stays;
+    return true;
+}
+
 // Takes a ray off the side m, met at the height, to the groove's other side, or false where it leaves,
 // glass' lobe then by the side it ends on; at its bounce turn roulette, or RELIEF_MOST, may end it
 [ForceInline] func reliefNext(glass: bool, inout m: float3, inout G: float3, inout height: float, inout state: uint,
@@ -1957,26 +1971,17 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     height = ahead;
     m = G - m;
     state = pcg(state).state;
-    if (turn >= RELIEF_BOUNCES) {
-        let stays: float = min(max(ray.throughput.x, max(ray.throughput.y, ray.throughput.z)), 1.0f);
-        if (!(pcg(stream(state, STREAM_RELIEF + 2u)).value < stays)) {
-            ray.throughput = float3(0.0f);
-            return false;
-        }
-        ray.throughput /= stays;
-    }
-    return true;
+    return turn < RELIEF_BOUNCES || grooveRoulette(ray.throughput, state, 1.0f);
 }
 
 // What a side m sends of light arriving along in_dir toward a light sample, met there along l and its flux by over of toward's,
-// split into scalar register outputs by bounce kind (d_out diffuse, g_out glossy, t_out transmission)
+// accumulated into lit by bounce kind (rows 0 diffuse, 1 glossy, 2 transmission)
 [ForceInline] func reliefSeen(in_dir: float3, l: float3, m: float3, material: Material, eta: float2, beyond: bool, past: bool,
-    facets: Facets, state: uint, throughput: float3, over: float, hidden: uint, toward: Toward,
-    out d_out: float3, out g_out: float3, out t_out: float3) {
+    facets: Facets, state: uint, throughput: float3, over: float, hidden: uint, toward: Toward, inout lit: float3x3) {
     let density: float = toward.density / over;
-    d_out = float3(0.0f);
-    g_out = float3(0.0f);
-    t_out = float3(0.0f);
+    var d_out: float3 = float3(0.0f);
+    var g_out: float3 = float3(0.0f);
+    var t_out: float3 = float3(0.0f);
     var terms: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, terms, pdfs);
@@ -1991,16 +1996,15 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     for (var k: uint = 0u; k < 6u; k++) {
         let kind: uint = select(bent, BOUNCE_DIFFUSE, !past && (k == 3u || k == 4u || (k == 0u && !metal)));
         if (!(pdfs[k] > 0.0f) || ((hidden >> (kind / 6u)) & 1u) != 0u) continue;
-        let ratio: float = select(0.0f, pdfs[k] / density, toward.competing && metAlso(hidden >> 4u, kind));
-        let add: float3 = throughput * terms[k] * (pdfs[k] / select(1.0f + ratio * ratio, density * (1.0f + ratio), toward.sky));
+        let add: float3 = throughput * terms[k] * (pdfs[k] / misDiv(pdfs[k], density, toward.competing && metAlso(hidden >> 4u, kind), toward.sky));
         if (kind == BOUNCE_DIFFUSE) d_out += add;
         else if (kind == BOUNCE_GLOSSY) g_out += add;
         else t_out += add;
     }
     let s: float = select(over, 1.0f, toward.sky);
-    d_out *= s;
-    g_out *= s;
-    t_out *= s;
+    lit[0] += d_out * s;
+    lit[1] += g_out * s;
+    lit[2] += t_out * s;
 }
 
 // A ray off a groove that its other side stops, bounced on until it leaves, and what each bounce sends toward a light sample
@@ -2036,11 +2040,9 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         let side: float = select(1.0f, -1.0f, beyond);
         if (toward.density > 0.0f && !wrongSide(started_in, crossed != beyond, toward.l, surface.geometry_n)
             && !(reliefAhead(side * m, side * G, select(height, 1.0f - height, beyond), toward.l) > 0.0f)) {
-            var s0: float3;
-            var s1: float3;
-            var s2: float3;
-            reliefSeen(ray.unit_direction, toward.l, m, material, eta, beyond, crossed != beyond, facets, state, throughput, 1.0f, hidden, toward, s0, s1, s2);
-            toward.lit += s0 + s1 + s2;
+            var s: float3x3 = {};
+            reliefSeen(ray.unit_direction, toward.l, m, material, eta, beyond, crossed != beyond, facets, state, throughput, 1.0f, hidden, toward, s);
+            toward.lit += s[0] + s[1] + s[2];
         }
         ray = sampleBSDF(ray.unit_direction, m, material, eta.x, eta.y, facets, state, float2(0.0f));
         ray.throughput *= throughput;
@@ -2101,8 +2103,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 let h: uint = select(hidden.x, hidden.y, k == 1u);
                 if (!(to[k].density > 0.0f) || reliefAhead(m, G, height, to[k].l) > 0.0f || ((h >> (kind / 6u)) & 1u) != 0u) continue;
                 let f: float = coatMirror(w, to[k].l, m, alpha, ior);
-                let ratio: float = select(0.0f, f / to[k].density, to[k].competing && metAlso(h >> 4u, kind));
-                lit[k] += throughput * (f / select(1.0f + ratio * ratio, to[k].density * (1.0f + ratio), to[k].sky));
+                lit[k] += throughput * (f / misDiv(f, to[k].density, to[k].competing && metAlso(h >> 4u, kind), to[k].sky));
             }
         }
         let r1: Random = pcg(stream(state, STREAM_COAT + 1u));
@@ -2121,14 +2122,19 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     ray.refracted = crossed;
     return ray;
 }
+[ForceInline] func sheenWeights(w: float3, m_s: float3, HELD material: Material, out sp: SheenProfile, out p: float) -> Weights {
+    sp = sheenProfile(w, m_s, material);
+    p = min(rgb_to_greyscale(material.sheen) * sp.albedo, 1.0f);
+    var sw: Weights = {};
+    sw.sheen = material.sheen * sp.most;
+    sw.p_sheen_velvet = max(p, LEAST_NORMAL);
+    return sw;
+}
 // Sheen over a ray leaving a coat: true if scattered back down into it
 [ForceInline] func sheenBack(inout ray: SampleBSDF, m_s: float3, material: Material, state: uint) -> bool {
-    let sp: SheenProfile = sheenProfile(ray.unit_direction, m_s, material);
-    let p: float = min(rgb_to_greyscale(material.sheen) * sp.albedo, 1.0f);
+    var sp: SheenProfile; var p: float;
+    let sw: Weights = sheenWeights(ray.unit_direction, m_s, material, sp, p);
     if (pcg(stream(state, STREAM_COAT + 8u)).value < p) {
-        var sw: Weights = {};
-        sw.sheen = material.sheen * sp.most;
-        sw.p_sheen_velvet = max(p, LEAST_NORMAL);
         let back: SampleBSDF = sheenVelvetSample(ray.unit_direction, m_s, dot(m_s, ray.unit_direction), material, sw, stream(state, STREAM_COAT + 9u));
         ray.unit_direction = negate(back.unit_direction);
         ray.throughput *= back.throughput;
@@ -2196,11 +2202,8 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
             if (above_sheen) {
                 above_sheen = false;
                 let w: float3 = negate(ray.unit_direction);
-                let sp: SheenProfile = sheenProfile(w, m_s, material);
-                let p_s: float = min(rgb_to_greyscale(material.sheen) * sp.albedo, 1.0f);
-                var sw: Weights = {};
-                sw.sheen = material.sheen * sp.most;
-                sw.p_sheen_velvet = max(p_s, LEAST_NORMAL);
+                var sp: SheenProfile; var p_s: float;
+                let sw: Weights = sheenWeights(w, m_s, material, sp, p_s);
                 let s_kind: uint = select(BOUNCE_DIFFUSE, BOUNCE_TRANSMISSION, back);
                 BDPT_ONLY(if (mode == 0u || select(multi, !multi, mode == 1u)))
                 [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
@@ -2211,9 +2214,8 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                     if (!(m_l > 0.0f && m_w > 0.0f)) continue;
                     let pdf_s: float = sheenVelvetPDF(m_l, m_w, sw);
                     if (pdf_s > 0.0f) {
-                        let ratio: float = select(0.0f, pdf_s / to[k].density, to[k].competing && metAlso(h >> 4u, s_kind));
                         let s_lit: float3 = ray.throughput * sheenVelvetBSDF(to[k].l, w, normalize(to[k].l + w), m_s, material, sw)
-                            * (pdf_s / select(1.0f + ratio * ratio, to[k].density * (1.0f + ratio), to[k].sky));
+                            * (pdf_s / misDiv(pdf_s, to[k].density, to[k].competing && metAlso(h >> 4u, s_kind), to[k].sky));
                         if (back) lit[k][2] += s_lit; else lit[k][0] += s_lit;
                     }
                 }
@@ -2304,23 +2306,11 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 if (!way.refracted || !(dot(m_l, y) > 0.0f) || (own && grooved && reliefAhead(m_l, G_l, h_l, y) > 0.0f)) continue;
                 var w_nee: float3 = carried * coatTint(material, dot(n_t_l, y)) * way.throughput;
                 if (sheened) w_nee *= sheenPass(max(dot(m_s_l, to[k].l), 0.0f), sheenRow(material), material);
-                var r0: float3;
-                var r1: float3;
-                var r2: float3;
-                reliefSeen(along, y, m_base, bare, eta, beyond, past, facets, state, w_nee, coatFlux(over_l, ior, y, to[k].l), h_k, to[k], r0, r1, r2);
-                lit[k][0] += r0;
-                lit[k][1] += r1;
-                lit[k][2] += r2;
+                reliefSeen(along, y, m_base, bare, eta, beyond, past, facets, state, w_nee, coatFlux(over_l, ior, y, to[k].l), h_k, to[k], lit[k]);
             } else if (glass || leaf) {
                 BDPT_ONLY(if (mode != 0u && select(!multi, multi, mode == 1u)) continue;)
                 if (grooved && reliefAhead(-m, -G, 1.0f - height, to[k].l) > 0.0f) continue;
-                var r0: float3;
-                var r1: float3;
-                var r2: float3;
-                reliefSeen(along, to[k].l, m_base, bare, eta, beyond, past, facets, state, carried, 1.0f, h_k, to[k], r0, r1, r2);
-                lit[k][0] += r0;
-                lit[k][1] += r1;
-                lit[k][2] += r2;
+                reliefSeen(along, to[k].l, m_base, bare, eta, beyond, past, facets, state, carried, 1.0f, h_k, to[k], lit[k]);
             }
         }
         BDPT_ONLY(if (mode == 1u) return ray;)
@@ -2372,14 +2362,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         within = !up.refracted;
         if (within) {
             ray.throughput *= coatTint(material, dot(n_t, ray.unit_direction));
-            if (i >= RELIEF_BOUNCES) {
-                let stays: float = min(max(ray.throughput.x, max(ray.throughput.y, ray.throughput.z)), 0.90f);
-                if (!(pcg(stream(state, STREAM_RELIEF + 2u)).value < stays)) {
-                    ray.throughput = float3(0.0f);
-                    return ray;
-                }
-                ray.throughput /= stays;
-            }
+            if (i >= RELIEF_BOUNCES && !grooveRoulette(ray.throughput, state, 0.90f)) return ray;
             if (own && grooved) reliefPick(ray.unit_direction, state, false, m, G, height);
             continue;
         }
@@ -2496,9 +2479,8 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
                     rival = competing && metAlso(hidden >> 4u, kind);
                     hide = ((hidden >> (kind / 6u)) & 1u) != 0u;
                 }
-                let ratio: float = select(0.0f, mis_i / density, rival && density != 0.0f);
                 if (hide) terms[i] = float3(0.0f);
-                terms[i] /= select(1.0f + ratio * ratio, select(0.0f, mis_i, rival) + density, sky);
+                terms[i] /= misDiv(mis_i, density, rival, sky);
                 f += terms[i];
             }
         }
