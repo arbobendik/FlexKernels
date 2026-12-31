@@ -2281,6 +2281,62 @@ static int thinIor1() {
     camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, paths = saved_p;
     return failed;
 }
+// FK #316: walk-level reciprocity via bdptTerms/bdptBounced on rotated anisotropic translucent, coated, mixed, and grooved surfaces
+static int anisoReciprocity() {
+    int failed = 0;
+    const auto saved_mats = closure_materials;
+    const auto saved_weights = closure_weights;
+    const bool saved_relief = relief;
+    const V up(0, 0, 1), v_gl(0.4f, 0.4f, 0.8246211f), l_gl(-0.15f, -0.15f, -0.9772410f);
+    const V v_ob(0.4949747f, 0.4949747f, 0.7141428f), l_ob(0.2f, 0.2f, -0.9591663f);
+    const V v_tr(0.55f, 0.55f, 0.6284903f), l_tr(0.68f, 0.68f, -0.2742262f);
+    const V v_gr(0, 0.55f, 0.8351646f), l_gr(0, -0.25f, -0.9682458f), l_gt(0, 0.25f, -0.9682458f), n_gr(0.75f, 0, 0.6614378f);
+    auto eval = [&](const Material& mat, V sn, bool grooved, bool mixed, const Material& m1, V va, V lb, float eta2, int N) {
+        relief = grooved;
+        if (mixed) closure_materials = {mat, m1}, closure_weights = {0.5f, 0.5f};
+        double f_sum = 0, r_sum = 0;
+        for (int i = 0; i < N; i++) {
+            // A groove's macro-surface is half painted wall n and half opposite wall n' = 2(n.g)g - n
+            const V n_wall = (grooved && (i & 1)) ? V(-sn.x, -sn.y, sn.z) : sn;
+            Surface s = Surface{n_wall, up, 1e-4f, mixed ? m1 : mat, false, uint32_t(i * 747796405u + 1u), 1, false, Medium{ZERO, ZERO}, NONE};
+            if (grooved) s.relief_n = up;
+            if (mixed) s.closure_offset = 0, s.closure_count = 2;
+            auto one = [&](V a, V b) {
+                const auto t = bdptTerms_0(&s, scaled(a, -1), b, 0.0f);
+                double v = double(t.rows[0].x) + t.rows[1].x + t.rows[2].x;
+                if (grooved || mat.coat > 0) v += bdptBounced_0(&s, scaled(a, -1), b, 0.0f, 0.0f, 0u).x;
+                if (mat.transmission > 0 && mat.coat == 0) v += bdptOnward_0(&s, scaled(a, -1), b, 0.0f, 0.0f).x;
+                return v;
+            };
+            f_sum += one(va, lb) / (-lb.z * eta2) / N;
+            r_sum += one(lb, va) / (va.z) / N;
+        }
+        return f_sum / fmax(r_sum, 1e-12);
+    };
+    Material leaf = {V(0.4f), ZERO, 0.3f, 0, 0, 1.5f, ZERO, ONE, 1, V(0.6f), ZERO, 0.5f, 0.8f, 0.125f, V(1, 0, 0)};
+    Material c_gl = {ONE, ZERO, 0.5f, 0, 1, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0.9f, 0.125f, V(1, 0, 0)};
+    c_gl.coat = 1, c_gl.coat_roughness = 0.2f, c_gl.coat_ior = 1.3f, c_gl.coat_tint = ONE;
+    Material c_th = c_gl; c_th.anisotropy = 0.8f, c_th.dispersion = -1, c_th.coat_ior = 1.5f;
+    Material c_lf = leaf; c_lf.coat = 1, c_lf.coat_roughness = 0.2f, c_lf.coat_ior = 1.5f, c_lf.coat_tint = ONE;
+    Material bm = metal(ONE, 0.4f); bm.anisotropy = 0.8f, bm.anisotropic_rotation = 0.125f, bm.tangent = V(1, 0, 0);
+    Material g_bare = c_gl; g_bare.coat = 0;
+    struct Row { const char* name; Material m; V sn; bool gr, mx; Material m1; V va, lb; float eta2; int N; double tol; };
+    const Row ROWS[] = {
+        {"aniso walk translucent rot=0.125", leaf, up, false, false, bm, v_tr, l_tr, 1.0f, 8192, 0.03},
+        {"aniso walk coated thick glass rot=0.125", c_gl, up, false, false, bm, v_gl, l_gl, 2.25f, 16384, 0.04},
+        {"aniso walk coated thin glass rot=0.125", c_th, up, false, false, bm, v_ob, l_ob, 1.0f, 16384, 0.04},
+        {"aniso walk coated translucent rot=0.125", c_lf, up, false, false, bm, v_tr, l_tr, 1.0f, 16384, 0.03},
+        {"aniso walk mixed translucent rot=0.125", leaf, up, false, true, bm, v_tr, l_tr, 1.0f, 8192, 0.03},
+        {"aniso walk grooved coated thin rot=0.125", c_th, n_gr, true, false, bm, v_gr, l_gt, 1.0f, 16384, 0.04},
+        {"aniso walk grooved thick glass rot=0.125", g_bare, n_gr, true, false, bm, v_gr, l_gr, 2.25f, 16384, 0.04},
+    };
+    for (const Row& r : ROWS) {
+        const double ratio = eval(r.m, r.sn, r.gr, r.mx, r.m1, r.va, r.lb, r.eta2, r.N);
+        failed += line(r.name, ratio, 0, 1.0, fabs(ratio - 1.0) <= r.tol);
+    }
+    closure_materials = saved_mats, closure_weights = saved_weights, relief = saved_relief;
+    return failed;
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -2315,7 +2371,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
