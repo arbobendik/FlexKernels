@@ -263,9 +263,9 @@ static double margin = 1e-4;
 static bool single = false;  // Whether rays meet triangles in single precision, as a graphics card's
 static float lift = 1e-4f;  // Of a ray's start off its surface, below 0 the kernels' by its corners (geometryOffset)
 static void buildScene(char id) {
-    margin = 1e-4, lift = 1e-4f, single = strchr("LMPY", id);
+    margin = 1e-4, lift = 1e-4f, single = strchr("LMPY_~{}", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    deepening = id == 'Q' || id == 'U', volumes = strchr("pqGQU", id), dispersion_on = strchr("rRSJU", id);
+    deepening = id == 'Q' || id == 'U', volumes = strchr("pqGQU^_~{}", id), dispersion_on = strchr("rRSJU", id);
     deepened_scatter = id == 'U' ? V(0.2f, 0.7f, 2) : ZERO, deepened_extinction = id == 'U' ? deepened_scatter : ONE;
     backfacing_black = id == 't', apart = strchr("BDENJ", id), by_path = strchr("HN5", id), passed_seen = id == '5', limited = strchr("WX", id), hairy = id == 'I', relief = id == '0' || id == '+', skipped = id == 'T', aiming = id == '7';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
@@ -618,6 +618,55 @@ static void buildScene(char id) {
             lamps.push_back({V(0, 0, 1), ZERO, ZERO, 1, 3, V(10, 10, 10)});
             camera = Camera{V(0, 0, 0.5f), V(0.8f, 0, 0), V(0, 0.8f, 0), V(0, 0, -1)};
         }
+        if (id == '^' || id == '_') {
+            // FK #192: homogeneous fog box standing coplanar on floor (y = -1), camera outside; _ uses FCPT's
+            // single-precision intersection and non-positive margin
+            if (id == '_') margin = -1e-6;
+            Medium medium = Medium{V(0.3f, 0.3f, 0.3f), V(0.6f, 0.6f, 0.6f)};
+            medium.g = 0;
+            const uint32_t first = uint32_t(tris.size());
+            addBox(2, V(-0.1f, -0.55f, 0.3f), V(0.45f, 0.45f, 0.45f), 0, glass(1.0f));
+            for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = medium;
+            lamps.push_back({V(-0.6f, 0.3f, 0.2f), ZERO, ZERO, 0.08f, 3, V(40, 40, 40)});
+            lamps.push_back({V(0.6f, 0.5f, -0.2f), V(0, 0, 0.12f), V(0.12f, 0, 0), 0, 1, V(30, 30, 30)});
+        }
+        if (id == '~') {
+            // Stacked coplanar fog boxes standing on a transmitting thin glass pane (y = -0.3) over an air-filled
+            // floor (y = -1), with a lamp inside the inner fog box and one in air below the pane
+            margin = -1e-6;
+            Material pane = glass(1.5f, 0.15f);
+            addQuad(2, V(-0.8f, -0.3f, -0.8f), V(0.8f, -0.3f, -0.8f), V(0.8f, -0.3f, 0.8f), V(-0.8f, -0.3f, 0.8f),
+                pane, V(0, 1, 0));
+            Medium outer = Medium{V(0.25f, 0.25f, 0.25f), V(0.5f, 0.5f, 0.5f)}; outer.g = 0;
+            Medium inner = Medium{V(0.5f, 0.5f, 0.5f), V(1.0f, 1.0f, 1.0f)}; inner.g = 0;
+            const uint32_t f1 = uint32_t(tris.size());
+            addBox(3, V(0, 0.125f, 0), V(0.6f, 0.425f, 0.6f), 0, glass(1.0f));
+            for (uint32_t i = f1; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = outer;
+            const uint32_t f2 = uint32_t(tris.size());
+            addBox(4, V(0, -0.025f + 1.5e-5f, 0), V(0.35f, 0.275f - 1.5e-5f, 0.35f), 0, glass(1.0f));
+            for (uint32_t i = f2; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = inner;
+            lamps.push_back({V(0, 0.0f, 0), ZERO, ZERO, 0.06f, 3, V(30, 30, 30)});
+            lamps.push_back({V(0, -0.75f, 0), ZERO, ZERO, 0.06f, 3, V(30, 30, 30)});
+        }
+        if (id == '{' || id == '}') {
+            // Controlled coplanar hit-order pair: vertical frosted glass pane (z = 0.5) sharing its plane with the
+            // front face of a dense absorbing fog box (z in [-0.98, 0.5]); { puts boundary first, } puts pane first
+            margin = -1e-6;
+            Material pane = glass(1.5f, 0.25f);
+            Medium fog = Medium{V(0.3f, 0.3f, 0.3f), V(2.0f, 2.0f, 2.0f)}; fog.g = 0;
+            auto addPane = [&](uint32_t inst) {
+                addQuad(inst, V(-0.98f, -0.98f, 0.5f), V(0.98f, -0.98f, 0.5f), V(0.98f, 0.98f, 0.5f),
+                    V(-0.98f, 0.98f, 0.5f), pane, V(0, 0, 1));
+            };
+            auto addFog = [&](uint32_t inst) {
+                const uint32_t f = uint32_t(tris.size());
+                addBox(inst, V(0, 0, -0.24f), V(0.98f, 0.98f, 0.74f), 0, glass(1.0f));
+                for (uint32_t i = f; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = fog;
+            };
+            if (id == '{') { addFog(2); addPane(3); } else { addPane(2); addFog(3); }
+            lamps.push_back({V(0, 0.3f, -0.3f), ZERO, ZERO, 0.06f, 3, V(40, 40, 40)});
+            lamps.push_back({V(0, 0.3f, 0.8f), ZERO, ZERO, 0.06f, 3, V(40, 40, 40)});
+        }
         if (id == 'O' || id == 'V') {
             tris.clear(), offsets.clear();
             addTri(0, V(0, 0, 9), V(1, 0, 9), V(0, 1, 9), lambert(ZERO), V(0, 0, 1));  // Behind the camera
@@ -916,7 +965,13 @@ static bool leftTri(Hit left, uint32_t i) {
 static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_lamps = true,
     float gone = 0) {
     Hit hit = {V2(0, 0), NONE, 0, 0, max_len};
-    const double near = surface ? margin : 0, o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
+    // Matches FCPT adapter.cuh + traverse: leaving a triangle reached past margin pulls back by margin to keep
+    // coplanar faces; leaving one reached within margin drops the skip and advances past margin
+    const bool left_tri = left.instance_index != NONE && left.is_point_light == 0;
+    const bool pullback = surface && margin > 0 && left_tri && left.distance >= margin;
+    const bool drop_skip = surface && margin > 0 && left_tri && left.distance < margin;
+    const double near = pullback ? -margin : surface ? margin : 0,
+        o[3] = {ray.origin.x, ray.origin.y, ray.origin.z},
         d[3] = {ray.unit_direction.x, ray.unit_direction.y, ray.unit_direction.z};
     double best = max_len;
     for (uint32_t instance = 0; instance < offsets.size(); instance++) {
@@ -924,7 +979,7 @@ static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_l
         const uint32_t end = instance + 1 < offsets.size() ? offsets[instance + 1] : uint32_t(tris.size());
         for (uint32_t i = offsets[instance]; i < end; i++) {
             double along, u, v;
-            if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v)) continue;
+            if ((!drop_skip && leftTri(left, i)) || !hitTri(tris[i], o, d, along, u, v)) continue;
             if (!(along > near) || !(along < best)) continue;
             best = along;
             hit = {V2(float(u), float(v)), tris[i].instance, i, 0, float(along)};
@@ -1763,7 +1818,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz012345689ABCDEFGHIJKLMNOPQRSTUVWXYZ+" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz012345689ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}" : value;
         else if (key == "apart") parts_apart = atoi(value.c_str());
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
@@ -1791,8 +1846,9 @@ int main(int argc, char** argv) {
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
     int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
     const Camera asked_camera = camera;
+    double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -2060,6 +2116,41 @@ int main(int argc, char** argv) {
             // A's image is known, and the path tracer never finds it
             if (mode == "compare" && scene != 'A')
                 failed += strchr(STORED, scene) ? compareStored(scene, pt, bd) : compare(scene, pt, bd);
+            if ((scene == '^' || scene == '_') && mode == "compare" && W == 24 && H == 24 && row.empty() && bounces == 8) {
+                // Floor band under the coplanar fog box matches the sunk-5mm reference (~0.291); unfixed coplanar
+                // handling shifts PT/BDPT by 11-17% (0.258 / 0.242 or 0.325)
+                double pb = 0, bb = 0, pe = 0, be = 0;
+                int n = 0;
+                for (uint32_t y = 20; y <= 23; y++) for (uint32_t x = 6; x <= 14; x++, n++) {
+                    const uint32_t p = y * W + x;
+                    pb += pt.pixel[p].mean(); bb += bd.pixel[p].mean();
+                    pe += pt.pixel[p].se() * pt.pixel[p].se(); be += bd.pixel[p].se() * bd.pixel[p].se();
+                }
+                const double pm = pb / n, bm = bb / n, pse = sqrt(pe) / n, bse = sqrt(be) / n, due = 0.2903;
+                failed += line(scene == '^' ? "pt ^ coplanar floor band" : "pt _ coplanar floor band", pm, pse, due,
+                    fabs(pm - due) < 0.015 + 4 * pse);
+                failed += line(scene == '^' ? "bdpt ^ coplanar floor band" : "bdpt _ coplanar floor band", bm, bse, due,
+                    fabs(bm - due) < 0.015 + 4 * bse);
+            }
+            if (scene == '{' && mode == "compare" && row.empty()) {
+                brace_pt = pt.whole[0].mean(), brace_pt_se = pt.whole[0].se();
+                brace_bd = bd.whole[0].mean(), brace_bd_se = bd.whole[0].se();
+            }
+            if (scene == '}' && mode == "compare" && row.empty()) {
+                if (std::isfinite(brace_pt)) {
+                    const double pe = hypot(pt.whole[0].se(), brace_pt_se), be = hypot(bd.whole[0].se(), brace_bd_se);
+                    failed += line("pt } vs { coplanar hit order", pt.whole[0].mean(), pe, brace_pt,
+                        fabs(pt.whole[0].mean() - brace_pt) < 4 * pe);
+                    failed += line("bdpt } vs { coplanar hit order", bd.whole[0].mean(), be, brace_bd,
+                        fabs(bd.whole[0].mean() - brace_bd) < 4 * be);
+                }
+                U2 fill = U2(NONE, NONE);
+                Ray probe_ray = {V(0.1f, 0.2f, 0.0f), V(0, 0, 1)};
+                Hit none_h = {V2(0, 0), NONE, 0, 0, 0};
+                const Medium sm = bdptStartMedium_0(&probe_ray, &none_h, false, &fill);
+                failed += line("bdptStartMedium coplanar ping-pong", sm.extinction.x, 0, 2.0,
+                    fabs(sm.extinction.x - 2.0) < 1e-4);
+            }
         }
         row = "", fkBounceLimits = 0x1F7DF7DFu, light_paths = asked, light_bounces = most;
         // Scene k's rectangle and ellipse lamps, every scene's emissive triangles and scenes j's and l's sky and sun
