@@ -4172,7 +4172,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
             return Shift(f * weight / r.jac, density / r.jac);
         }
 #endif
-        if (rc == RC_NONE && end_type == END_ENV && b == end && !(prev.pdf > 0.0f)) {
+        if (rc == RC_NONE && end_type == END_ENV && b <= LAST_VERTEX && !(prev.pdf > 0.0f)) {
             return Shift(f * weight, 1.0f);
         }
         return fail;
@@ -4407,7 +4407,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     let rc: uint = extractBits(r.path, PATH_RC, 2u);
     let end_type: uint = extractBits(r.path, PATH_TYPE, 3u);
     // Replaying stops sampling at x_k-1 for reconnections and at the path end otherwise
-    let stop: uint = select(k - 1u, end + select(0u, 1u, end_type == END_ENV), rc == RC_NONE);
+    let stop: uint = select(k - 1u, select(end, UINT_MAX, end_type == END_ENV), rc == RC_NONE);
     let rc_hit: Hit = reservoirHit(r);
     // Whether the path is as long as a reservoir's: a resampled one, and the part of one past dispersive glass, which sums
 #ifdef FK_RESTIR_PASSES

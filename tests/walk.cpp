@@ -2399,6 +2399,64 @@ static void coated(int& failed) {
         printf("mixed-coat NEE 2E veiled(glossy) mix(diff+metal): no-nee %.4f +- %.4f nee %.4f +- %.4f%s\n", vm[0], vse[0], vm[1], vse[1], vok ? "" : "  FAILED");
         veils = lobe_world = lobe_rgb = false, closure_count = 0, bounces = 64, furnace_paths = saved_paths;
     }
+    {   // FCPT #423: RC_NONE END_ENV replay must follow delta bounces to escape so clear glass under white sky stays 1
+        const Medium none = {ZERO, ZERO};
+        const uint32_t saved_b = bounces;
+        const int saved_p = furnace_paths;
+        const V saved_below = below;
+        bounces = 32, furnace_paths = 4096, sky = 1, cdf = false, summing = false, resampled = true, veils = false;
+        for (const int mode : {0, 1}) {
+            Material m = dielectric(1.45f);
+            if (mode == 1) m.albedo = V(0.3f, 0.7f, 0.9f), below = V(0, 0, -1);
+            else below = ZERO;
+            scene = {{ZERO, 1, false, m, 1, true, none}};
+            const V dirs[2] = {V(0, 0, -1), normv(V(0.25f, 0, -0.9682458f))};
+            std::vector<std::pair<Domain, Reservoir>> paths[2];
+            for (const int k : {0, 1}) {
+                const V from(0, 0, 3);
+                const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dirs[k]}, true, 1e30f, true, NO_HIT, true);
+                if (hit.instance_index == 0xFFFFFFFFu) failed++;
+                const Domain dom = {from, from + scaled(dirs[k], hit.distance), hit};
+                for (int i = 0; i < furnace_paths; i++) {
+                    Reservoir r = {}; r.seed = hash(17u * uint32_t(i) + 100003u * uint32_t(k) + 7u);
+                    Selection sel = {}; sel.random_state = hash(r.seed + 1u);
+                    walk_hook(dom, r, false, 1, &sel);
+                    paths[k].push_back({dom, finalize(sel, 1.0f)});
+                }
+            }
+            double max_dev = 0, off[3] = {}, off2[3] = {};
+            int zero_shifts = 0;
+            const size_t n = paths[0].size();
+            for (size_t i = 0; i < n; i++) {
+                const auto& [d0, r0] = paths[0][i]; const auto& [d1, r1] = paths[1][i];
+                Selection s0 = {}, s1 = {};
+                const Shift t01 = r0.w > 0 ? walk_hook(d1, r0, true, 0, &s0) : Shift{};
+                const Shift t10 = r1.w > 0 ? walk_hook(d0, r1, true, 0, &s1) : Shift{};
+                zero_shifts += (r0.w > 0 && t01.jac == 0) + (r1.w > 0 && t10.jac == 0);
+                const float p0 = resamplingTarget(r0.f), p1 = resamplingTarget(r1.f);
+                const float p01 = resamplingTarget(t01.f), p10 = resamplingTarget(t10.f);
+                const float m0 = p0 > 0 ? p0 / (p0 + p01) : 0.0f;
+                const float m1 = p1 > 0 ? p1 / (p1 + p10) : 0.0f;
+                for (int c = 0; c < 3; c++) {
+                    const double est = (r0.w > 0 ? double(m0) * r0.w * r0.f[c] : 0.0)
+                        + (p10 > 0 ? double(m1) * r1.w * t10.f[c] : 0.0);
+                    const double base = r0.w > 0 ? double(r0.w) * r0.f[c] : 0.0;
+                    if (mode == 0) max_dev = fmax(max_dev, fabs(est - 1.0));
+                    off[c] += (est - base) / n; off2[c] += (est - base) * (est - base) / n;
+                }
+            }
+            bool ok = true;
+            for (int c = 0; c < 3; c++) {
+                const double se = sqrt(fmax(off2[c] - off[c] * off[c], 0.0) / n);
+                ok = ok && fabs(off[c]) < 4 * se + 1e-5;
+            }
+            if (mode == 0) ok = ok && zero_shifts == 0 && max_dev < 1e-5;
+            failed += !ok;
+            printf("clear glass ReSTIR shift (%s): zero=%d max_dev=%.6f off=(%.5f,%.5f,%.5f)%s\n",
+                mode == 0 ? "white sky" : "tinted+RR+half-sky", zero_shifts, max_dev, off[0], off[1], off[2], ok ? "" : "  FAILED");
+        }
+        below = saved_below, bounces = saved_b, furnace_paths = saved_p, summing = true, resampled = false;
+    }
 }
 
 static void thinGlass(int& failed) {
