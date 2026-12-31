@@ -2829,8 +2829,83 @@ static void translucentLobes(int& failed) {
     lobe_world = lobes_alike = false, resampled = false, summing = false, bounces = 64;
 }
 
+// FK #336: Glossy Toon (toon.x < 0) must classify as BOUNCE_GLOSSY (LOBE_REFLECT to Light Path), Diffuse Toon as BOUNCE_DIFFUSE
+static void glossyToonLobes(int& failed) {
+    const uint32_t saved_limits = fkBounceLimits;
+    Material gt = lambert(1, 0), dt = lambert(1, 0);
+    gt.toon = V(-1.0f, -0.5f, -0.1f), dt.toon = V(1.0f, 0.5f, 0.1f);
+    const V in_d(0, 0, -1), n(0, 0, 1);
+    const Facets fg = pathFacets(in_d, n, gt, 123u, 0.0f), fd = pathFacets(in_d, n, dt, 123u, 0.0f);
+    const SampleBSDF sg = sampleBSDF(in_d, n, gt, 1.0f, 1.5f, fg, 123u, Vector<float, 2>(0, 0));
+    const SampleBSDF sd = sampleBSDF(in_d, n, dt, 1.0f, 1.5f, fd, 123u, Vector<float, 2>(0, 0));
+    const bool bk_ok = bounceKind(sg.lobe, false) == 6u && bounceKind(sd.lobe, false) == 0u;
+    const Medium none = {ZERO, ZERO};
+    bounces = 1, sky = 0, cdf = false, lobe_world = true, summing = true, resampled = false, trace_lobes = true;
+    const Shape shell = {ZERO, 3, true, lambert(0, 1), 1, false, none};
+    uint32_t h_gt = 0, h_dt = 0;
+    hit_lobes[0] = hit_lobes[1] = hit_lobes[2] = 0;
+    scene = {{ZERO, 1, false, gt, 1, false, none}, shell};
+    furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    h_gt = hit_lobes[1];
+    hit_lobes[0] = hit_lobes[1] = hit_lobes[2] = 0;
+    scene = {{ZERO, 1, false, dt, 1, false, none}, shell};
+    furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    h_dt = hit_lobes[1];
+    const bool hit_ok = h_gt == (1u << 2) && h_dt == (1u << 6);
+    bounces = 2, sky = 1;
+    uint32_t sky_gt[2] = {}, sky_dt[2] = {};
+    double gby[2] = {}, gerr[2] = {};
+    scene = {{ZERO, 1, false, gt, 1, false, none}};
+    for (const bool drawn : {false, true}) {
+        cdf = drawn, sky_lobes = 0;
+        gby[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed), gerr[drawn] = furnace_se;
+        sky_gt[drawn] = sky_lobes;
+    }
+    scene = {{ZERO, 1, false, dt, 1, false, none}};
+    for (const bool drawn : {false, true}) {
+        cdf = drawn, sky_lobes = 0;
+        furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+        sky_dt[drawn] = sky_lobes;
+    }
+    const bool sky_ok = sky_gt[0] == (1u << 2) && sky_gt[1] == (1u << 2)
+        && sky_dt[0] == (1u << 6) && sky_dt[1] == (1u << 6)
+        && fabs(gby[0] - gby[1]) < 4 * hypot(gerr[0], gerr[1]) + 0.002;
+    // Bounce limits inside emitting toon shell: glossy limit controls gt, diffuse limit controls dt
+    bounces = 3, sky = 0, cdf = false, lobe_world = false;
+    Material gt_e = gt, dt_e = dt; gt_e.emissive = ONE, dt_e.emissive = ONE;
+    const Shape s_gt = {ZERO, 4, true, gt_e, 1, false, none}, s_dt = {ZERO, 4, true, dt_e, 1, false, none};
+    fkBounceLimits = 0x1F7DF080u;  // diffuse=0, glossy=2
+    scene = {s_gt}; const double g_d0 = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    scene = {s_dt}; const double d_d0 = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    fkBounceLimits = 0x1F7DF002u;  // diffuse=2, glossy=0
+    scene = {s_gt}; const double g_g0 = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    scene = {s_dt}; const double d_g0 = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    const bool lim_ok = g_d0 > g_g0 + 0.05 && d_g0 > d_d0 + 0.05;
+    // ReSTIR replay preserves glossy toon lobe
+    fkBounceLimits = saved_limits, bounces = 2, sky = 1, cdf = true, lobe_world = true, trace_lobes = false, summing = false, resampled = true;
+    scene = {{ZERO, 1, false, gt, 1, false, none}};
+    std::vector<std::pair<Domain, Reservoir>> kept;
+    keeping = &kept;
+    const double mean_r = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    keeping = nullptr;
+    int bad_r = 0;
+    for (const auto& [d, r] : kept) {
+        Selection sel = {};
+        const Shift sh = walk_hook(d, r, true, 1, &sel);
+        bad_r += !(fabsf((sh.jac > 0 ? sh.f[0] / sh.jac : 0) - r.f[0]) <= 1e-3f * r.f[0] + 1e-6f);
+    }
+    const bool rep_ok = !kept.empty() && bad_r == 0 && fabs(mean_r - gby[1]) < 0.05;
+    const bool ok = bk_ok && hit_ok && sky_ok && lim_ok && rep_ok;
+    failed += !ok;
+    printf("glossy toon bounce: kind=%u/%u hit=0x%x/0x%x sky_g=0x%x/0x%x sky_d=0x%x/0x%x lim=%.3f/%.3f/%.3f/%.3f rep=%d/%zu%s\n",
+        bounceKind(sg.lobe, false), bounceKind(sd.lobe, false), h_gt, h_dt, sky_gt[0], sky_gt[1], sky_dt[0], sky_dt[1],
+        g_d0, d_d0, g_g0, d_g0, bad_r, kept.size(), ok ? "" : "  FAILED");
+    lobe_world = lobes_alike = false, resampled = false, summing = false, bounces = 64, fkBounceLimits = saved_limits;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
+    if (argc > 1 && !strcmp(argv[1], "toon")) return glossyToonLobes(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "scaled")) return scaledReconnection(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "point")) return pointCaustics(failed), failed;
@@ -5457,5 +5532,6 @@ int main(int argc, char** argv) {
     bumped(failed);
     coated(failed);
     translucentLobes(failed);
+    glossyToonLobes(failed);
     return failed;
 }
