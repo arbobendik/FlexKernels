@@ -4314,6 +4314,72 @@ func pathWavelength(r: Reservoir) -> float2 {
 #endif
 }
 
+// Crosses a segment's medium (if any), handles sky escape, or advances to the next hit.
+// Shared between camera and bounce segments when camera media are used so crossMedium inlines once.
+[ForceInline] func finishSegment<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: bool,
+    stop: uint, rc: uint, end: uint, end_type: uint, scale: float, HELD chain: Reservoir,
+    chain_throughput: float3, is_inside: bool, from_camera: bool, straight: bool, reservoirs: bool,
+    inout filling: uint2, inout b: uint, inout ray: Ray, inout hit: Hit, inout throughput: float3,
+    inout density: float, inout weight: float3, inout glowed: float3, inout scatter_in: float3,
+    inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
+    inout prev: Vertex, inout nee_vertex: NEEVertex, inout sel: Selection, wavelength: float,
+    spectral_weight: float3, limits: uint, inout counts: uint, inout manifold_state: uint,
+    inout trail: ManifoldTrail, inout spared: uint, inout crossed_n: float3, out ended: Shift) -> bool {
+    ended = Shift(float3(0.0f), 0.0f);
+    var seg_last: uint = lastVertex(scene, counts, reservoirs) + spared;
+    if (!from_camera && scene.mediaUsed() && (hit.instance_index == UINT_MAX || hit.distance > COPLANAR_EPS)) {
+        crossed_n = float3(0.0f);
+    }
+    let in_medium: bool = select(
+        scene.mediaUsed() && (any(scatter_in > float3(0.0f)) || any(filling != uint2(UINT_MAX))),
+        scene.cameraMediaUsed() && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX))),
+        from_camera);
+    if (in_medium) {
+        let b_before: uint = b;
+        if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside,
+            filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
+            width, spread, prev, nee_vertex, sel, wavelength, spectral_weight, seg_last, limits, counts,
+            manifold_state, trail, spared, ended)) {
+            return true;
+        }
+        if (!from_camera && b != b_before) crossed_n = float3(0.0f);
+    }
+    if (hit.instance_index == UINT_MAX && (!from_camera || scene.cameraMediaUsed())) {
+        var dark: bool = false;
+        let m_esc: uint = manifold_state & 15u;
+        if (!from_camera && scene.manifoldUsed() && environmentMapped(scene) && m_esc >= 2u
+            && (manifold_state & 16u) == 0u) {
+            // Past one caster SMS's where a trial finds it again, else this path's at full weight, unresampled;
+            // past more a last vertex's light sample took it
+            dark = select(!replay && nee_vertex.has(VERTEX_LAST), replay, m_esc == 2u);
+            if (m_esc == 2u && !replay) {
+                let sky: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, counts, spared);
+                trail.kind = (trail.kind & 3u) | 4u; trail.wavelength = wavelength;
+                // A direction the sky's distribution holds no density of SMS never draws: a world by kinds of
+                // rays may light one for these alone
+                dark = all(sky == float3(0.0f)) || (environmentPdf(scene, ray.unit_direction) > 0.0f
+                    && scene.manifoldRefound(trail, ray.unit_direction, noHit(),
+                        hash(stream(r.seed, b + STREAM_MANIFOLD))));
+                nee_vertex.flags &= ~VERTEX_SKY;
+                if (RESAMPLE && !sel.sums && !dark) {
+                    sel.glow += finite(pathColor(sky, spectral_weight, wavelength) / density);
+                    dark = true;
+                }
+            }
+        }
+        if ((from_camera || b <= seg_last || straight) && !dark) {
+            ended = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain,
+                chain_throughput, b, ray, throughput, density, prev, nee_vertex, spectral_weight,
+                wavelength, counts, spared, sel);
+        }
+        return true;
+    }
+    toHit(scene, hit, replay, filling, scatter_in, extinction_in, g_in, weight,
+        select(glowed, float3(0.0f), !from_camera && b >= seg_last), spread, density, spectral_weight,
+        wavelength, ray, throughput, width, sel);
+    return false;
+}
+
 // A path's end in walkPaths: its shift returned, or where the walk regenerates the next path begun at the loop's head
 #define END_PATH(S) { if (!REGEN || replay) return S; path_done = true; continue; }
 func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY: bool = RESAMPLE>(scene: S,
@@ -4421,6 +4487,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var path_done: bool = false;
     // The vertices subsurface scattering spares the bounces
     var spared: uint = 0u;
+    var seg_pending: bool = camera_pending;
+    var seg_straight: bool = false;
+    let unified_seg: bool = scene.cameraMediaUsed();
 #ifdef FK_WAVE
     if (wave.resume) {
         camera_b = wave.s.camera_b;
@@ -4450,6 +4519,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 chain, chain_throughput);
             partStart(scene, r, replay, wavelength, spectral_weight);
             camera_pending = fullTarget();
+            seg_pending = camera_pending;
+            seg_straight = false;
             raster = dom.raster;
             b = 0u;
             counts = 0u;
@@ -4461,38 +4532,37 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             break;
 #endif
         }
-        if (camera_pending) {
+        if (unified_seg) {
+            if (seg_pending) {
+                let from_camera: bool = camera_pending;
+                camera_pending = false;
+                seg_pending = false;
+                if (from_camera) {
+                    if (scene.passesSeen()) nee_vertex.origin = ray.origin;
+                    b = UINT_MAX;
+                    let camera: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
+                    scatter_in = camera.scatter; extinction_in = camera.extinction; g_in = camera.g;
+                    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+                } else {
+                    b--;
+                }
+                var ended: Shift = {};
+                if (finishSegment<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain,
+                    chain_throughput, is_inside, from_camera, seg_straight, reservoirs, filling, b, ray, hit,
+                    throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
+                    nee_vertex, sel, wavelength, spectral_weight, limits, counts, manifold_state, trail, spared,
+                    crossed_n, ended)) {
+                    if (scene.dispersionUsed() && !replay) END_PATH(fail);
+                    END_PATH(ended);
+                }
+                if (from_camera) camera_b = b;
+                b++;
+            }
+        } else if (camera_pending) {
             camera_pending = false;
-            // Where a ray set out, past straight passes too: the length it is shaded at
             if (scene.passesSeen()) nee_vertex.origin = ray.origin;
-            // Camera medium: scattering vertices count from b = 0, the camera at UINT_MAX
             b = UINT_MAX;
-            if (scene.cameraMediaUsed()) {
-                let camera: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
-                scatter_in = camera.scatter;
-                extinction_in = camera.extinction;
-                g_in = camera.g;
-            }
             if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
-            var ended: Shift = {};
-            // A camera in no medium has none to cross, nor, in a scene of none, its escape before the walk's own
-            let in_medium: bool = scene.cameraMediaUsed()
-                && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX)));
-            var camera_last: uint = lastVertex(scene, counts, reservoirs);
-            if (in_medium && crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput,
-                is_inside, filling, b, ray, hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in,
-                width, spread, prev, nee_vertex, sel, wavelength, spectral_weight,
-                camera_last, limits, counts, manifold_state, trail, spared, ended)) {
-                if (scene.dispersionUsed() && !replay) END_PATH(fail);
-                END_PATH(ended);
-            }
-            if (scene.cameraMediaUsed() && hit.instance_index == UINT_MAX) {
-                let escaped: Shift = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale,
-                    chain, chain_throughput, b, ray, throughput, density, prev, nee_vertex, spectral_weight,
-                    wavelength, counts, spared, sel);
-                if (scene.dispersionUsed() && !replay) END_PATH(fail);
-                END_PATH(escaped);
-            }
             toHit(scene, hit, replay, filling, scatter_in, extinction_in, g_in, weight, glowed, spread, density,
                 spectral_weight, wavelength, ray, throughput, width, sel);
             camera_b = b;
@@ -5391,52 +5461,20 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (replay && b == stop && rc == RC_ENV && hit.instance_index != UINT_MAX) {
             return fail;
         }
-        if (scene.mediaUsed()) {
-            if (hit.instance_index == UINT_MAX || hit.distance > COPLANAR_EPS) crossed_n = float3(0.0f);
-            let b_before: uint = b;
+        if (unified_seg) {
+            seg_pending = true;
+            seg_straight = straight;
+        } else {
             var ended: Shift = {};
-            if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside, filling, b, ray,
-                hit, throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
-                nee_vertex, sel, wavelength, spectral_weight, last_b, limits, counts, manifold_state, trail, spared,
-                ended)) {
+            if (finishSegment<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain,
+                chain_throughput, is_inside, false, straight, reservoirs, filling, b, ray, hit,
+                throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
+                nee_vertex, sel, wavelength, spectral_weight, limits, counts, manifold_state, trail, spared,
+                crossed_n, ended)) {
                 if (scene.dispersionUsed() && !replay) END_PATH(fail);
                 END_PATH(ended);
             }
-            if (b != b_before) crossed_n = float3(0.0f);
         }
-        if (hit.instance_index == UINT_MAX) {
-            var escaped: Shift = fail;
-            var dark: bool = false;
-            let m_esc: uint = manifold_state & 15u;
-            if (scene.manifoldUsed() && environmentMapped(scene) && m_esc >= 2u && (manifold_state & 16u) == 0u) {
-                // Past one caster SMS's where a trial finds it again, else this path's at full weight, unresampled; past
-                // more a last vertex's light sample took it
-                dark = select(!replay && nee_vertex.has(VERTEX_LAST), replay, m_esc == 2u);
-                if (m_esc == 2u && !replay) {
-                    let sky: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, counts, spared);
-                    trail.kind = (trail.kind & 3u) | 4u; trail.wavelength = wavelength;
-                    // A direction the sky's distribution holds no density of SMS never draws: a world by kinds of rays
-                    // may light one for these alone
-                    dark = all(sky == float3(0.0f)) || (environmentPdf(scene, ray.unit_direction) > 0.0f
-                        && scene.manifoldRefound(trail, ray.unit_direction, noHit(),
-                            hash(stream(r.seed, b + STREAM_MANIFOLD))));
-                    nee_vertex.flags &= ~VERTEX_SKY;
-                    if (RESAMPLE && !sel.sums && !dark) {
-                        sel.glow += finite(pathColor(sky, spectral_weight, wavelength) / density);
-                        dark = true;
-                    }
-                }
-            }
-            if ((b <= last_b || straight) && !dark) {
-                escaped = escape<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain, chain_throughput, b,
-                    ray, throughput, density, prev, nee_vertex, spectral_weight, wavelength, counts, spared, sel);
-            }
-            if (scene.dispersionUsed() && !replay) END_PATH(fail);
-            END_PATH(escaped);
-        }
-        toHit(scene, hit, replay, filling, scatter_in, extinction_in, g_in, weight,
-            select(glowed, float3(0.0f), b >= last_b), spread, density, spectral_weight, wavelength, ray,
-            throughput, width, sel);
     }
     return fail;
 }
