@@ -2850,14 +2850,6 @@ func manifoldSway(X: float4, HELD st: ManifoldStep) -> float {
 [noinline] func manifoldChainStep(k: uint, inout steps: ManifoldStep[MANIFOLD_CHAIN], out duv: float2[MANIFOLD_CHAIN],
     out solvable: bool, swayed: bool) -> float {
     duv = {}; solvable = true;
-    if (k == 1u) {
-        let piv: float4 = float4(steps[0].dC_du.x, steps[0].dC_dv.x, steps[0].dC_du.y, steps[0].dC_dv.y);
-        let d: float = m2Det(piv);
-        solvable = d != 0.0f;
-        if (solvable) duv[0] = m2Apply(m2Inverse(piv), -steps[0].C);
-        if (swayed) steps[0].C.y = manifoldSway(m2Inverse(piv), steps[0]);
-        return (d * steps[0].d1 / steps[0].area) * steps[0].d1;
-    }
     var pivots: float4[MANIFOLD_CHAIN] = {}; var rhs: float2[MANIFOLD_CHAIN] = {};
     var det: float = 1.0f;
     for (var i: uint = 0u; i < k; i++) {
@@ -2869,8 +2861,8 @@ func manifoldSway(X: float4, HELD st: ManifoldStep) -> float {
             r -= m2Apply(ratio, rhs[i - 1u]);
         }
         let d: float = m2Det(pivot);
-        if (d == 0.0f) return 0.0f;
-        solvable = solvable && abs(d) > MANIFOLD_CONDITION * length(pivot.xz) * length(pivot.yw);
+        if (d == 0.0f) { solvable = false; return 0.0f; }
+        if (k > 1u) solvable = solvable && abs(d) > MANIFOLD_CONDITION * length(pivot.xz) * length(pivot.yw);
         pivots[i] = pivot; rhs[i] = r;
         det *= (d * steps[i].d1 / steps[i].area) * steps[i].d1;
     }
@@ -2981,6 +2973,14 @@ func manifoldRadius(HELD st: ManifoldStep) -> float {
     return length(st.p) + length(st.dp_du) + length(st.dp_dv);
 }
 
+[ForceInline] func manifoldNormalAt<S: IScene>(scene: S, vn: float3x3, hit: Hit, d1: float) -> float3 {
+    var n_s: float3 = normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]));
+    if (scene.manifoldNormalUsed()) {
+        let mapped: float3 = scene.manifoldNormal(hit, d1)[0].xyz;
+        n_s = select(n_s, mapped, dot(mapped, mapped) > 0.0f);
+    }
+    return n_s;
+}
 // Recompute shading geometry on one converged hit in registers (never stored in ManifoldStep[])
 func manifoldShade<S: IScene>(scene: S, prev: float3, hit: Hit, next: float3, is_distant: bool, refracting: bool,
     ior: float, outward: float) -> ManifoldShade {
@@ -2988,12 +2988,8 @@ func manifoldShade<S: IScene>(scene: S, prev: float3, hit: Hit, next: float3, is
     let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
     let p: float3 = tri[0] + hit.uv.x * (tri[1] - tri[0]) + hit.uv.y * (tri[2] - tri[0]);
     let n_g: float3 = normalize(cross(tri[1] - tri[0], tri[2] - tri[0])) * outward;
-    var n_s: float3 = normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]));
     let to_x: float3 = prev - p; let d1: float = length(to_x); let v_p: float3 = to_x / d1;
-    if (scene.manifoldNormalUsed()) {
-        let mapped: float3 = scene.manifoldNormal(hit, d1)[0].xyz;
-        n_s = select(n_s, mapped, dot(mapped, mapped) > 0.0f);
-    }
+    let n_s: float3 = manifoldNormalAt(scene, vn, hit, d1);
     let n_dot_v: float = dot(n_s, v_p);
     let n_i: float3 = select(-n_s, n_s, n_dot_v >= 0.0f);
     let eta: float2 = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
@@ -3123,11 +3119,7 @@ func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws:
         // wo by the offset normal m in manifoldEval's frame at p: h(v, wo) = m
         let p: float3 = manifoldPoint(scene, c.hits[i]);
         let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
-        var n_s: float3 = normalize(vn[0] + hit.uv.x * (vn[1] - vn[0]) + hit.uv.y * (vn[2] - vn[0]));
-        if (scene.manifoldNormalUsed()) {
-            let mapped: float3 = scene.manifoldNormal(hit, length(prev - p))[0].xyz;
-            n_s = select(n_s, mapped, dot(mapped, mapped) > 0.0f);
-        }
+        let n_s: float3 = manifoldNormalAt(scene, vn, hit, length(prev - p));
         let v_p: float3 = select(-in_dir, normalize(prev - p), i == 0u); let n_dot_v: float = dot(n_s, v_p);
         let n_i: float3 = select(-n_s, n_s, n_dot_v >= 0.0f);
         let ref_t: float3 = manifoldFrameRef(ref, vn);
@@ -3427,11 +3419,9 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
             if (prob > 0.0f) {
                 let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
                 let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-                if (scene.veiledUsed()) {
-                    var own: Hit = Hit(float2(0.0f), leaf.y, 0u, uint(lamp), 0.0f);
-                    if (!lamp) own.triangle_index = scene.triangleOffset(leaf.y) + leaf.z;
-                    hidden = scene.lightHidden(own);
-                }
+                var tri_idx: uint = UINT_MAX;
+                if (!lamp) tri_idx = scene.triangleOffset(leaf.y) + leaf.z;
+                if (scene.veiledUsed()) hidden = scene.lightHidden(Hit(float2(0.0f), leaf.y, select(tri_idx, 0u, lamp), uint(lamp), 0.0f));
                 // Soft lamp (3): y ~ its sphere, kept iff rayLight(p_k, wo_k) meets its disk
                 if (lamp && (shape == 0u || shape == 3u)) {
                     let light: Light = scene.light(leaf.y);
@@ -3454,8 +3444,6 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
                         L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
                     }
                 } else {
-                    var tri_idx: uint = UINT_MAX;
-                    if (!lamp) tri_idx = scene.triangleOffset(leaf.y) + leaf.z;
                     let t: float3x3 = lightShape(scene, leaf, tri_idx, shape, v.x);
                     let u1: float = random(rng);
                     var uv: float2;
@@ -3508,13 +3496,10 @@ func sampleAim(aim: float4, uv: float2) -> float3 {
 [ForceInline] func samplePhaseAimed<S: IScene>(scene: S, g: float, in_dir: float3, aim: float4, address: uint, out pdf: float,
     out aimed: bool) -> float3 {
     aimed = scene.aimUsed() && aim.w > 0.0f && draw(address, NOISE_AIM).value < scene.aimShare();
-    if (!aimed) {
-        let dir: float3 = samplePhase(g, in_dir, address, pdf);
-        pdf = aimedPdf(scene, aim, pdf, dir);
-        return dir;
-    }
-    let dir: float3 = sampleAim(aim, drawPair(address, NOISE_PHASE_1));
-    pdf = aimedPdf(scene, aim, phaseHG(g, dot(in_dir, dir)), dir);
+    var dir: float3;
+    if (aimed) { dir = sampleAim(aim, drawPair(address, NOISE_PHASE_1)); pdf = phaseHG(g, dot(in_dir, dir)); }
+    else dir = samplePhase(g, in_dir, address, pdf);
+    pdf = aimedPdf(scene, aim, pdf, dir);
     return dir;
 }
 // The slot of BSDF() a lobe is
