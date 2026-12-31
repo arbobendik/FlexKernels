@@ -1,9 +1,195 @@
 #include <stdio.h>
+#include <math.h>
+#include <cmath>
+#include <vector>
 #include <initializer_list>
 #include "pathtracer.cpp"
 
-static Medium outside = {Vector<float, 3>(0.3f, 0.3f, 0.3f), Vector<float, 3>(0.7f, 0.7f, 0.7f)};  // Medium outside all volumes
+using V = Vector<float, 3>;
+static const V ZERO(0, 0, 0), ONE(1, 1, 1);
+static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
+
+static Medium outside = {V(0.3f, 0.3f, 0.3f), V(0.7f, 0.7f, 0.7f)};  // Medium outside all volumes
+static Medium cam_fog = {ZERO, ZERO, 0.0f};
+static uint32_t max_bounces = 4;
+static bool mapped_sky = false;
+struct Ball { V center; float radius; Material mat; bool encloses; Medium vol; };
+static std::vector<Ball> balls;
+
 Medium HookScene_outsideMedium_0(Hit) { return outside; }
+bool fcptMediaUsed() { return true; }
+bool fcptCameraMediaUsed() { return true; }
+bool fcptFogSkyUsed() { return true; }
+bool HookScene_restirUsed_0() { return true; }
+uint32_t HookScene_maxBounces_0() { return max_bounces; }
+Medium HookScene_cameraMedium_0(V, float, Vector<uint32_t, 2>* filling) {
+    *filling = Vector<uint32_t, 2>(0xFFFFFFFFu, 0xFFFFFFFFu);
+    return cam_fog;
+}
+V HookScene_hitPosition_0(Hit hit) {
+    const Ball& b = balls[hit.instance_index];
+    const V on(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x));
+    return b.center + scaled(on, b.radius);
+}
+Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, Hit left, bool, uint32_t = 30, float = 0) {
+    Hit hit = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, max_len};
+    const float near = surface ? 1e-4f : 0.0f;
+    for (unsigned i = 0; i < balls.size(); i++) {
+        const double ox = double(ray.origin.x) - balls[i].center.x, oy = double(ray.origin.y) - balls[i].center.y,
+            oz = double(ray.origin.z) - balls[i].center.z, r = balls[i].radius;
+        const double b = ox * ray.unit_direction.x + oy * ray.unit_direction.y + oz * ray.unit_direction.z,
+            c = (ox * ox + oy * oy + oz * oz) - r * r;
+        if (b * b - c < 0) continue;
+        const bool own = left.instance_index == i;
+        const double s = sqrt(b * b - c);
+        for (const float t : {float(-b - s), float(-b + s)}) {
+            if (!(t > near) || (own && !(t > 1e-4f * balls[i].radius))) continue;
+            if (t < hit.distance) {
+                const V on = ray.origin + scaled(ray.unit_direction, t) - balls[i].center;
+                hit.instance_index = i, hit.distance = t;
+                hit.uv = Vector<float, 2>(acosf(fmaxf(-1, fminf(1, on.z / balls[i].radius))), atan2f(on.y, on.x));
+            }
+            break;
+        }
+    }
+    return hit;
+}
+Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t, V, Vector<float, 2>) {
+    const Ball& b = balls[hit.instance_index];
+    const V n = scaled(origin - b.center, 1.0f / b.radius);
+    return Surface{n, n, 1e-4f, b.mat, false, state, 1.0f, b.encloses, b.vol, 0xFFFFFFFFu};
+}
+V HookScene_env_map_sample_0(V, uint32_t, uint32_t) { return ONE; }
+Vector<uint32_t, 2> HookScene_environmentMapSize_0() { return Vector<uint32_t, 2>(4, 2); }
+Vector<uint32_t, 2> HookScene_environmentCdfSize_0() { return mapped_sky ? Vector<uint32_t, 2>(5, 2) : Vector<uint32_t, 2>(1, 1); }
+Vector<float, 4> HookScene_environmentCdf_0(Vector<uint32_t, 2> cell) {
+    return cell.x == 4 ? Vector<float, 4>((cell.y + 1) / 2.0f, 0.5f, 0, 0) : Vector<float, 4>((cell.x + 1) / 4.0f, 0.25f, 0, 0);
+}
+V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, Vector<uint32_t, 2>, uint32_t, uint32_t, uint32_t,
+    bool surface, float, float, Hit left, Hit) {
+    const Hit first = HookScene_traverseInstanceBVH_0(ray, false, l, surface, left, false);
+    const float inside = first.instance_index == 0xFFFFFFFFu ? 0.0f : fminf(first.distance, l);
+    for (float along = 0;; surface = true, left = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0}) {
+        const Hit h = HookScene_traverseInstanceBVH_0(ray, false, l - along, surface, left, false);
+        if (h.instance_index == 0xFFFFFFFFu) break;
+        const Material& m = balls[h.instance_index].mat;
+        if (!(m.transmission == 1 && m.ior == 1)) return ZERO;
+        along += h.distance, ray.origin = ray.origin + scaled(ray.unit_direction, h.distance);
+    }
+    return V(expf(-extinction.x * inside), expf(-extinction.y * inside), expf(-extinction.z * inside));
+}
+
+static int testFogSuffixReplay() {
+    const Material diffuse = {scaled(ONE, 0.8f), ZERO, 1, 0, 0, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    const Material clear = {ONE, ZERO, 0, 0, 1, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    const V cam(0, 0, 1), down(0, 0, -1);
+    int failed = 0;
+    auto makeDomain = [&]() {
+        const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, down}, true, 1e30f, false,
+            {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0}, false);
+        return Domain{cam, cam + scaled(down, h.distance), h, 0.0f};
+    };
+    auto buildScene = [&](bool enclosed, uint32_t mb, bool mapped, Medium fog) {
+        balls.clear();
+        balls.push_back({V(0, 0, -2), 2.0f, diffuse, false, {ZERO, ZERO, 0}});
+        balls.push_back({V(1.5f, 0, 0.3f), 1.0f, diffuse, false, {ZERO, ZERO, 0}});
+        if (enclosed) {
+            // Clear fog cloud outside the camera/floor/wall pair: x_k forms in air, suffix enters and exits cloud
+            balls.push_back({V(-1.2f, 0, 1.5f), 1.6f, clear, true, fog});
+            cam_fog = {ZERO, ZERO, 0}, outside = {ZERO, ZERO, 0};
+        } else {
+            // Clear air bubble around floor/wall opening into world fog with a backdrop sphere
+            balls.push_back({V(-4.0f, 0, 1.0f), 2.0f, diffuse, false, {ZERO, ZERO, 0}});
+            balls.push_back({ZERO, 2.2f, clear, true, {ZERO, ZERO, 0}});
+            cam_fog = {ZERO, ZERO, 0}, outside = fog;
+        }
+        max_bounces = mb, mapped_sky = mapped;
+    };
+    auto runSelf = [&](const char* label, bool enclosed, uint32_t mb, bool mapped, Medium fog) {
+        buildScene(enclosed, mb, mapped, fog);
+        const Domain dom = makeDomain();
+        int rc_total = 0, rc_dropped = 0, rc_mismatch = 0, env_past_k = 0, env_past_mb = 0;
+        const int N = 4096;
+        for (int i = 0; i < N; i++) {
+            Reservoir seed_r = {}; seed_r.seed = hash(100000u + uint32_t(i));
+            Selection sel = {}; sel.random_state = hash(200000u + uint32_t(i));
+            walk_hook(dom, seed_r, false, 1.0f, &sel);
+            if (!(sel.w_sum > 0.0f)) continue;
+            const Reservoir r = sel.r;
+            const uint32_t rc = (r.path >> 10) & 3u;
+            const uint32_t k = (r.path >> 5) & 31u;
+            const uint32_t end = r.path & 31u;
+            const uint32_t end_type = (r.path >> 12) & 7u;
+            if (rc != 1u) continue;
+            rc_total++;
+            if (end_type == 3u && end > k) env_past_k++;
+            if (end_type == 3u && end > mb) env_past_mb++;
+            Selection rsel = {}; rsel.r = r;
+            const Shift s = walk_hook(dom, r, true, 1.0f, &rsel);
+            if (!(s.jac > 0.0f) || !(s.f.x + s.f.y + s.f.z > 0.0f)) rc_dropped++;
+            else if (fabsf(s.f.x - r.f.x) > 1e-3f * fmaxf(1.0f, r.f.x)
+                || !std::isfinite(rsel.r.radiance.x)) rc_mismatch++;
+        }
+        const bool ok = rc_total > 100 && env_past_k > 20 && (!enclosed || env_past_mb > 10)
+            && rc_dropped == 0 && rc_mismatch == 0;
+        failed += !ok;
+        printf("fog full_suffix %s: %d/%d replayed (%d dropped, %d off, env>k=%d, env>mb=%d)%s\n",
+            label, rc_total - rc_dropped, rc_total, rc_dropped, rc_mismatch, env_past_k, env_past_mb,
+            ok ? "" : "  FAILED");
+    };
+    runSelf("open fog (cause 1)", false, 3, false, {V(0.8f, 0.8f, 0.8f), V(0.9f, 0.9f, 0.9f), 0.2f});
+    runSelf("open fog mapped sky", false, 3, true, {V(0.8f, 0.8f, 0.8f), V(0.9f, 0.9f, 0.9f), 0.2f});
+    runSelf("clear shell (cause 2)", true, 2, false, {V(0.8f, 0.8f, 0.8f), V(0.9f, 0.9f, 0.9f), 0.2f});
+    runSelf("clear shell mapped sky", true, 3, true, {V(0.8f, 0.8f, 0.8f), V(0.9f, 0.9f, 0.9f), 0.2f});
+    // Animated fog pairwise temporal MIS: changing scatter, extinction, and phase g between frames
+    for (const bool enclosed : {false, true}) {
+        const Medium fog0 = {V(0.4f, 0.4f, 0.4f), V(0.5f, 0.5f, 0.5f), 0.3f};
+        const Medium fog1 = {V(1.1f, 1.1f, 1.1f), V(1.3f, 1.3f, 1.3f), -0.2f};
+        const uint32_t mb = enclosed ? 2u : 3u;
+        auto setFog = [&](Medium fog) { buildScene(enclosed, mb, false, fog); };
+        setFog(fog0);
+        const Domain dom = makeDomain();
+        const int N = 16384;
+        double ref_sum = 0, mis_sum = 0, diff_sum = 0, diff2_sum = 0;
+        int rc_kept = 0, bad_rad = 0;
+        for (int i = 0; i < N; i++) {
+            setFog(fog0);
+            Reservoir s0 = {}; s0.seed = hash(300000u + uint32_t(i));
+            Selection sel0 = {}; sel0.random_state = hash(400000u + uint32_t(i));
+            walk_hook(dom, s0, false, 1.0f, &sel0);
+            Reservoir r0 = sel0.r;
+            if (sel0.w_sum > 0.0f && r0.f.x > 0.0f) r0.w = sel0.w_sum / r0.f.x;
+            setFog(fog1);
+            Reservoir s1 = {}; s1.seed = hash(500000u + uint32_t(i));
+            Selection sel1 = {}; sel1.random_state = hash(600000u + uint32_t(i));
+            walk_hook(dom, s1, false, 1.0f, &sel1);
+            Reservoir r1 = sel1.r;
+            if (sel1.w_sum > 0.0f && r1.f.x > 0.0f) r1.w = sel1.w_sum / r1.f.x;
+            Selection sh01_sel = {}; sh01_sel.r = r0;
+            const Shift s01 = r0.w > 0.0f ? walk_hook(dom, r0, true, 1.0f, &sh01_sel) : Shift{};
+            if (s01.f.x > 0.0f) {
+                if (((r0.path >> 10) & 3u) == 1u) rc_kept++;
+                if (!std::isfinite(sh01_sel.r.radiance.x)) bad_rad++;
+            }
+            setFog(fog0);
+            Selection sh10_sel = {}; sh10_sel.r = r1;
+            const Shift s10 = r1.w > 0.0f ? walk_hook(dom, r1, true, 1.0f, &sh10_sel) : Shift{};
+            const double ref = r1.w > 0.0f ? double(r1.w) * r1.f.x : 0.0;
+            const double m_prev = s01.f.x > 0.0f ? double(r0.w) * s01.f.x * r0.f.x / (r0.f.x + s01.f.x) : 0.0;
+            const double m_curr = r1.w > 0.0f ? double(r1.w) * r1.f.x * (s10.f.x > 0.0f ? r1.f.x / (r1.f.x + s10.f.x) : 1.0) : 0.0;
+            const double mis = m_prev + m_curr;
+            const double d = mis - ref;
+            ref_sum += ref, mis_sum += mis, diff_sum += d, diff2_sum += d * d;
+        }
+        const double ref_mean = ref_sum / N, mis_mean = mis_sum / N, off = diff_sum / N;
+        const double se = sqrt(fmax(0.0, diff2_sum / N - off * off) / N);
+        const bool ok = rc_kept > 300 && bad_rad == 0 && fabs(off) < 4 * se;
+        failed += !ok;
+        printf("fog full_suffix animated MIS (%s): ref %.5f, mis %.5f, off %+.5f +- %.5f (rc_kept=%d, bad_rad=%d)%s\n",
+            enclosed ? "clear shell" : "open fog", ref_mean, mis_mean, off, se, rc_kept, bad_rad, ok ? "" : "  FAILED");
+    }
+    return failed;
+}
 
 int main() {
     using V = Vector<float, 3>;
@@ -53,5 +239,6 @@ int main() {
         }
     printf("media: %d of %d sides left into differ from flex-cuda-pt's, %d of 32 faces rebuilt wrong%s\n", differ,
         cases, turns, differ || turns ? "  FAILED" : "");
-    return differ != 0 || turns != 0;
+    const int suffix_failed = testFogSuffixReplay();
+    return differ != 0 || turns != 0 || suffix_failed != 0;
 }
