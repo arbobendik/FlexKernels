@@ -2967,35 +2967,40 @@ func hairPoles(record: float4[3], p: uint, w: float, a: float, in_angle: float) 
 [ForceInline] func hairDiff<S: IScene>(scene: S, record: float4[3], image: uint, x: float, y: float) -> float4 {
     return hairSums(scene, record, image, x + 1.5f, y) - hairSums(scene, record, image, x + 0.5f, y);
 }
-[ForceInline] func hairWidth(record: float4[3], p: uint) -> float { return record[0].x * select(1.0f, record[0].y, p == 0u); }
+[ForceInline] func hairWidth(record: float4[3], p: uint) -> float {
+    return record[0].x * select(1.0f, record[0].y, p == 0u) * HAIR_WIDTHS[p];
+}
+[ForceInline] func hairInAngle(record: float4[3], o: float) -> float {
+    return PI * (0.5f - o / max(record[1].x - 1.0f, 1.0f));
+}
 [ForceInline] func hairColY(o: float, channel: float) -> float { return o * 16.0f + saturate(channel) * 15.0f + 0.5f; }
 [ForceInline] func hairSliceS(in_dir: float3, t: float3, no: float) -> float {
     return clamp((asin(clamp(- dot(in_dir, t), -1.0f, 1.0f)) / PI + 0.5f) * (no - 1.0f), 0.0f, no - 1.0f);
+}
+[ForceInline] func hairPoleSpan<S: IScene>(scene: S, record: float4[3], p: uint, o: float, in_angle: float,
+    out w: float, out a: float, out pole: float2) -> float2 {
+    w = hairWidth(record, p); a = asinh(PI / w);
+    pole = hairPoles(record, p, w, a, in_angle);
+    let low: float = hairSums(scene, record, 0u, pole.x + 0.5f, o + 0.5f)[p];
+    return float2(low, hairSums(scene, record, 0u, pole.y + 0.5f, o + 0.5f)[p] - low);
 }
 // Baked hair at slice o in that slice's own pole coordinates: per lobe its weight times the binned row and column
 // densities, normalized over the slice's pole span so f and density share exact support; lobe R tinted by Specular Tint
 func hairSlice<S: IScene>(scene: S, record: float4[3], o: float, out_angle: float, x: float, u: float3, tint: float3)
     -> float4 {
-    let no: float = record[1].x;
-    let nt: float = record[1].y;
-    let np: float = record[1].z;
-    let in_angle: float = PI * (0.5f - o / max(no - 1.0f, 1.0f));
+    let nt: float = record[1].y; let np: float = record[1].z;
+    let in_angle: float = hairInAngle(record, o);
     let c: float = min(floor(x), np - 1.0f);
-    var n: float4[3];
-    var total: float4 = float4(0.0f);
+    var n: float4[3]; var total: float4 = float4(0.0f);
     for (var k: uint = 0u; k < 3u; k++) {
         let level: float = hairColY(o, u[k]);
         n[k] = hairDiff(scene, record, 1u, c, level);
         total = total + hairSums(scene, record, 1u, np + 0.5f, level);
     }
-    var all: float4 = float4(0.0f);
-    var m_lobe: float4 = float4(0.0f);
+    var all: float4 = float4(0.0f); var m_lobe: float4 = float4(0.0f);
     for (var p: uint = 0u; p < 4u; p++) {
-        let w: float = hairWidth(record, p) * HAIR_WIDTHS[p];
-        let a: float = asinh(PI / w);
-        let pole: float2 = hairPoles(record, p, w, a, in_angle);
-        let span: float = hairSums(scene, record, 0u, pole.y + 0.5f, o + 0.5f)[p]
-            - hairSums(scene, record, 0u, pole.x + 0.5f, o + 0.5f)[p];
+        var w: float; var a: float; var pole: float2;
+        let span: float = hairPoleSpan(scene, record, p, o, in_angle, w, a, pole).y;
         if (span > 1e-30f) {
             all[p] = record[2][p];
             let y: float = clamp((asinh((out_angle - in_angle - HAIR_TILTS[p] * record[0].z) / w) / a + 1.0f) * 0.5f * nt, pole.x, pole.y);
@@ -3005,8 +3010,7 @@ func hairSlice<S: IScene>(scene: S, record: float4[3], o: float, out_angle: floa
         }
     }
     let norm: float = max(dot(all, total), 1e-30f);
-    var f: float3 = float3(0.0f);
-    var density: float = 0.0f;
+    var f: float3 = float3(0.0f); var density: float = 0.0f;
     for (var p: uint = 0u; p < 4u; p++) {
         f = f + m_lobe[p] * float3(n[0][p], n[1][p], n[2][p]) * select(float3(1.0f), tint, p == 0u);
         density += m_lobe[p] * (n[0][p] + n[1][p] + n[2][p]) / norm;
@@ -3016,11 +3020,9 @@ func hairSlice<S: IScene>(scene: S, record: float4[3], o: float, out_angle: floa
 // f cos toward out_dir and its density, blended between the slices about the viewer's angle
 func connectBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: float3, in_dir: float3,
     out_dir: float3) -> SampleBSDF {
-    let t: float3 = normalize(hair);
-    let record: float4[3] = hairLevel(scene, hair);
+    let t: float3 = normalize(hair); let record: float4[3] = hairLevel(scene, hair);
     // Its slices even in the viewer's angle from pole to pole
-    let s: float = hairSliceS(in_dir, t, record[1].x);
-    let o: float = min(floor(s), record[1].x - 2.0f);
+    let s: float = hairSliceS(in_dir, t, record[1].x); let o: float = min(floor(s), record[1].x - 2.0f);
     let out_angle: float = asin(clamp(dot(out_dir, t), -1.0f, 1.0f));
     let x: float = hairColumn(in_dir, t, out_dir, uint(record[1].z));
     let cosine: float = max(length(cross(out_dir, t)), BIAS); // cos theta, off 0 along the fiber by BIAS
@@ -3033,38 +3035,27 @@ func connectBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: f
 // Direction sampled by slice, lobe, row and column, each in the chosen slice's own pole coordinates
 func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: float3, in_dir: float3,
     state: uint) -> SampleBSDF {
-    let t: float3 = normalize(hair);
-    let record: float4[3] = hairLevel(scene, hair);
-    let nt: float = record[1].y;
-    let np: float = record[1].z;
-    let s: float = hairSliceS(in_dir, t, record[1].x);
-    let base: float = min(floor(s), record[1].x - 2.0f);
+    let t: float3 = normalize(hair); let record: float4[3] = hairLevel(scene, hair);
+    let nt: float = record[1].y; let np: float = record[1].z;
+    let s: float = hairSliceS(in_dir, t, record[1].x); let base: float = min(floor(s), record[1].x - 2.0f);
     var r: Random = pcg(state);
     let o: float = base + float(r.value < s - base);
-    let in_angle: float = PI * (0.5f - o / max(record[1].x - 1.0f, 1.0f));
-    var poles: float2[4];
-    var row_low: float4;
-    var row_span: float4;
-    var all: float4;
+    let in_angle: float = hairInAngle(record, o);
+    var poles: float2[4]; var row_low: float4; var row_span: float4; var all: float4;
     for (var i: uint = 0u; i < 4u; i++) {
-        let wi: float = hairWidth(record, i) * HAIR_WIDTHS[i];
-        poles[i] = hairPoles(record, i, wi, asinh(PI / wi), in_angle);
-        row_low[i] = hairSums(scene, record, 0u, poles[i].x + 0.5f, o + 0.5f)[i];
-        row_span[i] = max(hairSums(scene, record, 0u, poles[i].y + 0.5f, o + 0.5f)[i] - row_low[i], 0.0f);
+        var wi: float; var ai: float;
+        let ls: float2 = hairPoleSpan(scene, record, i, o, in_angle, wi, ai, poles[i]);
+        row_low[i] = ls.x; row_span[i] = max(ls.y, 0.0f);
         all[i] = select(0.0f, record[2][i], row_span[i] > 1e-30f);
     }
-    var n: float4[3];
-    var mass: float4 = float4(0.0f);
+    var n: float4[3]; var mass: float4 = float4(0.0f);
     for (var k: uint = 0u; k < 3u; k++) {
         n[k] = all * hairSums(scene, record, 1u, np + 0.5f, hairColY(o, albedo[k]));
         mass = mass + n[k];
     }
-    let total_mass: float = mass.x + mass.y + mass.z + mass.w;
+    let total_mass: float = dot(mass, float4(1.0f));
     if (!(total_mass > 0.0f)) return SampleBSDF(float3(0.0f), float3(0.0f), r.state, false, LOBE_REFLECT, 0.0f);
-    r = pcg(r.state);
-    var q: float = r.value * total_mass;
-    var p: uint = 0u;
-    var k: uint = 0u;
+    r = pcg(r.state); var q: float = r.value * total_mass; var p: uint = 0u; var k: uint = 0u;
     for (; p < 3u && q >= mass[p]; p++) q -= mass[p];
     r = pcg(r.state);
     for (q = r.value * mass[p]; k < 2u && q >= n[k][p]; k++) q -= n[k][p];
@@ -3074,13 +3065,10 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
     let row: uint = hairSearch(scene, record, 0u, o + 0.5f, p, row_q, uint(nt));
     let s0: float = hairSums(scene, record, 0u, float(row) + 0.5f, o + 0.5f)[p];
     let y: float = clamp(float(row) + (row_q - s0) / max(hairSums(scene, record, 0u, float(row) + 1.5f, o + 0.5f)[p] - s0, 1e-30f), poles[p].x, poles[p].y);
-    r = pcg(r.state);
-    r = pcg(r.state);
+    r = pcg(pcg(r.state).state);
     var x: float = float(hairSearch(scene, record, 1u, hairColY(o, albedo[k]), p, r.value * n[k][p] / max(all[p], 1e-30f), uint(np)));
-    r = pcg(r.state);
-    x += r.value;
-    let v_loc: float3 = worldToTangent(in_dir, t);
-    let width: float = hairWidth(record, p) * HAIR_WIDTHS[p];
+    r = pcg(r.state); x += r.value;
+    let v_loc: float3 = worldToTangent(in_dir, t); let width: float = hairWidth(record, p);
     let theta: float = clamp(in_angle + HAIR_TILTS[p] * record[0].z + width * sinh((y * 2.0f / nt - 1.0f) * asinh(PI / width)), -0.5f * PI, 0.5f * PI);
     let phi: float = x * 2.0f * PI / np - PI + atan2(- v_loc.z, LEAST_NORMAL - v_loc.x);
     var sampled: SampleBSDF = connectBakedHair(scene, hair, albedo, tint, in_dir, tangentToWorld(float3(cos(theta) * cos(phi), sin(theta), cos(theta) * sin(phi)), t));
