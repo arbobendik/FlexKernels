@@ -1979,32 +1979,26 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
 [ForceInline] func reliefSeen(in_dir: float3, l: float3, m: float3, material: Material, eta: float2, beyond: bool, past: bool,
     facets: Facets, state: uint, throughput: float3, over: float, hidden: uint, toward: Toward, inout lit: float3x3) {
     let density: float = toward.density / over;
-    var d_out: float3 = float3(0.0f);
-    var g_out: float3 = float3(0.0f);
-    var t_out: float3 = float3(0.0f);
+    let w: float3 = throughput * select(over, 1.0f, toward.sky);
     var terms: float3[6];
     var pdfs: float[6];
     BSDF(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, terms, pdfs);
     let metal: bool = diffuseLobe(material) == LOBE_METAL;
     let bent: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
     if (bouncesOn(material, eta.x, eta.y) && ((hidden >> (bent / 6u)) & 1u) == 0u) {
-        let g_lit: float3 = throughput * glassToward(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, density,
+        let g_lit: float3 = w * glassToward(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, density,
             toward.competing && metAlso(hidden >> 4u, bent), toward.sky);
-        if (past) t_out += g_lit;
-        else g_out += g_lit;
+        if (past) lit[2] += g_lit;
+        else lit[1] += g_lit;
     }
     for (var k: uint = 0u; k < 6u; k++) {
         let kind: uint = select(bent, BOUNCE_DIFFUSE, !past && (k == 3u || k == 4u || (k == 0u && !metal)));
         if (!(pdfs[k] > 0.0f) || ((hidden >> (kind / 6u)) & 1u) != 0u) continue;
-        let add: float3 = throughput * terms[k] * (pdfs[k] / misDiv(pdfs[k], density, toward.competing && metAlso(hidden >> 4u, kind), toward.sky));
-        if (kind == BOUNCE_DIFFUSE) d_out += add;
-        else if (kind == BOUNCE_GLOSSY) g_out += add;
-        else t_out += add;
+        let add: float3 = w * terms[k] * (pdfs[k] / misDiv(pdfs[k], density, toward.competing && metAlso(hidden >> 4u, kind), toward.sky));
+        if (kind == BOUNCE_DIFFUSE) lit[0] += add;
+        else if (kind == BOUNCE_GLOSSY) lit[1] += add;
+        else lit[2] += add;
     }
-    let s: float = select(over, 1.0f, toward.sky);
-    lit[0] += d_out * s;
-    lit[1] += g_out * s;
-    lit[2] += t_out * s;
 }
 
 // A ray off a groove that its other side stops, bounced on until it leaves, and what each bounce sends toward light samples
@@ -2025,7 +2019,6 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
         if (!reliefNext(passes, m, G, height, state, ray, out_side, crossed, i)) return ray;
         var material: Material = surface.material;
-        var eta: float2 = wavelengthEta(surface.material, - out_side * dot(m, ray.unit_direction), wavelength);
         var facets: Facets;
         var throughput: float3 = ray.throughput;
         if (mixed) {
@@ -2033,9 +2026,9 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 surfaceClosureCount(surface), wavelength, state);
             material = picked.material;
             facets = picked.facets;
-            eta = wavelengthEta(material, - out_side * dot(m, ray.unit_direction), wavelength);
             throughput *= picked.total;
         } else facets = pathFacets(ray.unit_direction, m, material, state, wavelength);
+        let eta: float2 = wavelengthEta(material, - out_side * dot(m, ray.unit_direction), wavelength);
         [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
             let beyond: bool = passes && dot(m, to[k].l) < 0.0f;
             let side: float = select(1.0f, -1.0f, beyond);
