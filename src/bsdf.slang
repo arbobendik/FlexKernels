@@ -1380,23 +1380,59 @@ static const float TIR_GL4_W[4] = {0.1739274226f, 0.3260725774f, 0.3260725774f, 
 // BSDF = K * p(v) * p(l) / (u(v) * u(l)), where u(w) = integral K(w, l) * p(l) / u(l) * n_dot_l dl is the Sinkhorn fixed
 // point solved in registers on METAL_N[4] from the tabulated round-metal transition rows METAL_K, with an azimuthal
 // contrast factor for brushed anisotropy
-static const float METAL_N[4] = {0.04f, 0.22f, 0.55f, 0.96f};
-static const float METAL_R[7] = {0.0f, 0.10f, 0.20f, 0.30f, 0.45f, 0.70f, 1.0f};
-static const float METAL_K[112] = {
-    1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
-    0.90077f, 0.08758f, 0.00893f, 0.00272f, 0.04461f, 0.92245f, 0.03219f, 0.00075f,
-    0.00021f, 0.02392f, 0.95592f, 0.01995f, 0.00004f, 0.00013f, 0.00842f, 0.99141f,
-    0.52510f, 0.34846f, 0.09499f, 0.03145f, 0.11089f, 0.74262f, 0.13438f, 0.01211f,
-    0.00289f, 0.08213f, 0.84055f, 0.07443f, 0.00062f, 0.00262f, 0.04319f, 0.95356f,
-    0.22124f, 0.43804f, 0.24887f, 0.09185f, 0.11290f, 0.55292f, 0.27951f, 0.05467f,
-    0.00980f, 0.14209f, 0.69920f, 0.14891f, 0.00249f, 0.01154f, 0.11104f, 0.87493f,
-    0.07622f, 0.31310f, 0.40693f, 0.20375f, 0.05778f, 0.32344f, 0.43583f, 0.18295f,
-    0.02053f, 0.17614f, 0.53771f, 0.26562f, 0.00728f, 0.04442f, 0.24714f, 0.70116f,
-    0.05271f, 0.20559f, 0.42200f, 0.31971f, 0.03080f, 0.18020f, 0.43813f, 0.35087f,
-    0.02073f, 0.14787f, 0.43947f, 0.39194f, 0.01440f, 0.10993f, 0.39978f, 0.47590f,
-    0.07907f, 0.23839f, 0.39857f, 0.28397f, 0.03485f, 0.17934f, 0.42549f, 0.36032f,
-    0.01978f, 0.13970f, 0.42860f, 0.41192f, 0.01402f, 0.12017f, 0.42522f, 0.44059f
+static const float4 METAL_N = float4(0.04f, 0.22f, 0.55f, 0.96f);
+struct MetalK {
+    float4 k0;
+    float4 k1;
+    float4 k2;
+    float4 k3;
 };
+TABLED() func metalK(idx: uint) -> MetalK {
+    switch (idx) {
+    case 0u:
+        return MetalK(
+            float4(1.0f, 0.0f, 0.0f, 0.0f),
+            float4(0.0f, 1.0f, 0.0f, 0.0f),
+            float4(0.0f, 0.0f, 1.0f, 0.0f),
+            float4(0.0f, 0.0f, 0.0f, 1.0f));
+    case 1u:
+        return MetalK(
+            float4(0.90077f, 0.08758f, 0.00893f, 0.00272f),
+            float4(0.04461f, 0.92245f, 0.03219f, 0.00075f),
+            float4(0.00021f, 0.02392f, 0.95592f, 0.01995f),
+            float4(0.00004f, 0.00013f, 0.00842f, 0.99141f));
+    case 2u:
+        return MetalK(
+            float4(0.52510f, 0.34846f, 0.09499f, 0.03145f),
+            float4(0.11089f, 0.74262f, 0.13438f, 0.01211f),
+            float4(0.00289f, 0.08213f, 0.84055f, 0.07443f),
+            float4(0.00062f, 0.00262f, 0.04319f, 0.95356f));
+    case 3u:
+        return MetalK(
+            float4(0.22124f, 0.43804f, 0.24887f, 0.09185f),
+            float4(0.11290f, 0.55292f, 0.27951f, 0.05467f),
+            float4(0.00980f, 0.14209f, 0.69920f, 0.14891f),
+            float4(0.00249f, 0.01154f, 0.11104f, 0.87493f));
+    case 4u:
+        return MetalK(
+            float4(0.07622f, 0.31310f, 0.40693f, 0.20375f),
+            float4(0.05778f, 0.32344f, 0.43583f, 0.18295f),
+            float4(0.02053f, 0.17614f, 0.53771f, 0.26562f),
+            float4(0.00728f, 0.04442f, 0.24714f, 0.70116f));
+    case 5u:
+        return MetalK(
+            float4(0.05271f, 0.20559f, 0.42200f, 0.31971f),
+            float4(0.03080f, 0.18020f, 0.43813f, 0.35087f),
+            float4(0.02073f, 0.14787f, 0.43947f, 0.39194f),
+            float4(0.01440f, 0.10993f, 0.39978f, 0.47590f));
+    default:
+        return MetalK(
+            float4(0.07907f, 0.23839f, 0.39857f, 0.28397f),
+            float4(0.03485f, 0.17934f, 0.42549f, 0.36032f),
+            float4(0.01978f, 0.13970f, 0.42860f, 0.41192f),
+            float4(0.01402f, 0.12017f, 0.42522f, 0.44059f));
+    }
+}
 // 28-point rank-1 lattice Dupuy-Benyoub VNDF quadrature of anisotropic gloss directional albedo E (abs(z) for two-sided translucent)
 func glossAnisoReturn(w_loc: float3, alphas: float2, r: float) -> float {
     let w_abs: float3 = float3(w_loc.x, w_loc.y, abs(w_loc.z));
@@ -1433,31 +1469,28 @@ func glossAnisoReturn(w_loc: float3, alphas: float2, r: float) -> float {
     return sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f;
 }
 [ForceInline] func metalHat4(mu: float, out t: float) -> uint {
-    var k: uint = 0u;
-    if (mu >= METAL_N[1]) k = 1u;
-    if (mu >= METAL_N[2]) k = 2u;
-    t = saturate((mu - METAL_N[k]) / (METAL_N[k + 1u] - METAL_N[k]));
-    return k;
+    if (mu >= METAL_N.z) { t = saturate((mu - METAL_N.z) / (METAL_N.w - METAL_N.z)); return 2u; }
+    if (mu >= METAL_N.y) { t = saturate((mu - METAL_N.y) / (METAL_N.z - METAL_N.y)); return 1u; }
+    t = saturate((mu - METAL_N.x) / (METAL_N.y - METAL_N.x));
+    return 0u;
 }
 func metalKernel(r: float, out k0: float4, out k1: float4, out k2: float4, out k3: float4) {
     let rc: float = clamp(r, 0.0f, 1.0f);
     var idx: uint = 0u;
-    if (rc >= METAL_R[1]) idx = 1u;
-    if (rc >= METAL_R[2]) idx = 2u;
-    if (rc >= METAL_R[3]) idx = 3u;
-    if (rc >= METAL_R[4]) idx = 4u;
-    if (rc >= METAL_R[5]) idx = 5u;
-    let rt: float = saturate((rc - METAL_R[idx]) / (METAL_R[idx + 1u] - METAL_R[idx]));
-    let o0: uint = idx * 16u;
-    let o1: uint = o0 + 16u;
-    k0 = lerp(float4(METAL_K[o0], METAL_K[o0 + 1u], METAL_K[o0 + 2u], METAL_K[o0 + 3u]),
-        float4(METAL_K[o1], METAL_K[o1 + 1u], METAL_K[o1 + 2u], METAL_K[o1 + 3u]), rt);
-    k1 = lerp(float4(METAL_K[o0 + 4u], METAL_K[o0 + 5u], METAL_K[o0 + 6u], METAL_K[o0 + 7u]),
-        float4(METAL_K[o1 + 4u], METAL_K[o1 + 5u], METAL_K[o1 + 6u], METAL_K[o1 + 7u]), rt);
-    k2 = lerp(float4(METAL_K[o0 + 8u], METAL_K[o0 + 9u], METAL_K[o0 + 10u], METAL_K[o0 + 11u]),
-        float4(METAL_K[o1 + 8u], METAL_K[o1 + 9u], METAL_K[o1 + 10u], METAL_K[o1 + 11u]), rt);
-    k3 = lerp(float4(METAL_K[o0 + 12u], METAL_K[o0 + 13u], METAL_K[o0 + 14u], METAL_K[o0 + 15u]),
-        float4(METAL_K[o1 + 12u], METAL_K[o1 + 13u], METAL_K[o1 + 14u], METAL_K[o1 + 15u]), rt);
+    var r0: float = 0.0f;
+    var r1: float = 0.10f;
+    if (rc >= 0.70f) { idx = 5u; r0 = 0.70f; r1 = 1.0f; }
+    else if (rc >= 0.45f) { idx = 4u; r0 = 0.45f; r1 = 0.70f; }
+    else if (rc >= 0.30f) { idx = 3u; r0 = 0.30f; r1 = 0.45f; }
+    else if (rc >= 0.20f) { idx = 2u; r0 = 0.20f; r1 = 0.30f; }
+    else if (rc >= 0.10f) { idx = 1u; r0 = 0.10f; r1 = 0.20f; }
+    let rt: float = saturate((rc - r0) / (r1 - r0));
+    let m0: MetalK = metalK(idx);
+    let m1: MetalK = metalK(idx + 1u);
+    k0 = lerp(m0.k0, m1.k0, rt);
+    k1 = lerp(m0.k1, m1.k1, rt);
+    k2 = lerp(m0.k2, m1.k2, rt);
+    k3 = lerp(m0.k3, m1.k3, rt);
 }
 func metalResidual(s: float, a_n: float4, k0: float4, k1: float4, k2: float4, k3: float4) -> float4 {
     let p: float4 = max(float4(1.0f) - s * a_n, float4(LEAST_NORMAL));
@@ -1534,7 +1567,8 @@ func metalResidual(s: float, a_n: float4, k0: float4, k1: float4, k2: float4, k3
     metalKernel(select(material.roughness, sqrt(max(al.x, al.y)), aniso), k0, k1, k2, k3);
     var a_n: float4 = float4(0.0f);
     for (var i: uint = 0u; i < 4u; i++) {
-        let ai: float = sheenAlbedo(METAL_N[i], row);
+        let node: float = select(select(METAL_N.x, METAL_N.y, i == 1u), select(METAL_N.z, METAL_N.w, i == 3u), i >= 2u);
+        let ai: float = sheenAlbedo(node, row);
         if (i == 0u) a_n.x = ai; else if (i == 1u) a_n.y = ai; else if (i == 2u) a_n.z = ai; else a_n.w = ai;
     }
     let mv: float = clamp(dot(n_i, v), 0.0f, 1.0f);
