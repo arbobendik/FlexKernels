@@ -1292,6 +1292,24 @@ func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir
     return true;
 }
 
+// Pass-through step for lamps, skipped surfaces, and IOR-1 straight passes
+[ForceInline] func bdptLightPass(count: uint, count_it: bool, inout counts: uint, limits: uint, p: float3, hit: Hit,
+    hit_surface: bool, inout ray: Ray, inout left: Hit, inout on_surface: bool) -> bool {
+    if (count_it) counts = counted(counts, BOUNCE_TRANSPARENT);
+    if (count > 0u && !withinLimits(counts, limits)) return false;
+    // From no margin, as a wall may stand right behind it
+    ray.origin = p;
+    left = hit;
+    on_surface = hit_surface;
+    return true;
+}
+[ForceInline] func bdptCameraPass<S: IScene>(scene: S, prev_delta: bool, inout counts: uint, limits: uint, ray: Ray,
+    skip_surface: bool, inout hit: Hit, viewed: bool, gone: float, inout finished: bool) {
+    if (bdptPassed(prev_delta, counts, limits)) { finished = true; return; }
+    counts = counted(counts, BOUNCE_TRANSPARENT);
+    hit = scene.traverseInstanceBVH(ray, true, POW32, skip_surface, hit, viewed, KIND_CAMERA, gone);
+}
+
 // The light subpath of a camera sample: its vertices y_1 .. into lights, then each traced to the camera; their count,
 // up to last - 1 past y_0 (paths of k = s + t - 1 <= last edges, t >= 1) and up to y_(L + 1) of the scene's most light
 // bounces L. Its throughput in three colours, its
@@ -1448,13 +1466,8 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         if (scene.lampsUsed() && hit.is_point_light == 1u) {
             // Lamps occlude nothing, passed through as the path tracer's rays pass them, a transparent pass from y_1 on
             // but the one it starts in
-            if (count > 0u || hit.instance_index != emitter.instance_index || emitter.is_point_light == 0u)
-                counts = counted(counts, BOUNCE_TRANSPARENT);
-            if (count > 0u && !withinLimits(counts, limits)) break;
-            // From no margin, as a wall may stand right behind it
-            ray.origin = p;
-            left = hit;
-            on_surface = false;
+            let count_it: bool = count > 0u || hit.instance_index != emitter.instance_index || emitter.is_point_light == 0u;
+            if (!bdptLightPass(count, count_it, counts, limits, p, hit, false, ray, left, on_surface)) break;
             continue;
         }
         surface = scene.surfaceAtPath(hit, prev_p, state, 0.0f, 1u, LOBE_NONE | LOBE_LIGHT,
@@ -1462,11 +1475,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         if (fullTarget() && surfaceCoverage(surface) < 1.0f) uncovered(surface, draw(state, NOISE_COVERAGE).value);
         if (surface.skip) {
             // No surface to its shader: a transparent pass, as the path tracer's
-            counts = counted(counts, BOUNCE_TRANSPARENT);
-            if (count > 0u && !withinLimits(counts, limits)) break;
-            ray.origin = p;
-            left = hit;
-            on_surface = true;
+            if (!bdptLightPass(count, true, counts, limits, p, hit, true, ray, left, on_surface)) break;
             continue;
         }
         if (bdptHairy(scene, surface)) break;
@@ -1503,14 +1512,10 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         let coplanar: bool = scene.mediaUsed() && isCoplanar(cop, hit.distance, raw_gn);
         if (!coated && sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass is no vertex: the shadow rays' transmittance over the edge through it
-            counts = counted(counts, BOUNCE_TRANSPARENT);
-            if (count > 0u && !withinLimits(counts, limits)) break;
             beta *= sampled.throughput * total;
             if (scene.mediaUsed() && surfaceEncloses(surface)) coplanarRecord(cop, coplanar, medium, filling, raw_gn);
             bdptCross(scene, surface, raw_gn, hit, in_dir, in_dir, medium, filling);
-            ray.origin = p;
-            left = hit;
-            on_surface = true;
+            if (!bdptLightPass(count, true, counts, limits, p, hit, true, ray, left, on_surface)) break;
             continue;
         }
         // y_count+1: dVCM * Mis(d^2) / Mis(cos), dVC / Mis(cos), from the unlifted neighbour, y_1 of a light at
@@ -1968,7 +1973,9 @@ public struct BdptJoining {
 }
 [ForceInline] func bdptHitEmit<S: IScene>(scene: S, hit: Hit, p: float3, in_dir: float3, emission: float3,
     beta: float3, t: uint, last: uint, lit: bool, dvcm: float, dvc: float, HELD prev: BdptNee, prev_delta: bool,
-    share: float, hero: float, inout color: float3) {
+    share: float, hero: float, manifold_state: uint, trail: ManifoldTrail, manifold_seed: uint, inout color: float3) {
+    if (!any(emission > float3(0.0f))) return;
+    if (t <= last && lit && bdptRefound(scene, hit, p, manifold_state, trail, hero, manifold_seed)) return;
     if (t == 1u) {
         color += beta * emission;
         // Hands a renderer's pass the emission seen directly: once a sample, by its part of three colours (hero 0), its others
@@ -2198,15 +2205,10 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 hit.distance, ray.origin);
             let left: bool = lamps_t == t && lampLeft(scene, hit, ray.origin, in_dir, prev.p);
             lamps_t = t;
-            if (!left && any(emission > float3(0.0f)) && !(t <= last && lit && bdptRefound(scene, hit, ray.origin, manifold_state,
-                trail, hero, hash(stream(seed, b + STREAM_MANIFOLD))))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta,
-                t, last, lit, dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, color);
-            if (bdptPassed(prev_delta, counts, limits)) {
-                finished = true;
-                continue;
-            }
-            counts = counted(counts, BOUNCE_TRANSPARENT);
-            hit = scene.traverseInstanceBVH(ray, true, POW32, false, hit, viewed, KIND_CAMERA, gone);
+            if (!left) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta, t, last, lit, dvcm,
+                bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, manifold_state, trail,
+                hash(stream(seed, b + STREAM_MANIFOLD)), color);
+            bdptCameraPass(scene, prev_delta, counts, limits, ray, false, hit, viewed, gone, finished);
             continue;
         }
         joining.surface = scene.surfaceAtPath(hit, from, address, 0.0f, seenDepth(scene, b, 0u, counts), lobe, in_dir,
@@ -2226,17 +2228,11 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (is_inside) beta *= beerLambert(hit.distance, joining.surface.material.absorption);
         // Emission met: s = 0
         let emission: float3 = emitted(scene, joining.surface.material.emissive, in_dir, joining.surface.smooth_n);
-        if (any(emission > float3(0.0f)) && !(t <= last && lit && bdptRefound(scene, hit, ray.origin, manifold_state, trail,
-            hero, hash(stream(seed, b + STREAM_MANIFOLD))))) bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta, t, last, lit,
-            dvcm, bdptParts(dvc, int(reach)), prev, prev_delta, share, hero, color);
+        bdptHitEmit(scene, hit, ray.origin, in_dir, emission, beta, t, last, lit, dvcm, bdptParts(dvc, int(reach)),
+            prev, prev_delta, share, hero, manifold_state, trail, hash(stream(seed, b + STREAM_MANIFOLD)), color);
         if (joining.surface.skip) {
             // No surface to its shader: a transparent pass, as the path tracer's
-            if (bdptPassed(prev_delta, counts, limits)) {
-                finished = true;
-                continue;
-            }
-            counts = counted(counts, BOUNCE_TRANSPARENT);
-            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, KIND_CAMERA, gone);
+            bdptCameraPass(scene, prev_delta, counts, limits, ray, true, hit, viewed, gone, finished);
             continue;
         }
         if (bdptHairy(scene, joining.surface)) {
@@ -2307,15 +2303,10 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let coplanar: bool = scene.mediaUsed() && isCoplanar(cop, hit.distance, raw_gn);
         if (!coated && total > 0.0f && sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass, no vertex, as the path tracer's
-            if (bdptPassed(prev_delta, counts, limits)) {
-                finished = true;
-                continue;
-            }
             beta *= sampled.throughput * total;
-            counts = counted(counts, BOUNCE_TRANSPARENT);
             if (scene.mediaUsed() && surfaceEncloses(joining.surface)) coplanarRecord(cop, coplanar, medium, filling, raw_gn);
             bdptCross(scene, joining.surface, raw_gn, hit, in_dir, in_dir, medium, filling);
-            hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, viewed, KIND_CAMERA, gone);
+            bdptCameraPass(scene, prev_delta, counts, limits, ray, true, hit, viewed, gone, finished);
             continue;
         }
         if (!withinLimits(counts, limits)) {
