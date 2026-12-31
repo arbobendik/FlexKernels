@@ -2238,6 +2238,77 @@ static int bdptVeils() {
     camera_medium = saved_med;
     return failed;
 }
+// FK #330: bdptWalked and bdptWalkedSky must evaluate coated single and mixed closures via coatOn under shadowsApart()
+static int apartCoat() {
+    int failed = 0;
+    const Camera saved_cam = camera;
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths;
+    const bool saved_apart = apart, saved_bp = by_path;
+    const float saved_psky = p_sky;
+    const auto saved_mats = closure_materials;
+    const auto saved_weights = closure_weights;
+    W = H = 4, bounces = 1, light_bounces = 0, light_paths = 1;
+    camera = {V(0, 0, 0.3f), V(0.05f, 0, 0), V(0, 0.05f, 0), V(0, 0, -1)};
+    const Material diff = lambert(ONE);
+    Material ctint = lambert(ONE); ctint.coat = 1, ctint.coat_roughness = 0.2f, ctint.coat_ior = 1.5f, ctint.coat_tint = V(0.1f, 0.8f, 0.8f);
+    Material cpure = lambert(ZERO); cpure.coat = 1, cpure.coat_roughness = 0.25f, cpure.coat_ior = 2.0f, cpure.coat_tint = ONE;
+    struct Case { const char* name; Material m; bool is_sky, is_apart, mixed, world_kind; };
+    const Case CASES[] = {
+        {"apart coat ctrl apart=0 lamp", ctint, false, false, false, false},
+        {"apart coat ctrl uncoated lamp", diff, false, true, false, false},
+        {"apart coat tinted lamp", ctint, false, true, false, false},
+        {"apart coat pure clearcoat lamp", cpure, false, true, false, false},
+        {"apart coat mixed lamp", ctint, false, true, true, false},
+        {"apart coat ctrl apart=0 sky", ctint, true, false, false, false},
+        {"apart coat tinted sky", ctint, true, true, false, false},
+        {"apart coat pure clearcoat sky", cpure, true, true, false, false},
+        {"apart coat mixed sky", ctint, true, true, true, false},
+        {"apart coat tinted sky worldReadsPath", ctint, true, true, false, true},
+    };
+    for (const Case& tc : CASES) {
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear(), sun = NONE;
+        apart = tc.is_apart, by_path = tc.world_kind, sky_w = sky_h = 0, environment_color = ZERO;
+        offsets.push_back(0);
+        addQuad(0, V(-1, -1, 0), V(1, -1, 0), V(1, 1, 0), V(-1, 1, 0), tc.m, V(0, 0, 1));
+        if (tc.mixed) {
+            closure_materials = {tc.m, lambert(V(0.4f, 0.4f, 0.4f))}, closure_weights = {0.5f, 0.5f};
+            for (Tri& t : tris) t.closures = 2, t.closure_offset = 0;
+        }
+        if (tc.is_apart) {
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(1, V(8, 8, -9), V(9, 8, -9), V(9, 9, -9), V(8, 9, -9), lambert(ZERO), V(0, 0, 1));
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(2, V(8, 8, -8), V(9, 8, -8), V(9, 9, -8), V(8, 9, -8), lambert(ZERO), V(0, 0, 1));
+            offsets.push_back(uint32_t(tris.size()));
+            // Shadowless occluder (instance 3) above camera: blocks paths, shadow rays pass (T_shadow=1, T_path=0)
+            addQuad(3, V(-8, -8, 0.6f), V(8, -8, 0.6f), V(8, 8, 0.6f), V(-8, 8, 0.6f), lambert(ZERO), V(0, 0, -1));
+        }
+        offsets.push_back(uint32_t(tris.size()));
+        for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+        offsets.pop_back();
+        if (tc.is_sky) {
+            setSky(16, 8, ONE), p_sky = 1;
+            buildSkyCdf();
+        } else {
+            p_sky = 0;
+            lamps.push_back({V(0.3f, 0.0f, 1.2f), ZERO, ZERO, 0.1f, 0, V(40, 40, 40)});
+        }
+        buildLightTree();
+        start_center = ZERO, start_extent = 10, start_camera = camera.origin, bundle_dirs.clear();
+        const Image pt = render(0, 256), bd = render(1, 256);
+        bool ok = true;
+        for (int c = 0; c < 3; c++) {
+            const double pm = pt.whole[1 + c].mean(), bm = bd.whole[1 + c].mean();
+            const double se = hypot(pt.whole[1 + c].se(), bd.whole[1 + c].se());
+            if (!(pm > 1e-4) || fabs(bm - pm) > 4.5 * se + 1e-3 * pm) ok = false;
+        }
+        failed += line(tc.name, bd.whole[1].mean(), hypot(pt.whole[1].se(), bd.whole[1].se()), pt.whole[1].mean(), ok);
+    }
+    sky_w = sky_h = 0, p_sky = saved_psky, environment_color = ZERO;
+    camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp;
+    apart = saved_apart, by_path = saved_bp, closure_materials = saved_mats, closure_weights = saved_weights;
+    return failed;
+}
 // The emission handed to a renderer's Emission pass is the picture of the box and its lamps with every surface black, by
 // both methods
 static int heard(uint32_t spp) {
@@ -2607,7 +2678,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() + coatRoughness() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() + apartCoat() + coatRoughness() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
