@@ -813,6 +813,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             pdfs[1] *= leaves;
             pdfs[2] *= leaves;
             throughputs[1] = refractBSDF(1.0f, material, w);
+            if (refracted && thinBrushed(material) && thinLayered(material))
+                throughputs[1] *= metalUnder(v, out_dir - 2.0f * dot(out_dir, n_i) * n_i, n_i, n, w.mean, coldCopy(material));
             throughputs[2] = reflectBSDF(1.0f, w) * carried;
             if (!refracted && w.p_reflect > 0.0f && metalLayered(material, w.gloss < 0.0f))
                 throughputs[2] += w.brushed * ((metalUnder(v, out_dir, n_i, n, w.mean, coldCopy(material)) - 1.0f) / w.p_reflect);
@@ -1424,6 +1426,9 @@ func glossAnisoReturn(w_loc: float3, alphas: float2, r: float) -> float {
 }
 [ForceInline] func metalLayered(HELD_MAT material: Material, behind: bool) -> bool {
     return !behind && material.metallic > 0.0f && sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f;
+}
+[ForceInline] func thinLayered(HELD_MAT material: Material) -> bool {
+    return sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f;
 }
 [ForceInline] func metalHat4(mu: float, out t: float) -> uint {
     var k: uint = 0u;
@@ -2267,7 +2272,9 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     let G1_l: float = smithG1(alpha, ln);
     let k: float = metalReflected(vn, dot(n_i, h), dot(v, h), G1_l, float3(1.0f), float3(1.0f), float2(r, s_v)).x;
     let f_nl: float = k * G1_l * reflectedPDF(v, l_m, n_i, alpha, frame) + s_v * s_l * METAL_SCALE.y * r * ln * INV_PI;
-    return w.refract_weight * sqrt(material.albedo) * (f_nl / pdf);
+    var lit: float3 = float3(1.0f);
+    if (thinLayered(material)) lit = metalUnder(v, l_m, n_i, n_i, w.mean, coldCopy(material));
+    return w.refract_weight * lit * sqrt(material.albedo) * (f_nl / pdf);
 }
 // PDF_VNDF(h) / (4 * v_dot_h), h the half vector of v and l, 0 where it lies below n_i's plane
 [ForceInline] func reflectedPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame) -> float {
@@ -2413,7 +2420,7 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
     let pdf_h: float = vndfPDF(v, ggx_n, n_i, n_i_dot_v, alpha, frame, w.v_dot_h);
     // Rough glass and stretched metals, whose light another facet may stop
     let refracts: bool = u - toon_share < w.p_diffuse + w.p_refract;
-    if (bouncesOn(material, eta_i, eta_o) && (!refracts || eta_i != eta_o)) {
+    if (bouncesOn(material, eta_i, eta_o) && (!refracts || eta_i != eta_o || thinBrushed(material))) {
         if (refracts && thinBrushed(material)) {
             let r_dir: float3 = normalize(reflect(in_dir, ggx_n));
             let height: float = facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), false);
@@ -2422,7 +2429,9 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
             let base_pdf: float = w.p_refract * reflectedPDF(v, r_dir, n_i, alpha, frame);
             let base_w: float3 = refractBSDF(1.0f, material, w);
             if (random_g.value < leaves) {
-                return SampleBSDF(r_dir - 2.0f * dot(r_dir, n_i) * n_i, base_w, random_state, true, LOBE_REFRACT,
+                var w_out: float3 = base_w;
+                if (thinLayered(material)) w_out *= metalUnder(v, r_dir, n_i, n, w.mean, coldCopy(material));
+                return SampleBSDF(r_dir - 2.0f * dot(r_dir, n_i) * n_i, w_out, random_state, true, LOBE_REFRACT,
                     base_pdf * leaves);
             }
             var white: Material = coldCopy(material);
@@ -2431,7 +2440,13 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
             var up_to: Toward = toward;
             if (up_to.density > 0.0f) up_to.l = up_to.l - 2.0f * dot(up_to.l, n_i) * n_i;
             var first_up: SampleBSDF = SampleBSDF(r_dir, base_w, random_state, false, LOBE_REFLECT, -base_pdf);
+            let before: float3 = up_to.lit;
             var out_s: SampleBSDF = bounceOn<true>(first_up, height, random_g, n_i, alpha, frame, white, eta_i, eta_o, up_to);
+            if (thinLayered(material)) {
+                out_s.throughput *= metalUnder(v, out_s.unit_direction, n_i, n, w.mean, coldCopy(material));
+                if (up_to.density > 0.0f)
+                    up_to.lit = before + (up_to.lit - before) * metalUnder(v, up_to.l, n_i, n, w.mean, coldCopy(material));
+            }
             out_s.unit_direction -= 2.0f * dot(out_s.unit_direction, n_i) * n_i;
             out_s.refracted = true;
             out_s.lobe = LOBE_REFRACT;
