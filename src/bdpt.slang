@@ -295,7 +295,8 @@ extern public bool fkReliefUsed();
         for (var p: uint = 0u; p < 2u; p++) {
             let w: float = select(material.coat, 1.0f - material.coat, p == 1u);
             if (!(w > 0.0f) || (refracted && !bdptSided(material))) continue;
-            let n_in: uint = select(1u, sides, p == 0u && !in_glass);
+            let bend_in: bool = p == 0u && !in_glass;
+            let n_in: uint = select(1u, sides, bend_in);
             let flip_out: bool = both && dot(n_i, out_dir) < 0.0f;
             let coat_out: bool = p == 0u && (out_air || flip_out);
             let n_out: uint = select(1u, sides, coat_out);
@@ -322,13 +323,13 @@ extern public bool fkReliefUsed();
             }
             for (var si: uint = 0u; si < n_in; si++) {
                 let n_ci: float3 = select(n_c0, over - n_c0, si == 1u);
-                if (p == 0u && !in_glass && !(dot(n_ci, in_dir) < 0.0f)) continue;
-                let x: float3 = select(refract(in_dir, n_ci, 1.0f / ior), in_dir, p == 1u || in_glass);
-                if (dot(x, x) == 0.0f || (p == 0u && !in_glass && !(dot(n_air, x) < 0.0f))) continue;
+                if (bend_in && !(dot(n_ci, in_dir) < 0.0f)) continue;
+                let x: float3 = select(in_dir, refract(in_dir, n_ci, 1.0f / ior), bend_in);
+                if (dot(x, x) == 0.0f || (bend_in && !(dot(n_air, x) < 0.0f))) continue;
                 for (var so: uint = 0u; so < n_out; so++) {
                     let n_co: float3 = select(n_c0, over - n_c0, so == 1u) * select(1.0f, -1.0f, flip_out);
                     if (coat_out && !(dot(n_co, out_dir) > 0.0f)) continue;
-                    let y: float3 = select(- refract(- out_dir, n_co, 1.0f / ior), out_dir, !coat_out);
+                    let y: float3 = select(out_dir, - refract(- out_dir, n_co, 1.0f / ior), coat_out);
                     let n_out_air: float3 = n_air * select(1.0f, -1.0f, flip_out);
                     if (dot(y, y) == 0.0f || (coat_out && !(dot(n_out_air, y) > 0.0f))) continue;
                     let flux: float = select(1.0f, coatFlux(n_out_air, ior, y, out_dir), coat_out);
@@ -781,17 +782,10 @@ func bdptFlight<S: IScene>(scene: S, ray: Ray, distance: float, inout medium: Me
 // tracer switches media
 func bdptCross<S: IScene>(scene: S, HELD surface: Surface, raw_gn: float3, hit: Hit, in_dir: float3, out_dir: float3,
     inout medium: Medium, inout filling: uint2) {
-    if (!surfaceEncloses(surface)) {
-        return;
-    }
+    if (!surfaceEncloses(surface)) return;
     let sides: MediumSides = mediumSides(scene, surface, raw_gn, medium, filling, in_dir, hit);
-    let front: bool = dot(out_dir, raw_gn) > 0.0f;
-    medium = sides.behind;
-    filling = sides.fillings.xy;
-    if (front) {
-        medium = sides.front;
-        filling = sides.fillings.zw;
-    }
+    if (dot(out_dir, raw_gn) > 0.0f) { medium = sides.front; filling = sides.fillings.zw; }
+    else { medium = sides.behind; filling = sides.fillings.xy; }
     if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
 }
 
@@ -809,9 +803,7 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
     for (var i: uint = 0u; i < BDPT_SURFACES; i++) {
         let hit: Hit = scene.traverseInstanceBVH(probe, false, POW32, select(on_surface, skip.is_point_light == 0u, i > 0u),
             skip, false, KIND_CAMERA, 0.0f);
-        if (hit.instance_index == UINT_MAX) {
-            break;
-        }
+        if (hit.instance_index == UINT_MAX) break;
         if (i > 0u && hit.distance <= COPLANAR_EPS && hit.instance_index == prev_skip.instance_index
             && hit.triangle_index == prev_skip.triangle_index) {
             probe.origin += COPLANAR_EPS * probe.unit_direction; skip = noHit(); prev_skip = noHit(); continue;
@@ -821,11 +813,9 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
                 probe.unit_direction, float2(-1.0f));
             if (surfaceEncloses(surface)) {
                 let kind: uint = uint(surface.alone);
-                if (!(dot(probe.unit_direction, surface.geometry_n) > 0.0f)) {
-                    entered[kind]++;
-                } else if (entered[kind] > 0u) {
-                    entered[kind]--;
-                } else if (!surface.alone) {
+                if (!(dot(probe.unit_direction, surface.geometry_n) > 0.0f)) entered[kind]++;
+                else if (entered[kind] > 0u) entered[kind]--;
+                else if (!surface.alone) {
                     if (!found_ordinary) {
                         medium = surfaceVolume(surface);
                         filling.x = surfaceFills(surface);
@@ -1556,26 +1546,10 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     return count;
 }
 
-// Emission met by the camera subpath, t >= 2, against the light tree's sample from the vertex left (none past a delta
-// lobe) and every light subpath start; dVCM and dVC those leaving the vertex left
-// w = 1 / (1 + Mis(PDF_direct_area) * dVCM_z + Mis(PDF_emission) * dVC_z), dVCM_z and dVC_z arriving
-// = 1 / (1 + Mis(PDF_direct) * dVCM + Mis(PDF_emission) * dVC / Mis(cos_light)), the distance cancelling
-func bdptEmitted<S: IScene>(scene: S, hit: Hit, light_point: float3, in_dir: float3, dvcm: float, dvc: float,
-    HELD prev: BdptNee, prev_delta: bool, share: float) -> float {
-    var cos_light: float;
-    let emission: float = bdptEmission(scene, hit, light_point, prev.p, - in_dir, cos_light);
-    var w_camera: float = 0.0f;
-    if (!prev_delta) w_camera = bdptMis(bdptNeePdf(scene, prev, scene.lightSlot(hit), light_point) * dvcm);
-    if (emission > 0.0f) w_camera += bdptMis(emission * share * dvc / cos_light);
-    return bdptStrategy(1.0f / (1.0f + w_camera), 1u);
-}
-
 // A camera vertex's BSDF or phase function toward out_dir by the kind of bounce: f(v, l) |ns.l|, the phase
 func bdptVertexTerms(HELD surface: Surface, medium: bool, g: float, in_dir: float3, out_dir: float3, wavelength: float)
     -> float3x3 {
-    if (medium) {
-        return float3x3(float3(phaseHG(g, dot(in_dir, out_dir))), float3(0.0f), float3(0.0f));
-    }
+    if (medium) return float3x3(float3(phaseHG(g, dot(in_dir, out_dir))), float3(0.0f), float3(0.0f));
     return bdptTerms(surface, in_dir, out_dir, wavelength);
 }
 
@@ -1583,17 +1557,6 @@ func bdptVertexTerms(HELD surface: Surface, medium: bool, g: float, in_dir: floa
 // alone
 [ForceInline] func bdptHairy<S: IScene>(scene: S, HELD surface: Surface) -> bool {
     return scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
-}
-// Hair's f(v, l) cos and MIS density toward dir, in the row of its bounce
-func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: float3, out density: float3)
-    -> float3x3 {
-    let l: SampleBSDF = scene.connectHair(surfaceHair(surface), surface.material.albedo, surface.material.specular_tint,
-        in_dir, dir);
-    var f: float3x3 = float3x3(0.0f);
-    density = float3(0.0f);
-    f[bounceKind(l.lobe, false) / 6u] = l.throughput * l.pdf;
-    density[bounceKind(l.lobe, false) / 6u] = l.pdf;
-    return f;
 }
 
 // The light tree's sample at a camera vertex by the path tracer's own weight, and the sky's sample's BSDF over its
@@ -1698,7 +1661,16 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
 [ForceInline] func bdptEvalVertex<S: IScene>(scene: S, HELD surface: Surface, medium: bool, hair: bool, g: float,
     in_dir: float3, dir: float3, hero: float, out forward: float3) -> float3x3 {
     forward = float3(0.0f);
-    if (hair) return bdptHair(scene, surface, in_dir, dir, forward);
+    // Hair's f(v, l) cos and MIS density toward dir, in the row of its bounce
+    if (hair) {
+        let l: SampleBSDF = scene.connectHair(surfaceHair(surface), surface.material.albedo,
+            surface.material.specular_tint, in_dir, dir);
+        var f: float3x3 = float3x3(0.0f);
+        let row: uint = bounceKind(l.lobe, false) / 6u;
+        f[row] = l.throughput * l.pdf;
+        forward[row] = l.pdf;
+        return f;
+    }
     return bdptVertexTerms(surface, medium, g, in_dir, dir, hero);
 }
 [ForceInline] func bdptAccumNee<S: IScene>(scene: S, HELD j: BdptJoining, hair: bool, l: float3, HELD f: float3x3,
@@ -1952,6 +1924,10 @@ public struct BdptJoining {
     j.lobe = lobe; j.beta = beta; j.dvcm = dvcm; j.is_inside = is_inside; j.filling = filling;
     j.extinction = extinction; j.counts = counts; j.t = t; j.aim = aim;
 }
+// Emission met by the camera subpath: direct view (t = 1) or t >= 2 against the light tree's sample from the vertex left (none past a delta
+// lobe) and every light subpath start; dVCM and dVC those leaving the vertex left
+// w = 1 / (1 + Mis(PDF_direct_area) * dVCM_z + Mis(PDF_emission) * dVC_z), dVCM_z and dVC_z arriving
+// = 1 / (1 + Mis(PDF_direct) * dVCM + Mis(PDF_emission) * dVC / Mis(cos_light)), the distance cancelling
 [ForceInline] func bdptHitEmit<S: IScene>(scene: S, hit: Hit, p: float3, in_dir: float3, emission: float3,
     beta: float3, t: uint, last: uint, lit: bool, dvcm: float, dvc: float, HELD prev: BdptNee, prev_delta: bool,
     share: float, hero: float, manifold_state: uint, trail: ManifoldTrail, manifold_seed: uint, inout color: float3) {
@@ -1962,7 +1938,14 @@ public struct BdptJoining {
         // Hands a renderer's pass the emission seen directly: once a sample, by its part of three colours (hero 0), its others
         // seeing the same
         if (scene.passUsed() && hero == 0.0f) scene.viewedLight(UINT_MAX, finite(beta * emission) / float(scene.samples()));
-    } else if (t <= last && lit) color += beta * emission * bdptEmitted(scene, hit, p, in_dir, dvcm, dvc, prev, prev_delta, share);
+    } else if (t <= last && lit) {
+        var cos_light: float;
+        let emit_pdf: float = bdptEmission(scene, hit, p, prev.p, - in_dir, cos_light);
+        var w_camera: float = 0.0f;
+        if (!prev_delta) w_camera = bdptMis(bdptNeePdf(scene, prev, scene.lightSlot(hit), p) * dvcm);
+        if (emit_pdf > 0.0f) w_camera += bdptMis(emit_pdf * share * dvc / cos_light);
+        color += beta * emission * bdptStrategy(1.0f / (1.0f + w_camera), 1u);
+    }
 }
 
 // SMS at a camera vertex x that is seen only past sharp glass: no light subpath joins the camera there, none a vertex
