@@ -1151,6 +1151,7 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     /* walks to one solution must end at one point. The very normal the surface hooks shade with, or light is lost */ \
     XB(bool, manifoldNormalUsed, (), false, "fcptManifoldNormalUsed()") \
     X(float4x4, manifoldNormal, (Hit hit, float length), "mat4x4<f32>()", "fcptManifoldNormal($0, $1)") \
+    /* Casters must be non-thin, uncoated, and either smooth or isotropic (manifoldEligible); ineligible hits are skipped */ \
     X(bool, isManifoldCaster, (Hit hit), "false", "fcptIsManifoldCaster($0)") \
     /* A caster's material: a solution is its first guess's alone, each on casters of the materials it met */ \
     X(uint, manifoldMaterial, (Hit hit), "0u", "fcptManifoldMaterial($0)") \
@@ -2928,6 +2929,13 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
     return true;
 }
 
+// Whether SMS may treat a surface's material as a manifold caster: thin-walled sheets do not refract via Snell's law,
+// anisotropic rough facets do not match manifoldContinue's isotropic D, and coated casters require coatOn's walk
+[ForceInline] func manifoldEligible(HELD material: Material) -> bool {
+    return !isThin(material) && !(coatUsed() && material.coat > 0.0f)
+        && !(anisotropyUsed() && material.anisotropy != 0.0f && material.roughness > 0.0f);
+}
+
 // Trace past every surface a path may cross straight to reach a manifold caster
 // own: the caster it leaves from, never met again, else noHit(); lamp hit: passed, light (the sampled one): noHit();
 // a face of light's mesh that glows: noHit() with chance 1 / 2, else on, as a chain may end on it and, where it is
@@ -2942,12 +2950,12 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
             && h.instance_index == light.instance_index)) return noHit();
         if (h.is_point_light == 0u && light.is_point_light == 0u && h.instance_index == light.instance_index
             && scene.lightSlot(h) != UINT_MAX && random(rng) < 0.5f) return noHit();
-        if (h.is_point_light == 0u && scene.isManifoldCaster(h)) return h;
         let hp: float3 = pos + dir * h.distance;
         if (h.is_point_light == 0u) {
             // Its coverage may read the length
             let s: Surface = scene.manifoldSurfaceAt(h, hp, 0u, dir,
                 select(h.distance, distance(origin, hp), scene.passesSeen()));
+            if (!s.skip && scene.isManifoldCaster(h) && manifoldEligible(s.material)) return h;
             if (!(s.skip || s.alone || surfaceCoverage(s) < 1.0f || s.material.transmission > 0.0f)) return noHit();
         }
         rem -= h.distance; if (!(rem > 0.0f)) return noHit();
@@ -3271,10 +3279,11 @@ func manifoldVertexWeight(HELD v: ManifoldVertex, wi_x: float3, out passes: bool
 }
 
 // Caster i of a chain met at hit from prev: its material's constants, λ ~ p(λ) where draws at an RGB path's dispersive one
-func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws: bool, inout c: ManifoldChain, inout rng: uint) {
+func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws: bool, inout c: ManifoldChain, inout rng: uint) -> bool {
     c.material[i] = scene.manifoldMaterial(hit);
     let p: float3 = manifoldPoint(scene, ManifoldPoint(hit.uv, hit.instance_index, hit.triangle_index));
     let surf: Surface = scene.manifoldSurfaceAt(hit, p, rng, normalize(p - prev), 0.0f);
+    if (surf.skip || !manifoldEligible(surf.material)) return false;
     if (draws && c.wavelength == 0.0f && scene.dispersionUsed() && dispersive(surf.material)) {
         let drawn: float2 = sampleWavelength(random(rng));
         c.wavelength = drawn.x; c.spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
@@ -3287,6 +3296,7 @@ func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws:
     let inv: bool = dot(surf.geometry_n, cross(tri[1] - tri[0], tri[2] - tri[0])) < 0.0f;
     let mask: uint = (1u << i) | (1u << (i + 8u));
     c.flags = (c.flags & ~mask) | select(0u, 1u << i, refr) | select(0u, 1u << (i + 8u), inv);
+    return true;
 }
 
 // Seed: wo_i = refract(v_i, m_i), reflect(v_i, m_i) where not refracting, traced to p_i+1 while a caster, TIR => k = i + 1,
@@ -3305,7 +3315,7 @@ func manifoldCaster<S: IScene>(scene: S, hit: Hit, i: uint, prev: float3, draws:
         }
         if (!first && scene.manifoldMaterial(hit) != c.material[i]) return false;
         if (first) {
-            manifoldCaster(scene, hit, i, prev, true, c, rng);
+            if (!manifoldCaster(scene, hit, i, prev, true, c, rng)) return false;
             // Local microfacet normal offset m from isotropic GGX NDF D(m) * m.z (delta (0, 0, 1) when smooth)
             var m_loc: float2 = float2(0.0f);
             let u1: float = random(rng); let u2: float = random(rng);
@@ -3492,7 +3502,8 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
         let surf_p: Surface = scene.manifoldSurfaceAt(hit_star, p, shading, wi_x, length(seg1));
         let ior_p: float = select(surf_p.material.ior, dispersedIor(surf_p.material.ior, surf_p.material.dispersion,
             c.wavelength), c.wavelength > 0.0f);
-        if (surf_p.skip || (surf_p.material.transmission > 0.0f && surf_p.material.ior != 1.0f) != refr
+        if (surf_p.skip || !manifoldEligible(surf_p.material)
+            || (surf_p.material.transmission > 0.0f && surf_p.material.ior != 1.0f) != refr
             || ior_p != c.ior[i] || surf_p.material.roughness * surf_p.material.roughness != c.alpha[i]) return float3(0.0f);
         let w_p: float3 = manifoldBSDFWeight(sh, surf_p.material, refr, shading) * surfaceCoverage(surf_p);
         if (all(w_p == float3(0.0f))) return float3(0.0f);
@@ -3565,7 +3576,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     c.k = trail.kind >> 2u;
     for (var i: uint = 0u; i < c.k; i++) {
         c.hits[i] = trail.at[i]; c.dist[i] = 0.0f;
-        manifoldCaster(scene, manifoldHit(c, i), i, from, false, c, rng);
+        if (!manifoldCaster(scene, manifoldHit(c, i), i, from, false, c, rng)) return false;
         c.m[i] = float2(0.0f); from = manifoldPoint(scene, c.hits[i]);
     }
     // A huge sun sphere is solved by direction in its cone from x; a soft lamp's disk is met, its sphere sampled
@@ -4503,6 +4514,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var seen_length: float = select(hit.distance, distance(nee_vertex.origin, ray.origin), scene.passesSeen());
         if (scene.mediaUsed() && !scene.passesSeen()) seen_length = max(hit.distance, 0.0f);
         var inner: bool = false;  // The face of subsurface scattering, met from within
+        var caster_hit: bool = false;
         if (!point_light_lighting) {
             surface = scene.surfaceAtPath(hit, select(ray.origin, nee_vertex.origin, scene.passesSeen()),
                 noiseAddress(r.seed, b), width, seen_b, arrivalLobe(b, prev.lobe), ray.unit_direction, at_raster);
@@ -4519,8 +4531,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             facingRay(surface, ray.unit_direction);
             scatter = !surface.skip;
             lit_n = surface.smooth_n;
+            caster_hit = scene.manifoldUsed() && scene.isManifoldCaster(hit) && manifoldEligible(surface.material);
             // SMS solves a caster by its bump's one normal, its paths then too
-            if (scene.reliefUsed() && scatter) lit_n = reliefMet(surface, ray.unit_direction, !(scene.manifoldUsed() && scene.isManifoldCaster(hit)));
+            if (scene.reliefUsed() && scatter) lit_n = reliefMet(surface, ray.unit_direction, !caster_hit);
             // The way through closed glass the path entered is absorbed already, unlike through glass it starts in or a pane's
             if (is_inside && (!absorptiveUsed() || scene.mediaUsed() || all(extinction_in == float3(0.0f)))) {
                 if (scene.mediaUsed()) throughput *= beerLambert(max(hit.distance, 0.0f), surface.material.absorption);
@@ -4537,7 +4550,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // Formed again past the hit's shading and past the trace, not kept across them
         var last_b: uint = lastVertex(scene, counts, reservoirs) + spared;
         let footprint: bool = scatter && prev.pdf > 0.0f && prev.pdf * geometry_density * threshold <= 1.0f
-            && !(scene.manifoldUsed() && scene.isManifoldCaster(hit));
+            && !caster_hit;
         let n_dot_v: float = dot(lit_n, - ray.unit_direction);
         // First dispersive hit: P_d keeps the d line's indices, but where the path scattered widely before: λ drawn there
         if (scene.dispersionUsed() && wavelength == 0.0f && scatter && surfaceDispersive(surface)) {
@@ -4580,7 +4593,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (nee && mixed) nee = closuresNEE(surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
             n_dot_v, around);
         else if (nee) nee = neeDecision(material, n_dot_v, eta.x, eta.y);
-        let at_caster: bool = scene.manifoldUsed() && !point_light_lighting && scatter && scene.isManifoldCaster(hit);
+        let at_caster: bool = caster_hit && scatter;
         // manifold_state low nibble s > 0: chain left x s - 1 casters back; bit 4: volume x without fogSkyUsed
         let m_count: uint = manifold_state & 15u;
         let manifold_from_x: bool = at_caster && m_count >= 1u && m_count <= MANIFOLD_CHAIN;

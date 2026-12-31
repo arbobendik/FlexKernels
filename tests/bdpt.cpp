@@ -2035,6 +2035,36 @@ static int smsCoat() {
         const bool ok = manifold_refound_hits >= tc.min_hits && manifold_refound_hits <= tc.max_hits;
         failed += line(tc.name, double(manifold_refound_hits), 0, double(tc.min_hits), ok);
     }
+    // FK #319: BDPT must also exclude thin-walled, coated, and anisotropic rough casters from SMS
+    {
+        struct CasterCase { const char* name; Material cm; };
+        Material thin_c = glass(1.5f); thin_c.dispersion = -1.0f;
+        Material coat_c = mir; coat_c.coat = 1.0f, coat_c.coat_roughness = 0.0f, coat_c.coat_ior = 1.5f, coat_c.coat_tint = V(0.2f, 0.2f, 0.2f);
+        const CasterCase CCASES[] = {
+            {"sms bdpt thin caster guard", thin_c},
+            {"sms bdpt coated caster guard", coat_c},
+        };
+        for (const CasterCase& cc : CCASES) {
+            tris.clear(), offsets.clear(), lamps.clear(), boxes.clear(), sky_w = sky_h = 0;
+            offsets.push_back(0);
+            addQuad(0, V(1, -0.5f, -0.2f), V(1, 0.5f, -0.2f), V(1, 0.5f, 0.8f), V(1, -0.5f, 0.8f), lambert(ONE), V(-1, 0, 0));
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(1, V(-0.5f, -2, 0.4f), V(-0.5f, 2, 0.4f), V(-0.5f, 2, 3.0f), V(-0.5f, -2, 3.0f), cc.cm, V(1, 0, 0));
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(2, V(cc.cm.transmission > 0 ? -2.0f : 2.0f, -5, 0.5f), V(cc.cm.transmission > 0 ? -2.0f : 2.0f, 5, 0.5f),
+                V(cc.cm.transmission > 0 ? -2.0f : 2.0f, 5, 8.0f), V(cc.cm.transmission > 0 ? -2.0f : 2.0f, -5, 8.0f),
+                emit, V(cc.cm.transmission > 0 ? 1 : -1, 0, 0));
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(3, V(-0.24f, -0.3f, 0.18f), V(0.24f, -0.3f, -0.18f), V(0.24f, 0.3f, -0.18f), V(-0.24f, 0.3f, 0.18f), mir, V(0.6f, 0, 0.8f));
+            offsets.push_back(uint32_t(tris.size()));
+            for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+            offsets.pop_back();
+            buildLightTree();
+            manifold_on = true, manifold_caster = 1, manifold_refound_hits = 0;
+            render(1, 16);
+            failed += line(cc.name, double(manifold_refound_hits), 0, 0.0, manifold_refound_hits == 0);
+        }
+    }
     manifold_on = false, manifold_caster = NONE;
     camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b;
     closure_materials = saved_mats, closure_weights = saved_weights;
