@@ -334,6 +334,37 @@ int main() {
             for (const float c : {1.0f, 0.05f})
                 failed |= lightRow(aniso > 0 ? "brushed thin glass" : "thin glass", sheet, r, c, 0, true, true, false, aniso > 0 ? 0 : METAL_REST);
         }
+        // FK #321: rough thin-walled glass (thinRound and thinBrushed) under sheen/velvet must conserve energy and satisfy reciprocity
+        const V va(sqrtf(1 - 0.85f * 0.85f), 0, 0.85f), lb(-sqrtf(1 - 0.2f * 0.2f) * 0.8f, sqrtf(1 - 0.2f * 0.2f) * 0.6f, -0.2f);
+        for (const float aniso : {0.0f, 0.8f}) for (const float velvet : {0.0f, 1.0f}) {
+            Material m = {ONE, ZERO, 0.4f, 0, 1, 1.5f, ZERO, ONE, 1, ZERO, V(1.0f, 0.4f, 0.1f), 0.3f, aniso, 0, V(1, 0, 0), velvet};
+            m.dispersion = -1;
+            Material bare = m; bare.sheen = ZERO;
+            const V fv = faceBSDF(-va, lb, UP, UP, m, 1, 1, 13u), fl = faceBSDF(-lb, va, UP, UP, m, 1, 1, 13u);
+            const V bv = faceBSDF(-va, lb, UP, UP, bare, 1, 1, 13u), bl = faceBSDF(-lb, va, UP, UP, bare, 1, 1, 13u);
+            const V rv(fv.x / bv.x, fv.y / bv.y, fv.z / bv.z), rl(fl.x / bl.x, fl.y / bl.y, fl.z / bl.z);
+            const float asym = fmaxf(fabsf(rv.x - rl.x), fmaxf(fabsf(rv.y - rl.y), fabsf(rv.z - rl.z)));
+            m.sheen = ONE;
+            Mean mf, mr;
+            const int N = aniso > 0 ? 65536 : 1;
+            for (int i = 0; i < N; i++) {
+                const unsigned s = hash(uint32_t(i) * 13u + 7u);
+                const auto eval = [&](V a, V b) {
+                    const double once = faceBSDF(-a, b, UP, UP, m, 1, 1, s).x;
+                    return !bouncesOn(m, 1, 1) ? once : once + glassToward(-a, b, UP, m, 1, 1, true, drawFacets(-a, UP, m, s), s, 1, false, false).x;
+                };
+                mf.add(eval(va, lb) / (-lb.z)), mr.add(eval(lb, va) / va.z);
+            }
+            const double ratio = mf.value() / fmax(mr.value(), 1e-12);
+            const double se = aniso > 0 ? hypot(mf.error(), mr.error()) : 0;
+            const bool bad = !(asym < 1e-5f && fabs(mf.value() - mr.value()) <= LIMIT * se + 1e-4 * mr.value());
+            failed |= bad;
+            printf("thin %s under %s reciprocity: coupling asym %.2g, fwd/rev %.4f%s\n",
+                aniso > 0 ? "brushed" : "round", velvet > 0 ? "velvet" : "sheen", asym, ratio, verdict(bad));
+            if (aniso == 0) for (const float c : {0.15f, 0.5f})
+                failed |= lightRow(velvet > 0 ? "velvet over thin glass" : "sheen over thin glass", m, 0.4f, c, 0, true, true, false,
+                    velvet > 0 ? VELVET_REST : UNDER_REST);
+        }
     }
     const Vector<float, 3> tilted(0.95f, 0, 0.3122499f), above(0.3f / 1.044f, 0, -1 / 1.044f);
     constexpr float PI = 3.14159265f;
