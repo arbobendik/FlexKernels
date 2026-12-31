@@ -2053,12 +2053,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (t + 1u <= last) {
             var context: ShadowContext = shadowContext(scene, joining.surface, turned,
                 medium.extinction, filling, in_dir, depth, lobe, hit.distance, 0.0f, hit, false);
-            if (coplanar) shadowCoplanar(context, in_dir, cop.before.extinction, cop.filling);
-            else if (scene.mediaUsed() && !surfaceEncloses(joining.surface) && nee.sided) {
-                var far_m: Medium = medium; var far_f: uint2 = filling;
-                if (crossCoplanar(scene, p, raw_gn, in_dir, hit, far_m, far_f))
-                    shadowCoplanar(context, -in_dir, far_m.extinction, far_f);
-            }
+            coplanarShadow(scene, context, cop, coplanar, scene.mediaUsed() && !surfaceEncloses(joining.surface) && nee.sided,
+                p, raw_gn, in_dir, hit, medium, filling);
             bdptQueue(joining, false, 0.0f, nee, in_dir, context, address,
                 beta * bdptScattered(joining.surface, in_dir, joining.surface.random_state), dvcm, is_inside, counts, t,
                 surface_aim);
