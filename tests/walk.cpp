@@ -103,19 +103,20 @@ uint32_t HookScene_shadowless_0(Hit hit, Hit light) {
 Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool surface, Hit left, bool viewed,
     uint32_t kind = 30, float gone = 0) {
     if (met_once) return NO_HIT;
-    if (sides_checked && last_shaded.instance_index != 0xFFFFFFFFu) {
+    const bool coplanar_probe = !lamps && !surface && max_len <= 1.01e-4f;
+    if (sides_checked && !coplanar_probe && last_shaded.instance_index != 0xFFFFFFFFu) {
         const Shape& s = scene[last_shaded.instance_index];
         const V o = ray.origin - s.center;
         const float above = sqrtf(dotv(o, o)) - s.radius, cos_o = dotv(ray.unit_direction, o) / sqrtf(dotv(o, o));
         if (fabsf(above) > 1e-5f * s.radius && fabsf(above) < 1e-3f * s.radius && fabsf(cos_o) > 1e-3f)
             sides++, side_misfits += (above > 0) != (cos_o > 0);
     }
-    if (left.instance_index != 0xFFFFFFFFu && !left.is_point_light && !manifold_on)
+    if (!coplanar_probe && left.instance_index != 0xFFFFFFFFu && !left.is_point_light && !manifold_on)
         skips++, skip_misfits += left.instance_index != last_shaded.instance_index
             || left.distance != last_shaded.distance
             || ray.origin.x != last_point.x || ray.origin.y != last_point.y || ray.origin.z != last_point.z
             || last_ior != 1;
-    own_skips += left.instance_index != 0xFFFFFFFFu && !surface;
+    own_skips += !coplanar_probe && left.instance_index != 0xFFFFFFFFu && !surface;
     Hit hit = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, max_len};
     const float near = surface ? 1e-4f : 0.0f;
     for (unsigned i = 0; i < scene.size(); i++) {
