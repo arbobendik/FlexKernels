@@ -192,7 +192,8 @@ Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit hit, float length) {
 }
 static V handed_direction;
 static int shaded_misfits = 0;
-static bool unit_normals = true;
+static bool unit_normals = true, trace_lobes = false;
+static uint32_t hit_lobes[3], sky_lobes, lamp_lobes;
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t depth, uint32_t lobe, V dir,
     Vector<float, 2>) {
     if (hit.instance_index == MESH_INST) {
@@ -230,6 +231,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         surface.smooth_n = scaled(smooth, cosf(to)) + scaled(aside, sinf(to) / sqrtf(dotv(aside, aside))), surface.relief_n = smooth;
     }
     if (s.hair) surface.hair = V(0, 0, 1), surface.geometry_offset = 0;
+    if (trace_lobes && depth == 1) hit_lobes[hit.instance_index < 3 ? hit.instance_index : 2] |= 1u << (lobe & 15u);
     if (int(hit.instance_index) == kind_glowing)
         surface.material.emissive = scaled(ONE, lobe == 3 ? 1 : lobe == 0 ? 0.5f : 0);
     if (passes_halve) surface.material.emissive = scaled(surface.material.emissive, halved(depth));
@@ -296,7 +298,10 @@ Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) {
     static const V unit[3] = {ZERO, V(1, 0, 0), V(0, 1, 0)};
     return previous_scenes ? triMat(unit) : Matrix<float, 3, 3>(0.0f);
 }
-V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float, V) { return scaled(ONE, lamp_glow); }
+V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t depth, uint32_t lobe, float, V) {
+    if (trace_lobes && depth == 1) lamp_lobes |= 1u << (lobe & 15u);
+    return scaled(ONE, lamp_glow);
+}
 V HookScene_hitPosition_0(Hit hit) {
     if (hit.instance_index == MESH_INST) {
         const Tri& tr = mesh[hit.triangle_index];
@@ -421,6 +426,7 @@ V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
         return scaled(sun_tint, c == sun_col && r == sun_row ? sun_rad : (lobe & 7u) == 1u ? glass_sky : 0.0f);
     }
     lobe &= ~8u;  // An escape's flag, bsdf.slang's LOBE_ESCAPE
+    if (trace_lobes && depth <= 1) sky_lobes |= 1u << (lobe & 15u);
     sky_deepest = std::max(sky_deepest, depth & 65535);
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
     return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 && !lobes_alike ? 0.5f : 1)
@@ -2658,6 +2664,72 @@ static void scaledReconnection(int& failed) {
         sun_pos, sun_intensity, bounces, previous_scenes, summing, keeping, varying, seen) = kept;
 }
 
+// Translucent diffuse reflection vs diffuse transmission report distinct lobes (0 vs 7) across surfaceAtPath,
+// env_map_sample (escape and sky NEE), calculatePointLightContrib, and ReSTIR replay
+static void translucentLobes(int& failed) {
+    Material leaf = lambert(0.5f, 0);
+    leaf.translucent = scaled(ONE, 0.5f);
+    const Medium none = {ZERO, ZERO};
+    bounces = 1, sky = 1, cdf = false, lobe_world = true, summing = true, resampled = false, trace_lobes = true;
+    hit_lobes[0] = hit_lobes[1] = hit_lobes[2] = sky_lobes = lamp_lobes = 0;
+    scene = {{ZERO, 1, false, leaf, 1, false, none}, {ZERO, 3, true, lambert(0, 1), 1, false, none},
+        {ZERO, 0.4f, false, lambert(0, 1), 1, false, none}};
+    furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    const bool hit_ok = hit_lobes[1] == (1u << 0) && hit_lobes[2] == (1u << 7);
+    bounces = 2, scene = {{ZERO, 1, false, leaf, 1, false, none}};
+    double by[2], err[2];
+    uint32_t sky_got[2] = {};
+    for (const bool drawn : {false, true}) {
+        cdf = drawn, sky_lobes = 0;
+        by[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed), err[drawn] = furnace_se;
+        sky_got[drawn] = sky_lobes;
+    }
+    const bool sky_ok = sky_got[0] == ((1u << 0) | (1u << 7)) && sky_got[1] == ((1u << 0) | (1u << 7))
+        && fabs(by[0] - by[1]) < 4 * hypot(err[0], err[1]) + 0.002;
+    bounces = 1, sky = 0, cdf = false, lamp_radius = 0.4f, lamp_glow = 1;
+    uint32_t lamp_got[2] = {};
+    for (int side = 0; side < 2; side++) {
+        lamp_pos = side ? ZERO : V(1.6f, 0, 1.6f), lamp_lobes = 0;
+        furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+        lamp_got[side] = lamp_lobes;
+    }
+    const bool lamp_ok = lamp_got[0] == (1u << 0) && lamp_got[1] == (1u << 7);
+    bounces = 2, sky = 1, cdf = true, lamp_radius = lamp_glow = 0, trace_lobes = false, summing = false, resampled = true;
+    std::vector<std::pair<Domain, Reservoir>> kept;
+    keeping = &kept;
+    const double mean_r = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+    keeping = nullptr;
+    int dt_paths = 0, bad_r = 0;
+    for (const auto& [d, r] : kept) {
+        dt_paths += (r.path >> 15 & 7) == 7;
+        Selection sel = {};
+        const Shift sh = walk_hook(d, r, true, 1, &sel);
+        bad_r += !(fabsf((sh.jac > 0 ? sh.f[0] / sh.jac : 0) - r.f[0]) <= 1e-3f * r.f[0] + 1e-6f);
+    }
+    const bool rep_ok = !kept.empty() && dt_paths > 0 && bad_r == 0 && fabs(mean_r - by[1]) < 0.05;
+    // Coated translucent leaf with tilted smooth normal: world reading Light Path alike to every lobe must match unlabelled
+    Material coated_leaf = leaf;
+    coated_leaf.coat = 1, coated_leaf.coat_ior = 1.5f, coated_leaf.coat_roughness = 0.2f, coated_leaf.coat_tint = ONE;
+    bounces = 2, sky = 1, cdf = true, summing = true, resampled = false;
+    double cl[2][2] = {};
+    for (int sh = 0; sh < 2; sh++) {
+        coated_leaf.sheen = sh ? ONE : ZERO, coated_leaf.sheen_roughness = 0.3f;
+        scene = {{ZERO, 1, false, coated_leaf, 1, false, none}}, scene[0].tilt = 0.6f;
+        for (int lw = 0; lw < 2; lw++) {
+            lobe_world = lw != 0, lobes_alike = lw != 0;
+            cl[sh][lw] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+        }
+    }
+    const bool coat_ok = fabs(cl[0][0] - cl[0][1]) < 1e-4 && fabs(cl[1][0] - cl[1][1]) < 1e-4;
+    const bool ok = hit_ok && sky_ok && lamp_ok && rep_ok && coat_ok;
+    failed += !ok;
+    printf("translucent diffuse-transmission lobe: surface 0x%x/0x%x, sky 0x%x/0x%x (%.4f vs %.4f), "
+        "lamp 0x%x/0x%x, replay %d/%zu dt (%d bad), coated tilt %.5f/%.5f sheen %.5f/%.5f%s\n",
+        hit_lobes[1], hit_lobes[2], sky_got[0], sky_got[1], by[0], by[1], lamp_got[0], lamp_got[1],
+        dt_paths, kept.size(), bad_r, cl[0][0], cl[0][1], cl[1][0], cl[1][1], ok ? "" : "  FAILED");
+    lobe_world = lobes_alike = false, resampled = false, summing = false, bounces = 64;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "scaled")) return scaledReconnection(failed), failed;
@@ -2674,6 +2746,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "past")) return widelyScattered(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "film")) return clearFilm(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "shades")) return pastShadowless(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "translucent")) return translucentLobes(failed), failed;
     const V camera(0, 0, 3), center(0, 0, 0);
     const Medium none = {ZERO, ZERO}, fog = {scaled(ONE, 2), scaled(ONE, 2)};
     scene = {{center, 1, false, lambert(1, 0), 1, false, none}};
@@ -5284,5 +5357,6 @@ int main(int argc, char** argv) {
     longPaths(failed);
     bumped(failed);
     coated(failed);
+    translucentLobes(failed);
     return failed;
 }
