@@ -539,6 +539,16 @@ func mediumSides<S: IScene>(scene: S, HELD surface: Surface, n: float3, medium: 
     }
     return sides;
 }
+// The medium past a face the ray leaves along out_dir, arriving along in_dir: the side mediumSides gives it, as the path
+// tracer switches media
+[ForceInline] func crossMediumFace<S: IScene>(scene: S, HELD surface: Surface, raw_gn: float3, hit: Hit,
+    in_dir: float3, front: bool, inout medium: Medium, inout filling: uint2) {
+    if (!surfaceEncloses(surface)) return;
+    let sides: MediumSides = mediumSides(scene, surface, raw_gn, medium, filling, in_dir, hit);
+    if (front) { medium = sides.front; filling = sides.fillings.zw; }
+    else { medium = sides.behind; filling = sides.fillings.xy; }
+    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+}
 
 // Whether a surface bounds glass absorbing by its material: closed (encloses), as a pane built as one plane has no way through it
 [ForceInline] func absorbsAt<S: IScene>(scene: S, transmission: float, encloses: bool) -> bool {
@@ -658,6 +668,26 @@ func flightWeight(scatter: float3, extinction: float3, distance: float, scatters
 // Unscattered so far of a flight, or of a shadow ray, whose P(t > d) = 1
 func flightThrough(scatter: float3, extinction: float3, distance: float, passing: bool) -> float3 {
     return flightWeight(select(scatter, float3(0.0f), passing), extinction, distance, false);
+}
+// Free flight over the ray's segment to distance in the medium and its slots: the distance of the collision sampled,
+// past distance where none; the throughput's weight to it, emission met; a varying medium's local coefficients at it
+[ForceInline] func freeFlight<S: IScene, let WEIGH: bool = true>(scene: S, ray: Ray, hit: Hit, inout medium: Medium,
+    filling: uint2, flight: float, tracking: uint, along: MediumRay, out weight: float3, out glowed: float3,
+    out scatter_g: float) -> float {
+    weight = float3(1.0f); glowed = float3(0.0f); scatter_g = medium.g;
+    if (hit.instance_index == UINT_MAX || !(hit.distance > 0.0f)) return POW32;
+    if (scene.varyingUsed() && any(filling != UINT_MAX)) {
+        let g_around: float = medium.g;
+        var state: uint = tracking;
+        let collision: float = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, state, weight, glowed, along);
+        scatter_g = medium.g;
+        medium.g = g_around;
+        return collision;
+    }
+    var collision: float = POW32;
+    if (any(medium.scatter > 0.0f)) collision = scatterDistance(medium.scatter, flight);
+    if (WEIGH) weight = flightWeight(medium.scatter, medium.extinction, min(collision, hit.distance), collision < hit.distance);
+    return collision;
 }
 // z = 1 - 2 * u uniform in [-1, 1], phi = 2 * PI * v
 // => uniform on the sphere, PDF = 1 / (4 * PI)
@@ -3679,6 +3709,25 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
     if (slot == 6u) return SampleBSDF(toward, float3(0.0f), random_state, false, LOBE_DIFFUSE, 0.0f);
     return SampleBSDF(toward, throughputs[slot], random_state, false, select(slotLobe(slot), metal, slot == 0u), pdfs[slot]);
 }
+[ForceInline] func aimSurfaceLobe<S: IScene>(scene: S, HELD_SURF surface: Surface, HELD material: Material,
+    in_dir: float3, eta: float2, HELD facets: Facets, aim: float4, address: uint, relief: bool,
+    inout grooved: bool, inout lobe: SampleBSDF, out aimed_here: bool, out unaimed: float) -> bool {
+    let u: float = draw(address, NOISE_AIM).value / scene.aimShare();
+    var toward: float3 = lobe.unit_direction;
+    if (u < 1.0f) toward = sampleAim(aim, drawPair(address, NOISE_PHASE_1));
+    var throughputs: float3[6]; var pdfs: float[6];
+    BSDF(in_dir, toward, surface.smooth_n, material, eta.x, eta.y, false, facets, surface.random_state,
+        throughputs, pdfs);
+    aimed_here = false;
+    if (u < 1.0f) {
+        lobe = sampleAimLobe(toward, diffuseLobe(material), throughputs, pdfs, surface.random_state, u);
+        if (relief && reliefStops(surface, toward)) lobe.throughput = float3(0.0f);
+        aimed_here = any(lobe.throughput > float3(0.0f)); grooved = false;
+    }
+    unaimed = lobe.pdf;
+    aimLobe(scene, aim, throughputs, pdfs, grooved, lobe);
+    return u < 1.0f;
+}
 
 // Subsurface scattering's flights are drawn by each channel in proportion to what it carries, P(c) = T_c / sum T
 // => sum T stays constant over a step where white, which grew by up to 3 with equal shares
@@ -3731,30 +3780,29 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
     if (!(hit.distance > 0.0f)) return false;
     let g_around: float = g_in;  // A volume alone scattering by its own g leaves the medium's around it as it is
     while (hit.instance_index != UINT_MAX) {
-        var along: float = hit.distance;
         let shares: float3 = flightShares(subsurface, throughput);
-        if (varying) {
-            var tracking: uint = stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA, b == UINT_MAX));
-            var medium: Medium = Medium(scatter_in, extinction_in, g_around);
-            along = track(scene, medium, filling, ray.origin, ray.unit_direction, hit.distance, tracking, weight,
-                glowed, MediumRay(prev.lobe == LOBE_NONE, lobeRead(prev.lobe),
-                select(select(b, 0u, b == UINT_MAX), seenDepth(scene, b + 1u, spared, counts), scene.passesSeen()),
-                select(hit.distance, hit.distance + distance(nee_vertex.origin, ray.origin), scene.passesSeen()),
-                0.0f));
-            scatter_in = medium.scatter; extinction_in = medium.extinction; g_in = medium.g;
-        } else if (collides) {
+        var u: float = 0.0f;
+        if (!varying && collides) {
             // c = floor(3 u), PDF_c(t) = scatter_c * exp(-scatter_c * t)
             // CDF_c(t) = 1 - exp(-scatter_c * t) = 3 u - c
             // => t = -ln(1 - (3 u - c)) / scatter_c
-            var u: float = 3.0f * draw(noiseAddress(r.seed, b), NOISE_FLIGHT).value;
+            u = 3.0f * draw(noiseAddress(r.seed, b), NOISE_FLIGHT).value;
             if (subsurface) {
                 // c = 0 in [0, shares.x), 1 in the next shares.y, 2 in the last shares.z, u - c uniform in each
                 let past: float = u - shares.x;
                 u = select(select(2.0f + (past - shares.y) / shares.z, 1.0f + past / shares.y, past < shares.y),
                     u / shares.x, past < 0.0f);
             }
-            along = scatterDistance(scatter_in, u);
         }
+        var medium: Medium = Medium(scatter_in, extinction_in, g_around);
+        var scatter_g: float;
+        let along: float = freeFlight<S, false>(scene, ray, hit, medium, filling, u,
+            stream(r.seed, select(b + STREAM_MEDIUM, STREAM_CAMERA, b == UINT_MAX)),
+            MediumRay(prev.lobe == LOBE_NONE, lobeRead(prev.lobe),
+            select(select(b, 0u, b == UINT_MAX), seenDepth(scene, b + 1u, spared, counts), scene.passesSeen()),
+            select(hit.distance, hit.distance + distance(nee_vertex.origin, ray.origin), scene.passesSeen()),
+            0.0f), weight, glowed, scatter_g);
+        if (varying) { scatter_in = medium.scatter; extinction_in = medium.extinction; g_in = scatter_g; }
         if (!(along < hit.distance)) break;
         scene.scattered(scatter_in, extinction_in);
         if (varying && !replay && b + 1u <= last_b)
@@ -4141,6 +4189,14 @@ func partingPast(parting: float3, d: float3, dir: float3, refracted: bool, eta: 
         return float3(1.0f);
     }
     return ratio * v + (ratio * c - sqrt(k)) * h - dir;
+}
+[ForceInline] func stepParting(inout parting: float3, wide: bool, in_dir: float3, out_dir: float3, refracted: bool,
+    is_inside: bool, eta: float2, HELD material: Material) -> bool {
+    if (wide) parting = float3(LEAST_NORMAL);
+    else parting = partingPast(parting, in_dir, out_dir, refracted, eta, material);
+    // Along a facet's normal, or mirrored by it, exactly 0, which stands for no glass met
+    if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
+    return refracted && is_inside && dot(parting, parting) > DISPERSION_APART * DISPERSION_APART;
 }
 
 // The λ a path takes past dispersive glass, from its seed and its sample's stratum, which every replay draws again:
@@ -4832,20 +4888,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     material.specular_tint, ray.unit_direction, surface.random_state);
                 else lobe = left;
                 if (scene.aimUsed() && aim.w > 0.0f) {
-                    let address: uint = noiseAddress(r.seed, b);
-                    let u: float = draw(address, NOISE_AIM).value / scene.aimShare();
-                    var toward: float3 = lobe.unit_direction;
-                    if (u < 1.0f) toward = sampleAim(aim, drawPair(address, NOISE_PHASE_1));
-                    var throughputs: float3[6]; var pdfs: float[6];
-                    BSDF(ray.unit_direction, toward, surface.smooth_n, material, eta.x, eta.y, false, facets,
-                        surface.random_state, throughputs, pdfs);
-                    if (u < 1.0f) {
-                        lobe = sampleAimLobe(toward, diffuseLobe(material), throughputs, pdfs, surface.random_state, u);
-                        if (scene.reliefUsed() && reliefStops(surface, toward)) lobe.throughput = float3(0.0f);
-                        aimed_here = any(lobe.throughput > float3(0.0f)); grooved = false;
-                    }
-                    unaimed = lobe.pdf;
-                    aimLobe(scene, aim, throughputs, pdfs, grooved, lobe);
+                    aimSurfaceLobe(scene, surface, material, ray.unit_direction, eta, facets, aim,
+                        noiseAddress(r.seed, b), scene.reliefUsed(), grooved, lobe, aimed_here, unaimed);
                 }
                 // No closure of any weight, or a hair sample of no density: the path ends
                 if (!(select(closure_total, lobe.pdf, hair) > 0.0f)) END_PATH(fail);
@@ -4990,16 +5034,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // P_d's parting past this facet, none past a lobe wide enough to reconnect at; where it leaves the glass too wide,
             // P_d ends
             if (scene.dispersionUsed() && any(parting != float3(0.0f)) && !straight) {
-                if (hair || rough || spread_out || bounced > 0.0f) parting = float3(LEAST_NORMAL);
-                else if (REGEN && wavelength > 0.0f) {
+                let wide_part: bool = hair || rough || spread_out || bounced > 0.0f;
+                var part_mat: Material = material;
+                if (!wide_part && REGEN && wavelength > 0.0f)
                     // Beside a path at one wavelength that line's glass, F as far from it as from d
-                    var own: Material = material;
-                    own.ior = dispersedIor(material.ior, material.dispersion, wavelength);
-                    parting = partingPast(parting, ray.unit_direction, dir, refracted, eta, own);
-                } else parting = partingPast(parting, ray.unit_direction, dir, refracted, eta, material);
-                // Along a facet's normal, or mirrored by it, exactly 0, which stands for no glass met
-                if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
-                if (refracted && is_inside && dot(parting, parting) > DISPERSION_APART * DISPERSION_APART
+                    part_mat.ior = dispersedIor(material.ior, material.dispersion, wavelength);
+                if (stepParting(parting, wide_part, ray.unit_direction, dir, refracted, is_inside, eta, part_mat)
                     && (counts & (31u << BOUNCE_VOLUME | 31u << BOUNCE_DIFFUSE)) == 0u) {
                     if (REGEN && !replay) scene.foretell(sel.random_state, true);
                     if (!REGEN || wavelength == 0.0f) {
@@ -5028,14 +5068,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     }
                     crossed_n = faced_n;
                 }
-                if (surfaceEncloses(surface)) {
-                    // Into the medium on the side the ray leaves by
-                    let sides: MediumSides = mediumSides(scene, surface, faced_n, cur_m, filling, ray.unit_direction, hit);
-                    let front: bool = (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced_n) > 0.0f);
-                    cur_m = sides.behind; filling = sides.fillings.xy;
-                    if (front) { cur_m = sides.front; filling = sides.fillings.zw; }
-                    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
-                }
+                crossMediumFace(scene, surface, faced_n, hit, ray.unit_direction,
+                    (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced_n) > 0.0f), cur_m, filling);
                 if (!straight) {
                     let reflects: bool = dot(dir, faced_n) * dot(ray.unit_direction, faced_n) < 0.0f;
                     if (coplanar && reflects) {
