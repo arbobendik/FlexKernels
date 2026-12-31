@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <math.h>
+#include <string.h>
 #include <initializer_list>
 #include "pathtracer.cpp"
 #include "terms.h"
@@ -190,7 +191,73 @@ static bool clearRow(const Material& m, float cosine, bool inside) {
     return bad;
 }
 
-int main() {
+// FK #325: BSDF() bouncesOn without refraction, anisotropicG1 at w.z <= 0, and sampleGGXVNDF at zero stretched view
+static int cornerNaNs() {
+    int failed = 0;
+    const auto fin3 = [](V a) { return std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z); };
+    {   // 1. BSDF() with bouncesOn: brushed metal (reflected & out = -n), rough glass, brushed sheet IOR 1
+        Material bm = {WHITE, BLACK, 0.6f, 1, 0, 1.5f, BLACK, WHITE, 1, BLACK, BLACK, 0.5f, 0.8f, 0, V(1, 0, 0)};
+        Material rg = {WHITE, BLACK, 0.6f, 0, 1, 1.5f, BLACK, WHITE, 1};
+        Material bs = {WHITE, BLACK, 0.6f, 0, 1, 1.0f, BLACK, WHITE, 1, BLACK, BLACK, 0.5f, 0.8f, 0, V(1, 0, 0)};
+        bs.dispersion = -1.0f;
+        struct Case { const char* name; Material m; V out; bool refr; float eo; bool zero1; };
+        const V in(0.6f, 0, -0.8f), ref_out(-0.5f, 0.3f, 0.8124038f), tr_out(0.5f, 0.2f, -0.8426150f);
+        const Case CASES[] = {
+            {"brushed metal reflected", bm, ref_out, false, 1.5f, true},
+            {"brushed metal out=-n", bm, V(0, 0, -1), false, 1.5f, true},
+            {"rough glass reflected", rg, ref_out, false, 1.5f, false},
+            {"rough glass refracted", rg, tr_out, true, 1.5f, false},
+            {"brushed sheet IOR 1 reflected", bs, ref_out, false, 1.0f, false},
+            {"brushed sheet IOR 1 refracted", bs, tr_out, true, 1.0f, false},
+        };
+        for (const Case& c : CASES) {
+            FixedArray<V, 6> thr;
+            FixedArray<float, 6> pdf;
+            BSDF(in, c.out, UP, c.m, 1.0f, c.eo, c.refr, drawFacets(in, UP, c.m, 12345u), 12345u, &thr, &pdf);
+            bool bad = false;
+            for (unsigned i = 0; i < 6; i++) bad |= !fin3(thr[i]) || !std::isfinite(pdf[i]);
+            if (c.zero1) bad |= !(pdf[1] == 0.0f && thr[1].x == 0.0f && thr[1].y == 0.0f && thr[1].z == 0.0f);
+            printf("corner BSDF %s: thr1=(%g,%g,%g) pdf1=%g thr2=(%g,%g,%g) pdf2=%g%s\n",
+                c.name, thr[1].x, thr[1].y, thr[1].z, pdf[1], thr[2].x, thr[2].y, thr[2].z, pdf[2], verdict(bad));
+            failed |= bad;
+        }
+    }
+    {   // 2. anisotropicG1 at w.z <= 0 (matching smithG1 = 0) and positive control
+        const Vector<float, 2> a(0.5f, 0.2f), z(0.0f, 0.0f);
+        const float g_neg = anisotropicG1(V(0, 0, -1), a), g_zero = anisotropicG1(V(0, 0, 0), a),
+            g_back = anisotropicG1(V(0.6f, 0, -0.8f), a), g_z0 = anisotropicG1(V(0, 0, -1), z),
+            g_pos = anisotropicG1(V(0.6f, 0, 0.8f), a);
+        const bool bad = !(g_neg == 0.0f && g_zero == 0.0f && g_back == 0.0f && g_z0 == 0.0f && std::isfinite(g_pos) && g_pos > 0.0f);
+        printf("corner anisotropicG1: (0,0,-1)=%g (0,0,0)=%g back=%g alpha0=%g pos=%g%s\n",
+            g_neg, g_zero, g_back, g_z0, g_pos, verdict(bad));
+        failed |= bad;
+    }
+    {   // 3. sampleGGXVNDF at alpha=0, Ve.z=0 and sampleBSDF of smooth surfaces at cos=0
+        int bad_vndf = 0, bad_bsdf = 0;
+        for (int i = 0; i < 64; i++) {
+            const float u1 = (i + 0.5f) / 64.0f, u2 = fmodf(i * 0.61803399f, 1.0f);
+            const V h0 = sampleGGXVNDF(V(1, 0, 0), 0.0f, u1, u2), h1 = sampleGGXVNDF(V(0, 0, 0), 1.0f, u1, u2);
+            bad_vndf += !(fin3(h0) && fabsf(h0.z - 1.0f) < 1e-6f && fin3(h1) && fabsf(h1.z - 1.0f) < 1e-6f);
+        }
+        const Material SMOOTH[] = {
+            {WHITE, BLACK, 0, 0, 0, 1.5f, BLACK, WHITE, 1},
+            {WHITE, BLACK, 0, 1, 0, 1.5f, BLACK, WHITE, 1},
+            {WHITE, BLACK, 0, 0, 1, 1.5f, BLACK, WHITE, 1},
+            {WHITE, BLACK, 0, 0, 1, 1.0f, BLACK, WHITE, 1},
+        };
+        for (const Material& sm : SMOOTH) for (unsigned i = 0; i < 256; i++) {
+            const SampleBSDF s = sampleBSDF(V(-1, 0, 0), UP, sm, 1.0f, sm.ior, hash(i), Vector<float, 2>(0, 0));
+            bad_bsdf += !(fin3(s.unit_direction) && fin3(s.throughput) && std::isfinite(s.pdf));
+        }
+        const bool bad = bad_vndf > 0 || bad_bsdf > 0;
+        printf("corner sampleGGXVNDF/smooth cos=0: bad_vndf=%d bad_bsdf=%d%s\n", bad_vndf, bad_bsdf, verdict(bad));
+        failed |= bad;
+    }
+    return failed;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "corners") == 0) return cornerNaNs();
     const float COSINES[] = {1, 0.5f, 0.2f};
     const Vector<float, 3> ZERO(0, 0, 0), ONE(1, 1, 1);
     const Material MATERIALS[] = {{ONE, ZERO, 0.5f, 1, 0, 1.5f, ZERO, ONE, 1}, {ONE, ZERO, 0.2f, 0, 0, 1.5f, ZERO, ONE, 1},
@@ -1465,5 +1532,6 @@ int main() {
             failed |= bad;
         }
     }
+    failed |= cornerNaNs();
     return failed;
 }

@@ -632,7 +632,9 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 [CudaDeviceExport] public func sampleGGXVNDF(Ve: float3, alpha: float, U1: float, U2: float) -> float3 {
     // The Ve argument is the view direction in tangent space, where the normal is (0, 0, 1).
     // Section 3.2: transforming the view direction to the hemisphere configuration.
-    let Vh: float3 = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    let stretched: float3 = float3(alpha * Ve.x, alpha * Ve.y, Ve.z);
+    let seen: bool = dot(stretched, stretched) > 0.0f;
+    let Vh: float3 = normalize(select(float3(0.0f, 0.0f, 1.0f), stretched, seen));
     // Section 4.1: orthonormal basis (with special case if cross product is zero).
     let lensq: float = Vh.x * Vh.x + Vh.y * Vh.y;
     let T1: float3 = select(float3(1.0f, 0.0f, 0.0f), float3(-Vh.y, Vh.x, 0.0f) * inverseSqrt(lensq), lensq > 0.0f);
@@ -647,7 +649,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Section 4.3: reprojection onto hemisphere.
     let Nh: float3 = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - unshared(t1) * unshared(t1) - t2 * t2)) * Vh;
     // Section 3.4: transforming the normal back to the ellipsoid configuration.
-    return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+    return select(float3(0.0f, 0.0f, 1.0f), normalize(float3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z))), seen);
 }
 
 // Corresponding PDF is: pdf = cos(theta) / PI
@@ -812,8 +814,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
             }
             pdfs[1] *= leaves;
             pdfs[2] *= leaves;
-            throughputs[1] = refractBSDF(1.0f, material, w);
-            if (refracted && thinBrushed(material) && thinLayered(material))
+            if (w.p_refract > 0.0f) throughputs[1] = refractBSDF(1.0f, material, w);
+            if (refracted && w.p_refract > 0.0f && thinBrushed(material) && thinLayered(material))
                 throughputs[1] *= metalUnder(v, out_dir - 2.0f * dot(out_dir, n_i) * n_i, n_i, n, w.mean, coldCopy(material));
             throughputs[2] = reflectBSDF(1.0f, w) * carried;
             if (!refracted && w.p_reflect > 0.0f && metalLayered(material, w.gloss < 0.0f))
@@ -1780,8 +1782,8 @@ func lobeWeightsSide(in_dir: float3, v: float3, n_i: float3, facets: Facets,
 
 // G1 = 2 * n_dot_w / (n_dot_w + sqrt(alpha_x^2 * w.x^2 + alpha_y^2 * w.y^2 + n_dot_w^2))
 [CudaDeviceExport] public func anisotropicG1(w: float3, alphas: float2) -> float {
-    let n_dot_w: float = max(w.z, 0.0f);
-    return 2.0f * n_dot_w / (n_dot_w + length(float3(alphas.x * w.x, alphas.y * w.y, n_dot_w)));
+    let z: float = max(w.z, 0.0f);
+    return 2.0f * z / max(z + length(float3(alphas.x * w.x, alphas.y * w.y, z)), LEAST_NORMAL);
 }
 
 // G1_l, the masking toward l on side of n_i, 1 above and -1 below: the reflection's and the refraction's
