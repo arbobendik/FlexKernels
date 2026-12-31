@@ -3099,8 +3099,9 @@ func manifoldDoubt(k: uint, HELD st: ManifoldStep, dist: float, sway: float) -> 
 // k > 1: p_i' off its triangle => trace p_i-1' -> p_i' (p_-1' = x), same instance
 [noinline] func manifoldWalk<S: IScene>(scene: S, x: float3, x_is_surface: bool, L_vec: float3,
     is_distant: bool, ref: float3, inout c: ManifoldChain, out det_area: float,
-    inout steps: ManifoldStep[MANIFOLD_CHAIN]) -> bool {
-    det_area = 0.0f;
+    inout star: float3[MANIFOLD_CHAIN], inout doubt: float[MANIFOLD_CHAIN], out d0: float) -> bool {
+    det_area = 0.0f; d0 = 0.0f;
+    var steps: ManifoldStep[MANIFOLD_CHAIN];
     var err2: float; var facing: bool;
     if (!manifoldChainEval(scene, x, L_vec, is_distant, ref, c, steps, err2, facing)) return false;
     var unused: uint = 0u; var beta: float = 1.0f; var moved: bool = true; var duv: float2[MANIFOLD_CHAIN] = {};
@@ -3142,7 +3143,11 @@ func manifoldDoubt(k: uint, HELD st: ManifoldStep, dist: float, sway: float) -> 
             settled = near && solvable && change * (left + blur) <= MANIFOLD_APART && (floored || ((within || asked) && change * left <= MANIFOLD_SETTLED));
             asked = asked || (solvable && near && change * left <= MANIFOLD_SETTLED);
         }
-        if (err2 < tol2 && facing && settled) return true;
+        if (err2 < tol2 && facing && settled) {
+            for (var i: uint = 0u; i < c.k; i++) { star[i] = steps[i].p; doubt[i] = steps[i].C.x; }
+            d0 = steps[0].d1;
+            return true;
+        }
         if (iter == MANIFOLD_MAX_ITER || (thin && iter >= MANIFOLD_THIN_ITER + uint(asked)) || !solvable) return false;
         for (var i: uint = 0u; i < c.k; i++) { saved[i] = c.hits[i]; saved_dist[i] = c.dist[i]; }
         var projected: bool = true;
@@ -3380,17 +3385,19 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     return scene.sampleManifoldCaster(solve.x, solve.axis, float3(random(rng), random(rng), random(rng)));
 }
 
-// Whether a fresh trial of c's casters and facets ends at the solution star again; reuses caller's steps scratch
+// Whether a fresh trial of c's casters and facets ends at the solution star again
 [noinline] func manifoldFinds<S: IScene>(scene: S, HELD solve: ManifoldAim, HELD c: ManifoldChain, HELD star: float3[MANIFOLD_CHAIN],
-    HELD star_doubt: float[MANIFOLD_CHAIN], star_det: float, inout steps: ManifoldStep[MANIFOLD_CHAIN], inout rng: uint) -> bool {
+    HELD star_doubt: float[MANIFOLD_CHAIN], star_det: float, inout rng: uint) -> bool {
     var trial: ManifoldChain = c; var det_area: float = 0.0f;
+    var found_p: float3[MANIFOLD_CHAIN] = {}; var found_doubt: float[MANIFOLD_CHAIN] = {}; var found_d0: float = 0.0f;
     manifoldSetHit(trial, 0u, manifoldSeed(scene, solve, rng));
     var found: bool = trial.hits[0].instance_index == c.hits[0].instance_index
         && manifoldContinue(scene, solve.x, solve.ref, solve.L_hit, false, solve.most, trial, rng)
-        && manifoldWalk(scene, solve.x, solve.is_surface, solve.L_vec, solve.is_distant, solve.ref, trial, det_area, steps);
+        && manifoldWalk(scene, solve.x, solve.is_surface, solve.L_vec, solve.is_distant, solve.ref, trial, det_area,
+            found_p, found_doubt, found_d0);
     found = found && (det_area > 0.0f) == (star_det > 0.0f);
     for (var i: uint = 0u; i < c.k && found; i++) {
-        let diff: float3 = steps[i].p - star[i]; let radius: float = 2.0f * (steps[i].C.x + star_doubt[i]);
+        let diff: float3 = found_p[i] - star[i]; let radius: float = 2.0f * (found_doubt[i] + star_doubt[i]);
         found = dot(diff, diff) < radius * radius;
     }
     return found;
@@ -3448,8 +3455,9 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     for (var i: uint = 0u; i < c.k && unmet && scene.manifoldNormalUsed(); i++) {
         if (any(scene.manifoldNormal(manifoldHit(c, i), 1.0f)[0].xyz != float3(0.0f))) mapped = true;
     }
-    var star_det: float = 0.0f; var steps: ManifoldStep[MANIFOLD_CHAIN];
-    if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, star_det, steps)
+    var star_det: float = 0.0f; var star: float3[MANIFOLD_CHAIN] = {}; var doubt: float[MANIFOLD_CHAIN] = {};
+    var d0: float = 0.0f;
+    if (!manifoldWalk(scene, x, v.is_surface, L_vec, is_distant, solve.ref, c, star_det, star, doubt, d0)
         || !(abs(star_det) > MANIFOLD_FOLD)) return float3(0.0f);
     let det_area: float = abs(star_det);
     for (var i: uint = 0u; i < c.k; i++) {
@@ -3458,11 +3466,11 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     // Random states apart from the trials': T correlated with N biases E[T N]
     var shading: uint = hash(rng ^ 0x68e31da4u);
     var passes: bool; var ext_1: float3; var fill_1: uint2;
-    let wi_0: float3 = steps[0].p / steps[0].d1;
+    let wi_0: float3 = star[0] / d0;
     let f_x: float3 = manifoldVertexWeight(v, wi_0, passes, ext_1, fill_1, slots);
     if (passes != behind || all(f_x == float3(0.0f)) || (scene.reliefUsed() && reliefStops(v.surface, wi_0)))
         return float3(0.0f);
-    let last_p: float3 = x + steps[c.k - 1u].p; let to_last: float3 = L_vec - last_p;
+    let last_p: float3 = x + star[c.k - 1u]; let to_last: float3 = L_vec - last_p;
     let last_d2: float = select(length(to_last), 0.0f, is_distant);
     let last_wo_p: float3 = select(to_last / max(last_d2, LEAST_NORMAL), L_vec, is_distant);
     if (((L_hidden >> (manifoldKind(c, c.k, true) / 6u)) & 1u) != 0u) return float3(0.0f);
@@ -3493,8 +3501,8 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     for (var i: uint = 0u; i < c.k; i++) {
         let hit_star: Hit = manifoldHit(c, i);
         let refr: bool = manifoldRefracts(c, i);
-        let prev_p: float3 = x + select(float3(0.0f), steps[max(i, 1u) - 1u].p, i > 0u); let p: float3 = x + steps[i].p;
-        let next_p: float3 = select(x + steps[min(i + 1u, c.k - 1u)].p, L_vec, i + 1u == c.k);
+        let prev_p: float3 = x + select(float3(0.0f), star[max(i, 1u) - 1u], i > 0u); let p: float3 = x + star[i];
+        let next_p: float3 = select(x + star[min(i + 1u, c.k - 1u)], L_vec, i + 1u == c.k);
         let sh: ManifoldShade = manifoldShade(scene, prev_p, hit_star, next_p, is_distant && i + 1u == c.k,
             refr, c.ior[i], manifoldOutward(c, i));
         shading = hash(shading);
@@ -3547,12 +3555,10 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
 #endif
     let mag: float = resamplingTarget(contrib);
     if (!(mag > 0.0f && mag < 3.0e38f)) return float3(0.0f);
-    var star: float3[MANIFOLD_CHAIN]; var doubt: float[MANIFOLD_CHAIN];
-    for (var i: uint = 0u; i < c.k; i++) { star[i] = steps[i].p; doubt[i] = steps[i].C.x; }
     let sure: uint = select(MANIFOLD_SURE_TRIALS, MANIFOLD_TRIALS, mapped);
     var counted: uint = 0u;
     for (var t: uint = 1u; unmet || t <= MANIFOLD_TRIALS; t++) {
-        if (manifoldFinds(scene, solve, c, star, doubt, star_det, steps, rng)) break;
+        if (manifoldFinds(scene, solve, c, star, doubt, star_det, rng)) break;
         if (t > sure) {
             rng = hash(rng);
             while (rng > 0xFFFFFFFFu - (0u - t) % t) rng = hash(rng);
@@ -3612,7 +3618,7 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     // frames OptiX keeps each, 40 KB of a thread's stack
     let trials: uint = select(MANIFOLD_TRIALS, 0u, c.k > MANIFOLD_CHAIN);
     for (var t: uint = 0u; t <= trials; t++) {
-        if (manifoldFinds(scene, solve, c, star, doubt, star_det, steps, rng)) return true;
+        if (manifoldFinds(scene, solve, c, star, doubt, star_det, rng)) return true;
     }
     return false;
 }
@@ -3789,7 +3795,7 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
 }
 
 [ForceInline] func offerManifold<S: IScene, let RESAMPLE: bool>(scene: S, inout sel: Selection, chain_found: bool,
-    chain: Reservoir, footprint: bool, b: uint, counts: uint, chain_throughput: float3, HELD mv: ManifoldVertex,
+    HELD chain: Reservoir, footprint: bool, b: uint, counts: uint, chain_throughput: float3, HELD mv: ManifoldVertex,
     seed: uint, throughput: float3, scale: float, density: float, spectral_weight: float3) {
     let mf: float3 = scene.manifoldCallable(mv, seed, throughput, spectral_weight);
     if (any(mf != float3(0.0f))) {
@@ -3799,13 +3805,38 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
     }
 }
 
+[noinline] func manifoldOfferMedium<S: IScene, let RESAMPLE: bool>(scene: S, inout sel: Selection, chain_found: bool,
+    HELD chain: Reservoir, b: uint, counts: uint, last_b: uint, limits: uint, chain_throughput: float3,
+    x: float3, in_dir: float3, g_in: float, wavelength: float, HELD ctx: ShadowContext, seed: uint,
+    throughput: float3, scale: float, density: float, spectral_weight: float3) {
+    var mv: ManifoldVertex = {};
+    mv.x = x; mv.in_dir = in_dir; mv.g_in = g_in; mv.wavelength = wavelength;
+    mv.b = b; mv.last_b = last_b; mv.counts = counts; mv.limits = limits; mv.context = ctx;
+    offerManifold<S, RESAMPLE>(scene, sel, chain_found, chain, false, b, counts, chain_throughput, mv,
+        seed, throughput, scale, density, spectral_weight);
+}
+
+[noinline] func manifoldOfferSurface<S: IScene, let RESAMPLE: bool>(scene: S, inout sel: Selection, chain_found: bool,
+    HELD chain: Reservoir, footprint: bool, b: uint, counts: uint, last_b: uint, limits: uint,
+    chain_throughput: float3, x: float3, in_dir: float3, is_inside: bool, mixed: bool, wavelength: float,
+    HELD_SURF surface: Surface, HELD material: Material, eta: float2, HELD facets: Facets, HELD ctx: ShadowContext,
+    seed: uint, throughput: float3, scale: float, density: float, spectral_weight: float3) {
+    var mv: ManifoldVertex = {};
+    mv.x = x; mv.in_dir = in_dir; mv.is_surface = true; mv.is_inside = is_inside;
+    mv.mixed = mixed; mv.wavelength = wavelength; mv.surface = surface; mv.material = material;
+    mv.eta = eta; mv.facets = facets; mv.context = ctx; mv.b = b; mv.last_b = last_b;
+    mv.counts = counts; mv.limits = limits;
+    offerManifold<S, RESAMPLE>(scene, sel, chain_found, chain, footprint, b, counts, chain_throughput, mv,
+        seed, throughput, scale, density, spectral_weight);
+}
+
 [ForceInline] func reconnectPath(path: uint, b: uint, prev: Vertex, spectral: uint) -> uint {
     return insertBits(insertBits(insertBits(insertBits(insertBits(path, b, PATH_K, 5u), RC_SURFACE, PATH_RC, 2u),
         prev.lobe, PATH_LOBE_PREV, 3u), select(0u, 1u, prev.inside), PATH_INSIDE, 1u), spectral, PATH_SPECTRAL, 2u);
 }
 
-[ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
-    chain: Reservoir, chain_throughput: float3, is_inside: bool, inout filling: uint2, inout b: uint, inout ray: Ray,
+[ForceInline] func crossMedium<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: bool, stop: uint, rc: uint, scale: float,
+    HELD chain: Reservoir, chain_throughput: float3, is_inside: bool, inout filling: uint2, inout b: uint, inout ray: Ray,
     inout hit: Hit, inout throughput: float3, inout density: float, inout weight: float3, inout glowed: float3,
     inout scatter_in: float3, inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
     inout prev: Vertex, inout nee_vertex: NEEVertex, inout sel: Selection, wavelength: float,
@@ -3953,10 +3984,8 @@ func sampleAimLobe(toward: float3, metal: uint, HELD throughputs: float3[6], HEL
                 offerLit<S, RESAMPLE>(scene, sel, has_rc, chain, chain, false, b, counts, chain_throughput,
                     float3(0.0f), float3(0.0f), sky_f, END_SKY, scale, density, spectral_weight, wavelength);
             if (scene.manifoldUsed() && manifolds) {
-                var mv: ManifoldVertex = {};
-                mv.x = ray.origin; mv.in_dir = ray.unit_direction; mv.g_in = g_in; mv.wavelength = wavelength;
-                mv.b = b; mv.last_b = last_b; mv.counts = counts; mv.limits = limits; mv.context = ctx;
-                offerManifold<S, RESAMPLE>(scene, sel, has_rc, chain, false, b, counts, chain_throughput, mv,
+                manifoldOfferMedium<S, RESAMPLE>(scene, sel, has_rc, chain, b, counts, last_b, limits,
+                    chain_throughput, ray.origin, ray.unit_direction, g_in, wavelength, ctx,
                     stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight);
             }
             let survival_probability: float = survivalProbability(abs(throughput), density);
@@ -4988,13 +5017,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                         sky.dir, sky.radiance, throughput * sky.color, END_SKY, scale, density, spectral_weight, wavelength);
             }
             if (scene.manifoldUsed() && nee && !hair && !at_caster && b < last_b) {
-                var mv: ManifoldVertex = {};
-                mv.x = ray.origin; mv.in_dir = ray.unit_direction; mv.is_surface = true; mv.is_inside = is_inside;
-                mv.mixed = mixed; mv.wavelength = wavelength; mv.surface = surface; mv.material = material;
-                mv.eta = eta; mv.facets = facets; mv.context = context; mv.b = b; mv.last_b = last_b;
-                mv.counts = counts; mv.limits = limits;
-                offerManifold<S, RESAMPLE>(scene, sel, chain_found, chain, footprint, b, counts, chain_throughput, mv,
-                    stream(r.seed, b + STREAM_MANIFOLD), throughput, scale, density, spectral_weight);
+                manifoldOfferSurface<S, RESAMPLE>(scene, sel, chain_found, chain, footprint, b, counts, last_b,
+                    limits, chain_throughput, ray.origin, ray.unit_direction, is_inside, mixed, wavelength,
+                    surface, material, eta, facets, context, stream(r.seed, b + STREAM_MANIFOLD), throughput,
+                    scale, density, spectral_weight);
             }
         }
         if (replay && skyward) {
