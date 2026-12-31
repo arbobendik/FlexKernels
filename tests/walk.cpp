@@ -288,9 +288,19 @@ Light HookScene_light_0(uint32_t) {
     return lamp_sampled ? Light{lamp_pos, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
-Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].p) : Matrix<float, 3, 3>(0.0f); }
+static bool previous_scenes = false;
+bool fcptPreviousScenes() { return previous_scenes; }
+Matrix<float, 3, 3> HookScene_worldTriangle_0(uint32_t inst, uint32_t tri) {
+    if (inst == MESH_INST) return triMat(mesh[tri].p);
+    static const V unit[3] = {ZERO, V(1, 0, 0), V(0, 1, 0)};
+    return previous_scenes ? triMat(unit) : Matrix<float, 3, 3>(0.0f);
+}
 V HookScene_calculatePointLightContrib_0(uint32_t, V, uint32_t, uint32_t, float, V) { return scaled(ONE, lamp_glow); }
 V HookScene_hitPosition_0(Hit hit) {
+    if (hit.instance_index == MESH_INST) {
+        const Tri& tr = mesh[hit.triangle_index];
+        return tr.p[0] + scaled(tr.p[1] - tr.p[0], hit.uv.x) + scaled(tr.p[2] - tr.p[0], hit.uv.y);
+    }
     const Shape& s = scene[hit.instance_index];
     const V on(sinf(hit.uv.x) * cosf(hit.uv.y), sinf(hit.uv.x) * sinf(hit.uv.y), cosf(hit.uv.x));
     return s.center + scaled(on, s.radius);
@@ -2068,8 +2078,144 @@ static void pointCaustics(int& failed) {
     std::tie(scene, mesh, mesh_lo, mesh_hi, mesh_mat, mesh_vol, mesh_encloses, camera_fog, world, sky, sun_rad, cdf, sun, sun_pos, sun_intensity, bounces, manifold_on, seeds_spread, map_amp, map_freq) = kept;
 }
 
+// FK #302: cross-frame ReSTIR reconnection on triangles whose world-space area changes between frames (uniform and
+// non-uniform scale), against moved/rotated controls, multi-bounce suffixes (k < end), and 2-frame chained shifts
+static void scaledReconnection(int& failed) {
+    const auto kept = std::make_tuple(scene, mesh, mesh_lo, mesh_hi, mesh_mat, camera_fog, world, sky, cdf, sun,
+        sun_pos, sun_intensity, bounces, previous_scenes, summing, keeping, varying, seen);
+    const Medium none = {ZERO, ZERO};
+    camera_fog = world = none, varying = seen = false;
+    previous_scenes = true, sky = 0, cdf = false, sun = true, sun_pos = V(-4, 0, 6), sun_intensity = 80, summing = false;
+    mesh_mat = lambert(0.8f, 0);
+    const auto setWall = [&](float sx, float sy, float dz, float angle, bool extra_wall) {
+        mesh.clear();
+        const float ca = cosf(angle), sa = sinf(angle);
+        const auto put = [&](float ly, float lz) {
+            const float y = ly * sx, z = lz * sy;
+            return V(1.5f, y * ca - z * sa, 2.5f + dz + y * sa + z * ca);
+        };
+        const V n(-1, 0, 0), a = put(-1, -1), b = put(1, -1), c = put(1, 1), d = put(-1, 1);
+        mesh.push_back({{a, b, c}, {n, n, n}});
+        mesh.push_back({{a, c, d}, {n, n, n}});
+        if (extra_wall) {
+            // Tilted triangle in the same mesh with a different area ratio under non-uniform scaling
+            const V p0(-0.5f, 1.5f, 1.0f), p1(1.3f, 1.5f, 1.0f), p2(-0.5f, 1.5f, 1.0f + 1.5f * sy), wn(0, -1, 0);
+            mesh.push_back({{p0, p1, p2}, {wn, wn, wn}});
+        }
+        mesh_lo = V(1e9f, 1e9f, 1e9f), mesh_hi = V(-1e9f, -1e9f, -1e9f);
+        for (const Tri& tr : mesh) for (int k = 0; k < 3; k++) for (int j = 0; j < 3; j++)
+            mesh_lo[j] = fminf(mesh_lo[j], tr.p[k][j]), mesh_hi[j] = fmaxf(mesh_hi[j], tr.p[k][j]);
+    };
+    const auto testShift = [&](const char* label, float sx0, float sy0, float dz0, float a0,
+        float sx1, float sy1, float dz1, float a1, int nb, bool extra) {
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        if (nb > 2) scene.push_back({V(0, -102, 0), 100, false, lambert(0, 2), 1, false, none});
+        bounces = nb;
+        const int N = 1 << 15;
+        std::vector<std::pair<Domain, Reservoir>> p0, p1;
+        setWall(sx0, sy0, dz0, a0, extra); keeping = &p0;
+        for (int i = 0; i < N; i++) {
+            const V from(0, 0, 1), dir(0, 0, -1);
+            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
+            Reservoir path = {}; path.seed = hash(17u * i + 1u);
+            Selection sel = {}; sel.random_state = hash(17u * i + 3u);
+            walk_hook(Domain{from, from + scaled(dir, hit.distance), hit}, path, false, 1, &sel);
+            p0.push_back({Domain{from, from + scaled(dir, hit.distance), hit}, finalize(sel, 1)});
+        }
+        setWall(sx1, sy1, dz1, a1, extra); keeping = &p1;
+        for (int i = 0; i < N; i++) {
+            const V from(0, 0, 1), dir(0, 0, -1);
+            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
+            Reservoir path = {}; path.seed = hash(17u * i + 2u);
+            Selection sel = {}; sel.random_state = hash(17u * i + 4u);
+            walk_hook(Domain{from, from + scaled(dir, hit.distance), hit}, path, false, 1, &sel);
+            p1.push_back({Domain{from, from + scaled(dir, hit.distance), hit}, finalize(sel, 1)});
+        }
+        keeping = nullptr;
+        // Direct shifted mean of RC_SURFACE paths on MESH_INST vs true target mean, and pairwise temporal MIS bias
+        double ref_sum = 0, ref_sq = 0, sh_sum = 0, sh_sq = 0, off = 0, off2 = 0;
+        int rc_mesh = 0;
+        for (int i = 0; i < N; i++) {
+            const auto& [d0, r0] = p0[i];
+            const auto& [d1, r1] = p1[i];
+            Selection sel = {};
+            setWall(sx1, sy1, dz1, a1, extra);
+            const Shift s01 = r0.w > 0 ? walk_hook(d1, r0, true, 1, &sel) : Shift{ZERO, 0};
+            setWall(sx0, sy0, dz0, a0, extra);
+            const Shift s10 = r1.w > 0 ? walk_hook(d0, r1, true, 1, &sel) : Shift{ZERO, 0};
+            const bool is_mesh0 = r0.w > 0 && (r0.path >> 10 & 3) == 1 && r0.rc[0] == MESH_INST;
+            const bool is_mesh1 = r1.w > 0 && (r1.path >> 10 & 3) == 1 && r1.rc[0] == MESH_INST;
+            rc_mesh += is_mesh0;
+            const double v_ref = is_mesh1 ? double(r1.w) * r1.f[0] : 0;
+            const double v_sh = is_mesh0 ? double(r0.w) * s01.f[0] : 0;
+            ref_sum += v_ref / N, ref_sq += v_ref * v_ref / N;
+            sh_sum += v_sh / N, sh_sq += v_sh * v_sh / N;
+            const double m_self = r1.w > 0 ? double(r1.w) * r1.f[0] * (r1.f[0] / (r1.f[0] + s10.f[0]) - 1) : 0;
+            const double m_prev = s01.f[0] > 0 ? double(r0.w) * s01.f[0] * r0.f[0] / (r0.f[0] + s01.f[0]) : 0;
+            const double moved = m_self + m_prev;
+            off += moved / N, off2 += moved * moved / N;
+        }
+        const double ref_se = sqrt(fmax(ref_sq - ref_sum * ref_sum, 0) / N);
+        const double sh_se = sqrt(fmax(sh_sq - sh_sum * sh_sum, 0) / N);
+        const double se = sqrt(fmax(off2 - off * off, 0) / N);
+        const double ratio = ref_sum > 0 ? sh_sum / ref_sum : 0;
+        const double ratio_se = ref_sum > 0 ? hypot(sh_se, ratio * ref_se) / ref_sum : 1;
+        const bool ok = rc_mesh > 500 && fabs(ratio - 1) <= 4 * ratio_se + 0.02 && fabs(off) <= 4 * se;
+        failed += !ok;
+        printf("scaled reconnection %s: shifted/ref %.4f +- %.4f (rc=%d), MIS off %.5f +- %.5f%s\n",
+            label, ratio, ratio_se, rc_mesh, off, se, ok ? "" : "  FAILED");
+    };
+    testShift("static", 1, 1, 0, 0, 1, 1, 0, 0, 2, false);
+    testShift("moved +0.5", 1, 1, 0, 0, 1, 1, 0.5f, 0, 2, false);
+    testShift("rotated 30deg", 1, 1, 0, 0, 1, 1, 0, 0.5236f, 2, false);
+    testShift("scale 2->1", 2, 2, 0, 0, 1, 1, 0, 0, 2, false);
+    testShift("scale 1->2", 1, 1, 0, 0, 2, 2, 0, 0, 2, false);
+    testShift("aniso (2,1)->(1,3)", 2, 1, 0, 0, 1, 3, 0, 0, 2, true);
+    testShift("suffix k<end scale 2->1", 2, 2, 0, 0, 1, 1, 0, 0, 3, true);
+    // Chained 2-frame shift (scale 1 -> 2 -> 0.5): candidate.jac updated by offerShifted must stay exact
+    {
+        scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+        bounces = 2;
+        const int N = 1 << 15;
+        double sh_sum = 0, sh_sq = 0, ref_sum = 0, ref_sq = 0;
+        int rc_mesh = 0;
+        for (int i = 0; i < N; i++) {
+            const V from(0, 0, 1), dir(0, 0, -1);
+            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
+            const Domain dom{from, from + scaled(dir, hit.distance), hit};
+            setWall(1, 1, 0, 0, false);
+            Reservoir p0 = {}; p0.seed = hash(29u * i + 1u); Selection sel0 = {}; sel0.random_state = hash(29u * i + 3u);
+            walk_hook(dom, p0, false, 1, &sel0); Reservoir r0 = finalize(sel0, 1);
+            setWall(2, 2, 0, 0, false);
+            Selection sel1 = {};
+            const Shift s01 = r0.w > 0 ? walk_hook(dom, r0, true, 1, &sel1) : Shift{ZERO, 0};
+            Reservoir r1 = r0;
+            if (s01.jac > 0) r1.f = scaled(s01.f, 1 / s01.jac), r1.jac = r0.jac * s01.jac, r1.w = r0.w * s01.jac;
+            else r1.w = 0;
+            setWall(0.5f, 0.5f, 0, 0, false);
+            Selection sel2 = {};
+            const Shift s12 = r1.w > 0 ? walk_hook(dom, r1, true, 1, &sel2) : Shift{ZERO, 0};
+            Reservoir p2 = {}; p2.seed = hash(29u * i + 2u); Selection selr = {}; selr.random_state = hash(29u * i + 4u);
+            walk_hook(dom, p2, false, 1, &selr); Reservoir r2 = finalize(selr, 1);
+            const bool m0 = r0.w > 0 && (r0.path >> 10 & 3) == 1 && r0.rc[0] == MESH_INST;
+            const bool m2 = r2.w > 0 && (r2.path >> 10 & 3) == 1 && r2.rc[0] == MESH_INST;
+            rc_mesh += m0;
+            const double vs = m0 ? double(r1.w) * s12.f[0] : 0, vr = m2 ? double(r2.w) * r2.f[0] : 0;
+            sh_sum += vs / N, sh_sq += vs * vs / N, ref_sum += vr / N, ref_sq += vr * vr / N;
+        }
+        const double sh_se = sqrt(fmax(sh_sq - sh_sum * sh_sum, 0) / N), ref_se = sqrt(fmax(ref_sq - ref_sum * ref_sum, 0) / N);
+        const double ratio = ref_sum > 0 ? sh_sum / ref_sum : 0, rse = ref_sum > 0 ? hypot(sh_se, ratio * ref_se) / ref_sum : 1;
+        const bool ok = rc_mesh > 500 && fabs(ratio - 1) <= 4 * rse + 0.02;
+        failed += !ok;
+        printf("scaled reconnection chained 1->2->0.5: shifted/ref %.4f +- %.4f (rc=%d)%s\n", ratio, rse, rc_mesh, ok ? "" : "  FAILED");
+    }
+    std::tie(scene, mesh, mesh_lo, mesh_hi, mesh_mat, camera_fog, world, sky, cdf, sun,
+        sun_pos, sun_intensity, bounces, previous_scenes, summing, keeping, varying, seen) = kept;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
+    if (argc > 1 && !strcmp(argv[1], "scaled")) return scaledReconnection(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "point")) return pointCaustics(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), failed;
@@ -4361,6 +4507,7 @@ int main(int argc, char** argv) {
                     off, se, wrong ? "  FAILED" : "");
             }
         }
+        scaledReconnection(failed);
     }
     {
         // A soft lamp of radius 0.3 within 2 white mean free paths, seen whole from afar: as bright as a walk apart from
