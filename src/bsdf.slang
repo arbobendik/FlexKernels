@@ -36,12 +36,14 @@ public static const uint LOBE_REFLECT = 2u;
 public static const uint LOBE_SHEEN_VELVET = 4u;
 public static const uint LOBE_COAT = 5u;  // The coat's, a glossy reflection
 public static const uint LOBE_TOON = 6u;  // The toon lobe, which Light Path reads as a diffuse reflection
-// A metal's light that met more than one facet, drawn as the diffuse, for a renderer a glossy reflection (lobeRead)
-public static const uint LOBE_METAL = 7u;
+// A translucent diffuse lobe leaving through the surface, which Light Path reads as a diffuse transmission
+public static const uint LOBE_DIFFUSE_TRANSMISSION = 7u;
 // Flagging the lobe an escape leaves by where the scene asks, for a renderer's denoising guides, which take its sky
 public static const uint LOBE_ESCAPE = 8u;
 // Flagging the lobe shadowTransmittanceIn is asked with for light passing surfaces as a path's ray, not as a shadow ray
 public static const uint LOBE_PASSING = 32u;
+// A metal's light that met more than one facet, drawn as the diffuse, for a renderer a glossy reflection (lobeRead)
+public static const uint LOBE_METAL = 64u;
 static const uint STREAM_COAT = 720u;  // Whether a coat covers, and from 1 on its crossings
 
 // On CUDA the consumer's BSDFMaterial, whose fields a native build folds to constants where its scene lacks their
@@ -1680,7 +1682,7 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
     var toward_dir: Weights = w;
     if (sheenUsed() && w.mean.x > 0.0f && !through) toward_dir.over = sheenPass(max(dot(n_i, dir), 0.0f), sheenRow(material), material);
     return SampleBSDF(dir, diffuseBSDF(dir, v, n_i, material, toward_dir), random_state, through,
-        select(diffuseLobe(material), LOBE_DIFFUSE, through),
+        select(diffuseLobe(material), LOBE_DIFFUSE_TRANSMISSION, through),
         diffusePDF(toward, n_i_dot_v, material, w));
 }
 

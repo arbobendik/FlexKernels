@@ -34,7 +34,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
     const Weights w = lobeWeights(in_dir, v, n_i, facets, h, frame, sheen_profile, m, eta_i, eta_o);
     float pdf;
     TermsV throughput;
-    if (lobe == 0 || lobe == 7) {
+    if (lobe == 0 || lobe == 7 || lobe == 64) {
         pdf = diffusePDF(n_i_dot_l, n_i_dot_v, m, w);
         throughput = diffuseBSDF(out_dir, v, n_i, m, w);
     } else if (lobe == 1) {
@@ -60,7 +60,7 @@ TERMS SampleBSDF towardLobe(TermsV in_dir, TermsV out_dir, TermsV n, TermsM m, f
         throughput = (lobe == 1 ? refractBSDF(1.0f, m, w) : reflectBSDF(1.0f, w)) * carried;
     }
     if (!(pdf > 0)) return SampleBSDF{};
-    return SampleBSDF{out_dir, throughput, random_init, lobe == 1, lobe, pdf};
+    return SampleBSDF{out_dir, throughput, random_init, lobe == 1 || lobe == 7, lobe, pdf};
 }
 
 // BSDF toward out_dir, across the face where in_dir and out_dir lie on opposite sides of g_n
