@@ -613,46 +613,33 @@ func shadowContext<S: IScene>(scene: S, HELD surface: Surface, turned: bool, ext
         if (bh.instance_index == hit.instance_index && bh.triangle_index == hit.triangle_index) continue;
         let bs: Surface = scene.surfaceAtPath(bh, from_p, 0u, 0.0f, 1u, LOBE_NONE, step_dir, float2(-1.0f));
         if (surfaceEncloses(bs) && abs(dot(bs.geometry_n, raw_gn)) > 0.999f) {
-            let sides: MediumSides = mediumSides(scene, bs, bs.geometry_n, medium, filling, step_dir, bh);
-            let front: bool = dot(step_dir, bs.geometry_n) > 0.0f;
-            medium = sides.behind; filling = sides.fillings.xy;
-            if (front) { medium = sides.front; filling = sides.fillings.zw; }
-            if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+            crossMediumFace(scene, bs, bs.geometry_n, bh, step_dir, dot(step_dir, bs.geometry_n) > 0.0f, medium, filling);
             crossed = true;
         }
     }
     return crossed;
 }
 
-#ifdef FK_BDPT
 // Saved medium state across a straight-passed volume boundary for coplanar surfaces
 struct CoplanarMedium {
     float3 n;
     Medium before;
     uint2 filling;
 };
-
 [ForceInline] func isCoplanar(c: CoplanarMedium, dist: float, raw_gn: float3) -> bool {
     return any(c.n != float3(0.0f)) && dist <= COPLANAR_EPS && abs(dot(raw_gn, c.n)) > 0.999f;
 }
-
 [ForceInline] func coplanarRecord(inout c: CoplanarMedium, coplanar: bool, medium: Medium, filling: uint2, raw_gn: float3) {
     if (!coplanar) { c.before = medium; c.filling = filling; }
     c.n = raw_gn;
 }
-
 [ForceInline] func coplanarResolve<S: IScene>(scene: S, inout c: CoplanarMedium, coplanar: bool, encloses: bool,
     p: float3, raw_gn: float3, in_dir: float3, out_dir: float3, hit: Hit, inout medium: Medium, inout filling: uint2) {
     let reflects: bool = dot(out_dir, raw_gn) * dot(in_dir, raw_gn) < 0.0f;
-    if (coplanar && reflects) {
-        medium = c.before;
-        filling = c.filling;
-    } else if (!coplanar && !encloses && !reflects) {
-        crossCoplanar(scene, p, raw_gn, in_dir, hit, medium, filling);
-    }
+    if (coplanar && reflects) { medium = c.before; filling = c.filling; }
+    else if (!coplanar && !encloses && !reflects) crossCoplanar(scene, p, raw_gn, in_dir, hit, medium, filling);
     c.n = float3(0.0f);
 }
-#endif
 
 // T(d) = exp(-extinction * d), free flight by channel c of probability 1 / 3, PDF_c(t) = scatter_c * exp(-scatter_c * t)
 // PDF(t) = sum_c scatter_c * exp(-scatter_c * t) / 3, P(t > d) = sum_c exp(-scatter_c * d) / 3
@@ -2427,7 +2414,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         return float3(0.0f);
     var toward: Toward = Toward(l, density, competing, sky, float3(0.0f));
     var mat: Material = surface.material; var at_eta: float2 = eta; var at_facets: Facets = facets; var total: float = 1.0f;
-    if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
+    if (isMixed(surface)) {
         let picked: ClosurePick = closuresPick(in_dir, surface.smooth_n, surfaceClosureOffset(surface),
             surfaceClosureCount(surface), wavelength, surface.random_state);
         mat = picked.material; at_facets = picked.facets; at_eta = picked.eta; total = picked.total;
@@ -3478,11 +3465,10 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
         let g_gen: float = abs(dot(sh.n_g, sh.v_p)) / select(1.0f, det_area, i == 0u);
         f *= t1 * w_p * g_gen;
         let faced_n: float3 = select(sh.n_g, -sh.n_g, facingSign(surf_p.material.transmission, sh.n_g, wi_x) < 0.0f);
-        let sides: MediumSides = mediumSides(scene, surf_p, faced_n, Medium(float3(0.0f), ext_1, 0.0f), fill_1, wi_x,
-            hit_star);
-        let front_p: bool = (dot(sh.wo_p, sh.n_g) > 0.0f) == (dot(sh.n_g, faced_n) > 0.0f);
-        ext_1 = select(sides.behind.extinction, sides.front.extinction, front_p);
-        fill_1 = select(front_p, sides.fillings.zw, sides.fillings.xy);
+        var m_p: Medium = Medium(float3(0.0f), ext_1, 0.0f);
+        crossMediumFace(scene, surf_p, faced_n, hit_star, wi_x,
+            (dot(sh.wo_p, sh.n_g) > 0.0f) == (dot(sh.n_g, faced_n) > 0.0f), m_p, fill_1);
+        ext_1 = m_p.extinction;
         // On the side of the face that wo_p leaves by, also where the shaded normal points through it
         let along: bool = (dot(sh.n_g, sh.wo_p) > 0.0f) == (dot(sh.n_g, sh.n_s) > 0.0f);
         p_start = p + abs(surf_p.geometry_offset) * select(-sh.n_s, sh.n_s, along);
@@ -4277,11 +4263,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var reconnection: float3 = float3(0.0f);
     var chain: Reservoir = emptyReservoir();
     var chain_throughput: float3 = float3(0.0f);
-    var crossed_n: float3 = float3(0.0f);
-    var before_scatter: float3 = float3(0.0f);
-    var before_extinction: float3 = float3(0.0f);
-    var before_g: float = 0.0f;
-    var before_filling: uint2 = uint2(0u);
+    var cop: CoplanarMedium = {};
     var camera_b: uint = UINT_MAX;
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
@@ -4354,7 +4336,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             counts = 0u;
             manifold_state = 0u;
             spared = 0u;
-            crossed_n = float3(0.0f);
+            cop.n = float3(0.0f);
             path_done = false;
 #else
             break;
@@ -4379,7 +4361,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             let in_medium: bool = select(scene.mediaUsed(), scene.cameraMediaUsed()
                 && (any(extinction_in != float3(0.0f)) || any(filling != uint2(UINT_MAX))), at_camera);
             if (in_medium) {
-                if (hit.instance_index == UINT_MAX || hit.distance > COPLANAR_EPS) crossed_n = float3(0.0f);
+                if (hit.instance_index == UINT_MAX || hit.distance > COPLANAR_EPS) cop.n = float3(0.0f);
                 let b_before: uint = b;
                 var ended: Shift = {};
                 if (crossMedium<S, RESAMPLE>(scene, r, replay, stop, rc, scale, chain, chain_throughput, is_inside,
@@ -4388,7 +4370,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     manifold_state, trail, spared, ended)) {
                     END_WALK(ended);
                 }
-                if (b != b_before) crossed_n = float3(0.0f);
+                if (b != b_before) cop.n = float3(0.0f);
             }
             if ((!at_camera || scene.cameraMediaUsed()) && hit.instance_index == UINT_MAX) {
                 var escaped: Shift = fail;
@@ -4428,7 +4410,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             b++;
         }
 #ifdef FK_WAVE
-        if (b >= wave.stop && !(scene.mediaUsed() && any(crossed_n != float3(0.0f)))) {
+        if (b >= wave.stop && !(scene.mediaUsed() && any(cop.n != float3(0.0f)))) {
             // No wavelength, no weight of it: in its place what the path knows of its parting
             if (scene.dispersionUsed() && wavelength == 0.0f) spectral_weight = parting;
 #define WAVE_SAVE(T, n) wave.s.n = n;
@@ -4624,11 +4606,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var context: ShadowContext = ShadowContext(float3(0.0f), float3(0.0f), uint4(0u), float3(0.0f), 0u, 0u, false,
             0.0f, 0.0f, noHit(), false);
         let coplanar: bool = scene.mediaUsed() && !point_light_lighting && scatter && !hair
-            && any(crossed_n != float3(0.0f)) && hit.distance <= COPLANAR_EPS && abs(dot(surface.geometry_n, crossed_n)) > 0.999f;
+            && isCoplanar(cop, hit.distance, surface.geometry_n);
         if (nee && used) {
             context = shadowContext(scene, surface, turned, extinction_in, filling, ray.unit_direction, seen_b,
                 arrivalLobe(b, prev.lobe), seen_length, width, hit, hair);
-            if (coplanar) shadowCoplanar(context, ray.unit_direction, before_extinction, before_filling);
+            if (coplanar) shadowCoplanar(context, ray.unit_direction, cop.before.extinction, cop.filling);
             else if (scene.mediaUsed() && !point_light_lighting && scatter && !hair && !surfaceEncloses(surface) && (sided || mixed)) {
                 var far_m: Medium = Medium(scatter_in, extinction_in, g_in);
                 var far_f: uint2 = filling;
@@ -5064,23 +5046,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (scene.mediaUsed()) {
                 let faced_n: float3 = select(surface.geometry_n, - surface.geometry_n, turned);
                 var cur_m: Medium = Medium(scatter_in, extinction_in, g_in);
-                if (straight && surfaceEncloses(surface)) {
-                    if (!coplanar) {
-                        before_scatter = scatter_in; before_extinction = extinction_in; before_g = g_in; before_filling = filling;
-                    }
-                    crossed_n = faced_n;
-                }
+                if (straight && surfaceEncloses(surface)) coplanarRecord(cop, coplanar, cur_m, filling, faced_n);
                 crossMediumFace(scene, surface, faced_n, hit, ray.unit_direction,
                     (dot(dir, surface.geometry_n) > 0.0f) == (dot(surface.geometry_n, faced_n) > 0.0f), cur_m, filling);
-                if (!straight) {
-                    let reflects: bool = dot(dir, faced_n) * dot(ray.unit_direction, faced_n) < 0.0f;
-                    if (coplanar && reflects) {
-                        cur_m = Medium(before_scatter, before_extinction, before_g); filling = before_filling;
-                    } else if (!coplanar && !surfaceEncloses(surface) && !reflects) {
-                        crossCoplanar(scene, ray.origin, faced_n, ray.unit_direction, hit, cur_m, filling);
-                    }
-                    crossed_n = float3(0.0f);
-                }
+                if (!straight) coplanarResolve(scene, cop, coplanar, surfaceEncloses(surface), ray.origin, faced_n,
+                    ray.unit_direction, dir, hit, cur_m, filling);
                 scatter_in = cur_m.scatter; extinction_in = cur_m.extinction; g_in = cur_m.g;
             }
             let lift_n: float3 = liftNormal(scene, surface);
