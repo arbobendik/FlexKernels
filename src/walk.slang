@@ -6177,4 +6177,8 @@ HOOK_EXPORT(restir_prepass, (global_invocation_id: uint3, local_invocation_index
 HOOK_EXPORT(restir_duplicates, (global_invocation_id: uint3, local_invocation_id: uint3, local_invocation_index: uint),
     void, global_invocation_id, local_invocation_id, local_invocation_index)
 #endif
+#if defined(FK_CPU) && defined(FK_HAIR)
+[CudaDeviceExport] public func connectBakedHair_hook(h: float3, a: float3, t: float3, i: float3, o: float3) -> SampleBSDF { return connectBakedHair(HookScene(), h, a, t, i, o); }
+[CudaDeviceExport] public func sampleBakedHair_hook(h: float3, a: float3, t: float3, i: float3, s: uint) -> SampleBSDF { return sampleBakedHair(HookScene(), h, a, t, i, s); }
+#endif
 #endif
