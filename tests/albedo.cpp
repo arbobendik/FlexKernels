@@ -957,6 +957,51 @@ int main() {
             failed |= !rok;
             printf("colored sheen over %s metal reciprocity: asym %.2g%s\n", aniso > 0 ? "brushed" : "round", asym, verdict(!rok));
         }
+        // FK #323: 108-view brushed metal under sheen/velvet sweep (RMS <= 1.5%, worst <= 4.8%)
+        double sum2 = 0, worst = 0, gain = -1, loss = 1;
+        int views = 0;
+        for (const float velvet : {0.0f, 1.0f}) for (const float r : {0.3f, 0.5f, 0.6f})
+            for (const float aniso : {0.5f, 0.8f, 0.95f}) {
+            Material m = {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1, BLACK, WHITE, velvet > 0 ? 0.1f : 0.3f,
+                aniso, 0, V(1, 0, 0), velvet};
+            for (const float phi : {0.0f, float(M_PI * 0.5)}) for (const float c : {0.05f, 0.2f, 0.5f}) {
+                const float s = sqrtf(1 - c * c);
+                const V v(s * cosf(phi), s * sinf(phi), c);
+                double seen = 0;
+                for (int i = 0; i < 16384; i++)
+                    seen += sampleBSDF(-v, UP, m, 1, 1.5f, hash(uint32_t(i) * 17u + 3u), Vector<float, 2>(0, 0)).throughput.x / 16384;
+                const double e = seen - 1;
+                sum2 += e * e, views++, worst = fmax(worst, fabs(e)), gain = fmax(gain, e), loss = fmin(loss, e);
+            }
+        }
+        const double rms = sqrt(sum2 / views);
+        const bool ok323 = rms <= 0.015 && worst <= 0.048;
+        failed |= !ok323;
+        printf("brushed metal under sheen/velvet (108 views): rms %.2f%%, worst %.2f%% (%+.2f%% / %+.2f%%)%s\n",
+            100 * rms, 100 * worst, 100 * gain, 100 * loss, verdict(!ok323));
+        // FK #323: near-zero anisotropy continuity (a = 0 vs 0.001) and (rot+0.25, -aniso) frame-swap invariance
+        double max_jump = 0, max_swap = 0;
+        const V cv(sqrtf(1 - 0.2f * 0.2f), 0, 0.2f);
+        const V ov = unit(V(0.3f, 0.83f, 0.2f)), ol = unit(V(0.54f, -0.5f, 0.4f));
+        for (const float velvet : {0.0f, 1.0f}) {
+            Material m0 = {WHITE, BLACK, 0.3f, 1, 0, 1.5f, BLACK, WHITE, 1, BLACK, WHITE,
+                velvet > 0 ? 0.1f : 0.3f, 0.0f, 0, V(1, 0, 0), velvet};
+            Material m1 = m0; m1.anisotropy = 0.001f;
+            const float u0 = metalUnder_0(cv, cv, UP, UP, WHITE, &m0).x;
+            const float u1 = metalUnder_0(cv, cv, UP, UP, WHITE, &m1).x;
+            max_jump = fmax(max_jump, fabs(u1 - u0) / u0);
+            for (const float a : {0.2f, 0.8f, 0.99f}) {
+                Material ma = m0; ma.anisotropy = a;
+                Material mb = ma; mb.anisotropy = -a; mb.anisotropic_rotation = 0.25f;
+                const float ua = metalUnder_0(ov, ol, UP, UP, WHITE, &ma).x;
+                const float ub = metalUnder_0(ov, ol, UP, UP, WHITE, &mb).x;
+                max_swap = fmax(max_swap, fabs(ub - ua) / ua);
+            }
+        }
+        const bool ok_cont = max_jump < 1e-3 && max_swap < 1e-5;
+        failed |= !ok_cont;
+        printf("brushed metalUnder continuity/swap: jump %.4f%%, swap %.2g%s\n",
+            100 * max_jump, max_swap, verdict(!ok_cont));
     }
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
