@@ -1326,6 +1326,23 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(uint, lampLimit, (uint index), "lampLimit($0)", "fcptLampLimit($0)") \
     X(uint, lightBounces, (), "uniforms_uint.light_bounces", "fcptLightBounces()")
 #endif
+// The sum of light's parting past dispersive glass (DISPERSION_EVERY), a host's own beside its picture's: whether it keeps
+// one; sample k's number among a pixel's turns, the same in every pixel, UINT_MAX where k is none; what a turn adds,
+// its weight in w, and a regenerating launch's by its item, 0 where that is none
+#define SCENE_REGEN(X, XC, XB) \
+    XB(bool, regenerates, (), false, "fcptRegenerates()", return false) \
+    X(uint, takeItem, (), "0xFFFFFFFFu", "fcptTakeItem()", return UINT_MAX) \
+    X(void, storePathColor, (uint item, float4 color), "_ = $1", "fcptStorePathColor($0, $1)", ) \
+    XB(bool, partsApart, (), false, "fcptPartsApart()", return false) \
+    X(uint, partingTurn, (uint k), "0xFFFFFFFFu", "fcptPartingTurn($0)", return UINT_MAX) \
+    X(void, addParting, (int2 p, float4 parting), "_ = $1", "fcptAddParting($0, $1)", ) \
+    X(void, storeParting, (uint item, float4 parting), "_ = $1", "fcptStoreParting($0, $1)", ) \
+    XC(Shift, walkRegenCallable, (Domain dom, Reservoir r, float scale, inout Selection sel), "fcptWalkRegen($0, $1, $2, $3)", return Shift(float3(0.0f), 0.0f))
+#define SCENE_DEF(T, N, P, W, C, D) public T N P { D; }
+#define SCENE_DEF_CUDA(T, N, P, C, D) public T N P { D; }
+#define SCENE_OVR_HOOK(T, N, P, W, C, D) SCENE_HOOK(T, N, P, W, C, override)
+#define SCENE_OVR_CUDA(T, N, P, C, D) SCENE_CUDA(T, N, P, C, override)
+#define SCENE_OVR_BOOL(T, N, P, W, C, D) SCENE_BOOL(T, N, P, W, C, override)
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
     public uint bounceLimits();
@@ -1350,19 +1367,7 @@ public interface IScene {
     public void foretell(uint item, bool wide) {}
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_DECL, SCENE_DECL_CUDA, SCENE_DECL)
-    public bool regenerates() { return false; }
-    public uint takeItem() { return UINT_MAX; }
-    public void storePathColor(uint item, float4 color) {}
-    // The sum of light's parting past dispersive glass (DISPERSION_EVERY), a host's own beside its picture's: whether it keeps
-    // one; sample k's number among a pixel's turns, the same in every pixel, UINT_MAX where k is none; what a turn adds,
-    // its weight in w, and a regenerating launch's by its item, 0 where that is none
-    public bool partsApart() { return false; }
-    public uint partingTurn(uint k) { return UINT_MAX; }
-    public void addParting(int2 p, float4 parting) {}
-    public void storeParting(uint item, float4 parting) {}
-    public Shift walkRegenCallable(Domain dom, Reservoir r, float scale, inout Selection sel) {
-        return Shift(float3(0.0f), 0.0f);
-    }
+    SCENE_REGEN(SCENE_DEF, SCENE_DEF_CUDA, SCENE_DEF)
 #ifdef FK_WAVE
     SCENE_WAVE(SCENE_DECL_CUDA)
 #endif
@@ -1398,16 +1403,9 @@ public struct HookScene : IScene {
 #endif
 #ifdef FK_RESTIR_PASSES
     SCENE_LIST_4(SCENE_HOOK, SCENE_CUDA, SCENE_BOOL)
-    SCENE_BOOL(bool, regenerates, (), false, "fcptRegenerates()", override)
-    SCENE_HOOK(uint, takeItem, (), "0xFFFFFFFFu", "fcptTakeItem()", override)
-    SCENE_HOOK(void, storePathColor, (uint item, float4 color), "_ = $1", "fcptStorePathColor($0, $1)", override)
-    SCENE_BOOL(bool, partsApart, (), false, "fcptPartsApart()", override)
-    SCENE_HOOK(uint, partingTurn, (uint k), "0xFFFFFFFFu", "fcptPartingTurn($0)", override)
-    SCENE_HOOK(void, addParting, (int2 p, float4 parting), "_ = $1", "fcptAddParting($0, $1)", override)
-    SCENE_HOOK(void, storeParting, (uint item, float4 parting), "_ = $1", "fcptStoreParting($0, $1)", override)
+    SCENE_REGEN(SCENE_OVR_HOOK, SCENE_OVR_CUDA, SCENE_OVR_BOOL)
     SCENE_BOOL(bool, foresees, (uint item), false, "fcptForesees($0)", override)
     SCENE_HOOK(void, foretell, (uint item, bool wide), "", "fcptForetell($0, $1)", override)
-    SCENE_CUDA(Shift, walkRegenCallable, (Domain dom, Reservoir r, float scale, inout Selection sel), "fcptWalkRegen($0, $1, $2, $3)", override)
 #ifdef FK_WAVE
     SCENE_WAVE(SCENE_CUDA)
 #endif
@@ -4025,13 +4023,13 @@ func sampleAimLobe(toward: float3, metal: uint, toon: uint, HELD throughputs: fl
         if (scene.aimUsed() && !subsurface) aim = scene.aim(ray.origin);
         // Light sampled at a scattering vertex generating, or replaying at the stop or suffix end a path its light sample ends
 #ifdef FK_WAVE
-        let sampled: bool = !replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
+        let suffix_end: bool = false;
 #else
         let end_type: uint = extractBits(r.path, PATH_TYPE, 3u);
         let suffix_end: bool = replay && scale > 0.0f && rc == RC_SURFACE && b > extractBits(r.path, PATH_K, 5u)
             && b == extractBits(r.path, PATH_END, 5u) && (end_type == END_NEE || end_type == END_SKY);
-        let sampled: bool = !replay || ((b == stop || suffix_end) && end_type == END_NEE);
 #endif
+        let sampled: bool = !replay || ((b == stop || suffix_end) && extractBits(r.path, PATH_TYPE, 3u) == END_NEE);
         var light: TreeSample = TreeSample(float3(0.0f), float3(0.0f), 0.0f);
         var f: float3 = float3(0.0f);
         let ctx: ShadowContext = ShadowContext(extinction_in, extinction_in, uint4(filling, filling), ray.unit_direction,
@@ -4052,13 +4050,8 @@ func sampleAimLobe(toward: float3, metal: uint, toon: uint, HELD throughputs: fl
         // The sky sampled too, or replaying a path that sample ends, by its CDF as at a surface, through what is clear
         // to shadow rays: sky_f = throughput * T * L * p(mu) / (PDF_env + p(mu)), what escapeWeight leaves it
         var sky_f: float3 = float3(0.0f);
-#ifdef FK_WAVE
         if (scene.fogSkyUsed() && environmentMapped(scene)
-            && (!replay || (b == stop && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
-#else
-        if (scene.fogSkyUsed() && environmentMapped(scene)
-            && (!replay || ((b == stop || suffix_end) && end_type == END_SKY))) {
-#endif
+            && (!replay || ((b == stop || suffix_end) && extractBits(r.path, PATH_TYPE, 3u) == END_SKY))) {
             let address: uint = noiseAddress(r.seed, b);
             let dir: float3 = skyDirection(scene, address);
             let transmitted: float3 = scene.shadowTransmittanceIn(Ray(ray.origin, dir), POW32, extinction_in, filling, address,
@@ -4072,13 +4065,6 @@ func sampleAimLobe(toward: float3, metal: uint, toon: uint, HELD throughputs: fl
             }
             if (replay) f = sky_f;
         }
-#ifdef FK_WAVE
-        if (replay && b == stop) {
-            f = pathColor(f, spectral_weight, wavelength);
-            if (rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
-            return true;
-        }
-#else
         if (replay && (b == stop || suffix_end)) {
             if (suffix_end) {
                 if (scene.dispersionUsed() && (extractBits(r.path, PATH_SPECTRAL, 1u) == 1u) != (wavelength > 0.0f))
@@ -4090,7 +4076,6 @@ func sampleAimLobe(toward: float3, metal: uint, toon: uint, HELD throughputs: fl
             else if (b == stop && rc == RC_LIGHT && resamplingTarget(f) > 0.0f) ended = Shift(f, 1.0f);
             return true;
         }
-#endif
         let manifolds: bool = !subsurface && b < last_b && withinLimits(taken(counts, BOUNCE_VOLUME), limits);
         if (scene.manifoldUsed()) {
             manifold_state = select(0u, select(17u, 1u, scene.fogSkyUsed()), manifolds);
@@ -4272,14 +4257,10 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     let met: float3 = skyMet(scene, r, b, ray, throughput, prev, nee_vertex, counts, spared);
     let f: float3 = pathColor(met, spectral_weight, wavelength);
     if (replay) {
-#ifdef FK_WAVE
         if (b == stop && rc == RC_ENV) {
             return Shift(f * weight / r.jac, density / r.jac);
         }
-#else
-        if (b == stop && rc == RC_ENV) {
-            return Shift(f * weight / r.jac, density / r.jac);
-        }
+#ifndef FK_WAVE
         if (scale > 0.0f && rc == RC_SURFACE && end_type == END_ENV && b == end) {
             if (scene.dispersionUsed() && (extractBits(r.path, PATH_SPECTRAL, 1u) == 1u) != (wavelength > 0.0f))
                 return fail;
@@ -6295,27 +6276,14 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 HOOK_EXPORT(passing, (medium: Medium, material: uint2, origin: float3, direction: float3, from: float, to: float,
     inout state: uint, ray: MediumRay, absorbing: bool, inout glowed: float3), float3, medium, material, origin,
     direction, from, to, state, ray, absorbing, glowed)
-// SMS at vertex v, the scene's manifoldCallable on HookScene: CUDA's direct callable runs it
-[CudaDeviceExport] public func manifold_hook(v: ManifoldVertex, seed: uint, throughput: float3, spectral_weight: float3)
-    -> float3 {
-    __target_switch {
-    case cuda:
-    case cpp:
-        HookScene scene;
-        return manifoldSample(scene, v, seed, throughput, spectral_weight);
-    default: return float3(0.0f);
-    }
-}
-// Whether it finds a path's light again, its manifoldRefound alike
-[CudaDeviceExport] public func manifold_refound_hook(trail: ManifoldTrail, light: float3, lit: Hit, seed: uint) -> bool {
-    __target_switch {
-    case cuda:
-    case cpp:
-        HookScene scene;
-        return manifoldAgain(scene, trail, light, lit, seed);
-    default: return false;
-    }
-}
+// SMS at vertex v, the scene's manifoldCallable on HookScene: CUDA's direct callable runs it;
+// manifold_refound_hook: whether it finds a path's light again, its manifoldRefound alike
+#define HOOK_CUDA_CPU(N, P, R, DEF, F, ...) [CudaDeviceExport] public func N P -> R { \
+    __target_switch { case cuda: case cpp: HookScene scene; return F(scene, __VA_ARGS__); default: return DEF; } }
+HOOK_CUDA_CPU(manifold_hook, (v: ManifoldVertex, seed: uint, throughput: float3, spectral_weight: float3), float3,
+    float3(0.0f), manifoldSample, v, seed, throughput, spectral_weight)
+HOOK_CUDA_CPU(manifold_refound_hook, (trail: ManifoldTrail, light: float3, lit: Hit, seed: uint), bool, false,
+    manifoldAgain, trail, light, lit, seed)
 #ifndef FK_REGEN_ALONE
 HOOK_EXPORT(walk, (dom: Domain, r: Reservoir, replay: bool, scale: float, inout sel: Selection), Shift, dom, r, replay,
     scale, sel)
