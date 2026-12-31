@@ -260,12 +260,36 @@ public static const float SHEEN_LEAST = 0.05f;
     F4(138u, -9.6955f, -7.6249f, -6.6107f, -5.7233f) F4(139u, -5.0483f, -4.5213f, -4.1012f, -3.7605f) F4(140u, -3.4801f, -3.2464f, -3.0496f, -2.8823f) \
     F4(141u, -2.7388f, -2.6148f, -2.5070f, -2.4127f) F4(142u, -2.3296f, -2.2562f, -2.1909f, -2.1327f) F4(143u, -2.0805f, -2.0335f, -1.9905f, -1.9537f)
 #ifdef FK_NOISE_LINKED
-#define TABLE_F4(i, a, b, c, d) case i: return float4(a, b, c, d);
+#define TABLE_BSEARCH2(q, r, p, a, b) \
+    if ((q) < (b)) { (r) = p##a; } else { (r) = p##b; }
+#define TABLE_BSEARCH4(q, r, p, a, b, c, d) \
+    if ((q) < (c)) { TABLE_BSEARCH2(q, r, p, a, b) } else { TABLE_BSEARCH2(q, r, p, c, d) }
+#define TABLE_BSEARCH8(q, r, p, a, b, c, d, e, f, g, h) \
+    if ((q) < (e)) { TABLE_BSEARCH4(q, r, p, a, b, c, d) } else { TABLE_BSEARCH4(q, r, p, e, f, g, h) }
+#define TABLE_BSEARCH16(q, r, p, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7) \
+    if ((q) < (b0)) { TABLE_BSEARCH8(q, r, p, a0, a1, a2, a3, a4, a5, a6, a7) } \
+    else { TABLE_BSEARCH8(q, r, p, b0, b1, b2, b3, b4, b5, b6, b7) }
+#define TABLE_BSEARCH144(q, r, p) \
+    if ((q) < 72u) { \
+        if ((q) < 32u) { \
+            if ((q) < 16u) { TABLE_BSEARCH16(q, r, p, 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u) } \
+            else { TABLE_BSEARCH16(q, r, p, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u) } \
+        } else if ((q) < 48u) { TABLE_BSEARCH16(q, r, p, 32u, 33u, 34u, 35u, 36u, 37u, 38u, 39u, 40u, 41u, 42u, 43u, 44u, 45u, 46u, 47u) } \
+        else if ((q) < 64u) { TABLE_BSEARCH16(q, r, p, 48u, 49u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u, 58u, 59u, 60u, 61u, 62u, 63u) } \
+        else { TABLE_BSEARCH8(q, r, p, 64u, 65u, 66u, 67u, 68u, 69u, 70u, 71u) } \
+    } else if ((q) < 104u) { \
+        if ((q) < 88u) { TABLE_BSEARCH16(q, r, p, 72u, 73u, 74u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 82u, 83u, 84u, 85u, 86u, 87u) } \
+        else { TABLE_BSEARCH16(q, r, p, 88u, 89u, 90u, 91u, 92u, 93u, 94u, 95u, 96u, 97u, 98u, 99u, 100u, 101u, 102u, 103u) } \
+    } else if ((q) < 120u) { TABLE_BSEARCH16(q, r, p, 104u, 105u, 106u, 107u, 108u, 109u, 110u, 111u, 112u, 113u, 114u, 115u, 116u, 117u, 118u, 119u) } \
+    else if ((q) < 136u) { TABLE_BSEARCH16(q, r, p, 120u, 121u, 122u, 123u, 124u, 125u, 126u, 127u, 128u, 129u, 130u, 131u, 132u, 133u, 134u, 135u) } \
+    else if ((q) < 144u) { TABLE_BSEARCH8(q, r, p, 136u, 137u, 138u, 139u, 140u, 141u, 142u, 143u) } \
+    else { (r) = float4(0.0f); }
+#define TABLE_F4(i, a, b, c, d) let s_##i: float4 = float4(a, b, c, d);
 [noinline] func sheenBlock(q: uint) -> float4 {
-    switch (q) {
     SHEEN_ALBEDO_DATA(TABLE_F4)
-    default: return float4(0.0f);
-    }
+    var r: float4;
+    TABLE_BSEARCH144(q, r, s_)
+    return r;
 }
 [ForceInline] func sheenAt(idx: uint) -> float {
     let v: float4 = sheenBlock(idx >> 2u);
