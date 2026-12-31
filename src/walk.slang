@@ -2090,7 +2090,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         let from: bool = outside != crossed;
         let w: float3 = negate(ray.unit_direction);
         if (from BDPT_ONLY(&& (mode == 0u || select(i > 0u, i == 0u, mode == 1u)))) {
-            [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
+            for (var k: uint = 0u; k < 2u; k++) {
                 let h: uint = select(hidden.x, hidden.y, k == 1u);
                 if (!(to[k].density > 0.0f) || reliefAhead(m, G, height, to[k].l) > 0.0f || ((h >> (kind / 6u)) & 1u) != 0u) continue;
                 let f: float = coatMirror(w, to[k].l, m, alpha, ior);
@@ -2196,7 +2196,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 sw.p_sheen_velvet = max(p_s, LEAST_NORMAL);
                 let s_kind: uint = select(BOUNCE_DIFFUSE, BOUNCE_TRANSMISSION, back);
                 BDPT_ONLY(if (mode == 0u || select(multi, !multi, mode == 1u)))
-                [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
+                for (var k: uint = 0u; k < 2u; k++) {
                     let h: uint = select(hidden.x, hidden.y, k == 1u);
                     if (!(to[k].density > 0.0f) || (!own && reliefAhead(m, G, height, to[k].l) > 0.0f) || ((h >> (s_kind / 6u)) & 1u) != 0u) continue;
                     let m_l: float = dot(m_s, to[k].l);
@@ -2274,7 +2274,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         let eta: float2 = select(wavelengthEta(bare, - dot(m_base, along), wavelength), select(float2(ior, n_g), float2(n_g, ior), in_glass), glass && !thin);
         let facets: Facets = pathFacets(along, m_base, bare, state, wavelength);
         let carried: float3 = ray.throughput;
-        [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
+        for (var k: uint = 0u; k < 2u; k++) {
             if (!(to[k].density > 0.0f)) continue;
             let air_light: bool = dot(over, to[k].l) > 0.0f;
             let beyond: bool = air_light == in_glass;
@@ -2457,12 +2457,19 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
     skip_slot: uint, hidden: uint, out terms: float3[6], out pdfs: float[6], further: bool = false, past: bool = false)
     -> float3 {
     var f: float3 = float3(0.0f);
-    let stops: bool = relief && reliefStops(surface, dir);
+    let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
+    var toon_mat: bool = false;
+#ifdef FK_TOON
+    toon_mat = isToon(surface.material);
+#endif
+    let opaque_behind: bool = !mixed && !refracted && !(dot(facing(surface.smooth_n, negate(in_dir)), dir) > 0.0f)
+        && !bouncesOn(surface.material, eta.x, eta.y)
+        && !(translucencyUsed() && rgb_to_greyscale(surface.material.translucent) > 0.0f) && !toon_mat;
+    let stops: bool = relief && (reliefStops(surface, dir) || opaque_behind);
     if (stops) {
         terms = {};
         pdfs = {};
     } else {
-        let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
         var mix_density: float = 0.0f;
         var rough: bool;
         if (mixed) {
