@@ -1100,23 +1100,45 @@ struct LayeredTerms { float3 again; float3 F_gloss; float3 F_clear; float3 T_cle
 // c^2 = mu^2 + a^2 (1 + (0.3297 + 3.7907 a) mu) / (0.1896 + 2.1265 a + 1.5245 a^2) - a mu^2 (1.6685 - 0.9795 mu) / (1 - 0.5452 a)
 // G = 1 - (0.1053 + 0.2322 a + 0.0545 a^2 + (0.0294 - 0.0554 a + 0.4664 a^2) x)
 //       / (1 + (-0.3404 + 0.1926 a + 0.1521 a^2) x + (0.5999 - 0.1771 a)^2 x^2)
+// c^2 = m^2 + bent / width
+// Fresnel's by cos_t = p / (1 + r), p^2 = 4 r + (1 - r)^2 c^2: F = (s.x^2 t.y^2 + t.x^2 s.y^2) / (2 s.y^2 t.y^2),
+//    s = (1 + r)^2 c -+ (1 - r) p, t = (1 - r) c -+ p
+// G = open / all, both times a^2; returns (returned, lit, c) with E = returned / lit
 // A fit of the integral, within 0.008 for indices of 1.2 to 2.4 at cosines from 0.035, 0.05 at 1.02
-[ForceInline] func glossReturn(r: float, alpha: float, mu: float) -> float2 {
+[ForceInline] func glossTerms(r: float, alpha: float, mu: float) -> float3 {
     let a: float = max(alpha, 1e-4f);
     let m: float = min(mu, 1.0f);
-    let x: float = m / a;
-    let c: float = sqrt(clamp(m * m + a * a * (1.0f + (0.32970f + 3.79067f * a) * m) / (0.18957f + a * (2.12650f + 1.52453f * a))
-        - a * m * m * (1.66846f - 0.97955f * m) / (1.0f - 0.54520f * a), 0.0f, 1.0f));
-    let masked: float = (0.10527f + a * (0.23215f + 0.05449f * a) + (0.02944f + a * (0.46638f * a - 0.05540f)) * x)
-        / (1.0f + (a * (0.19257f + 0.15214f * a) - 0.34041f) * x + (0.59986f - 0.17709f * a) * (0.59986f - 0.17709f * a) * x * x);
-    return float2(fresnel(c, 1.0f - r, 1.0f + r) * clamp(1.0f - masked, 0.0f, 1.0f), c);
+    let width: float = 0.18957f + a * (2.12650f + 1.52453f * a);
+    let steep: float = 1.0f - 0.54520f * a;
+    let bent: float = a * (a * (1.0f + (0.32970f + 3.79067f * a) * m) * steep - m * m * (1.66846f - 0.97955f * m) * width);
+    let c2: float = clamp(m * m + bent / (width * steep), 0.0f, 1.0f);
+    let c: float = sqrt(c2);
+    let p: float = sqrt(4.0f * r + (1.0f - r) * (1.0f - r) * c2);
+    let near: float2 = float2((1.0f + r) * (1.0f + r), 1.0f - r) * c;
+    let far: float2 = float2((1.0f - r) * p, p);
+    let less: float2 = (near - far) * (near - far);
+    let more: float2 = (near + far) * (near + far);
+    let all: float = a * a + (a * (0.19257f + 0.15214f * a) - 0.34041f) * a * m
+        + (0.59986f - 0.17709f * a) * (0.59986f - 0.17709f * a) * m * m;
+    let open: float = clamp(all - a * (a * (0.10527f + a * (0.23215f + 0.05449f * a))
+        + (0.02944f + a * (0.46638f * a - 0.05540f)) * m), 0.0f, all);
+    return float3((less.x * more.y + less.y * more.x) * open, max(2.0f * more.x * more.y * all, LEAST_NORMAL), c);
+}
+[ForceInline] func glossReturn(r: float, alpha: float, mu: float) -> float2 {
+    let g: float3 = glossTerms(r, alpha, mu);
+    return float2(g.x / g.y, g.z);
 }
 // Its cosine mean, 2 * integral_0^1 mu * E(mu) dmu, of the fit, not of the integral it stands for: only then is an even
 // sky returned whole. Within 0.0012 for r from 0.07 to 0.43
+// glossMean = kept / whole
+[ForceInline] func glossMeanTerms(r: float, a: float) -> float2 {
+    let kept: float = max(0.00839f + r * (0.38094f - 0.34247f * r) + a * (- 0.08315f + r * (0.00065f + 2.64851f * r)
+        + a * (0.08274f - r * (0.33346f + 0.58610f * r))), 0.0f);
+    return float2(kept, 1.0f - 1.18564f * r + a * (1.18445f + 2.18221f * a + 1.83207f * r));
+}
 [ForceInline] func glossMean(r: float, a: float) -> float {
-    return clamp((0.00839f + r * (0.38094f - 0.34247f * r) + a * (- 0.08315f + r * (0.00065f + 2.64851f * r)
-        + a * (0.08274f - r * (0.33346f + 0.58610f * r)))) / (1.0f - 1.18564f * r + a * (1.18445f + 2.18221f * a + 1.83207f * r)),
-        0.0f, 1.0f);
+    let m: float2 = glossMeanTerms(r, a);
+    return clamp(m.x / m.y, 0.0f, 1.0f);
 }
 
 // The alpha of the round gloss that returns of light at cosine mu and an azimuth, cos2 the square of its cosine from the
@@ -1320,34 +1342,11 @@ func glossLeaveMean(r: float, even: float2) -> float {
     return max(mean, BIAS);
 }
 // (1 - glossReturn) / (1 - glossMean) of a round gloss alone, in two divisions for their nine, by each quotient's own two terms:
-// c^2 = m^2 + bent / width
-// Fresnel's by cos_t = p / (1 + r), p^2 = 4 r + (1 - r)^2 c^2: F = (s.x^2 t.y^2 + t.x^2 s.y^2) / (2 s.y^2 t.y^2),
-//    s = (1 + r)^2 c -+ (1 - r) p, t = (1 - r) c -+ p
-// G = open / all, both times a^2; glossMean = kept / whole
 // => (1 - F G) / (1 - glossMean) = (lit - returned) * whole / (lit * (whole - kept))
 [ForceInline] func glossLight(r: float, alpha: float, mu: float) -> float {
-    let a: float = max(alpha, 1e-4f);
-    let m: float = min(mu, 1.0f);
-    let width: float = 0.18957f + a * (2.12650f + 1.52453f * a);
-    let steep: float = 1.0f - 0.54520f * a;
-    let bent: float = a * (a * (1.0f + (0.32970f + 3.79067f * a) * m) * steep - m * m * (1.66846f - 0.97955f * m) * width);
-    let c2: float = clamp(m * m + bent / (width * steep), 0.0f, 1.0f);
-    let c: float = sqrt(c2);
-    let p: float = sqrt(4.0f * r + (1.0f - r) * (1.0f - r) * c2);
-    let near: float2 = float2((1.0f + r) * (1.0f + r), 1.0f - r) * c;
-    let far: float2 = float2((1.0f - r) * p, p);
-    let less: float2 = (near - far) * (near - far);
-    let more: float2 = (near + far) * (near + far);
-    let all: float = a * a + (a * (0.19257f + 0.15214f * a) - 0.34041f) * a * m
-        + (0.59986f - 0.17709f * a) * (0.59986f - 0.17709f * a) * m * m;
-    let open: float = clamp(all - a * (a * (0.10527f + a * (0.23215f + 0.05449f * a))
-        + (0.02944f + a * (0.46638f * a - 0.05540f)) * m), 0.0f, all);
-    let q: float = min(r, 0.6f);  // glossMean's, whose fit goes on past 1 from 0.76
-    let kept: float = max(0.00839f + q * (0.38094f - 0.34247f * q) + alpha * (- 0.08315f + q * (0.00065f + 2.64851f * q)
-        + alpha * (0.08274f - q * (0.33346f + 0.58610f * q))), 0.0f);
-    let whole: float = 1.0f - 1.18564f * q + alpha * (1.18445f + 2.18221f * alpha + 1.83207f * q);
-    let lit: float = 2.0f * more.x * more.y * all;
-    return (lit - (less.x * more.y + less.y * more.x) * open) * whole / (lit * (whole - kept));
+    let g: float3 = glossTerms(r, alpha, mu);
+    let m: float2 = glossMeanTerms(min(r, 0.6f), alpha);  // glossMean's, whose fit goes on past 1 from 0.76
+    return (g.y - g.x) * m.y / (g.y * (m.y - m.x));
 }
 [ForceInline] func safeLayerRatio(num: float3, den: float3) -> float3 {
     return select(float3(0.0f), num / max(den, float3(BIAS)), den > float3(BIAS));
@@ -1369,13 +1368,10 @@ func glossLeaveMean(r: float, even: float2) -> float {
         if (r > 0.43f) return float3(layersLight(r, alpha, mu));
         return float3(glossLight(r, alpha, mu));
     }
-    return layersLightSlow(w, l, n_i, n, mu, coldCopy(material));
+    return layersLightSlow(w, l, n_i, n, mu, r, layered, alpha, coldCopy(material));
 }
-[noinline] func layersLightSlow(w: Weights, l: float3, n_i: float3, n: float3, mu: float, material: Material) -> float3 {
-    let r: float = max(w.gloss, 0.0f);
-    let layered: bool = sheenUsed() && any(w.mean > float3(0.0f));
+[noinline] func layersLightSlow(w: Weights, l: float3, n_i: float3, n: float3, mu: float, r: float, layered: bool, alpha: float, material: Material) -> float3 {
     if (layered && !(r > 0.0f) && !(w.gloss < 0.0f)) return safeLayerRatio(w.over, w.mean);
-    let alpha: float = material.roughness * material.roughness;
     let frame: AnisotropicFrame = anisotropicFrame(material, n);
     if (!layered && !(w.gloss >= 1.0f) && !(frame.alphas.x > 0.0f)) {
         if (r > 0.43f) return float3(layersLight(r, alpha, mu));
