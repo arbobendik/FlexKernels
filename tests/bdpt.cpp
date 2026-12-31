@@ -1409,14 +1409,14 @@ static float imageArea() {
     const float d = dotv(camera.z, forward());
     return 4 * lengthv(crossv(camera.x, camera.y)) / (d * d);
 }
-// FCPT's project: continuous raster position of a point, (-1, -1) behind the camera
-static V2 project(V position) {
-    const V d = position - camera.origin;
+// FCPT's project: continuous raster position along offset d from camera.origin, (-1, -1) behind the camera
+static V2 projectDir(V d) {
     const float depth = dotv(crossv(camera.x, camera.y), d);
     if (!(depth < 0)) return V2(-1, -1);
-    return V2((1 + dotv(crossv(d, camera.y), camera.z) / depth) * 0.5f * W,
-        (1 - dotv(crossv(camera.x, d), camera.z) / depth) * 0.5f * H);
+    return V2((1 + dotv(d, crossv(camera.y, camera.z)) / depth) * 0.5f * W,
+        (1 - dotv(d, crossv(camera.z, camera.x)) / depth) * 0.5f * H);
 }
+static V2 project(V position) { return projectDir(position - camera.origin); }
 static bool onImage(V2 r) { return r.x >= 0 && r.x < W && r.y >= 0 && r.y < H; }
 // The first surface or lamp seen, as FCPT's fkDomain
 static Domain primary(V2 raster) {
@@ -1534,7 +1534,7 @@ template <class P> struct PdfIf<true, P> {
         P c = {};
         c.origin = x0;
         const float cosine = dotv(dir, forward()) / lengthv(dir);
-        if (cosine > 0 && onImage(project(camera.origin + dir))) c.pdf_dir = 1 / (imageArea() * cosine * cosine * cosine);
+        if (cosine > 0 && onImage(projectDir(dir))) c.pdf_dir = 1 / (imageArea() * cosine * cosine * cosine);
         return c;
     }
 };
@@ -2588,6 +2588,49 @@ static int hairBounced() {
     camera = saved_cam, hairy = saved_hairy, relief = saved_relief;
     return failed;
 }
+// FCPT #424: telephoto camera 4,000 units away viewing uncoated strips at 26.39, 30 and 60 deg must match PT pixel by pixel
+static int farCamera() {
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths, saved_p = paths;
+    const Camera saved_cam = camera;
+    const bool saved_single = single;
+    const float saved_lift = lift;
+    int failed = 0;
+    W = 32, H = 11, bounces = 4, light_bounces = 4, light_paths = 0, paths = 1, single = true, lift = -1.0f;
+    const float DEGS[] = {26.39f, 30.0f, 60.0f};
+    for (const float deg : DEGS) {
+        buildScene('a');
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear();
+        const Material mat = lambert(V(0.8f, 0.8f, 0.8f));
+        for (int s = 0; s < 24; s++) {
+            const float x0 = -12.0f + s, x1 = x0 + 1.0f;
+            addQuad(uint32_t(s), V(x0, -0.5f, 0), V(x1, -0.5f, 0), V(x1, 0.5f, 0), V(x0, 0.5f, 0), mat, V(0, 0, 1));
+        }
+        offsets.push_back(uint32_t(tris.size()));
+        for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+        offsets.pop_back();
+        setSky(16, 8, ONE), sky_texels.assign(16 * 8, ONE), p_sky = 1, buildSkyCdf();
+        buildLightTree();
+        const float dist = 4000.0f, rad = deg * PI_F / 180.0f;
+        const V fwd(0, -sinf(rad), -cosf(rad)), right(1, 0, 0), up = crossv(right, fwd);
+        camera = Camera{scaled(fwd, -dist), scaled(right, 0.45f / dist), scaled(up, 0.45f * cosf(rad) / dist), fwd};
+        start_center = scaled(sceneBox()[0] + sceneBox()[1], 0.5f), start_extent = HookScene_sceneExtent_0();
+        start_camera = camera.origin, bundle_dirs.clear();
+        const Image pt = render(0, 128), bd = render(1, 128);
+        int blk = 0, dbl = 0, off30 = 0;
+        for (uint32_t i = 0; i < W * H; i++) {
+            const double a = pt.pixel[i].mean(), b = bd.pixel[i].mean();
+            const double r = a > 1e-9 ? b / a : 1.0;
+            blk += r < 0.2, dbl += r > 1.5, off30 += fabs(r - 1.0) > 0.3;
+        }
+        const double ref = pt.whole[0].mean(), got = bd.whole[0].mean(), se = hypot(pt.whole[0].se(), bd.whole[0].se());
+        char label[64];
+        snprintf(label, sizeof label, "far4000 %.2fdeg b=%d d=%d o=%d", deg, blk, dbl, off30);
+        failed += line(label, got, se, ref, blk == 0 && dbl == 0 && off30 == 0 && fabs(got - ref) < 4 * se + 0.005 * ref);
+    }
+    W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, paths = saved_p;
+    camera = saved_cam, single = saved_single, lift = saved_lift;
+    return failed;
+}
 // FK #326: rough coat over non-thick sharp base lobes (metal, aniso metal, glossy dielectric, thin glass, glossy toon)
 // and controls (smooth coat, exact mirror r=0, thick glass, rough metal) must match PT and BDPT
 static int coatRoughness() {
@@ -2678,7 +2721,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() + apartCoat() + coatRoughness() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() + apartCoat() + coatRoughness() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() + farCamera() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {

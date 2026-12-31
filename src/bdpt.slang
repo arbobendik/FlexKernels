@@ -855,7 +855,7 @@ func bdptSplat<S: IScene>(scene: S, HELD vertex: BdptVertex, y_index: uint, HELD
     if (all(transmitted == float3(0.0f))) return;
     var counts: uint = vertex.counts;
     let told: uint = bdptEdge(scene, start, limits, seen.start, lifted, noHit(), counts);
-    let camera_area: float = scene.cameraPdf(seen.start, - e).pdf_dir * cos_y / d2;
+    let camera_area: float = seen.importance / seen.pdf * cos_y;
     let first: float = bdptFirst(scene, vertex, y_index, nee, start);
     var color: float3 = float3(0.0f);
     for (var k: uint = 0u; k < select(3u, 1u, y_medium); k++) {
