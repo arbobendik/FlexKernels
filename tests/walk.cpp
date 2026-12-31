@@ -1974,6 +1974,18 @@ static void coated(int& failed) {
         }
         bumps = 0;
     }
+    {   // Coated absorptive medium glass with relief active (bumps > 0): must match bumps = 0
+        sky = 0, lamp_radius = lamp_glow = 0, lamp_sampled = false, closure_count = 0, bounces = 16, cdf = false, summing = true, resampled = false;
+        Material m = mk(0.2f, 0, 0.2f, 1.5f); m.transmission = 1, m.specular_level = 1;
+        scene = {{ZERO, 0.5f, false, m, 1, true, Medium{ZERO, scaled(ONE, 2.0f)}},
+            {ZERO, 5, false, lambert(0, 1), 1, false, Medium{ZERO, ZERO}}};
+        double got[2], gse[2];
+        for (const int b : {0, 1}) bumps = b ? 0.001f : 0.0f, got[b] = furnace("  ", V(0, 0, 3), ZERO, 0.2f, NAN, failed), gse[b] = furnace_se;
+        bumps = 0;
+        const bool ok = got[0] > 0.1 && fabs(got[0] - got[1]) < 4 * hypot(gse[0], gse[1]) + 0.002;
+        failed += !ok;
+        printf("coated medium glass (bumps=0 vs 0.001): %.5f +- %.5f vs %.5f +- %.5f%s\n", got[0], gse[0], got[1], gse[1], ok ? "" : "  FAILED");
+    }
     fkClosureMaterial = closureMaterial, fkClosureWeight = closureWeight;
     for (const int order : {0, 1}) {
         closure_mats[order] = lambert(0.8f, 0), closure_mats[1 - order] = mk(0.3f, 1, 0.3f);
