@@ -265,10 +265,11 @@ static Camera camera = BOX_CAMERA;
 static double margin = 1e-4;
 static bool single = false;  // Whether rays meet triangles in single precision, as a graphics card's
 static float lift = 1e-4f;  // Of a ray's start off its surface, below 0 the kernels' by its corners (geometryOffset)
+static float lamp_r = 0.5f;  // radius=X: soft lamp radius for fog scenes =, @ and :
 static void buildScene(char id) {
     margin = 1e-4, lift = 1e-4f, single = strchr("LMPY_~{}", id);
     tris.clear(), offsets.clear(), lamps.clear(), sun = NONE, sky_w = sky_h = 0, p_sky = p_sun = 0;
-    deepening = id == 'Q' || id == 'U', alone_fog = id == '%' || id == '&', volumes = strchr("pqGQU^_~{}%&", id), dispersion_on = strchr("rRSJU", id);
+    deepening = id == 'Q' || id == 'U', alone_fog = id == '%' || id == '&', volumes = strchr("pqGQU^_~{}%&=@", id), dispersion_on = strchr("rRSJU", id);
     deepened_scatter = id == 'U' ? V(0.2f, 0.7f, 2) : ZERO, deepened_extinction = id == 'U' ? deepened_scatter : ONE;
     backfacing_black = id == 't' || id == '&', apart = strchr("BDENJ", id), by_path = strchr("HN5", id), passed_seen = id == '5', limited = strchr("WX", id), hairy = id == 'I', relief = id == '0' || id == '+', skipped = id == 'T', aiming = id == '7';
     environment_color = ZERO, camera_medium = Medium{ZERO, ZERO};
@@ -334,7 +335,7 @@ static void buildScene(char id) {
         addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
         addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
         const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
-        if (!open && id != 's' && id != 'y' && id != '8' && id != '4' && id != '&')
+        if (!open && id != 's' && id != 'y' && id != '8' && id != '4' && id != '&' && id != '@')
             addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits), V(0, -1, 0));
         if (id == 's') {
             // A rectangle lamp facing down under the ceiling and a Principled box, as Blender's Cornell box
@@ -714,15 +715,17 @@ static void buildScene(char id) {
             lamps.push_back({V(0.5f, 0.6f, 0.3f), ZERO, ZERO, 0, 0, V(3, 3, 3)});
         }
         if (id == '+') {
-            // Pure rough coat, partial tinted coat, shared-groove bumped coated metal, grooved smooth-coat rough metal,
-            // and coat-bumped metal
+            // Pure rough coat, partial tinted coat, shared-groove bumped coated metal (rough and sharp r=0.01),
+            // grooved smooth-coat rough metal, and coat-bumped metal (rough and sharp r=0.01)
             for (Tri& t : tris) if (t.instance == 0) {
                 if (t.n.x > 0.5f) { t.m = lambert(V(0.1f, 0.1f, 0.1f)); t.m.coat = 1, t.m.coat_roughness = 0.2f, t.m.coat_ior = 2.5f, t.m.coat_tint = ONE; }
                 if (t.n.x < -0.5f) { t.m = lambert(V(0.8f, 0.8f, 0.8f)); t.m.coat = 0.5f, t.m.coat_roughness = 0.1f, t.m.coat_ior = 2.0f, t.m.coat_tint = V(0.9f, 0.4f, 0.2f); }
                 if (t.n.z > 0.5f) {
-                    t.m = metal(V(0.9f, 0.9f, 0.9f), 0.15f); t.m.coat = 1, t.m.coat_roughness = 0.2f, t.m.coat_ior = 1.5f, t.m.coat_tint = ONE;
+                    const bool sharp = t.local % 2 != 0;
+                    t.m = metal(V(0.9f, 0.9f, 0.9f), sharp ? 0.01f : 0.15f);
+                    t.m.coat = 1, t.m.coat_roughness = sharp ? 0.01f : 0.2f, t.m.coat_ior = 1.5f, t.m.coat_tint = ONE;
                     const V along = unit(crossv(t.n, V(0.4f, 1, 0)));
-                    t.na = t.nb = t.nc = scaled(t.n, 0.8660254f) + scaled(along, t.local % 2 ? 0.5f : -0.5f);
+                    t.na = t.nb = t.nc = scaled(t.n, sharp ? 0.7071068f : 0.8660254f) + scaled(along, sharp ? 0.7071068f : -0.5f);
                 }
                 if (t.n.y > 0.5f) {
                     t.m = metal(V(0.9f, 0.9f, 0.9f), 0.5f); t.m.coat = 1, t.m.coat_roughness = 0.0f, t.m.coat_ior = 1.5f, t.m.coat_tint = ONE;
@@ -733,15 +736,56 @@ static void buildScene(char id) {
             const uint32_t first = uint32_t(tris.size());
             addBox(2, V(0.1f, -0.55f, 0.1f), V(0.35f, 0.35f, 0.35f), -0.4f, metal(V(0.9f, 0.85f, 0.7f), 0.15f));
             for (uint32_t i = first; i < tris.size(); i++) {
-                Tri& t = tris[i]; t.m.coat = 1, t.m.coat_roughness = 0.2f, t.m.coat_ior = 1.5f, t.m.coat_tint = ONE;
+                const bool sharp = (i - first) % 2 != 0;
+                Tri& t = tris[i]; t.m.roughness = sharp ? 0.01f : 0.15f;
+                t.m.coat = 1, t.m.coat_roughness = sharp ? 0.01f : 0.2f, t.m.coat_ior = 1.5f, t.m.coat_tint = ONE;
                 const V along = unit(fabsf(t.n.y) > 0.5f ? V(1, 0, 0) : crossv(t.n, V(0, 1, 0)));
-                t.m.coat_normal = scaled(t.n, 0.9063078f) + scaled(along, 0.4226183f);
+                t.m.coat_normal = scaled(t.n, sharp ? 0.8191520f : 0.9063078f) + scaled(along, sharp ? 0.5735764f : 0.4226183f);
             }
         }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
             addQuad(2, V(-1, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(-1, 0.9f, 1), glass(1.0f, V(0.9f, 0.8f, 0.7f)),
                 V(0, -1, 0));
+        }
+        if (id == '-') {
+            // Coated transmitting panes of base IOR 1 across the box under the light: full tinted and partial coat
+            Material full = glass(1.0f, ONE), half = glass(1.0f, ONE);
+            full.coat = 1, full.coat_roughness = 0, full.coat_ior = 1.5f, full.coat_tint = V(0.9f, 0.8f, 0.7f);
+            half.coat = 0.5f, half.coat_roughness = 0, half.coat_ior = 1.5f, half.coat_tint = ONE;
+            addQuad(2, V(-1, 0.9f, -1), V(0, 0.9f, -1), V(0, 0.9f, 1), V(-1, 0.9f, 1), full, V(0, -1, 0));
+            addQuad(3, V(0, 0.9f, -1), V(1, 0.9f, -1), V(1, 0.9f, 1), V(0, 0.9f, 1), half, V(0, -1, 0));
+        }
+        if (id == '=') {
+            // Soft lamp of radius lamp_r in homogeneous absorbing fog (sigma_t = 1), exact Beer-Lambert known
+            tris.clear(), offsets.clear();
+            addQuad(0, V(-3, -3, -1), V(3, -3, -1), V(3, 3, -1), V(-3, 3, -1), white, V(0, 0, 1));
+            const uint32_t first = uint32_t(tris.size());
+            addBox(1, V(0, 0, 0), V(4, 4, 4), 0, glass(1.0f));
+            const Medium fog = Medium{ZERO, ONE, 0};
+            for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = fog;
+            camera_medium = fog;
+            lamps.push_back({V(0, 0, 0), ZERO, ZERO, lamp_r, 3, scaled(ONE, 1.0f / (lamp_r * lamp_r)),
+                V(0, 0, -1), cosf(70.0f * PI_F / 180.0f)});
+            camera = Camera{V(0, 0, -0.2f), V(0.8f, 0, 0), V(0, 0.8f, 0), V(0, 0, -1)};
+        }
+        if (id == '@') {
+            // Soft lamp of radius lamp_r in a box of homogeneous scattering fog (sigma_s = 0.6, sigma_t = 1, g = 0.3)
+            const Medium fog = Medium{V(0.6f, 0.6f, 0.6f), ONE, 0.3f};
+            const uint32_t first = uint32_t(tris.size());
+            addBox(1, V(0, 0, 1.501f), V(0.998f, 0.998f, 2.499f), 0, glass(1.0f));
+            for (uint32_t i = first; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = fog;
+            camera_medium = fog;
+            lamps.push_back({V(0, 0.3f, 0), ZERO, ZERO, lamp_r, 3, scaled(ONE, 1.0f / (lamp_r * lamp_r))});
+        }
+        if (id == ':') {
+            // No volumes: opaque ceiling at z = 0.08 cutting the upper rim of a soft lamp's tilted facing disk (y_0 above, start.p below)
+            tris.clear(), offsets.clear();
+            addQuad(0, V(-3, -3, -1), V(3, -3, -1), V(3, 3, -1), V(-3, 3, -1), white, V(0, 0, 1));
+            addQuad(1, V(-3, -3, 0.08f), V(3, -3, 0.08f), V(3, 3, 0.08f), V(-3, 3, 0.08f), lambert(ZERO), V(0, 0, -1));
+            lamps.push_back({V(0, 0, 0), ZERO, ZERO, lamp_r, 3, scaled(ONE, 1.0f / (lamp_r * lamp_r)),
+                V(0, 0, -1), cosf(70.0f * PI_F / 180.0f)});
+            camera = Camera{V(0, 0, -0.2f), V(0.8f, 0, 0), V(0, 0.8f, 0), V(0, 0, -1)};
         }
         if (id == '7') {
             // Matte floor under a refractive sheet lit by a 0.5 deg sun with surface aim, camera seeing both the floor
@@ -1016,22 +1060,17 @@ static Hit intersect(Ray ray, float max_len, bool surface, Hit left, bool with_l
         }
     return hit;
 }
-// FK's occluderTransmittance (no coat here): a covered IOR 1 occluder's straightThrough, else none; the uncovered
-// rest passes
-static V straight(const Material& m) {
-    return m.ior == 1.0f ? scaled(V(sqrtf(m.albedo.x), sqrtf(m.albedo.y), sqrtf(m.albedo.z)),
-        m.transmission * (1 - m.metallic)) : ZERO;
-}
+// FK's occluderTransmittance: a covered IOR 1 occluder's straight pass, else none; the uncovered rest passes
 // A mix's: its closures' by their weights' shares, each by its own IOR
-static V occluder(const Tri& t, bool passing = true) {
+static V occluder(const Tri& t, V dir, bool passing = true) {
     if (apart && !passing && t.instance == 3) return t.m.transmission > 0 ? V(0.9f, 0.6f, 0.3f) : ONE;  // The slab to a shadow ray
-    V through = straight(t.m);
+    V through = occluderTransmittance(dir, t.n, t.m, 1);
     if (t.closures >= 2) {
         float total = 0;
         through = ZERO;
         for (uint32_t k = 0; k < t.closures; k++) {
             total += closure_weights[t.closure_offset + k];
-            through = through + scaled(straight(closure_materials[t.closure_offset + k]),
+            through = through + scaled(occluderTransmittance(dir, t.n, closure_materials[t.closure_offset + k], 1),
                 closure_weights[t.closure_offset + k]);
         }
         through = total > 0 ? scaled(through, 1 / total) : ZERO;
@@ -1100,7 +1139,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2 filling, 
         for (uint32_t i = offsets[instance]; i < end; i++) {
             double along, u, v;
             if (leftTri(left, i) || !hitTri(tris[i], o, d, along, u, v) || !(along > near) || !(along < l)) continue;
-            const V t = occluder(tris[i], lobe & 32u);
+            const V t = occluder(tris[i], ray.unit_direction, lobe & 32u);
             if (t.x == 0 && t.y == 0 && t.z == 0) {
                 stopped += fabsf(dotv(ray.unit_direction, tris[i].n)) > 1e-3f;
                 return ZERO;
@@ -1121,7 +1160,7 @@ V HookScene_shadowTransmittanceIn_0(Ray ray, float l, V extinction, U2 filling, 
     for (const auto& [at, i] : crossed) {
         fog(at);
         through = attenuated(through, totalExt(), at - before);
-        const V t = occluder(tris[i], lobe & 32u);
+        const V t = occluder(tris[i], ray.unit_direction, lobe & 32u);
         through = V(through.x * t.x, through.y * t.y, through.z * t.z);
         if (tris[i].encloses) {
             const bool leaving = dotv(tris[i].n, ray.unit_direction) > 0;
@@ -1844,6 +1883,36 @@ static int heard(uint32_t spp) {
     }
     return failed;
 }
+// Multi-bounce coat transmission under a Light Path world distinguishing reflection (0.5) from transmission (1.0)
+static int bouncedWorld() {
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths;
+    const Camera saved_cam = camera;
+    int failed = 0;
+    W = H = 4, bounces = 1, light_bounces = 0, light_paths = 1;
+    for (const bool leaf : {false, true}) {
+        buildScene('a');
+        tris.clear(), offsets.clear(), lamps.clear();
+        Material m = leaf ? lambert(V(0.5f, 0.5f, 0.5f)) : glass(1.5f);
+        if (leaf) m.translucent = V(0.5f, 0.5f, 0.5f);
+        else m.dispersion = -1, m.roughness = 0.4f;
+        m.coat = 1, m.coat_ior = 2.0f, m.coat_roughness = 0.2f, m.coat_tint = ONE;
+        m.coat_normal = unit(V(-0.7f, 0, 0.7141428f));
+        addQuad(0, V(-4, -4, 0), V(4, -4, 0), V(4, 4, 0), V(-4, 4, 0), m, V(0, 0, 1));
+        boxes = {boundsOf(0, uint32_t(tris.size()))};
+        setSky(16, 8, ZERO), p_sky = 1;
+        for (uint32_t y = 0; y < sky_h; y++) for (uint32_t x = 0; x < sky_w; x++)
+            if (dotv(skyCell(float(x), float(y)), V(0, 0, -1)) > 0.1f) sky_texels[y * sky_w + x] = ONE;
+        buildSkyCdf(), buildLightTree();
+        camera = Camera{V(0.8f, 0, 0.6f), V(0.2f, 0, -0.25f), V(0, 0.3f, 0), unit(V(-0.8f, 0, -0.6f))};
+        start_center = ZERO, start_extent = 10, start_camera = camera.origin, bundle_dirs.clear();
+        by_path = false; const double plain = render(1, 64).whole[0].mean();
+        by_path = true;  const double kind = render(1, 64).whole[0].mean();
+        failed += line(leaf ? "bounced coat translucent world kind" : "bounced coat glass world kind", kind, 0, plain,
+            plain > 0 && fabs(kind - plain) < 1e-4 * plain);
+    }
+    W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, camera = saved_cam;
+    return failed;
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -1851,7 +1920,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         const size_t eq = arg.find('=');
         const std::string key = arg.substr(0, eq), value = eq == std::string::npos ? "" : arg.substr(eq + 1);
-        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz012345689ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}%&" : value;
+        if (key == "scene") scenes = value == "all" ? "abcdefghijklmnopqrstuvwxyz012345689ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}%&=@:-" : value;
         else if (key == "apart") parts_apart = atoi(value.c_str());
         else if (key == "spp") spp = uint32_t(atoi(value.c_str()));
         else if (key == "mode") mode = value;
@@ -1859,6 +1928,7 @@ int main(int argc, char** argv) {
         else if (key == "lightpaths") light_paths = uint32_t(atoi(value.c_str()));
         else if (key == "wide") wide = float(atof(value.c_str()));
         else if (key == "spread") spread = float(atof(value.c_str()));
+        else if (key == "radius") lamp_r = float(atof(value.c_str()));
         else if (key == "wh") W = uint32_t(atoi(value.c_str())), H = uint32_t(atoi(value.c_str() + value.find('x') + 1));
         else if (key == "cam") camera = value == "blender" ? BLEND_CAMERA : BOX_CAMERA;
         else if (key == "at") at = float(atof(value.c_str()));
@@ -1877,11 +1947,11 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) : 0);
+    int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}%&", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}%&=@:-", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
@@ -2087,6 +2157,28 @@ int main(int argc, char** argv) {
                     const double mean = image->whole[0].mean(), error = image->whole[0].se();
                     failed += line(image == &pt ? "pt Z of its geometry" : "bdpt Z of its geometry", mean, error, truth,
                         fabs(mean - truth) < 0.005 * truth + 3 * error);
+                }
+            }
+            if (scene == '=') {
+                // Soft lamp of radius r in absorbing fog (sigma_t = 1): disk facing p crosses L = sqrt(d^2 + rho^2),
+                // L_out = (0.7 / PI) * (2 PI L_e d int_d^sqrt(d^2 + r^2) exp(-L) / L^3 dL) * exp(-d_cam)
+                double truth = 0;
+                const double r2 = double(lamp_r) * lamp_r;
+                for (int i = 0; i < 10000; i++) {
+                    const double x = 0.64 * ((i % 100 + 0.5) / 50 - 1), y = 0.64 * ((i / 100 + 0.5) / 50 - 1),
+                        d2 = x * x + y * y + 1, d = sqrt(d2), d_cam = sqrt(x * x + y * y + 0.64),
+                        L1 = sqrt(d2 + r2), dL = (L1 - d) / 64;
+                    double integral = 0;
+                    for (int k = 0; k < 64; k++) {
+                        const double L = d + (k + 0.5) * dL;
+                        integral += exp(-L) / (L * L * L) * dL;
+                    }
+                    truth += 1.4 / r2 * d * exp(-d_cam) * integral / 10000;
+                }
+                for (const Image* image : {&pt, &bd}) if (image->frames) {
+                    const double mean = image->whole[0].mean(), error = image->whole[0].se();
+                    failed += line(image == &pt ? "pt = of its Beer-Lambert" : "bdpt = of its Beer-Lambert", mean,
+                        error, truth, fabs(mean - truth) < 0.002 * truth + 3 * error);
                 }
             }
             if (scene == 'S' || scene == 'R') {
