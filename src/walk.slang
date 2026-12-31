@@ -4827,6 +4827,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             if (sky_on && scene.shadowlessUsed() && b < last_b) sky_hidden = skyPast(scene, ray.origin, surface, is_inside, sky.dir) << 4u;
         }
+        let sky_visible: bool = sky_on;
         var grooves: bool = scene.reliefUsed() && !hair && scatter && (live || passing)
             && surfaceGroove(surface) > 0.0f;
         // The facets' draw, the lobes toward both samples and the ray that leaves, each from one place for flat faces and
@@ -4895,7 +4896,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 grooves = false;
                 leaves = false;
                 lamp_on = lamp_on && mixed;
-                sky_on = sky_on && mixed;
             }
         }
         let groove_passes: bool = surface.material.transmission > 0.0f || isTranslucent(surface.material);
@@ -5030,7 +5030,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 return Shift(pathColor(throughput * lit, spectral_weight, wavelength) / r.jac, density / r.jac);
             }
             if (k == end && end_type == END_SKY) {
-                if (!nee || (full_suffix && !sky_on) || (!full_suffix && scene.passesSeen() && extractBits(counts, BOUNCE_TRANSPARENT, 5u)
+                if (!nee || (full_suffix && !sky_visible) || (!full_suffix && scene.passesSeen() && extractBits(counts, BOUNCE_TRANSPARENT, 5u)
                     != extractBits(r.bounces, BOUNCE_TRANSPARENT, 5u))) return fail;
                 skyward = true;
             } else if (nee != (extractBits(r.path, PATH_NEE, 1u) == 1u)) return fail;
@@ -5042,7 +5042,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 sel.r.radiance = safeDivide(throughput * lit, chain_throughput);
                 return Shift(pathColor(throughput * lit, spectral_weight, wavelength) / r.jac, density / r.jac);
             }
-            if (!nee || !sky_on) return fail;
+            if (!nee || !sky_visible) return fail;
             skyward = true;
         } else if (replay && b == stop && (!scatter || (rc != RC_SURFACE && rc != RC_ENV))) {
             if (rc == RC_LIGHT && nee && !footprint && end_type == END_SKY) {
