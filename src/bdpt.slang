@@ -1238,14 +1238,23 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     return select(1.0f, total / (total - passing), passing > 0.0f && passing < total);
 }
 
+[ForceInline] func bdptWideLobe(lobe: uint) -> bool {
+    return lobe == LOBE_DIFFUSE || lobe == LOBE_SHEEN_VELVET || lobe == LOBE_TOON || lobe == LOBE_METAL;
+}
+[ForceInline] func bdptSurvives(inout beta: float3, survival: float, state: uint) -> bool {
+    if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(state, NOISE_RR).value)) return false;
+    beta /= survival;
+    return true;
+}
+
 // Whether a subpath of three colours or flat indices (hero 0 or from 1 on) ends at its bounce from in_dir, as the walk's:
 // where the colours leave the glass more than DISPERSION_APART apart, parts then 2. parting is the F line's direction less
 // the subpath's, 0 before any glass that parts light and LEAST_NORMAL past a wide lobe
 func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir: float3, sampled: SampleBSDF,
     is_inside: bool, eta: float2, material: Material) -> bool {
     if ((hero > 0.0f && hero < 1.0f) || (!any(parting != float3(0.0f)) && !dispersive(material))) return false;
-    let wide: bool = sampled.lobe == LOBE_DIFFUSE || sampled.lobe == LOBE_SHEEN_VELVET || sampled.lobe == LOBE_TOON
-        || sampled.lobe == LOBE_METAL || sampled.pdf < 0.0f || (sampled.pdf > 0.0f && select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT)
+    let wide: bool = bdptWideLobe(sampled.lobe) || sampled.pdf < 0.0f
+        || (sampled.pdf > 0.0f && select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT)
         >= RESTIR_ROUGHNESS);
     if (wide) parting = float3(LEAST_NORMAL);
     else parting = partingPast(parting, in_dir, sampled.unit_direction, sampled.refracted, eta, material);
@@ -1393,9 +1402,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             // Russian roulette on the throughput relative to y_1's
             let survival: float = min(max(max(beta.x, max(beta.y, beta.z)) / max(max(lights[0].beta.x,
                 max(lights[0].beta.y, lights[0].beta.z)), LEAST_NORMAL), 0.0f), 1.0f);
-            if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(lights[yi].state, NOISE_RR).value)) break;
-            beta /= survival;
-            if (!withinLimits(counts, limits)) break;
+            if (!bdptSurvives(beta, survival, lights[yi].state) || !withinLimits(counts, limits)) break;
         }
         // The edge's free flight, on the camera's side of the vertex left
         beta *= weight;
@@ -1692,12 +1699,9 @@ func bdptLit<S: IScene>(scene: S, HELD j: BdptJoining, dvc: float, hero: float, 
             if (hair) left = j.context.own;
             radiance = scene.shadowTransmittanceIn(Ray(select(p, p + j.surface.geometry_offset
                 * select(j.nee.smooth_n, - j.nee.smooth_n, inside), !j.medium), dir), POW32,
-                select(j.extinction, select(j.context.extinction_behind, j.context.extinction_front, front), !j.medium),
-                select(j.filling, select(j.context.fillings.xy, j.context.fillings.zw, front), !j.medium), j.address,
-                select(b, j.context.depth, !j.medium), select(j.lobe, j.context.lobe, !j.medium)
-                | select(0u, LOBE_PASSING, passing),
-                !j.medium && j.context.surface && !j.context.fiber, j.context.length, select(0.0f, j.context.width, !j.medium),
-                left, noHit());
+                select(j.context.extinction_behind, j.context.extinction_front, front),
+                select(j.context.fillings.xy, j.context.fillings.zw, front), j.address, b, crossing.lobe,
+                j.context.surface && !j.context.fiber, j.context.length, j.context.width, left, noHit());
             // The world shaded only where its light gets through
             if (!scene.worldReadsPath() && any(radiance != float3(0.0f)))
                 radiance *= scene.env_map_sample(dir, 0u, LOBE_NONE);
@@ -1813,23 +1817,19 @@ public struct BdptJoining {
     float3 in_dir;
     ShadowContext context;
     uint address;
-    uint lobe;
     float3 beta;
     float dvcm;
     bool is_inside;
-    uint2 filling;
-    float3 extinction;
     uint counts;
     uint t;
     float4 aim;
 };
 
 [ForceInline] func bdptQueue(inout j: BdptJoining, medium: bool, g: float, nee: BdptNee, in_dir: float3,
-    HELD context: ShadowContext, address: uint, lobe: uint, beta: float3, dvcm: float, is_inside: bool,
-    filling: uint2, extinction: float3, counts: uint, t: uint, aim: float4 = float4(0.0f)) {
+    HELD context: ShadowContext, address: uint, beta: float3, dvcm: float, is_inside: bool, counts: uint, t: uint,
+    aim: float4 = float4(0.0f)) {
     j.medium = medium; j.g = g; j.nee = nee; j.in_dir = in_dir; j.context = context; j.address = address;
-    j.lobe = lobe; j.beta = beta; j.dvcm = dvcm; j.is_inside = is_inside; j.filling = filling;
-    j.extinction = extinction; j.counts = counts; j.t = t; j.aim = aim;
+    j.beta = beta; j.dvcm = dvcm; j.is_inside = is_inside; j.counts = counts; j.t = t; j.aim = aim;
 }
 // Emission met by the camera subpath: direct view (t = 1) or t >= 2 against the light tree's sample from the vertex left (none past a delta
 // lobe) and every light subpath start; dVCM and dVC those leaving the vertex left
@@ -2008,8 +2008,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 joining.surface.geometry_offset = aim.w;
             }
             bdptQueue(joining, true, scatter_g, nee, in_dir, ShadowContext(medium.extinction, medium.extinction,
-                uint4(filling, filling), in_dir, depth, lobe, false, collision, 0.0f, noHit(), false), address, lobe,
-                beta, dvcm, false, filling, medium.extinction, counts, t);
+                uint4(filling, filling), in_dir, depth, lobe, false, collision, 0.0f, noHit(), false), address, beta,
+                dvcm, false, counts, t);
             pending = true;
             var phase_pdf: float;
             // No roulette of an aimed ray while it refracts alone, as the walk's: its throughput is small by its density alone
@@ -2024,11 +2024,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             dvcm = 1.0f / phase_pdf;
             var survival: float = survivalProbability(abs(beta), 1.0f);
             if (scene.aimUsed() && aimed && survival > 0.0f) survival = 1.0f;
-            if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) {
-                finished = true;
-                continue;
-            }
-            beta /= survival;
+            if (!bdptSurvives(beta, survival, address)) { finished = true; continue; }
             prev = nee;
             prev_delta = false;
             prev_lobe = LOBE_DIFFUSE;
@@ -2046,9 +2042,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 clearShare(beta) / float(scene.samples()), hero == 0.0f)))
                 && !bdptRefound(scene, hit, in_dir, manifold_state, trail, hero, hash(stream(seed, b + STREAM_MANIFOLD)))) {
                 var w_camera: float = bdptMis(bdptSkyEmission(scene, prev.p, in_dir) * share * bdptParts(dvc, int(reach)));
-                if (!prev_delta && environmentMapped(scene)) {
-                    w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
-                }
+                if (!prev_delta && environmentMapped(scene)) w_camera += bdptMis(environmentPdf(scene, in_dir) * dvcm);
                 color += beta * environment(scene, in_dir, depth - 1u, lobeRead(prev_lobe)
                     | select(0u, LOBE_ESCAPE, scene.flagsEscapes()))
                     * bdptStrategy(1.0f / (1.0f + w_camera), 1u);
@@ -2075,15 +2069,11 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         }
         joining.surface = scene.surfaceAtPath(hit, from, address, 0.0f, seenDepth(scene, b, 0u, counts), lobe, in_dir,
             select(float2(-1.0f), dom.raster, b == 0u));
-        if (fullTarget() && surfaceCoverage(joining.surface) < 1.0f) {
+        if (fullTarget() && surfaceCoverage(joining.surface) < 1.0f)
             uncovered(joining.surface, draw(address, NOISE_COVERAGE).value);
-        }
         let raw_gn: float3 = joining.surface.geometry_n;
         let cos_in: float = abs(dot(raw_gn, in_dir));
-        if (!(cos_in > 0.0f)) {
-            finished = true;
-            continue;
-        }
+        if (!(cos_in > 0.0f)) { finished = true; continue; }
         if (scene.dispersionUsed() && !joining.surface.skip && surfaceDispersive(joining.surface)) parts = max(parts, 1u);
         let is_inside: bool = joining.surface.material.transmission > 0.0f && dot(in_dir, raw_gn) > 0.0f;
         // The way through coloured glass, as the path tracer's
@@ -2099,10 +2089,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         }
         if (bdptHairy(scene, joining.surface)) {
             // A hair's vertex as the path tracer's, no light subpath's strategy reaching it or the paths up to it
-            finished = !withinLimits(counts, limits);
-            if (finished) {
-                continue;
-            }
+            if (!withinLimits(counts, limits)) { finished = true; continue; }
             viewed = false;
             manifold_state = 0u;
             dvcm = 0.0f;
@@ -2111,8 +2098,8 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             let nee: BdptNee = BdptNee(p, joining.surface.smooth_n, raw_gn, joining.surface.geometry_offset, true);
             if (t + 1u <= last) {
                 bdptQueue(joining, false, 0.0f, nee, in_dir, shadowContext(scene, joining.surface, false,
-                    medium.extinction, filling, in_dir, depth, lobe, hit.distance, 0.0f, hit, true), address, lobe,
-                    beta, dvcm, false, filling, medium.extinction, counts, t);
+                    medium.extinction, filling, in_dir, depth, lobe, hit.distance, 0.0f, hit, true), address, beta,
+                    dvcm, false, counts, t);
                 pending = true;
             }
             if (scene.mediaUsed()) cop.n = float3(0.0f);
@@ -2120,12 +2107,10 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 joining.surface.material.specular_tint, in_dir, joining.surface.random_state);
             if (sampled.pdf > 0.0f) beta *= max(sampled.throughput, float3(0.0f));
             else beta = float3(0.0f);
-            let survival: float = survivalProbability(abs(beta), 1.0f);
-            if (t + 1u > last || !(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) {
+            if (t + 1u > last || !bdptSurvives(beta, survivalProbability(abs(beta), 1.0f), address)) {
                 finished = true;
                 continue;
             }
-            beta /= survival;
             // The light sampled at the hair alone against what its ray meets
             dvcm = 1.0f / sampled.pdf;
             apart = true;
@@ -2192,9 +2177,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 if (crossCoplanar(scene, p, raw_gn, in_dir, hit, far_m, far_f))
                     shadowCoplanar(context, -in_dir, far_m.extinction, far_f);
             }
-            bdptQueue(joining, false, 0.0f, nee, in_dir, context, address, lobe,
-                beta * bdptScattered(joining.surface, in_dir, joining.surface.random_state), dvcm, is_inside, filling,
-                medium.extinction, counts, t, surface_aim);
+            bdptQueue(joining, false, 0.0f, nee, in_dir, context, address,
+                beta * bdptScattered(joining.surface, in_dir, joining.surface.random_state), dvcm, is_inside, counts, t,
+                surface_aim);
             pending = true;
         }
         let at_caster: bool = scene.manifoldUsed() && scene.isManifoldCaster(hit);
@@ -2231,7 +2216,6 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 surfaceClosureCount(joining.surface), joining.surface.random_state, total);
             sampled.pdf = 0.0f;
             zero_dvc = true;
-            unsolved = true;
             grooved = true;
         }
         if (t + 1u <= last && total > 0.0f && bdptRelief() && !coated && reliefStops(joining.surface, sampled.unit_direction)) {
@@ -2302,10 +2286,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             var reverse_d: float3;
             bdptVertexDensities(scene, joining.surface, false, 0.0f, in_dir, out_dir, hero, forward_d, reverse_d, surface_aim);
             let forward: float = forward_d[kind / 6u];
-            if (!(forward > 0.0f)) {
-                finished = true;
-                continue;
-            }
+            if (!(forward > 0.0f)) { finished = true; continue; }
             shift_pending = true; shift_first = cos_out / forward * dvcm;
             shift_scale = cos_out / forward * reverse_d[kind / 6u];
             dvcm = 1.0f / forward;
@@ -2324,16 +2305,10 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             aimed = aimed_here || (aimed && sampled.lobe == LOBE_REFRACT);
             if (aimed && survival > 0.0f) survival = 1.0f;
         }
-        if (!(survival > 0.0f) || (survival < 1.0f && survival < draw(address, NOISE_RR).value)) {
-            finished = true;
-            continue;
-        }
-        beta /= survival;
+        if (!bdptSurvives(beta, survival, address)) { finished = true; continue; }
         prev = nee;
         prev_delta = !(sampled.pdf > 0.0f) && !apart;
         if (scene.manifoldUsed()) {
-            let spread_out: bool = sampled.lobe == LOBE_DIFFUSE || sampled.lobe == LOBE_SHEEN_VELVET || sampled.lobe == LOBE_TOON
-                || sampled.lobe == LOBE_METAL;
             let roughness: float = select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT);
             let refracting: bool = material.transmission > 0.0f && material.ior != 1.0f;
             if (unsolved || bounced > 0.0f || (coatUsed() && coated && ((coat_flags & 1u) != 0u || mixed))) manifold_state = 0u;
@@ -2344,7 +2319,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                     manifold_state++;
                 } else manifold_state = 0u;
             } else {
-                manifold_state = select(0u, 1u, solved && (spread_out || select(roughness >= MANIFOLD_ROUGH,
+                manifold_state = select(0u, 1u, solved && (bdptWideLobe(sampled.lobe) || select(roughness >= MANIFOLD_ROUGH,
                     roughness > 0.0f && !(sampled.lobe == LOBE_REFRACT && eta.x == eta.y), mixed)));
                 if (manifold_state == 1u) trail = {};
             }
