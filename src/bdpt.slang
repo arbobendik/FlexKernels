@@ -1615,18 +1615,81 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
     }
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
+    var lit: float3 = float3(0.0f);
+    let mixed: bool = fullTarget() && surfaceClosureCount(faced) >= 2u;
+    var covered: bool = false;
+    if (coatUsed()) {
+        var material: Material = faced.material;
+        var total: float = 1.0f;
+        var part: float = 1.0f;
+        if (mixed) {
+            let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
+                surfaceClosureRaw(faced), wavelength, faced.random_state);
+            material = picked.material;
+            total = picked.total;
+        }
+        covered = total > 0.0f && coatCovers(material, faced.random_state);
+        if (covered) {
+            if (mixed) part = closureShare(surfaceClosureOffset(faced), surfaceClosureCount(faced), faced.random_state, total);
+            var coat_lit: float3x3[2] = {};
+            var coat_flags: uint = 0u;
+            let to: Toward[2] = {
+                Toward(light.dir, select(1.0f, light.density / part, light.density > 0.0f), competing && light.density > 0.0f, false, float3(0.0f)),
+                Toward(light.dir, 0.0f, false, false, float3(0.0f))};
+            coatOn(faced, material, in_dir, wavelength, uint2(hidden, 0u), to, coat_lit, coat_flags);
+            lit = (coat_lit[0][0] + coat_lit[0][1] + coat_lit[0][2]) * total;
+        }
+    }
+    if (covered && !mixed) return lit * light.radiance;
     let facets: Facets = pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength);
     var terms: float3[6];
     var pdfs: float[6];
-    return towardLobes(false, bdptRelief(), bdptRelief(), false, in_dir, light.dir, faced, wavelength, eta,
+    return (lit + towardLobes(false, bdptRelief(), bdptRelief(), false, in_dir, light.dir, faced, wavelength, eta,
         dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, light.dir) <= 0.0f, facets, light.density,
-        competing, 6u, hidden, terms, pdfs) * light.radiance;
+        competing, 6u, hidden, terms, pdfs)) * light.radiance;
 }
 [noinline] func bdptWalkedSky<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: float3, pdf: float, wavelength: float,
     is_inside: bool, competing: bool, depth: uint) -> float3 {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    return skySeen(scene, in_dir, dir, faced, wavelength, eta, is_inside, pathFacets(in_dir, faced.smooth_n,
+    var color: float3 = float3(0.0f);
+    let mixed: bool = fullTarget() && surfaceClosureCount(faced) >= 2u;
+    var covered: bool = false;
+    if (coatUsed()) {
+        var material: Material = faced.material;
+        var total: float = 1.0f;
+        var part: float = 1.0f;
+        if (mixed) {
+            let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
+                surfaceClosureRaw(faced), wavelength, faced.random_state);
+            material = picked.material;
+            total = picked.total;
+        }
+        covered = total > 0.0f && coatCovers(material, faced.random_state);
+        if (covered) {
+            if (mixed) part = closureShare(surfaceClosureOffset(faced), surfaceClosureCount(faced), faced.random_state, total);
+            var coat_lit: float3x3[2] = {};
+            var coat_flags: uint = 0u;
+            let to: Toward[2] = {
+                Toward(dir, 0.0f, false, false, float3(0.0f)),
+                Toward(dir, pdf / part, competing, true, float3(0.0f))};
+            coatOn(faced, material, in_dir, wavelength, uint2(0u), to, coat_lit, coat_flags);
+            let cs: float3x3 = coat_lit[1] * (total / part);
+            color = cs[0] + cs[1] + cs[2];
+            if (scene.worldReadsPath() && any(color != float3(0.0f))) {
+                let d0: bool = diffuseLobe(material) == LOBE_DIFFUSE;
+                let far: bool = wrongSide(is_inside, false, dir, faced.geometry_n);
+                let dt: bool = isTranslucent(material) && !(material.transmission > 0.0f) && far;
+                var cterms: float3[6] = {select(float3(0.0f), cs[0], d0) + select(float3(0.0f), cs[2], dt),
+                    select(cs[2], float3(0.0f), dt), cs[1], select(cs[0], float3(0.0f), d0), float3(0.0f), float3(0.0f)};
+                var cpdfs: float[6] = {float(any(cterms[0] != float3(0.0f))), float(any(cterms[1] != float3(0.0f))),
+                    float(any(cs[1] != float3(0.0f))), float(!d0 && any(cs[0] != float3(0.0f))), 0.0f, 0.0f};
+                color = skyColor(scene, dir, cterms, cpdfs, depth, far);
+            }
+        }
+    }
+    if (covered && !mixed) return color;
+    return color + skySeen(scene, in_dir, dir, faced, wavelength, eta, is_inside, pathFacets(in_dir, faced.smooth_n,
         faced.material, faced.random_state, wavelength), pdf, competing, depth, 6u);
 }
 
