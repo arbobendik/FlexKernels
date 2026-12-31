@@ -49,7 +49,7 @@ static Light lightFrom(V d, const Material& m, float width_x, float width_y, boo
         light.drawn.add(sampleBSDF(-d, UP, m, index, other, hash(i), Vector<float, 2>(0, 0)).throughput.x);
     // By lattices of x turned by chance, a kind each: z = u^2 above and behind, d mirrored and bent by half vectors h of
     // density D(h) h.z, GGX's of both widths. Each x is weighed by the density of all kinds together
-    const bool bends = m.transmission > 0 && index != other;
+    const bool bends = m.transmission > 0 && index != other && !(m.dispersion < 0);
     const auto facets = [&](V h) {
         const double x = h.x / width_x, y = h.y / width_y, k = x * x + y * y + double(h.z) * h.z;
         return 2 * fabs(h.z) / (TAU * width_x * width_y * k * k);
@@ -286,12 +286,12 @@ int main() {
         sheet.dispersion = -1;
         const Vector<float, 3> in_dir(sqrtf(1 - mu * mu), 0, -mu * side);
         const float index = side > 0 ? 1 : 1.5f, other = side > 0 ? 1.5f : 1;
-        double sum = 0, worst = 0, along_ray = 0, spread = 0;
+        double sum = 0, sum2 = 0, worst = 0, along_ray = 0, spread = 0;
         int back = 0;
         for (unsigned i = 0; i < 1u << 16; i++) {
             const SampleBSDF s = sampleBSDF(in_dir, n, sheet, index, other, hash(i), Vector<float, 2>(0, 0));
             const float f = faceBSDF(in_dir, s.unit_direction, n, n, sheet, index, other, hash(i)).x;
-            sum += s.throughput.x / (1 << 16);
+            sum += s.throughput.x / (1 << 16), sum2 += s.throughput.x * s.throughput.x / (1 << 16);
             along_ray += (s.unit_direction.x * in_dir.x + s.unit_direction.y * in_dir.y + s.unit_direction.z * in_dir.z) / (1 << 16);
             back += !s.refracted || s.unit_direction.z * side >= 0;
             worst = fmax(worst, fabs(f / (s.throughput.x * s.pdf) - 1));
@@ -302,10 +302,38 @@ int main() {
             spread += TAU / (1 << 20) * faceBSDF(in_dir, Vector<float, 3>(w * cosf(phi), w * sinf(phi), -z * side), n, n, sheet, index,
                 other, hash(i)).x;
         }
-        const bool bad = back > 0 || fabs(sum - 1) > 1e-4 || worst > 1e-3 || (r > 0.1f ? fabs(spread - 1) > 0.02 : along_ray < 0.99);
+        const double se = sqrt(fmax(sum2 - sum * sum, 0) / (1 << 16));
+        const bool bad = back > 0 || sum < 1 - METAL_REST - LIMIT * se - ROUNDING || sum > 1 + METAL_OVER + LIMIT * se + ROUNDING
+            || worst > 1e-3 || (r > 0.1f ? fabs(spread - 1) > 0.02 : along_ray < 0.99);
         printf("thin sheet, roughness %g, cosine %g, side %g: sends on %.5f, evaluated %.4f, along its ray %.4f, worst mismatch %.2g%s\n",
             r, mu, side, sum, spread, along_ray, worst, bad ? "  FAILED" : "");
         failed |= bad;
+    }
+    // FK #304: rough thin-walled glass (isotropic and brushed anisotropic) must satisfy Helmholtz reciprocity and white energy
+    {
+        const V v_steep(sqrtf(1 - 0.9f * 0.9f), 0, 0.9f), l_graze(sqrtf(1 - 0.05f * 0.05f), 0, -0.05f);
+        for (const float aniso : {0.0f, 0.8f}) for (const float r : {0.3f, 0.5f, 1.0f}) {
+            if (aniso > 0 && r != 0.5f) continue;
+            Material sheet = {ONE, ZERO, r, 0, 1, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, aniso, 0, V(1, 0, 0)};
+            sheet.dispersion = -1;
+            double fwd = 0, rev = 0;
+            const int N = aniso > 0 ? 65536 : 1;
+            for (int i = 0; i < N; i++) {
+                const unsigned s = hash(i);
+                const auto eval = [&](V a, V b) {
+                    const double once = faceBSDF(-a, b, UP, UP, sheet, 1, 1.5f, s).x;
+                    return !bouncesOn(sheet, 1, 1.5f) ? once : once + glassToward(-a, b, UP, sheet, 1, 1.5f, true, drawFacets(-a, UP, sheet, s), s, 1, false, false).x;
+                };
+                fwd += eval(v_steep, l_graze) / (-l_graze.z) / N;
+                rev += eval(l_graze, v_steep) / v_steep.z / N;
+            }
+            const double ratio = fwd / fmax(rev, 1e-12);
+            const bool bad = !(fabs(ratio - 1) <= (aniso > 0 ? 0.03 : 1e-4));
+            printf("thin glass r=%g aniso=%g reciprocity: fwd/rev %.4f (%.5f vs %.5f)%s\n", r, aniso, ratio, fwd, rev, verdict(bad));
+            failed |= bad;
+            for (const float c : {1.0f, 0.05f})
+                failed |= lightRow(aniso > 0 ? "brushed thin glass" : "thin glass", sheet, r, c, 0, true, true, false, aniso > 0 ? 0 : METAL_REST);
+        }
     }
     const Vector<float, 3> tilted(0.95f, 0, 0.3122499f), above(0.3f / 1.044f, 0, -1 / 1.044f);
     constexpr float PI = 3.14159265f;
@@ -929,6 +957,12 @@ int main() {
             toon.toon = V(mark, mark * size, mark * size);
             failed |= lightRow(mark > 0 ? "toon diffuse" : "toon glossy", toon, size, c, 0, false);
         }
+        // Size + Smooth > 1: profile.b clamps the lobe to PI / 2; toonPDF must match toonSample's support
+        for (const float mark : {1.0f, -1.0f}) for (const float size : {0.5f, 1.0f}) {
+            Material toon = lambert;
+            toon.toon = V(mark, mark * size, mark * 0.9f);
+            failed |= lightRow(mark > 0 ? "toon diffuse wide" : "toon glossy wide", toon, size, c, 0, false);
+        }
         for (const float r : {0.1f, 0.2f, 0.3f, 0.45f, 0.6f, 1.0f})
             failed |= lightRow("white metal", {WHITE, BLACK, r, 1, 0, 1.5f, BLACK, WHITE, 1}, r, c, 0, true, false, false, METAL_REST);
         for (const bool inside : {false, true}) for (const float r : {0.0f, 0.1f, 0.3f, 0.6f, 1.0f})
@@ -1103,6 +1137,44 @@ int main() {
             Material leaf = rough;
             leaf.albedo = Vector<float, 3>(0.4f, 0.4f, 0.4f), leaf.translucent = Vector<float, 3>(0.6f, 0.6f, 0.6f);
             for (const float c : LIGHTS) failed |= lightRow("white rough leaf", leaf, 1, c, 0, true, true);
+        }
+    }
+    // Uncoated translucent under gloss, sheen, and velvet: reciprocal between opposite sides, sampled as evaluated, white returns 1
+    {
+        struct TransCase { const char* name; float ior, r, aniso, sheen, sr, velvet; double rest; };
+        const TransCase CASES[] = {
+            {"translucent under gloss", 1.5f, 0.3f, 0, 0, 0.5f, 0, FIT_REST},
+            {"translucent under brushed gloss", 1.5f, 0.3f, 0.8f, 0, 0.5f, 0, ACROSS_REST},
+            {"translucent under sheen", 1.0f, 1.0f, 0, 1, 0.3f, 0, FIT_REST},
+            {"translucent under velvet", 1.0f, 1.0f, 0, 1, 0.3f, 1, FIT_REST},
+            {"translucent under gloss+sheen", 1.5f, 0.3f, 0, 1, 0.3f, 0, FIT_REST},
+            {"translucent under gloss+velvet", 1.5f, 0.3f, 0, 1, 0.3f, 1, FIT_REST},
+        };
+        const V v_steep(sqrtf(1 - 0.9f * 0.9f), 0, 0.9f), l_graze(sqrtf(1 - 0.05f * 0.05f), 0, -0.05f);
+        for (const TransCase& tc : CASES) {
+            Material m = {V(0.4f), BLACK, tc.r, 0, 0, tc.ior, BLACK, WHITE, 1, V(0.6f),
+                tc.sheen > 0 ? WHITE : BLACK, tc.sr, tc.aniso, 0, V(1, 0, 0), tc.velvet};
+            double fwd = 0, rev = 0, worst = 0;
+            const int N = tc.ior > 1 ? 65536 : 1;
+            for (int i = 0; i < N; i++) {
+                fwd += faceBSDF(-v_steep, l_graze, UP, UP, m, 1, tc.ior, hash(i)).x / (-l_graze.z) / N;
+                rev += faceBSDF(-l_graze, v_steep, UP, UP, m, 1, tc.ior, hash(i)).x / v_steep.z / N;
+            }
+            for (unsigned i = 0; i < 16384; i++) {
+                const SampleBSDF s = sampleBSDF(-v_steep, UP, m, 1, tc.ior, hash(i), Vector<float, 2>(0, 0));
+                if (s.pdf > 0 && s.throughput.x > 0) {
+                    const SampleBSDF c = towardLobe(-v_steep, s.unit_direction, UP, m, 1, tc.ior, s.lobe, hash(i));
+                    worst = fmax(worst, fmax(fabs(c.pdf / s.pdf - 1), fabs(c.throughput.x / s.throughput.x - 1)));
+                }
+            }
+            const double ratio = fwd / rev;
+            const double tol = tc.ior > 1 ? (tc.sheen > 0 ? 0.05 : 0.02) : 1e-4;
+            const bool bad = !(fabs(ratio - 1) <= tol && worst <= 1e-4);
+            printf("%s reciprocity: fwd/rev %.4f (%.5f vs %.5f), worst mismatch %.2g%s\n",
+                tc.name, ratio, fwd, rev, worst, verdict(bad));
+            failed |= bad;
+            for (const float c : {1.0f, 0.05f})
+                failed |= lightRow(tc.name, m, tc.r, c, 0, true, true, false, tc.rest);
         }
     }
     return failed;
