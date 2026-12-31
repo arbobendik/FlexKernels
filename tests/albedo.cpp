@@ -1566,6 +1566,58 @@ int main(int argc, char** argv) {
             failed |= bad;
         }
     }
+    {   // FK #328: roughDiffuse under TIR (subunit IOR and coat_ior > base_ior) must stay non-negative, firefly-free, reciprocal, and energy-conserving
+        struct TirCase { const char* name; float r, ei, eo, dr; double max_thr; };
+        const TirCase CASES[] = {
+            {"r=0.1 ior=0.10 dr=0.5", 0.1f, 1.0f, 0.10f, 0.5f, 35.0},
+            {"r=0.1 ior=0.20 dr=1.0", 0.1f, 1.0f, 0.20f, 1.0f, 35.0},
+            {"r=0.1 ior=0.35 dr=1.0", 0.1f, 1.0f, 0.35f, 1.0f, 20.0},
+            {"r=0.1 ior=0.50 dr=1.0", 0.1f, 1.0f, 0.50f, 1.0f, 15.0},
+            {"r=0.3 ior=0.15 dr=1.0", 0.3f, 1.0f, 0.15f, 1.0f, 55.0},
+            {"r=0.3 ior=0.20 dr=1.0", 0.3f, 1.0f, 0.20f, 1.0f, 50.0},
+            {"r=0.3 ior=0.50 dr=1.0", 0.3f, 1.0f, 0.50f, 1.0f, 15.0},
+            {"coat 2.0->1.05 r=0.1",  0.1f, 2.0f, 1.05f, 1.0f, 15.0},
+            {"coat 2.5->1.02 r=0.1",  0.1f, 2.5f, 1.02f, 1.0f, 20.0},
+            {"ctrl ior=1.50 r=0.3",   0.3f, 1.0f, 1.50f, 1.0f, 15.0},
+        };
+        for (const TirCase& tc : CASES) {
+            Material m = {WHITE, BLACK, tc.r, 0, 0, tc.eo, BLACK, WHITE, 1, BLACK, BLACK, 0.5f};
+            m.diffuse_roughness = tc.dr;
+            double e95 = 0, e15 = 0; float min_t = 1e9f, max_t = -1e9f; int neg = 0;
+            const unsigned N = 1u << 14;
+            for (int k = 0; k < 2; k++) {
+                const float mu = k == 0 ? 0.95f : 0.15f;
+                const V v(sqrtf(1 - mu * mu), 0, mu);
+                double s = 0;
+                for (unsigned i = 0; i < N; i++) {
+                    const float t = sampleBSDF(-v, UP, m, tc.ei, tc.eo, hash(i + 1 + k * 99991u), Vector<float, 2>(0, 0)).throughput.x;
+                    s += t / N; min_t = fminf(min_t, t); max_t = fmaxf(max_t, t); neg += !(t >= 0.0f);
+                }
+                if (k == 0) e95 = s; else e15 = s;
+            }
+            const V v1(sqrtf(1 - 0.98f * 0.98f), 0, 0.98f), v2(sqrtf(1 - 0.85f * 0.85f), 0, 0.85f);
+            Material m0 = m; m0.diffuse_roughness = 0.0f;
+            const SampleBSDF t12 = towardLobe(-v1, v2, UP, m, tc.ei, tc.eo, 0, 0), s12 = towardLobe(-v1, v2, UP, m0, tc.ei, tc.eo, 0, 0);
+            const SampleBSDF t21 = towardLobe(-v2, v1, UP, m, tc.ei, tc.eo, 0, 0), s21 = towardLobe(-v2, v1, UP, m0, tc.ei, tc.eo, 0, 0);
+            const double ratio = (s12.throughput.x > 0 && s21.throughput.x > 0) ? (t12.throughput.x / s12.throughput.x) / (t21.throughput.x / s21.throughput.x) : 1.0;
+            const bool bad = !(neg == 0 && min_t >= 0.0f && max_t <= tc.max_thr && fabs(e95 - 1) <= 0.04 && fabs(e15 - 1) <= 0.04 && fabs(ratio - 1) <= 1e-4);
+            failed |= bad;
+            printf("tir roughDiffuse %s: E(0.95)=%.4f E(0.15)=%.4f [%.3f,%.2f] neg=%d rec=%.5f%s\n",
+                tc.name, e95, e15, min_t, max_t, neg, ratio, verdict(bad));
+        }
+        // HDR sheen under eta_i <= eta_o must also stay strictly non-negative (roughExcess floor)
+        Material mh = {WHITE, BLACK, 0.3f, 0, 0, 1.5f, BLACK, WHITE, 1, BLACK, V(10, 10, 10), 0.5f};
+        mh.diffuse_roughness = 1.0f;
+        float min_h = 1e9f; int neg_h = 0;
+        const V vg(sqrtf(1 - 0.15f * 0.15f), 0, 0.15f);
+        for (unsigned i = 0; i < 4096; i++) {
+            const float t = sampleBSDF(-vg, UP, mh, 1.0f, 1.5f, hash(i + 1), Vector<float, 2>(0, 0)).throughput.x;
+            min_h = fminf(min_h, t); neg_h += !(t >= 0.0f);
+        }
+        const bool bad_h = !(neg_h == 0 && min_h >= 0.0f && std::isfinite(min_h));
+        failed |= bad_h;
+        printf("tir roughDiffuse hdr-sheen=10: min=%.4f neg=%d%s\n", min_h, neg_h, verdict(bad_h));
+    }
     failed |= cornerNaNs();
     return failed;
 }
