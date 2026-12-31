@@ -1734,6 +1734,50 @@ static void coated(int& failed) {
         failed += !ok;
         printf("coated matte tint 0.5 at %g deg: %.4f of %.4f%s\n", deg, sum, due, ok ? "" : "  FAILED");
     }
+    // Coat IOR below 1.01 (1.0, 1.001, 1.005): no 1.01 clamp at grazing angles, tint alone at IOR 1, finite everywhere
+    for (const float ior : {1.0f, 1.001f, 1.005f}) for (const float mu : {0.05f, 0.1f}) {
+        Material m = lambert(0, 0); m.coat = 1, m.coat_roughness = 0, m.coat_ior = ior, m.coat_tint = ONE;
+        const V v(sqrtf(1 - mu * mu), 0, mu), n(0, 0, 1);
+        const double due = ior <= 1.0f ? 0.0 : double(fresnel(mu, 1.0f, ior));
+        double sum = 0; uint32_t st = 41u; int bad = 0;
+        for (int i = 0; i < 1 << 15; i++) {
+            Surface S = {n, n, 0, m, false, st = pcg(st).state, 1.0f, false, 0, 0xFFFFFFFFu};
+            FixedArray<Toward_0, 2> to = {}; FixedArray<Matrix<float, 3, 3>, 2> clit; uint32_t cf = 0;
+            const SampleBSDF ray = coatOn_0(&S, &m, scaled(v, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false);
+            bad += !std::isfinite(ray.throughput.x) || !std::isfinite(ray.pdf);
+            sum += ray.throughput.x / (1 << 15);
+        }
+        const Weights nw = normalWeights(scaled(v, -1), n, m, 1, 1);
+        const V ep = emissionPass(v, n, m);
+        const bool ok = !bad && fabs(sum - due) < 0.008 && fabs(nw.coat.x - due) < 1e-4 && fabs(ep.x - (1.0 - due)) < 0.02;
+        failed += !ok;
+        printf("coat ior %.3f mu %.2f: coatOn %.4f, nw %.4f, ep %.4f of %.4f%s\n", ior, mu, sum, nw.coat.x, ep.x, due, ok ? "" : "  FAILED");
+    }
+    {   // Coat IOR 1.0 with tint 0.6 at cos=0.05 (smooth, rough, own normal) and cos=0 Fresnel guard
+        const float f0 = fresnel(0.0f, 1.0f, 1.0f);
+        const bool f0_ok = std::isfinite(f0) && f0 == 0.0f;
+        failed += !f0_ok;
+        printf("fresnel(0, 1, 1): %.4f of 0.0000%s\n", f0, f0_ok ? "" : "  FAILED");
+        for (const int mode : {0, 1, 2}) {
+            Material m = lambert(1, 0); m.coat = 1, m.coat_ior = 1.0f, m.coat_tint = scaled(ONE, 0.6f);
+            m.coat_roughness = mode == 0 ? 0.0f : 0.25f;
+            if (mode == 2) m.coat_normal = normv(V(-0.6f, 0, 0.8f));
+            const float mu = 0.05f; const V v(sqrtf(1 - mu * mu), 0, mu), n(0, 0, 1);
+            const double due = pow(0.6, 0.5 / mu) * pow(0.6, 0.5 / mu) / 3.141592653589793;
+            double lit = 0; uint32_t st = 53u; int bad = 0;
+            for (int i = 0; i < 1 << 14; i++) {
+                Surface S = {n, n, 0, m, false, st = pcg(st).state, 1.0f, false, 0, 0xFFFFFFFFu};
+                FixedArray<Toward_0, 2> to = {{{v, 1, false, false, ZERO}, {}}}; FixedArray<Matrix<float, 3, 3>, 2> clit; uint32_t cf = 0;
+                const SampleBSDF ray = coatOn_0(&S, &m, scaled(v, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false);
+                const float r = (clit[0].rows[0].x + clit[0].rows[1].x + clit[0].rows[2].x) / mu;
+                bad += !std::isfinite(ray.throughput.x) || !std::isfinite(r) || (mode == 2 && ray.unit_direction.z <= 0);
+                lit += r / (1 << 14);
+            }
+            const bool ok = !bad && fabs(lit - due) <= 1e-4 * due + 1e-7;
+            failed += !ok;
+            printf("coat ior 1.0 tint 0.6 mode %d: %.6e of %.6e (bad=%d)%s\n", mode, lit, due, bad, ok ? "" : "  FAILED");
+        }
+    }
     for (const auto& [name, alb, r, lean, view, due] : {
         std::tuple{"car paint", 0.5f, 0.1f, 0.0f, 0.0f, 0.5102},
         std::tuple{"lean -15 at 85 deg", 1.0f, 0.05f, -15.0f, 85.0f, 1.0000},
@@ -1832,6 +1876,43 @@ static void coated(int& failed) {
         failed += !mix_ok;
         printf("coated mix order %d MIS before a lamp: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", order, lit[1], lse[1], lit[0], lse[0], mix_ok ? "" : "  FAILED");
     }
+    // FK #291: 0.5 matte + 0.5 rough white metal (metallic 1, 0.99, 0.8, 0.5; coat 0, 0.5, 1) before a wide lamp
+    {   struct MixCase { const char* name; float metal, coat; };
+        const MixCase CASES[] = {
+            {"mix matte+metal m=1.00 c=0.0", 1.0f, 0.0f},
+            {"mix matte+metal m=0.99 c=0.0", 0.99f, 0.0f},
+            {"mix matte+metal m=0.80 c=0.0", 0.8f, 0.0f},
+            {"mix matte+metal m=0.50 c=0.0", 0.5f, 0.0f},
+            {"mix matte+metal m=1.00 c=0.5", 1.0f, 0.5f},
+            {"mix matte+metal m=1.00 c=1.0", 1.0f, 1.0f},
+            {"mix matte+metal m=0.95 c=0.5", 0.95f, 0.5f},
+        };
+        const int saved_paths = furnace_paths;
+        furnace_paths = 1 << 19;
+        for (const MixCase& mc : CASES) {
+            Material a = lambert(1, 0), b = lambert(1, 0);
+            b.metallic = mc.metal, b.roughness = 0.7f;
+            if (mc.coat > 0) a.coat = b.coat = mc.coat, a.coat_ior = b.coat_ior = 1.5f, a.coat_tint = b.coat_tint = ONE;
+            sky = 0, cdf = false, bounces = 1, lamp_radius = 1.5f, lamp_glow = 5, summing = true, resampled = false;
+            double solo[2], sse[2];
+            closure_count = 0, lamp_sampled = true;
+            for (int k = 0; k < 2; k++) {
+                scene = {{ZERO, 1, false, k ? b : a, 1, false, Medium{ZERO, ZERO}}};
+                solo[k] = furnace("  ", V(2.2f, 0.3f, 0), ZERO, 0.12f, NAN, failed), sse[k] = furnace_se;
+            }
+            const double due = 0.5 * (solo[0] + solo[1]), due_se = 0.5 * hypot(sse[0], sse[1]);
+            closure_mats[0] = a, closure_mats[1] = b;
+            closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+            scene = {{ZERO, 1, false, a, 1, false, Medium{ZERO, ZERO}}};
+            const double got = furnace("  ", V(2.2f, 0.3f, 0), ZERO, 0.12f, NAN, failed), got_se = furnace_se;
+            const double rel = (got - due) / fmax(due, 1e-6);
+            const bool ok = due > 0 && fabs(got - due) <= 4 * hypot(got_se, due_se);
+            failed += !ok;
+            printf("%s: mix %.5f +- %.5f vs due %.5f +- %.5f (%+.2f%%)%s\n",
+                mc.name, got, got_se, due, due_se, 100 * rel, ok ? "" : "  FAILED");
+        }
+        furnace_paths = saved_paths, closure_count = 0;
+    }
     // Rough coat (r=1, ior=2) over black diffuse: residual macronormal mirror keeps pdf=0 so sky MIS matches unsampled
     {   sky = 1, lamp_radius = lamp_glow = 0, lamp_sampled = false, closure_count = 0, bounces = 1, summing = true, resampled = false;
         Material m = lambert(0, 0); m.coat = 1, m.coat_roughness = 1.0f, m.coat_ior = 2.0f, m.coat_tint = ONE;
@@ -1877,6 +1958,93 @@ static void coated(int& failed) {
     const bool veil_ok = v_got[0] > 0.5 && fabs(v_got[0] - v_got[1]) < 4 * hypot(v_se[0], v_se[1]) + 0.002;
     failed += !veil_ok;
     printf("coated metal, shell hidden from glossy: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", v_got[1], v_se[1], v_got[0], v_se[0], veil_ok ? "" : "  FAILED");
+    // FK #311: per-closure coatCovers in facetsToward and reliefToward on mixed closures
+    {   veils = false, lobe_world = false, bumps = 0, sky = 0, cdf = false, bounces = 1, lamp_radius = 0.5f, lamp_glow = 5, lamp_sampled = true, summing = true, resampled = false;
+        Material blk_metal = lambert(0, 0); blk_metal.metallic = 1, blk_metal.specular_tint = ZERO, blk_metal.roughness = 0.6f, blk_metal.anisotropy = 0.5f, blk_metal.tangent = V(1, 0, 0);
+        Material coated_blk = blk_metal; coated_blk.albedo = ONE, coated_blk.specular_tint = ONE, coated_blk.coat = 1, coated_blk.coat_roughness = 0, coated_blk.coat_ior = 1.5f, coated_blk.coat_tint = ZERO;
+        closure_mats[0] = blk_metal, closure_mats[1] = coated_blk, closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+        scene = {{ZERO, 1, false, blk_metal, 1, false, Medium{ZERO, ZERO}}};
+        const double leak = furnace("  ", V(2, 0, 2), ZERO, 0.05f, NAN, failed);
+        const bool ok = leak < 1e-6;
+        failed += !ok;
+        printf("coated black brushed metal mix facetsToward leak: %.5f +- %.5f of 0.00000%s\n", leak, furnace_se, ok ? "" : "  FAILED");
+    }
+    {   bumps = 0.6f, lobe_world = true, sky = 1, bounces = 1, lamp_radius = lamp_glow = 0, lamp_sampled = false, summing = true, resampled = false;
+        Material blk_diff = lambert(0, 0);
+        Material coated_blk = lambert(1, 0); coated_blk.coat = 1, coated_blk.coat_roughness = 0, coated_blk.coat_ior = 1.01f, coated_blk.coat_tint = ZERO;
+        closure_mats[0] = blk_diff, closure_mats[1] = coated_blk, closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+        scene = {{ZERO, 1, false, blk_diff, 1, false, Medium{ZERO, ZERO}}};
+        double m_got[2], m_se[2];
+        for (const bool drawn : {false, true}) cdf = drawn, m_got[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.3f, NAN, failed), m_se[drawn] = furnace_se;
+        const bool ok = fabs(m_got[1] - m_got[0]) < 4 * hypot(m_se[1], m_se[0]) + 5e-4;
+        failed += !ok;
+        printf("bumped coated black diff mix reliefToward sky: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", m_got[1], m_se[1], m_got[0], m_se[0], ok ? "" : "  FAILED");
+        bumps = 0, lobe_world = false, closure_count = 0;
+    }
+    {   // FK #290: white plastic partly under a clear coat (72 lights: 0 over 1%; headline coat=0.85, cr=0.1, cos=0.05)
+        int over1 = 0, total = 0, bad_n = 0; double worst = 0, head_d = 0, head_se = 0;
+        for (const float cw : {0.5f, 0.85f, 1.0f}) for (const float cr : {0.0f, 0.1f, 0.3f})
+        for (const float pr : {0.1f, 0.3f}) for (const float cl : {1.0f, 0.5f, 0.2f, 0.05f}) {
+            Material m = mk(cr, 0, pr, 1.5f); m.coat = cw, m.specular_level = 0.5f;
+            Material bare = m; bare.coat = 0;
+            const V l(sqrtf(fmaxf(0.0f, 1.0f - cl * cl)), 0, cl), n(0, 0, 1);
+            const int N = 1 << 15; double s = 0, q = 0; ++total;
+            for (int i = 0; i < N; i++) {
+                const uint32_t seed = hash(total * 65537u + i);
+                double w = 0;
+                if (pcg(seed).value < cw) {
+                    Surface S = {n, n, 0, m, false, seed, 1.0f, false, 0, 0xFFFFFFFFu};
+                    FixedArray<Toward_0, 2> to = {}; FixedArray<Matrix<float, 3, 3>, 2> clit; Material mm = m; uint32_t cf = 0;
+                    w = coatOn_0(&S, &mm, scaled(l, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false).throughput.x;
+                } else w = sampleBSDF(scaled(l, -1), n, bare, 1.0f, bare.ior, seed, Vector<float, 2>(0, 0)).throughput.x;
+                if (!std::isfinite(w)) { bad_n++; break; }
+                s += w, q += w * w;
+            }
+            const double a = s / N, se = sqrt(fmax(0.0, q / N - a * a) / N);
+            if (fabs(a - 1) > worst) worst = fabs(a - 1);
+            if (fabs(a - 1) > 0.01) over1++;
+            if (fabs(a - 1) > 4 * se + 0.005) bad_n++;
+            if (cw == 0.85f && cr == 0.1f && pr == 0.3f && cl == 0.05f) head_d = a, head_se = se;
+        }
+        // Headline NEE integral (lit) at coat=0.85, cr=0.1, pr=0.3, cos=0.05
+        const double TAU = 6.283185307179586; const float cw = 0.85f, cr = 0.1f, pr = 0.3f, cl = 0.05f, a_c = cr * cr;
+        Material m = mk(cr, 0, pr, 1.5f); m.coat = cw, m.specular_level = 0.5f; Material bare = m; bare.coat = 0;
+        const V l(sqrtf(1.0f - cl * cl), 0, cl), n(0, 0, 1);
+        const int L = 16, P = 2048; double ls = 0, lq = 0;
+        for (int lat = 0; lat < L; lat++) {
+            const Random u0 = pcg(hash(901u + lat)), v0 = pcg(u0.state); double sum = 0;
+            for (int kind = 0; kind < 2; kind++) for (int i = 0; i < P; i++) {
+                const double u = (i + u0.value) / P, phi = TAU * fmod(i * 0.6180339887498949 + v0.value, 1.0);
+                V v(float(sqrt(1 - u * u * u * u) * cos(phi)), float(sqrt(1 - u * u * u * u) * sin(phi)), float(u * u));
+                if (kind == 1) {
+                    const double t = sqrt(u / (1 - u)), hx = a_c * t * cos(phi), hy = a_c * t * sin(phi), inv = 1 / sqrt(hx * hx + hy * hy + 1);
+                    V h(float(hx * inv), float(hy * inv), float(inv));
+                    if (dotv(l, h) < 0) h = scaled(h, -1);
+                    v = scaled(h, 2 * dotv(l, h)) - l; v = scaled(v, 1 / sqrtf(dotv(v, v)));
+                }
+                if (v.z <= 0) continue;
+                const V sm = l + v, h = scaled(sm, 1 / fmaxf(sqrtf(dotv(sm, sm)), 1e-20f));
+                const double k = (double(h.x) * h.x + double(h.y) * h.y) / (double(a_c) * a_c) + double(h.z) * h.z;
+                const double q = (1 / (2 * TAU * sqrt(double(v.z))) + (dotv(sm, l) > 0 ? 2 * fabs(h.z) / (TAU * a_c * a_c * k * k * 4 * dotv(l, h)) : 0)) * P;
+                const uint32_t seed = hash((lat * P + i) * 4u + kind + 7777u);
+                double f = 0;
+                if (pcg(seed).value < cw) {
+                    Surface S = {n, n, 0, m, false, seed, 1.0f, false, 0, 0xFFFFFFFFu};
+                    FixedArray<Toward_0, 2> to = {{{l, 1.0f, false, false, ZERO}, {l, 0, false, true, ZERO}}};
+                    FixedArray<Matrix<float, 3, 3>, 2> clit; Material mm = m; uint32_t cf = 0;
+                    coatOn_0(&S, &mm, scaled(v, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false);
+                    f = clit[0].rows[0].x + clit[0].rows[1].x + clit[0].rows[2].x;
+                } else f = faceBSDF(scaled(v, -1), l, n, n, bare, 1.0f, bare.ior, seed).x;
+                sum += f / cl * v.z / q;
+            }
+            ls += sum, lq += sum * sum;
+        }
+        const double lit = ls / L, lse = sqrt(fmax(0.0, lq / L - lit * lit) / L);
+        const bool ok = over1 == 0 && bad_n == 0 && fabs(lit - 1) <= 0.01 && fabs(lit - 1) < 4 * lse + 0.005;
+        failed += !ok;
+        printf("coated white plastic (%d lights): %d over 1%%, worst %.4f, 0.85/0.1@0.05 drawn=%.5f +- %.5f lit=%.5f +- %.5f%s\n",
+            total, over1, worst, head_d, head_se, lit, lse, ok ? "" : "  FAILED");
+    }
     // Rough coat (r=0.3) under a glass sheet with SMS: must not double-count caustics
     {   const auto kept_sms = std::make_tuple(scene, mesh, mesh_lo, mesh_hi, mesh_mat, sky, sun_rad, cdf, sun, bounces, manifold_on, veils, summing, resampled);
         Material coat = lambert(0, 0); coat.coat = 1, coat.coat_roughness = 0.3f, coat.coat_ior = 1.5f, coat.coat_tint = ONE;
