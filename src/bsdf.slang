@@ -940,19 +940,22 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // F_dielectric = specular_tint * F0 + (1 - specular_tint * F0) * (F(eta_level) - F0) / (1 - F0)
     // F_dielectric = 1 past total internal reflection: eta_i^2 * (1 - v_dot_h^2) >= eta_o^2
     let total: bool = eta_i * eta_i * (1.0f - v_dot_h * v_dot_h) >= eta_o * eta_o;
-    // From the denser side by the angle the light has outside, as F is the same both ways along a path:
-    // cos_outside = sqrt(1 - (eta_i / eta_o)^2 * (1 - v_dot_h^2))
-    var cosine: float = abs(v_dot_h);
-    if (eta_i > eta_o) cosine = sqrt(max(1.0f - eta_i * eta_i / (eta_o * eta_o) * (1.0f - v_dot_h * v_dot_h), 0.0f));
-    let F_level: float = fresnel(cosine, 1.0f, eta_level);
-    let F_dielectric: float3 = select(material.specular_tint * f0 + (1.0f - material.specular_tint * f0)
-        * (F_level - f0) / (1.0f - f0), float3(1.0f), total);
-    // Try refraction through the properly oriented half vector, where the material transmits short of total internal
-    // reflection
+    var F_dielectric: float3 = float3(1.0f);
     var refracted: float3 = float3(0.0f);
-    if (material.transmission > 0.0f && !total) {
-        let eta: float = eta_i / eta_o;
-        refracted = normalize(refract(in_dir, ggx_n, eta));
+    if (!total) {
+        // From the denser side by the angle the light has outside, as F is the same both ways along a path:
+        // cos_outside = sqrt(1 - (eta_i / eta_o)^2 * (1 - v_dot_h^2))
+        var cosine: float = abs(v_dot_h);
+        if (eta_i > eta_o) cosine = sqrt(max(1.0f - eta_i * eta_i / (eta_o * eta_o) * (1.0f - v_dot_h * v_dot_h), 0.0f));
+        let F_level: float = fresnel(cosine, 1.0f, eta_level);
+        F_dielectric = material.specular_tint * f0 + (1.0f - material.specular_tint * f0)
+            * (F_level - f0) / (1.0f - f0);
+        // Try refraction through the properly oriented half vector, where the material transmits short of total internal
+        // reflection
+        if (material.transmission > 0.0f) {
+            let eta: float = eta_i / eta_o;
+            refracted = normalize(refract(in_dir, ggx_n, eta));
+        }
     }
     // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n): the diffuse's, the layers'
     // and a round metal's G2 denominator
@@ -1393,7 +1396,7 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
 // facets: sampleBSDF's half vector h, the diffuse's, the sheen's and the toon's
 // ggx_n: out_dir's half vector, the refraction's and the reflection's
 // sampleBSDF, before its lobe: ggx_n = h
-[ForceInline] func lobeWeightsOf<let BOUNCE: bool>(in_dir: float3, v: float3, n_i: float3, facets: Facets,
+[ForceInline] func lobeWeightsOf<let BOUNCE: bool, let SAME_H: bool = false>(in_dir: float3, v: float3, n_i: float3, facets: Facets,
     ggx_n: float3, frame: AnisotropicFrame, sheen_profile: SheenProfile,
     HELD_MAT material: Material, eta_i: float, eta_o: float) -> Weights {
     let h: float3 = facets.h;
@@ -1447,7 +1450,7 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
     var drawn_metal: float3 = float3(0.0f);
     if (material.metallic > 0.0f) {
         if (BOUNCE && round.x > 0.0f) {
-            drawn_metal = metalReflected(vn, n_i, h, drawn_half.v_dot_h, drawn_half.G1_l, material.albedo,
+            drawn_metal = metalReflected(vn, dot(n_i, h), drawn_half.v_dot_h, drawn_half.G1_l, material.albedo,
                 material.specular_tint, round);
         } else {
             drawn_metal = metalFresnel(material, drawn_half.v_dot_h);
@@ -1457,7 +1460,7 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
         rebound, sheen, toon, lit, drawn_metal);
     var leaving: Weights = drawn;
     var over: float3 = facets.over;
-    if (any(ggx_n != h)) {
+    if (!SAME_H && any(ggx_n != h)) {
         if (layered && !behind) over = sheenPass(max(dot(n_i, reflect(in_dir, ggx_n)), 0.0f), sheen_profile.row, material);
         if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, facets.mean, coldCopy(material));
         let g_half: HalfTerms = halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level,
@@ -1465,7 +1468,7 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
         var leaving_metal: float3 = float3(0.0f);
         if (material.metallic > 0.0f) {
             if (BOUNCE && round.x > 0.0f) {
-                leaving_metal = metalReflected(vn, n_i, ggx_n, g_half.v_dot_h, g_half.G1_l, material.albedo,
+                leaving_metal = metalReflected(vn, dot(n_i, ggx_n), g_half.v_dot_h, g_half.G1_l, material.albedo,
                     material.specular_tint, round);
             } else {
                 leaving_metal = metalFresnel(material, g_half.v_dot_h);
@@ -1885,14 +1888,13 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 }
 // G2 / (G1_v * G1_l) => (F(v.h) + sc * Q^2 / (2 - G1(a, c1)) * lo / c1 * F(st) * F(min(c1, 1))
 //     + s_v * S(l, r) * F(half)^2) / (G1_v + G1_l - G1_v * G1_l)
-[noinline] func metalReflected(vn: float, n_i: float3, h: float3, v_dot_h: float, G1_l: float,
+[noinline] func metalReflected(vn: float, nh: float, v_dot_h: float, G1_l: float,
     albedo: float3, tint: float3, round: float2) -> float3 {
     let a: float = round.x * round.x;
     let a2: float = a * a;
-    let nh: float = dot(n_i, h);
     let ln: float = max(2.0f * v_dot_h * nh - vn, 0.0f);
     let lo: float = max(min(vn, ln), 1e-6f);
-    let s2: float = dot(h - nh * n_i, h - nh * n_i);
+    let s2: float = max(1.0f - nh * nh, 0.0f);
     let t2: float = 4.0f * v_dot_h * v_dot_h * s2;
     let d2: float = (vn - ln) * (vn - ln);
     let c1: float = sqrt(lo * lo + exp(METAL_BOUNCE.x + METAL_BOUNCE.y * a) * a2);
@@ -2027,7 +2029,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     let s_v: float = metalShare(r, vn);
     let s_l: float = metalShare(r, ln);
     let G1_l: float = smithG1(alpha, ln);
-    let k: float = metalReflected(vn, n_i, h, dot(v, h), G1_l, float3(1.0f), float3(1.0f), float2(r, s_v)).x;
+    let k: float = metalReflected(vn, dot(n_i, h), dot(v, h), G1_l, float3(1.0f), float3(1.0f), float2(r, s_v)).x;
     let f_nl: float = k * G1_l * reflectedPDF(v, l_m, n_i, alpha, frame) + s_v * s_l * METAL_SCALE.y * r * ln * INV_PI;
     return w.refract_weight * sqrt(material.albedo) * (f_nl / pdf);
 }
@@ -2121,7 +2123,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     let sheen_profile: SheenProfile = sheenProfile(v, n_i, material);
     let ggx_n: float3 = facets.h;
     // The lobes' weights of ggx_n
-    let w: Weights = lobeWeights(in_dir, v, n_i, facets, ggx_n, frame, sheen_profile, material, eta_i, eta_o);
+    let w: Weights = lobeWeightsOf<true, true>(in_dir, v, n_i, facets, ggx_n, frame, sheen_profile, material, eta_i, eta_o);
 
     let random_p: Random = draw(random_state, NOISE_LOBE);
     random_state = random_p.state;
