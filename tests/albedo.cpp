@@ -1337,5 +1337,57 @@ int main() {
         const bool bad_a = !(ask == 1.0f); failed |= bad_a;
         printf("thick glass+sheen r=0.1 bouncesAsked: %.4f%s\n", ask, verdict(bad_a));
     }
+    // FK #316: rotated anisotropic frame must stay side-invariant across front/back refraction and translucency
+    {
+        const V v_gl(0.4f, 0.4f, 0.8246211f), l_gl(-0.15f, -0.15f, -0.9772410f);
+        const V v_ob(0.4949747f, 0.4949747f, 0.7141428f), l_ob(0.2f, 0.2f, -0.9591663f);
+        const V v_tr(0.55f, 0.55f, 0.6284903f), l_tr(0.68f, 0.68f, -0.2742262f);
+        for (const float rot : {0.0f, 0.125f}) {
+            // Thick rough anisotropic glass: f(v->l)/eta_o^2 == f(l->v)/eta_i^2
+            Material g = {ONE, ZERO, 0.5f, 0, 1, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0.9f, rot, V(1, 0, 0)};
+            double fwd = 0, rev = 0;
+            for (int i = 0; i < 16384; i++) {
+                const unsigned s = hash(i);
+                const auto ev = [&](V a, V b, float ei, float eo) {
+                    return faceBSDF(-a, b, UP, UP, g, ei, eo, s).x
+                        + glassToward(-a, b, UP, g, ei, eo, true, drawFacets(-a, UP, g, s), s, 1, false, false).x;
+                };
+                fwd += ev(v_gl, l_gl, 1, 1.5f) / (-l_gl.z * 1.5f * 1.5f) / 16384;
+                rev += ev(l_gl, v_gl, 1.5f, 1) / (v_gl.z) / 16384;
+            }
+            double ratio = fwd / fmax(rev, 1e-12);
+            bool bad = !(fabs(ratio - 1) <= 0.04);
+            printf("aniso glass rot=%g reciprocity: fwd/rev %.4f (%.5f vs %.5f)%s\n", rot, ratio, fwd, rev, verdict(bad));
+            failed |= bad;
+            // thinBrushed anisotropic glass
+            Material t = {ONE, ZERO, 0.5f, 0, 1, 1.5f, ZERO, ONE, 1, ZERO, ZERO, 0.5f, 0.8f, rot, V(1, 0, 0)};
+            t.dispersion = -1;
+            fwd = rev = 0;
+            for (int i = 0; i < 16384; i++) {
+                const unsigned s = hash(i);
+                const auto ev = [&](V a, V b) {
+                    return faceBSDF(-a, b, UP, UP, t, 1, 1.5f, s).x
+                        + glassToward(-a, b, UP, t, 1, 1.5f, true, drawFacets(-a, UP, t, s), s, 1, false, false).x;
+                };
+                fwd += ev(v_ob, l_ob) / (-l_ob.z) / 16384;
+                rev += ev(l_ob, v_ob) / (v_ob.z) / 16384;
+            }
+            ratio = fwd / fmax(rev, 1e-12);
+            bad = !(fabs(ratio - 1) <= 0.04);
+            printf("thinBrushed rot=%g reciprocity: fwd/rev %.4f (%.5f vs %.5f)%s\n", rot, ratio, fwd, rev, verdict(bad));
+            failed |= bad;
+            // Translucent under rotated brushed gloss (exercises layersLightSlow on back faces)
+            Material leaf = {V(0.4f), BLACK, 0.3f, 0, 0, 1.5f, BLACK, WHITE, 1, V(0.6f), BLACK, 0.5f, 0.8f, rot, V(1, 0, 0)};
+            fwd = rev = 0;
+            for (int i = 0; i < 16384; i++) {
+                fwd += faceBSDF(-v_tr, l_tr, UP, UP, leaf, 1, 1.5f, hash(i)).x / (-l_tr.z) / 16384;
+                rev += faceBSDF(-l_tr, v_tr, UP, UP, leaf, 1, 1.5f, hash(i)).x / (v_tr.z) / 16384;
+            }
+            ratio = fwd / fmax(rev, 1e-12);
+            bad = !(fabs(ratio - 1) <= 0.03);
+            printf("translucent brushed rot=%g reciprocity: fwd/rev %.4f (%.5f vs %.5f)%s\n", rot, ratio, fwd, rev, verdict(bad));
+            failed |= bad;
+        }
+    }
     return failed;
 }
