@@ -1678,7 +1678,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                     direct) * light.radiance * bdptStrategy(1.0f, 2u);
             }
         }
-        if ((bdptRelief() || coatUsed()) && !medium) color += beta * bdptBounced(surface, in_dir, light.dir, hero, light.density)
+        if ((bdptRelief() || coatUsed()) && !medium && !hair) color += beta * bdptBounced(surface, in_dir, light.dir, hero, light.density)
             * light.radiance * bdptStrategy(1.0f, 2u);
     }
     // The sky's sample by its CDF, the path tracer's at a surface
@@ -1692,7 +1692,7 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
         if (hair) f = bdptHair(scene, surface, in_dir, dir, forward);
         else f = bdptVertexTerms(surface, medium, g, in_dir, dir, hero);
         var bounced: float3 = float3(0.0f);
-        if ((bdptRelief() || coatUsed()) && !medium && pdf > 0.0f) bounced = bdptBounced(surface, in_dir, dir, hero, pdf);
+        if ((bdptRelief() || coatUsed()) && !medium && !hair && pdf > 0.0f) bounced = bdptBounced(surface, in_dir, dir, hero, pdf);
         var radiance: float3 = float3(0.0f);
         var onward: float3 = float3(0.0f);
         if (roughGlassUsed() && !medium && !hair && pdf > 0.0f) onward = bdptOnward(surface, in_dir, dir, hero, pdf);
