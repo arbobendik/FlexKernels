@@ -1358,6 +1358,13 @@ static double light_seen[3] = {};  // In doubles: a float's sum of so many round
 bool fcptPassUsed() { return true; }
 void HookScene_viewedLight_0(uint32_t, V light) { for (int c = 0; c < 3; c++) light_seen[c] += light[c]; }
 bool fcptDispersionUsed() { return dispersion_on; }
+static bool manifold_on = false;
+static uint32_t manifold_caster = NONE;
+static long manifold_refound_hits = 0;
+bool fcptManifoldUsed() { return manifold_on; }
+bool HookScene_isManifoldCaster_0(Hit hit) { return manifold_on && !hit.is_point_light && hit.instance_index == manifold_caster; }
+V HookScene_manifoldCallable_0(ManifoldVertex_0, uint32_t, V, V) { return ZERO; }
+bool HookScene_manifoldRefound_0(ManifoldTrail_0, V, Hit, uint32_t) { manifold_refound_hits++; return manifold_on; }
 bool fcptLampsUsed() { return !lamps.empty(); }
 bool fcptShadowsApart() { return apart; }
 // The slab, that shadow rays pass otherwise than paths: a light past it is its light samples' alone
@@ -1951,6 +1958,117 @@ static int densities() {
     }
     return failed;
 }
+// FK #310: BDPT+SMS must not enter manifold_state=1 (and suppress camera SDS caustics via bdptRefound) on coated
+// underlays (including -0.0f smooth-metal underlay) or mixed coated closures, while keeping unmixed rough coatMirror active
+static int smsCoat() {
+    int failed = 0;
+    const Camera saved_cam = camera;
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces;
+    const auto saved_mats = closure_materials;
+    const auto saved_weights = closure_weights;
+    W = H = 8, bounces = 6, sky_w = sky_h = 0, environment_color = ZERO;
+    camera = {V(0, 0, 1.5f), V(0.05f, 0, 0), V(0, 0.05f, 0), V(0, 0, -1)};
+    Material emit = lambert(ZERO); emit.emissive = ONE;
+    Material mir = metal(ONE, 0.0f);
+    struct Case { const char* name; Material m; bool mixed; int min_hits, max_hits; };
+    Material c_sdiff = lambert(ONE); c_sdiff.coat = 1, c_sdiff.coat_roughness = 0.0f, c_sdiff.coat_ior = 1.5f, c_sdiff.coat_tint = ONE;
+    Material c_rblk = lambert(ZERO); c_rblk.coat = 1, c_rblk.coat_roughness = 0.25f, c_rblk.coat_ior = 2.0f, c_rblk.coat_tint = ONE;
+    Material c_rdiff = lambert(ONE); c_rdiff.coat = 1, c_rdiff.coat_roughness = 0.25f, c_rdiff.coat_ior = 1.05f, c_rdiff.coat_tint = ONE;
+    Material c_rmet = metal(ONE, 0.0f); c_rmet.coat = 1, c_rmet.coat_roughness = 0.25f, c_rmet.coat_ior = 1.05f, c_rmet.coat_tint = ONE;
+    const Case CASES[] = {
+        {"sms bdpt uncoated diffuse ctrl", lambert(ONE), false, 10, 100000},
+        {"sms bdpt rough coatMirror ctrl", c_rblk, false, 10, 100000},
+        {"sms bdpt smooth coat diffuse", c_sdiff, false, 0, 0},
+        {"sms bdpt rough coat diffuse underlay", c_rdiff, false, 0, 5},
+        {"sms bdpt rough coat smooth metal -0", c_rmet, false, 0, 5},
+        {"sms bdpt mixed smooth coat diffuse", c_sdiff, true, 0, 0},
+        {"sms bdpt mixed rough coat black", c_rblk, true, 0, 0},
+    };
+    for (const Case& tc : CASES) {
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear(), sky_w = sky_h = 0;
+        // Instance 0: receiver at x = 1; Instance 1: mirror caster at x = -0.5; Instance 2: emitter at x = 2; Instance 3: entry mirror (normal 0.6,0,0.8)
+        offsets.push_back(0);
+        addQuad(0, V(1, -0.5f, -0.2f), V(1, 0.5f, -0.2f), V(1, 0.5f, 0.8f), V(1, -0.5f, 0.8f), tc.m, V(-1, 0, 0));
+        if (tc.mixed) {
+            closure_materials = {tc.m, lambert(ZERO)}, closure_weights = {0.5f, 0.5f};
+            for (Tri& t : tris) t.closures = 2, t.closure_offset = 0;
+        }
+        offsets.push_back(uint32_t(tris.size()));
+        addQuad(1, V(-0.5f, -2, 0.4f), V(-0.5f, 2, 0.4f), V(-0.5f, 2, 3.0f), V(-0.5f, -2, 3.0f), mir, V(1, 0, 0));
+        offsets.push_back(uint32_t(tris.size()));
+        addQuad(2, V(2.0f, -5, 0.5f), V(2.0f, 5, 0.5f), V(2.0f, 5, 8.0f), V(2.0f, -5, 8.0f), emit, V(-1, 0, 0));
+        offsets.push_back(uint32_t(tris.size()));
+        addQuad(3, V(-0.24f, -0.3f, 0.18f), V(0.24f, -0.3f, -0.18f), V(0.24f, 0.3f, -0.18f), V(-0.24f, 0.3f, 0.18f), mir, V(0.6f, 0, 0.8f));
+        offsets.push_back(uint32_t(tris.size()));
+        for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+        offsets.pop_back();
+        buildLightTree();
+        manifold_on = true, manifold_caster = 1, manifold_refound_hits = 0;
+        render(1, 16);
+        const bool ok = manifold_refound_hits >= tc.min_hits && manifold_refound_hits <= tc.max_hits;
+        failed += line(tc.name, double(manifold_refound_hits), 0, double(tc.min_hits), ok);
+    }
+    manifold_on = false, manifold_caster = NONE;
+    camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b;
+    closure_materials = saved_mats, closure_weights = saved_weights;
+    return failed;
+}
+// FK #312: smooth and rough mixed dispersive prism must disperse equally in PT and BDPT when merged dispersion <= 0
+static int mixedDispersion() {
+    int failed = 0;
+    const Camera saved_cam = camera;
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces;
+    const bool saved_disp = dispersion_on;
+    const auto saved_mats = closure_materials;
+    const auto saved_weights = closure_weights;
+    W = H = 4, bounces = 6, dispersion_on = true, sky_w = sky_h = 0, environment_color = ZERO;
+    camera = {V(0, 0, 1.5f), V(0.01f, 0, 0), V(0, 0.01f, 0), V(0, 0, -1)};
+    Material emit = lambert(ZERO, 10);
+    for (const float rough : {0.0f, 0.25f}) {
+        Material c_thin = glass(1.6f); c_thin.roughness = 0.25f, c_thin.dispersion = -1.0f;
+        Material c_disp = glass(1.6f); c_disp.roughness = rough, c_disp.dispersion = 0.15f;
+        Material blended = c_disp; blended.dispersion = -0.425f;
+        closure_materials = {c_thin, c_disp}, closure_weights = {0.5f, 0.5f};
+        double mean[4][3] = {}, se[4][3] = {};
+        for (int is_ctrl : {0, 1}) {
+            tris.clear(), offsets.clear(), lamps.clear(), boxes.clear();
+            offsets.push_back(0);
+            const Material& m = is_ctrl ? c_disp : blended;
+            addQuad(0, V(-1, -1, 0), V(1, -1, 0), V(1, 1, 0), V(-1, 1, 0), m, V(0, 0, 1));
+            addQuad(0, V(-0.5f, -0.5f, -0.2113249f), V(0.5f, -0.5f, -0.7886751f),
+                V(0.5f, 0.5f, -0.7886751f), V(-0.5f, 0.5f, -0.2113249f), m, V(-0.5f, 0, -0.8660254f));
+            for (Tri& t : tris) t.closures = 2, t.closure_offset = 0;
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(1, V(0.92f, -0.6f, -2.5f), V(1.55f, -0.6f, -2.5f), V(1.55f, 0.6f, -2.5f), V(0.92f, 0.6f, -2.5f), emit, V(0, 0, 1));
+            offsets.push_back(uint32_t(tris.size()));
+            for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+            offsets.pop_back();
+            buildLightTree();
+            for (int which : {0, 1}) {
+                const int idx = is_ctrl * 2 + which;
+                const Image im = render(which, 128);
+                for (int c = 0; c < 3; c++) mean[idx][c] = im.whole[1 + c].mean(), se[idx][c] = im.whole[1 + c].se();
+            }
+        }
+        for (int which : {0, 1}) {
+            const int got = which, ctrl = 2 + which;
+            const double br_got = mean[got][2] - mean[got][0], br_ctrl = mean[ctrl][2] - mean[ctrl][0];
+            const double br_se = hypot(hypot(se[got][2], se[got][0]), hypot(se[ctrl][2], se[ctrl][0]));
+            const bool ok = br_ctrl > 0.05 && br_got > 0.05 && fabs(br_got - br_ctrl) < 4 * br_se + 0.02;
+            char label[64];
+            snprintf(label, sizeof label, "mixed disp r=%g %s B-R", rough, which ? "bdpt" : "pt");
+            failed += line(label, br_got, br_se, br_ctrl, ok);
+        }
+        const double pt_br = mean[0][2] - mean[0][0], bdpt_br = mean[1][2] - mean[1][0];
+        const double pair_se = hypot(hypot(se[0][2], se[0][0]), hypot(se[1][2], se[1][0]));
+        char plabel[64];
+        snprintf(plabel, sizeof plabel, "mixed disp r=%g pt vs bdpt B-R", rough);
+        failed += line(plabel, bdpt_br, pair_se, pt_br, fabs(bdpt_br - pt_br) < 4 * pair_se + 0.02);
+    }
+    camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, dispersion_on = saved_disp;
+    closure_materials = saved_mats, closure_weights = saved_weights;
+    return failed;
+}
 // The emission handed to a renderer's Emission pass is the picture of the box and its lamps with every surface black, by
 // both methods
 static int heard(uint32_t spp) {
@@ -2034,7 +2152,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
+    int failed = ranks() + densities() + smsCoat() + mixedDispersion() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
