@@ -173,6 +173,28 @@ extern public bool fkReliefUsed();
     }
 }
 
+// Pick one closure of a mixed surface (or its sole material) and draw its facets and eta
+[ForceInline] func bdptPickClosure<let WEIGHT: bool = false>(HELD surface: Surface, in_dir: float3, wavelength: float,
+    state: uint, out picked_weight: float) -> ClosurePick {
+    if (bdptMixed(surface)) {
+        let offset: uint = surfaceClosureOffset(surface);
+        let pick: ClosurePick = closuresPick(in_dir, surface.smooth_n, offset, surfaceClosureCount(surface), wavelength,
+            state);
+        picked_weight = 0.0f;
+        if (WEIGHT && pick.total > 0.0f) picked_weight = closureWeight(offset, pick.index);
+        return pick;
+    }
+    picked_weight = 1.0f;
+    return ClosurePick(surface.material, pathFacets(in_dir, surface.smooth_n, surface.material, state, wavelength),
+        1.0f, 0u, wavelengthEta(surface.material, dot(surface.smooth_n, - in_dir), wavelength));
+}
+[ForceInline] func bdptSampleCoat(HELD surface: Surface, HELD material: Material, in_dir: float3, wavelength: float,
+    symmetric: bool, out coat_flags: uint) -> SampleBSDF {
+    let none: Toward[2] = {};
+    var drop: float3x3[2];
+    return coatOn(surface, material, in_dir, wavelength, uint2(0u), none, drop, coat_flags, symmetric);
+}
+
 // Face a surface in place for a ray arriving along in_dir, meet its groove, other whether on its other side, and return
 // its eta
 [ForceInline] func bdptFace(inout surface: Surface, in_dir: float3, wavelength: float, out other: bool) -> float2 {
@@ -1381,25 +1403,13 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         let raw_gn: float3 = surface.geometry_n;
         var faced_base: Surface = surface;
         facingRay(faced_base, in_dir);
-        var eta: float2 = bdptFace(surface, in_dir, hero, other);
-        var material: Material = surface.material;
-        total = 1.0f;
-        var facets: Facets;
-        if (bdptMixed(surface)) {
-            let pick: ClosurePick = closuresPick(in_dir, surface.smooth_n, surfaceClosureOffset(surface),
-                surfaceClosureCount(surface), hero, state);
-            total = pick.total;
-            if (!(total > 0.0f)) break;
-            material = pick.material;
-            facets = pick.facets;
-            eta = pick.eta;  // The picked closure's own IOR's, for its sample and its delta
-            picked = pick.index;
-            picked_weight = closureWeight(surfaceClosureOffset(surface), pick.index);
-        } else {
-            facets = pathFacets(in_dir, surface.smooth_n, material, state, hero);
-            picked = 0u;
-            picked_weight = 1.0f;
-        }
+        bdptFace(surface, in_dir, hero, other);
+        let pick: ClosurePick = bdptPickClosure<true>(surface, in_dir, hero, state, picked_weight);
+        total = pick.total;
+        if (!(total > 0.0f)) break;
+        let material: Material = pick.material;
+        let eta: float2 = pick.eta;
+        picked = pick.index;
         coated = coatCovers(material, state);
         coat_flags = 0u;
         if (coated) {
@@ -1411,11 +1421,9 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
                 reliefMet(surface, in_dir, true, false, true);
                 other = any(surface.smooth_n != pre_sn);
             }
-            let none: Toward[2] = {};
-            var drop: float3x3[2];
-            sampled = coatOn(surface, material, in_dir, hero, uint2(0u), none, drop, coat_flags, true);
+            sampled = bdptSampleCoat(surface, material, in_dir, hero, true, coat_flags);
             sampled.pdf = select(max(abs(sampled.pdf), BDPT_LEAST_DENSITY), 0.0f, (coat_flags & 2u) != 0u);
-        } else sampled = sampleBSDF(in_dir, surface.smooth_n, material, eta.x, eta.y, facets, state, float2(0.0f));
+        } else sampled = sampleBSDF(in_dir, surface.smooth_n, material, eta.x, eta.y, pick.facets, state, float2(0.0f));
         if (sampled.lobe == LOBE_REFRACT && material.ior == 1.0f) {
             // A straight pass is no vertex: the shadow rays' transmittance over the edge through it
             counts = counted(counts, BOUNCE_TRANSPARENT);
@@ -2102,27 +2110,18 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let saved_gr: float = surfaceGroove(joining.surface);
         let saved_off: float = joining.surface.geometry_offset;
         if (bdptRelief()) reliefMet(joining.surface, in_dir, true);
-        var eta: float2 = wavelengthEta(joining.surface.material, dot(joining.surface.smooth_n, - in_dir), hero);
-        var material: Material = joining.surface.material;
-        var total: float = 1.0f;
-        var facets: Facets;
-        if (bdptMixed(joining.surface)) {
-            let picked: ClosurePick = closuresPick(in_dir, joining.surface.smooth_n, surfaceClosureOffset(joining.surface),
-                surfaceClosureCount(joining.surface), hero, joining.surface.random_state);
-            total = picked.total;
-            material = picked.material;
-            facets = picked.facets;
-            eta = picked.eta;  // The picked closure's own IOR's
-        } else {
-            facets = pathFacets(in_dir, joining.surface.smooth_n, material, joining.surface.random_state, hero);
-        }
+        var unused_w: float;
+        let pick: ClosurePick = bdptPickClosure<false>(joining.surface, in_dir, hero, joining.surface.random_state,
+            unused_w);
+        var total: float = pick.total;
+        let material: Material = pick.material;
+        let facets: Facets = pick.facets;
+        let eta: float2 = pick.eta;
         var sampled: SampleBSDF = SampleBSDF();
         let coated: bool = total > 0.0f && coatCovers(material, joining.surface.random_state);
         if (coated) {
-            let none: Toward[2] = {};
-            var drop: float3x3[2];
             var coat_flags: uint;
-            sampled = coatOn(joining.surface, material, in_dir, hero, uint2(0u), none, drop, coat_flags);
+            sampled = bdptSampleCoat(joining.surface, material, in_dir, hero, false, coat_flags);
             sampled.pdf = abs(sampled.pdf);
         } else if (total > 0.0f) sampled = sampleBSDF(in_dir, joining.surface.smooth_n, material, eta.x, eta.y, facets,
             joining.surface.random_state, float2(0.0f));
