@@ -1441,50 +1441,57 @@ struct MetalK {
     float4 k3;
 };
 TABLED() func metalK(idx: uint) -> MetalK {
-    switch (idx) {
-    case 0u:
-        return MetalK(
-            float4(1.0f, 0.0f, 0.0f, 0.0f),
-            float4(0.0f, 1.0f, 0.0f, 0.0f),
-            float4(0.0f, 0.0f, 1.0f, 0.0f),
-            float4(0.0f, 0.0f, 0.0f, 1.0f));
-    case 1u:
-        return MetalK(
-            float4(0.90077f, 0.08758f, 0.00893f, 0.00272f),
-            float4(0.04461f, 0.92245f, 0.03219f, 0.00075f),
-            float4(0.00021f, 0.02392f, 0.95592f, 0.01995f),
-            float4(0.00004f, 0.00013f, 0.00842f, 0.99141f));
-    case 2u:
-        return MetalK(
-            float4(0.52510f, 0.34846f, 0.09499f, 0.03145f),
-            float4(0.11089f, 0.74262f, 0.13438f, 0.01211f),
-            float4(0.00289f, 0.08213f, 0.84055f, 0.07443f),
-            float4(0.00062f, 0.00262f, 0.04319f, 0.95356f));
-    case 3u:
-        return MetalK(
-            float4(0.22124f, 0.43804f, 0.24887f, 0.09185f),
-            float4(0.11290f, 0.55292f, 0.27951f, 0.05467f),
-            float4(0.00980f, 0.14209f, 0.69920f, 0.14891f),
-            float4(0.00249f, 0.01154f, 0.11104f, 0.87493f));
-    case 4u:
-        return MetalK(
-            float4(0.07622f, 0.31310f, 0.40693f, 0.20375f),
-            float4(0.05778f, 0.32344f, 0.43583f, 0.18295f),
-            float4(0.02053f, 0.17614f, 0.53771f, 0.26562f),
-            float4(0.00728f, 0.04442f, 0.24714f, 0.70116f));
-    case 5u:
-        return MetalK(
-            float4(0.05271f, 0.20559f, 0.42200f, 0.31971f),
-            float4(0.03080f, 0.18020f, 0.43813f, 0.35087f),
-            float4(0.02073f, 0.14787f, 0.43947f, 0.39194f),
-            float4(0.01440f, 0.10993f, 0.39978f, 0.47590f));
-    default:
-        return MetalK(
+    var r: MetalK;
+    if (idx < 4u) {
+        if (idx < 2u) {
+            if (idx < 1u) {
+                r = MetalK(
+                    float4(1.0f, 0.0f, 0.0f, 0.0f),
+                    float4(0.0f, 1.0f, 0.0f, 0.0f),
+                    float4(0.0f, 0.0f, 1.0f, 0.0f),
+                    float4(0.0f, 0.0f, 0.0f, 1.0f));
+            } else {
+                r = MetalK(
+                    float4(0.90077f, 0.08758f, 0.00893f, 0.00272f),
+                    float4(0.04461f, 0.92245f, 0.03219f, 0.00075f),
+                    float4(0.00021f, 0.02392f, 0.95592f, 0.01995f),
+                    float4(0.00004f, 0.00013f, 0.00842f, 0.99141f));
+            }
+        } else if (idx < 3u) {
+            r = MetalK(
+                float4(0.52510f, 0.34846f, 0.09499f, 0.03145f),
+                float4(0.11089f, 0.74262f, 0.13438f, 0.01211f),
+                float4(0.00289f, 0.08213f, 0.84055f, 0.07443f),
+                float4(0.00062f, 0.00262f, 0.04319f, 0.95356f));
+        } else {
+            r = MetalK(
+                float4(0.22124f, 0.43804f, 0.24887f, 0.09185f),
+                float4(0.11290f, 0.55292f, 0.27951f, 0.05467f),
+                float4(0.00980f, 0.14209f, 0.69920f, 0.14891f),
+                float4(0.00249f, 0.01154f, 0.11104f, 0.87493f));
+        }
+    } else if (idx < 6u) {
+        if (idx < 5u) {
+            r = MetalK(
+                float4(0.07622f, 0.31310f, 0.40693f, 0.20375f),
+                float4(0.05778f, 0.32344f, 0.43583f, 0.18295f),
+                float4(0.02053f, 0.17614f, 0.53771f, 0.26562f),
+                float4(0.00728f, 0.04442f, 0.24714f, 0.70116f));
+        } else {
+            r = MetalK(
+                float4(0.05271f, 0.20559f, 0.42200f, 0.31971f),
+                float4(0.03080f, 0.18020f, 0.43813f, 0.35087f),
+                float4(0.02073f, 0.14787f, 0.43947f, 0.39194f),
+                float4(0.01440f, 0.10993f, 0.39978f, 0.47590f));
+        }
+    } else {
+        r = MetalK(
             float4(0.07907f, 0.23839f, 0.39857f, 0.28397f),
             float4(0.03485f, 0.17934f, 0.42549f, 0.36032f),
             float4(0.01978f, 0.13970f, 0.42860f, 0.41192f),
             float4(0.01402f, 0.12017f, 0.42522f, 0.44059f));
     }
+    return r;
 }
 // 28-point rank-1 lattice Dupuy-Benyoub VNDF quadrature of anisotropic gloss directional albedo E (abs(z) for two-sided translucent)
 func glossAnisoReturn(w_loc: float3, alphas: float2, r: float) -> float {
