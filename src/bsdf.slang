@@ -1023,52 +1023,42 @@ struct LayeredTerms { float3 again; float3 F_gloss; float3 F_clear; float3 T_cle
             material.transmission, material.albedo);
         again = lt.again; F_gloss = lt.F_gloss; F_clear = lt.F_clear; T_clear = lt.T_clear;
     }
-    var F: float3 = mix(F_gloss, F_metal * lit, material.metallic) * scale;
+    let F: float3 = mix(F_gloss, F_metal * lit, material.metallic) * scale;
     let brushed: float3 = select(0.0f, material.metallic, brushedMetal(material)) * F_metal * scale;
-    let F_greyscale: float = rgb_to_greyscale(F);
     // BSDF weights (these are artistic choices to balance the lobes)
-    let reflect_weight: float = 1.0f;
     // => diffuse_weight = 1 - F_dielectric * G1_l, the rest of what it receives
-    let received: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
+    let diffuse_weight: float3 = (1.0f - material.transmission) * (1.0f - material.metallic)
         * (1.0f - half.F_dielectric * half.G1_l) * again * scale;
-    let diffuse_weight: float3 = received;
-    var translucent_weight: float3 = float3(0.0f);
     let refract_weight: float3 = material.transmission * (1.0f - material.metallic) * T_clear * scale;
     // Round metal's even bounce carries rebound; reflect_component weights by F * G1_l (glass by F, as stopped facets bounce on)
     let rebound_weight: float3 = rebound * scale;
     let round: bool = material.metallic > 0.0f && !(material.transmission * (1.0f - material.metallic) > 0.0f)
         && !brushedMetal(material);
     // Add fresnel term for improved sampling performance
-    let reflect_component: float = max(reflect_weight * F_greyscale * select(1.0f, half.G1_l, round), 0.0f);
-    var diffuse_component: float = max(rgb_to_greyscale(diffuse_weight), 0.0f) + rgb_to_greyscale(rebound_weight);
+    let reflect_component: float = max(rgb_to_greyscale(F) * select(1.0f, half.G1_l, round), 0.0f);
+    let diffuse_grey: float = max(rgb_to_greyscale(diffuse_weight), 0.0f);
+    var diffuse_component: float = diffuse_grey + rgb_to_greyscale(rebound_weight);
     var share: float = select(0.0f, translucentShare(material), translucencyUsed());
+    let translucent_weight: float3 = select(float3(0.0f), diffuse_weight, share > 0.0f);
     if (share > 0.0f) {
-        translucent_weight = received;
         // Its two sides' weights by translucentShare, a round metal's rebounces in front alone
-        let back: float = max(rgb_to_greyscale(translucent_weight), 0.0f) * share;
-        diffuse_component = max(rgb_to_greyscale(diffuse_weight), 0.0f) * (1.0f - share) + rgb_to_greyscale(rebound_weight)
-            + back;
+        let back: float = diffuse_grey * share;
+        diffuse_component = diffuse_grey * (1.0f - share) + rgb_to_greyscale(rebound_weight) + back;
         share = select(1.0f, back / diffuse_component, diffuse_component > 0.0f);
     }
     let refract_component: float = max(rgb_to_greyscale(refract_weight) * sign(length(half.refracted)), 0.0f);
     // p_sheen_velvet = min(sheen_component, 1), 1 without base lobes
     // p_lobe = lobe_component / base_component * (1 - p_sheen_velvet)
-#ifdef FK_TOON
     let base_component: float = reflect_component + diffuse_component + refract_component + toon_component;
-#else
-    let base_component: float = reflect_component + diffuse_component + refract_component;
-#endif
     let hdr_sheen: bool = material.sheen.x > 1.0f || material.sheen.y > 1.0f || material.sheen.z > 1.0f;
     let p_sheen_velvet: float = select(select(sheen_component,
         sheen_component / max(sheen_component + base_component, LEAST_NORMAL),
         sheen_component >= 1.0f - BIAS || hdr_sheen), 1.0f,
         sheen_component > 0.0f && !(base_component > 0.0f));
-    let base_component_inv: float = (1.0f - p_sheen_velvet) / max(base_component, LEAST_NORMAL);
-    let p_diffuse: float = diffuse_component * base_component_inv;
-    let p_reflect: float = reflect_component * base_component_inv;
-    let p_refract: float = refract_component * base_component_inv;
-    return Weights(half.v_dot_h, half.refracted, F, reflect_weight, diffuse_weight, refract_weight, p_diffuse,
-        p_reflect, p_refract, p_sheen_velvet, toon_component * base_component_inv, sheen, toon, float3(0.0f),
+    let base_inv: float = (1.0f - p_sheen_velvet) / max(base_component, LEAST_NORMAL);
+    return Weights(half.v_dot_h, half.refracted, F, 1.0f, diffuse_weight, refract_weight,
+        diffuse_component * base_inv, reflect_component * base_inv, refract_component * base_inv,
+        p_sheen_velvet, toon_component * base_inv, sheen, toon, float3(0.0f),
         share, rebound_weight, float2(0.0f), translucent_weight,
         F_clear * (material.transmission * (1.0f - material.metallic)) * scale + brushed, brushed, 0.0f, half.over, float3(0.0f));
 }
@@ -1735,44 +1725,34 @@ func metalResidual(s: float, a_n: float4, k0: float4, k1: float4, k2: float4, k3
         round = float2(material.roughness, metalShare(material.roughness, vn));
         rebound = material.metallic * round.y * METAL_SCALE.y * round.x * F * F * (1.0f - 0.64f * round.x * round.x * (1.0f - F));
     }
-    var drawn_half: HalfTerms = halfTerms(in_dir, v, n_i, h, frame, material, eta_i, eta_o, f0, eta_level,
-        select(facets.over, float3(1.0f), behind), layered);
-    if (layered && sheen_behind && !rough_glass && length(drawn_half.refracted) > 0.0f)
-        drawn_half.over = sheenExitAtten(max(-dot(n_i, drawn_half.refracted), 0.0f), sheen_profile.row.velvet, sheen_profile.row.j, float2(sheen_profile.row.t, sheen_profile.row.most), material.sheen).xyz;
     let under: bool = metalLayered(material, behind) && !brushedMetal(material);
-    var lit: float3 = float3(1.0f);
-    if (under) lit = metalUnder(v, reflect(in_dir, h), n_i, n_i, facets.mean, coldCopy(material));
-    var drawn_metal: float3 = float3(0.0f);
-    if (material.metallic > 0.0f) {
-        if (BOUNCE && round.x > 0.0f) {
-            drawn_metal = metalReflected(vn, dot(n_i, h), drawn_half.v_dot_h, drawn_half.G1_l, material.albedo,
-                material.specular_tint, round);
-        } else {
-            drawn_metal = metalFresnel(material, drawn_half.v_dot_h);
-        }
-    }
-    let drawn: Weights = facetWeights(drawn_half, layered, sheen_behind, rough_glass, material, scale, sheen_component,
-        toon_component, rebound, sheen, toon, lit, drawn_metal);
-    var leaving: Weights = drawn;
+    var drawn: Weights = {};
+    var leaving: Weights = {};
     var over: float3 = facets.over;
-    if (!SAME_H && any(ggx_n != h)) {
-        if (layered && !behind) over = sheenPass(max(dot(n_i, reflect(in_dir, ggx_n)), 0.0f), sheen_profile.row, material);
-        if (under) lit = metalUnder(v, reflect(in_dir, ggx_n), n_i, n_i, facets.mean, coldCopy(material));
-        var g_half: HalfTerms = halfTerms(in_dir, v, n_i, ggx_n, frame, material, eta_i, eta_o, f0, eta_level,
+    for (var k: uint = 0u; k < 2u; k++) {
+        let half_v: float3 = select(h, ggx_n, k == 1u);
+        if (k == 1u && layered && !behind) over = sheenPass(max(dot(n_i, reflect(in_dir, half_v)), 0.0f), sheen_profile.row, material);
+        var ht: HalfTerms = halfTerms(in_dir, v, n_i, half_v, frame, material, eta_i, eta_o, f0, eta_level,
             select(over, float3(1.0f), behind), layered);
-        if (layered && sheen_behind && !rough_glass && length(g_half.refracted) > 0.0f)
-            g_half.over = sheenExitAtten(max(-dot(n_i, g_half.refracted), 0.0f), sheen_profile.row.velvet, sheen_profile.row.j, float2(sheen_profile.row.t, sheen_profile.row.most), material.sheen).xyz;
-        var leaving_metal: float3 = float3(0.0f);
+        if (layered && sheen_behind && !rough_glass && length(ht.refracted) > 0.0f)
+            ht.over = sheenExitAtten(max(-dot(n_i, ht.refracted), 0.0f), sheen_profile.row.velvet, sheen_profile.row.j, float2(sheen_profile.row.t, sheen_profile.row.most), material.sheen).xyz;
+        var lit: float3 = float3(1.0f);
+        if (under) lit = metalUnder(v, reflect(in_dir, half_v), n_i, n_i, facets.mean, coldCopy(material));
+        var F_metal: float3 = float3(0.0f);
         if (material.metallic > 0.0f) {
             if (BOUNCE && round.x > 0.0f) {
-                leaving_metal = metalReflected(vn, dot(n_i, ggx_n), g_half.v_dot_h, g_half.G1_l, material.albedo,
+                F_metal = metalReflected(vn, dot(n_i, half_v), ht.v_dot_h, ht.G1_l, material.albedo,
                     material.specular_tint, round);
             } else {
-                leaving_metal = metalFresnel(material, g_half.v_dot_h);
+                F_metal = metalFresnel(material, ht.v_dot_h);
             }
         }
-        leaving = facetWeights(g_half, layered, sheen_behind, rough_glass, material, scale, sheen_component, toon_component,
-            rebound, sheen, toon, lit, leaving_metal);
+        leaving = facetWeights(ht, layered, sheen_behind, rough_glass, material, scale, sheen_component, toon_component,
+            rebound, sheen, toon, lit, F_metal);
+        if (k == 0u) {
+            drawn = leaving;
+            if (SAME_H || !any(ggx_n != h)) break;
+        }
     }
     let gloss: float = select(select(r, 1.0f + eta_o / max(eta_i, LEAST_NORMAL), eta_i > eta_o),
         -1.0f, behind);
