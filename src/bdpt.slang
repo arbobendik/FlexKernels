@@ -282,8 +282,22 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
             let net_eta: float2 = select(eta, select(float2(1.0f, n_g), float2(n_g, 1.0f), in_glass), thick);
             let eta_b: float2 = select(eta, select(net_eta, select(float2(ior, n_g), float2(n_g, ior), in_glass), refracted || !in_glass), p == 0u && thick);
             var mat_b: Material = material;
-            if (p == 0u && thick && mat_b.roughness > 0.0f && material.coat_roughness > 0.0f)
-                mat_b.roughness = min(1.0f, sqrt(mat_b.roughness * mat_b.roughness + material.coat_roughness * material.coat_roughness));
+            if (p == 0u && ior > 1.0f && material.coat_roughness > 0.0f) {
+                let cr: float = material.coat_roughness;
+                if (mat_b.roughness > 0.0f)
+                    mat_b.roughness = min(1.0f, sqrt(mat_b.roughness * mat_b.roughness + cr * cr));
+#ifdef FK_TOON
+                if (mat_b.toon.x < 0.0f) {
+                    let a0: float = clamp(mat_b.toon.y / mat_b.toon.x, 1e-5f, 1.0f);
+                    let s0: float = clamp(mat_b.toon.z / mat_b.toon.x, 0.0f, 1.0f);
+                    let da: float = cr * cr * (2.0f * INV_PI);
+                    let ds: float = cr * (2.0f * INV_PI);
+                    mat_b.toon = float3(mat_b.toon.x,
+                        mat_b.toon.x * min(1.0f, sqrt(a0 * a0 + da * da)),
+                        mat_b.toon.x * min(1.0f, sqrt(s0 * s0 + ds * ds)));
+                }
+#endif
+            }
             for (var si: uint = 0u; si < n_in; si++) {
                 let n_ci: float3 = select(n_c0, over - n_c0, si == 1u);
                 if (p == 0u && !in_glass && !(dot(n_ci, in_dir) < 0.0f)) continue;
