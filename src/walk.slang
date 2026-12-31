@@ -1694,6 +1694,28 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
     return met < MET_GLOW && ((met >> (kind / 6u)) & 1u) == 0u;
 }
 
+[ForceInline] func descendLightTree<S: IScene, let IGNORE_CONE: bool = false>(scene: S, origin: float3, normal: float3,
+    inout pick: float, out probability: float) -> uint4 {
+    probability = 1.0f;
+    var n: uint = 0u;
+    var leaf: uint4 = scene.lightNode(0u);
+    while (leaf.x == 0u) {
+        let second: uint = scene.lightSecond(n);
+        var b0: LightBounds = scene.lightBounds(n + 1u);
+        var b1: LightBounds = scene.lightBounds(second);
+        if (IGNORE_CONE) { b0.cos_theta_o = -1.0f; b1.cos_theta_o = -1.0f; }
+        let child: uint = pickChild(b0, b1, origin, normal, pick, probability);
+        // Left by its one end, not returned from: a GPU's threads, which leave after different steps, run on together
+        if (child > 1u) { probability = 0.0f; break; }
+        n = select(n + 1u, second, child == 1u);
+        leaf = scene.lightNode(n);
+    }
+    var root: LightBounds = scene.lightBounds(0u);
+    if (IGNORE_CONE) root.cos_theta_o = -1.0f;
+    if (probability > 0.0f && n == 0u && !(importance(root, origin, normal) > 0.0f)) probability = 0.0f;
+    return leaf;
+}
+
 // Light sampling: a light picked by the light tree, P(light) the product of child shares down to it
 // Triangle, a lamp's rectangle, ellipse or soft disk (leaf.w 1, 2, 3) about t[0]: uniform point,
 // PDF = solidAngle(P(light))
@@ -1710,21 +1732,9 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
     var lift_n: float3 = smooth_n;
     var start: float3 = origin + geometry_offset * lift_n;
     var pick: float = random_pick.value;
-    var probability: float = 1.0f;
-    var n: uint = 0u;
-    var leaf: uint4 = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        let second: uint = scene.lightSecond(n);
-        let child: uint = pickChild(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, normal, pick, probability);
-        // Left by its one end, not returned from: a GPU's threads, which leave after different steps, run on together
-        if (child > 1u) {
-            probability = 0.0f;
-            break;
-        }
-        n = select(n + 1u, second, child == 1u);
-        leaf = scene.lightNode(n);
-    }
-    if (probability == 0.0f || (n == 0u && !(importance(scene.lightBounds(0u), origin, normal) > 0.0f))) return sample;
+    var probability: float;
+    let leaf: uint4 = descendLightTree(scene, origin, normal, pick, probability);
+    if (probability == 0.0f) return sample;
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
     var shadow: float3;
@@ -1837,6 +1847,24 @@ public func meanEmission<S: IScene>(scene: S, light: uint, emitted: float) -> fl
 HOOK_EXPORT(meanEmission, (light: uint, emitted: float), float, light, emitted)
 #endif
 
+[ForceInline] func descendLightTrail<S: IScene, let PROB: bool>(scene: S, slot: uint, origin: float3, smooth_n: float3,
+    out probability: float, out held: bool, out n: uint) -> uint4 {
+    let trail_texel: uint4 = scene.lightTrail(slot);
+    var trail: uint2 = trail_texel.xy;
+    probability = 1.0f;
+    n = 0u;
+    var leaf: uint4 = scene.lightNode(0u);
+    while (leaf.x == 0u) {
+        let second: uint = scene.lightSecond(n);
+        if (PROB) probability *= childShare(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, smooth_n, trail.x & 1u);
+        n = select(n + 1u, second, (trail.x & 1u) == 1u);
+        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
+        leaf = scene.lightNode(n);
+    }
+    held = scene.slotLeaf(n, slot, trail_texel);
+    return leaf;
+}
+
 // PDF = solidAngle(P(light)) or P(light) * sphereDensity, P(light) the product of child shares down the trail
 // of slot j; with no smooth_n, all around
 public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smooth_n: float3, start: float3, j: uint,
@@ -1844,19 +1872,9 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     if (j == UINT_MAX) {
         return 0.0f;
     }
-    let trail_texel: uint4 = scene.lightTrail(j);
-    var trail: uint2 = trail_texel.xy;
-    var probability: float = 1.0f;
-    var n: uint = 0u;
-    var leaf: uint4 = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        let second: uint = scene.lightSecond(n);
-        probability *= childShare(scene.lightBounds(n + 1u), scene.lightBounds(second), origin, smooth_n, trail.x & 1u);
-        n = select(n + 1u, second, (trail.x & 1u) == 1u);
-        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
-        leaf = scene.lightNode(n);
-    }
-    if (!scene.slotLeaf(n, j, trail_texel) || !(importance(scene.lightBounds(n), origin, smooth_n) > 0.0f) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
+    var probability: float; var held: bool; var n: uint;
+    let leaf: uint4 = descendLightTrail<S, true>(scene, j, origin, smooth_n, probability, held, n);
+    if (!held || !(importance(scene.lightBounds(n), origin, smooth_n) > 0.0f) || (dot(smooth_n, smooth_n) > 0.0f && !(dot(smooth_n, light_point - origin) > 0.0f))) {
         return 0.0f;
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
@@ -1876,17 +1894,8 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
 // The leaf where the trail of a light's slot ends, w a lamp's shape: 0 ball, 1 rectangle, 2 ellipse, 3 soft; held where it is
 // the light's, as light sampling draws it
 func lightLeaf<S: IScene>(scene: S, slot: uint, out held: bool) -> uint4 {
-    let trail_texel: uint4 = scene.lightTrail(slot);
-    var trail: uint2 = trail_texel.xy;
-    var n: uint = 0u;
-    var leaf: uint4 = scene.lightNode(0u);
-    while (leaf.x == 0u) {
-        n = select(n + 1u, scene.lightSecond(n), (trail.x & 1u) == 1u);
-        trail = uint2((trail.x >> 1u) | (trail.y << 31u), trail.y >> 1u);
-        leaf = scene.lightNode(n);
-    }
-    held = scene.slotLeaf(n, slot, trail_texel);
-    return leaf;
+    var unused_prob: float; var unused_n: uint;
+    return descendLightTrail<S, false>(scene, slot, float3(0.0f), float3(0.0f), unused_prob, held, unused_n);
 }
 
 // Whether a lamp met at p, past others on the ray from a vertex at from, is a ball met where the ray entered it already:
@@ -2740,14 +2749,15 @@ func skySeen<S: IScene>(scene: S, in_dir: float3, dir: float3, HELD_SURF surface
 }
 
 // A direction by the environment's CDF: its row by the marginal, its column by the row's, uniform in the cell
-[ForceInline] func skyDirection<S: IScene>(scene: S, init_random_state: uint) -> float3 {
+[ForceInline] func skyDirectionFrom<S: IScene>(scene: S, random_cell: float2, random_uv: float2) -> float3 {
     let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
-    let random_cell: float2 = drawPair(init_random_state, NOISE_SKY_ROW);
-    let random_uv: float2 = drawPair(init_random_state, NOISE_SKY_U);
     let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random_cell.x);
     let column: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random_cell.y);
     let angles: float2 = (float2(float(column), float(row)) + random_uv) / float2(size) * float2(2.0f * PI, PI);
     return skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y), sin(angles.y) * sin(angles.x)));
+}
+[ForceInline] func skyDirection<S: IScene>(scene: S, init_random_state: uint) -> float3 {
+    return skyDirectionFrom(scene, drawPair(init_random_state, NOISE_SKY_ROW), drawPair(init_random_state, NOISE_SKY_U));
 }
 
 // The lobe of a BSDF slot
@@ -3750,19 +3760,10 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
         var soft: bool = false; var radius: float = 0.0f;
         var hidden: uint = 0u;  // From the ray of its last caster, by its kind
         if (pass == 0u && scene.lightBounds(0u).phi > 0.0f) {
-            var pick: float = random(rng); var prob: float = 1.0f; var n: uint = 0u;
-            var leaf: uint4 = scene.lightNode(0u);
-            while (leaf.x == 0u) {
-                let second: uint = scene.lightSecond(n);
-                // cos_theta_o = -1: no cone culling, casters bend light from any side
-                var b0: LightBounds = scene.lightBounds(n + 1u); b0.cos_theta_o = -1.0f;
-                var b1: LightBounds = scene.lightBounds(second); b1.cos_theta_o = -1.0f;
-                let child: uint = pickChild(b0, b1, v.x, float3(0.0f), pick, prob);
-                if (child > 1u) { prob = 0.0f; break; }
-                n = select(n + 1u, second, child == 1u); leaf = scene.lightNode(n);
-            }
-            var root: LightBounds = scene.lightBounds(0u); root.cos_theta_o = -1.0f;
-            if (prob > 0.0f && (n > 0u || importance(root, v.x, float3(0.0f)) > 0.0f)) {
+            var pick: float = random(rng); var prob: float;
+            // cos_theta_o = -1: no cone culling, casters bend light from any side
+            let leaf: uint4 = descendLightTree<S, true>(scene, v.x, float3(0.0f), pick, prob);
+            if (prob > 0.0f) {
                 let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
                 let shape: uint = select(0u, leaf.w, scene.lampsUsed());
                 if (scene.veiledUsed()) {
@@ -3806,13 +3807,8 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
                 }
             }
         } else if (pass == 1u && environmentMapped(scene) && (v.is_surface || scene.fogSkyUsed())) {
-            let size: uint2 = scene.environmentCdfSize() - uint2(1u, 0u);
-            let row: uint = searchCDF(scene, uint2(size.x, 0u), uint2(0u, 1u), size.y, random(rng));
-            let col: uint = searchCDF(scene, uint2(0u, row), uint2(1u, 0u), size.x, random(rng));
-            let angles: float2 = (float2(float(col), float(row)) + float2(random(rng), random(rng))) / float2(size)
-                * float2(2.0f * PI, PI);
-            let dir: float3 = skyFrame(scene, float3(sin(angles.y) * cos(angles.x), cos(angles.y),
-                sin(angles.y) * sin(angles.x)));
+            let u0: float = random(rng); let u1: float = random(rng);
+            let dir: float3 = skyDirectionFrom(scene, float2(u0, u1), float2(random(rng), random(rng)));
             let pdf: float = environmentPdf(scene, dir);
             if (pdf > 0.0f) { L_vec = dir; is_distant = true; L_rad = float3(1.0f / pdf); ok = true; }
         }
