@@ -1233,19 +1233,27 @@ static const float LAYER_WEIGHTS[4] = {0.013621f, 0.100178f, 0.349875f, 0.536326
     return layersLeave(w.over, mu, r, toward, row, material) / w.mean;
 }
 
-// A metal under layers sends their light out by its lobe K, whose own integral is 1: with what they pass, p, toward v alone
-// one light would leave up to 1.75 times what arrives. Alike from both sides:
-// BSDF = K * p(v) * p(l) / sqrt(M(v) * M(l)), M(w) = integral K(w, l) * p(l) * n_dot_l dl
-// => toward v integral BSDF * n_dot_l dl = p(v) / sqrt(M(v)) * integral K * p / sqrt(M) = p(v) as M turns slowly over a lobe
-// M(w) = p(w) + t * (A - p(w) + A^2 * (1 - A) * (d * D + g * (1 - t))): p(w) of a mirror, A = 2 * integral_0^1 mu * p dmu of a
-// rough one. t = (n / (mu^2 + c * a^2 + n))^e, n = (y * a^2)^2, a^2 the lobe's alpha along w squared, toward the normal the
-// mean s of both alphas' squares; D = a^2 / s - 1 as a brush throws light higher along it than across, where p is A too.
-// M > 0: A * (1 - A) <= 1/4, |d| + |g| < 4. Fitted to white metals of every roughness, even and stretched, by 0.8 and less
-// within: an even sky's mean over views -0.007 to 0.007 off 1, stretched -0.016 to 0.018; one light -0.055 to 0.043, under a
-// velvet to 0.052, most above 1 at roughness 0.25 along the face. Stretched by 1: -0.023 to 0.023, and -0.096 to 0.055
-static const float4 METAL_SHEEN = float4(19.01f, 82.555f, 0.7371f, -0.1886f);  // y, c, d, g
-static const float4 METAL_VELVET = float4(0.8138f, 0.01888f, 1.289f, -0.881f);
-static const float2 METAL_TURNS = float2(0.3709f, 0.2013f);  // e of each
+// A metal under a sheen or velvet sends their light out by its lobe K, whose own integral is 1: alike from both sides,
+// BSDF = K * p(v) * p(l) / (u(v) * u(l)), where u(w) = integral K(w, l) * p(l) / u(l) * n_dot_l dl is the Sinkhorn fixed
+// point solved in registers on METAL_N[4] from the tabulated round-metal transition rows METAL_K, with an azimuthal
+// contrast factor for brushed anisotropy
+static const float METAL_N[4] = {0.04f, 0.22f, 0.55f, 0.96f};
+static const float METAL_R[7] = {0.0f, 0.10f, 0.20f, 0.30f, 0.45f, 0.70f, 1.0f};
+static const float METAL_K[112] = {
+    1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+    0.90077f, 0.08758f, 0.00893f, 0.00272f, 0.04461f, 0.92245f, 0.03219f, 0.00075f,
+    0.00021f, 0.02392f, 0.95592f, 0.01995f, 0.00004f, 0.00013f, 0.00842f, 0.99141f,
+    0.52510f, 0.34846f, 0.09499f, 0.03145f, 0.11089f, 0.74262f, 0.13438f, 0.01211f,
+    0.00289f, 0.08213f, 0.84055f, 0.07443f, 0.00062f, 0.00262f, 0.04319f, 0.95356f,
+    0.22124f, 0.43804f, 0.24887f, 0.09185f, 0.11290f, 0.55292f, 0.27951f, 0.05467f,
+    0.00980f, 0.14209f, 0.69920f, 0.14891f, 0.00249f, 0.01154f, 0.11104f, 0.87493f,
+    0.07622f, 0.31310f, 0.40693f, 0.20375f, 0.05778f, 0.32344f, 0.43583f, 0.18295f,
+    0.02053f, 0.17614f, 0.53771f, 0.26562f, 0.00728f, 0.04442f, 0.24714f, 0.70116f,
+    0.05271f, 0.20559f, 0.42200f, 0.31971f, 0.03080f, 0.18020f, 0.43813f, 0.35087f,
+    0.02073f, 0.14787f, 0.43947f, 0.39194f, 0.01440f, 0.10993f, 0.39978f, 0.47590f,
+    0.07907f, 0.23839f, 0.39857f, 0.28397f, 0.03485f, 0.17934f, 0.42549f, 0.36032f,
+    0.01978f, 0.13970f, 0.42860f, 0.41192f, 0.01402f, 0.12017f, 0.42522f, 0.44059f
+};
 // 28-point rank-1 lattice Dupuy-Benyoub VNDF quadrature of anisotropic gloss directional albedo E (abs(z) for two-sided translucent)
 func glossAnisoReturn(w_loc: float3, alphas: float2, r: float) -> float {
     let w_abs: float3 = float3(w_loc.x, w_loc.y, abs(w_loc.z));
@@ -1278,34 +1286,92 @@ func glossAnisoReturn(w_loc: float3, alphas: float2, r: float) -> float {
 [ForceInline] func metalLayered(HELD_MAT material: Material, behind: bool) -> bool {
     return !behind && material.metallic > 0.0f && sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f;
 }
-// p(w) and 1 / sqrt(M(w)) of it, as one product, under a sheen or velvet
-[ForceInline] func metalSeen(w: float3, n_i: float3, mean: float3, HELD material: Material, HELD frame: AnisotropicFrame,
-    passed: bool) -> float3 {
-    let row: SheenRow = sheenRow(material);
-    let mu: float = clamp(dot(n_i, w), 0.0f, 1.0f);
-    let pass: float3 = sheenPass(mu, row, material);
-    let across: float3 = anisotropicLocal(w, frame.tangent, n_i) * float3(frame.alphas, 0.0f);
-    let brushed: bool = frame.alphas.x > 0.0f;
-    let rough: float = material.roughness * material.roughness;
-    let even: float = select(rough * rough, 0.5f * dot(frame.alphas, frame.alphas), brushed);
-    let mu2: float = mu * mu;
-    let a2: float = select(even, mu2 * even + dot(across, across), brushed);
-    let velvet: bool = isVelvet(material);
-    var fit: float4 = METAL_SHEEN;
-    if (velvet) fit = METAL_VELVET;
-    let turn: float = select(METAL_TURNS.x, METAL_TURNS.y, velvet);
-    let n: float = fit.x * fit.x * a2 * a2;
-    let t: float = pow(n / max(mu2 + fit.y * a2 + n, LEAST_NORMAL), turn);
-    let bent: float = fit.z * (a2 / max(even, LEAST_NORMAL) - 1.0f) + fit.w * (1.0f - t);
-    let M: float3 = max(pass + t * (mean - pass + mean * mean * (1.0f - mean) * bent), float3(LEAST_NORMAL));
-    return select(float3(1.0f), pass, passed) / sqrt(M);
+[ForceInline] func metalHat4(mu: float, out t: float) -> uint {
+    var k: uint = 0u;
+    if (mu >= METAL_N[1]) k = 1u;
+    if (mu >= METAL_N[2]) k = 2u;
+    t = saturate((mu - METAL_N[k]) / (METAL_N[k + 1u] - METAL_N[k]));
+    return k;
 }
-// p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
+func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
+    k0: float4, k1: float4, k2: float4, k3: float4,
+    kv: uint, tv: float, kl: uint, tl: float,
+    aniso: bool, dv: float, dl: float) -> float {
+    let p: float4 = max(float4(1.0f) - s * a_n, float4(LEAST_NORMAL));
+    let sq: float4 = sqrt(p);
+    var u: float4 = max(float4(dot(k0, sq), dot(k1, sq), dot(k2, sq), dot(k3, sq)), float4(1e-4f));
+    for (var it: uint = 0u; it < 2u; it++) {
+        let q: float4 = p / u;
+        u = max(0.5f * (u + float4(dot(k0, q), dot(k1, q), dot(k2, q), dot(k3, q))), float4(1e-4f));
+    }
+    let r: float4 = u - sq;
+    let pv: float = 1.0f - s * av;
+    let pl: float = 1.0f - s * al_a;
+    let rv0: float = select(select(r.x, r.y, kv == 1u), r.z, kv == 2u);
+    let rv1: float = select(select(r.y, r.z, kv == 1u), r.w, kv == 2u);
+    let rl0: float = select(select(r.x, r.y, kl == 1u), r.z, kl == 2u);
+    let rl1: float = select(select(r.y, r.z, kl == 1u), r.w, kl == 2u);
+    var uv: float = max(sqrt(max(pv, LEAST_NORMAL)) + rv0 + (rv1 - rv0) * tv, 1e-4f);
+    var ul: float = max(sqrt(max(pl, LEAST_NORMAL)) + rl0 + (rl1 - rl0) * tl, 1e-4f);
+    if (aniso) {
+        let du: float = max(u.w - u.x, 0.0f);
+        let ev: float = clamp(du / max(uv, 0.1f) * dv, -0.5f, 0.5f);
+        let el: float = clamp(du / max(ul, 0.1f) * dl, -0.5f, 0.5f);
+        uv = max(uv * ((1.0f + ev) / (1.0f - ev)), 1e-4f);
+        ul = max(ul * ((1.0f + el) / (1.0f - el)), 1e-4f);
+    }
+    return pl / (uv * ul);
+}
+// p(l) / (u(v) * u(l)) for a metal under a sheen or velvet, whose weights already hold p(v)
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
+    let row: SheenRow = sheenRow(material);
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
-    var mean: float3 = known;
-    if (material.metallic < 1.0f || !(known.x > 0.0f)) mean = layersMean(0.0f, n_i, material);
-    return metalSeen(v, n_i, mean, material, frame, false) * metalSeen(l, n_i, mean, material, frame, true);
+    let brushed: bool = frame.alphas.x > 0.0f;
+    let al: float2 = select(float2(material.roughness * material.roughness), frame.alphas, brushed);
+    let aniso: bool = brushed && abs(al.x - al.y) > 1e-5f;
+    let r_eff: float = clamp(select(material.roughness, sqrt(sqrt(max(al.x * al.y, LEAST_NORMAL))), aniso), 0.0f, 1.0f);
+    var idx: uint = 0u;
+    if (r_eff >= METAL_R[1]) idx = 1u;
+    if (r_eff >= METAL_R[2]) idx = 2u;
+    if (r_eff >= METAL_R[3]) idx = 3u;
+    if (r_eff >= METAL_R[4]) idx = 4u;
+    if (r_eff >= METAL_R[5]) idx = 5u;
+    let rt: float = saturate((r_eff - METAL_R[idx]) / (METAL_R[idx + 1u] - METAL_R[idx]));
+    var a_n: float4 = float4(0.0f);
+    for (var i: uint = 0u; i < 4u; i++) {
+        let ai: float = sheenAlbedo(METAL_N[i], row);
+        if (i == 0u) a_n.x = ai; else if (i == 1u) a_n.y = ai; else if (i == 2u) a_n.z = ai; else a_n.w = ai;
+    }
+    let o0: uint = idx * 16u;
+    let o1: uint = o0 + 16u;
+    let k0: float4 = lerp(float4(METAL_K[o0], METAL_K[o0 + 1u], METAL_K[o0 + 2u], METAL_K[o0 + 3u]),
+        float4(METAL_K[o1], METAL_K[o1 + 1u], METAL_K[o1 + 2u], METAL_K[o1 + 3u]), rt);
+    let k1: float4 = lerp(float4(METAL_K[o0 + 4u], METAL_K[o0 + 5u], METAL_K[o0 + 6u], METAL_K[o0 + 7u]),
+        float4(METAL_K[o1 + 4u], METAL_K[o1 + 5u], METAL_K[o1 + 6u], METAL_K[o1 + 7u]), rt);
+    let k2: float4 = lerp(float4(METAL_K[o0 + 8u], METAL_K[o0 + 9u], METAL_K[o0 + 10u], METAL_K[o0 + 11u]),
+        float4(METAL_K[o1 + 8u], METAL_K[o1 + 9u], METAL_K[o1 + 10u], METAL_K[o1 + 11u]), rt);
+    let k3: float4 = lerp(float4(METAL_K[o0 + 12u], METAL_K[o0 + 13u], METAL_K[o0 + 14u], METAL_K[o0 + 15u]),
+        float4(METAL_K[o1 + 12u], METAL_K[o1 + 13u], METAL_K[o1 + 14u], METAL_K[o1 + 15u]), rt);
+    let mv: float = clamp(dot(n_i, v), 0.0f, 1.0f);
+    let ml: float = clamp(dot(n_i, l), 0.0f, 1.0f);
+    let av: float = sheenAlbedo(mv, row);
+    let al_a: float = sheenAlbedo(ml, row);
+    var tv: float; let kv: uint = metalHat4(mv, tv);
+    var tl: float; let kl: uint = metalHat4(ml, tl);
+    var dv: float = 0.0f; var dl: float = 0.0f;
+    if (aniso) {
+        let sc: float = 0.64f * (al.x - al.y) / (0.15f + al.x + al.y);
+        let lv: float3 = anisotropicLocal(v, frame.tangent, n_i);
+        let ll: float3 = anisotropicLocal(l, frame.tangent, n_i);
+        dv = sc * (lv.x * lv.x - lv.y * lv.y) * (0.12f + sqrt(mv));
+        dl = sc * (ll.x * ll.x - ll.y * ll.y) * (0.12f + sqrt(ml));
+    }
+    let sheen: float3 = material.sheen;
+    let rx: float = metalSolve1(sheen.x, a_n, av, al_a, k0, k1, k2, k3, kv, tv, kl, tl, aniso, dv, dl);
+    if (sheen.x == sheen.y && sheen.x == sheen.z) return float3(rx);
+    return float3(rx,
+        metalSolve1(sheen.y, a_n, av, al_a, k0, k1, k2, k3, kv, tv, kl, tl, aniso, dv, dl),
+        metalSolve1(sheen.z, a_n, av, al_a, k0, k1, k2, k3, kv, tv, kl, tl, aniso, dv, dl));
 }
 
 // Facets of half vector h with what the layers pass toward h's reflection, without their mean,
