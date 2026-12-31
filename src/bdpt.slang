@@ -191,8 +191,8 @@ func bdptSided(HELD surface: Surface) -> bool {
 }
 
 // The kind of bounce a BSDF slot's lobe makes toward a direction across the face or not, the path tracer's bounceKind:
-// 0 diffuse (the diffuse reflected, sheen, toon), 1 glossy (reflection, coat), 2 transmission (refraction, the diffuse
-// through); 6 times it the kind's count's bits
+// 0 diffuse (the diffuse reflected, sheen, diffuse toon), 1 glossy (reflection, coat, glossy toon), 2 transmission
+// (refraction, the diffuse through); 6 times it the kind's count's bits
 func bdptSlotKind(i: uint, refracted: bool) -> uint {
     return select(select(0u, 1u, i == 2u || i == 5u), 2u, i == 1u || (i == 0u && refracted));
 }
@@ -1180,7 +1180,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     let refracted: bool = dot(surface.geometry_n, o) * dot(surface.geometry_n, y.l) <= 0.0f;
     let slot: uint = lobeSlot(sampled.lobe);
     if (bdptRelief() && !coated) reweigh *= bdptGrooved(scene, surface, camera, camera_other, y.l, o, other, wavelength, !(sampled.pdf > 0.0f),
-        bdptSlotKind(select(slot, 2u, sampled.lobe == LOBE_METAL), refracted));
+        bdptSlotKind(select(slot, 2u, sampled.lobe == LOBE_METAL || sampled.lobe == LOBE_TOON_GLOSSY), refracted));
     if (coated) {
         let own: bool = dot(material.coat_normal, material.coat_normal) > 0.0f;
         if (bdptRelief() && !own && surfaceGroove(camera) != 0.0f) {
@@ -1258,7 +1258,7 @@ func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir
     is_inside: bool, eta: float2, material: Material) -> bool {
     if ((hero > 0.0f && hero < 1.0f) || (!any(parting != float3(0.0f)) && !dispersive(material))) return false;
     let wide: bool = sampled.lobe == LOBE_DIFFUSE || sampled.lobe == LOBE_DIFFUSE_TRANSMISSION || sampled.lobe == LOBE_SHEEN_VELVET || sampled.lobe == LOBE_TOON
-        || sampled.lobe == LOBE_METAL || sampled.pdf < 0.0f || (sampled.pdf > 0.0f && select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT)
+        || sampled.lobe == LOBE_TOON_GLOSSY || sampled.lobe == LOBE_METAL || sampled.pdf < 0.0f || (sampled.pdf > 0.0f && select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT)
         >= RESTIR_ROUGHNESS);
     if (wide) parting = float3(LEAST_NORMAL);
     else parting = partingPast(parting, in_dir, sampled.unit_direction, sampled.refracted, eta, material);
@@ -1361,7 +1361,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
                 let cos_out: float = abs(dot(surface.geometry_n, o));
                 // y's label: the kind of bounce of the lobe sampled, across the face or not between its camera's side
                 // and its light's
-                let kind: uint = bdptSlotKind(select(lobeSlot(sampled.lobe), 2u, sampled.lobe == LOBE_METAL),
+                let kind: uint = bdptSlotKind(select(lobeSlot(sampled.lobe), 2u, sampled.lobe == LOBE_METAL || sampled.lobe == LOBE_TOON_GLOSSY),
                     dot(surface.geometry_n, o) * dot(surface.geometry_n, lights[yi].l)
                     <= 0.0f);
                 if (count >= 2u) counts = counted(counts, 6u * kind);
@@ -2411,7 +2411,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             BSDF(in_dir, toward, joining.surface.smooth_n, material, eta.x, eta.y, false, facets,
                 joining.surface.random_state, throughputs, pdfs);
             if (u < 1.0f) {
-                sampled = sampleAimLobe(toward, diffuseLobe(material), throughputs, pdfs, joining.surface.random_state, u);
+                sampled = sampleAimLobe(toward, diffuseLobe(material), toonLobe(material), throughputs, pdfs, joining.surface.random_state, u);
                 if (bdptRelief() && reliefStops(joining.surface, toward)) sampled.throughput = float3(0.0f);
                 aimed_here = any(sampled.throughput > float3(0.0f));
                 bounced = 0.0f; zero_dvc = false; unsolved = false; grooved = false;
@@ -2490,7 +2490,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         prev_delta = !(sampled.pdf > 0.0f) && !apart;
         if (scene.manifoldUsed()) {
             let spread_out: bool = sampled.lobe == LOBE_DIFFUSE || sampled.lobe == LOBE_DIFFUSE_TRANSMISSION || sampled.lobe == LOBE_SHEEN_VELVET || sampled.lobe == LOBE_TOON
-                || sampled.lobe == LOBE_METAL;
+                || sampled.lobe == LOBE_TOON_GLOSSY || sampled.lobe == LOBE_METAL;
             let roughness: float = select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT);
             let refracting: bool = material.transmission > 0.0f && material.ior != 1.0f;
             if (unsolved || bounced > 0.0f || (coatUsed() && coated && ((coat_flags & 1u) != 0u || mixed))) manifold_state = 0u;

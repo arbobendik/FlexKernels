@@ -35,7 +35,7 @@ public static const uint LOBE_REFLECT = 2u;
 // The sheen or velvet lobe, which Light Path reads as a diffuse reflection
 public static const uint LOBE_SHEEN_VELVET = 4u;
 public static const uint LOBE_COAT = 5u;  // The coat's, a glossy reflection
-public static const uint LOBE_TOON = 6u;  // The toon lobe, which Light Path reads as a diffuse reflection
+public static const uint LOBE_TOON = 6u;  // The diffuse toon lobe, which Light Path reads as a diffuse reflection
 // A translucent diffuse lobe leaving through the surface, which Light Path reads as a diffuse transmission
 public static const uint LOBE_DIFFUSE_TRANSMISSION = 7u;
 // Flagging the lobe an escape leaves by where the scene asks, for a renderer's denoising guides, which take its sky
@@ -44,6 +44,8 @@ public static const uint LOBE_ESCAPE = 8u;
 public static const uint LOBE_PASSING = 32u;
 // A metal's light that met more than one facet, drawn as the diffuse, for a renderer a glossy reflection (lobeRead)
 public static const uint LOBE_METAL = 64u;
+// A glossy toon lobe, drawn in slot 4 as LOBE_TOON (low 3 bits = LOBE_TOON), for a renderer a glossy reflection (lobeRead)
+public static const uint LOBE_TOON_GLOSSY = 70u;
 static const uint STREAM_COAT = 720u;  // Whether a coat covers, and from 1 on its crossings
 
 // On CUDA the consumer's BSDFMaterial, whose fields a native build folds to constants where its scene lacks their
@@ -2019,14 +2021,29 @@ func diffuseOf(l: float3, v: float3, n_i: float3, n: float3, HELD_MAT material: 
 [ForceInline] public func diffuseLobe(material: Material) -> uint {
     return select(LOBE_DIFFUSE, LOBE_METAL, material.metallic >= 1.0f);
 }
+// The lobe of the toon's draw: glossy for toon.x < 0, diffuse else
+[ForceInline] public func toonLobe(material: Material) -> uint {
+#ifdef FK_TOON
+    return select(LOBE_TOON, LOBE_TOON_GLOSSY, material.toon.x < 0.0f);
+#else
+    return LOBE_TOON;
+#endif
+}
 
-// BSDF()'s lobes, terms = throughput * PDF, for those who read them by kind: LOBE_METAL's join the reflection
+// BSDF()'s lobes, terms = throughput * PDF, for those who read them by kind: LOBE_METAL's and glossy toon's join the reflection
 [ForceInline] public func metalGlossy(HELD_MAT material: Material, inout terms: float3[6], inout pdfs: float[6]) {
     if (diffuseLobe(material) == LOBE_METAL) {
         terms[2] = select(float3(0.0f), terms[2], pdfs[2] > 0.0f) + select(float3(0.0f), terms[0], pdfs[0] > 0.0f);
         pdfs[2] += pdfs[0];
         pdfs[0] = 0.0f;
     }
+#ifdef FK_TOON
+    if (material.toon.x < 0.0f) {
+        terms[2] = select(float3(0.0f), terms[2], pdfs[2] > 0.0f) + select(float3(0.0f), terms[4], pdfs[4] > 0.0f);
+        pdfs[2] += pdfs[4];
+        pdfs[4] = 0.0f;
+    }
+#endif
 }
 
 // Diffuse case of sampleBSDF, u its draw over the base lobes
@@ -2207,8 +2224,8 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     }
     let phi: float = 2.0f * PI * random_t.y;
     let dir: float3 = tangentToWorld(float3(sin(t) * cos(phi), cos(t), sin(t) * sin(phi)), profile.axis);
-    return SampleBSDF(dir, toonBSDF(dir, n_i, profile, w), random_state, dot(n_i, dir) < 0.0f, LOBE_TOON,
-        toonPDF(dir, n_i, profile, w));
+    return SampleBSDF(dir, toonBSDF(dir, n_i, profile, w), random_state, dot(n_i, dir) < 0.0f,
+        select(LOBE_TOON, LOBE_TOON_GLOSSY, profile.glossy), toonPDF(dir, n_i, profile, w));
 }
 
 [CudaDeviceExport] public func toonPDF(l: float3, n_i: float3, profile: ToonProfile, w: Weights) -> float {
@@ -3306,7 +3323,8 @@ public func closureWeight(offset: uint, k: uint) -> float {
         [ForceUnroll] for (var i: uint = 0u; i < 6u; i++) {
             if (lp[i] > 0.0f) {
                 // As metalGlossy; by fixed indices, which leave the arrays in registers
-                let glossy: bool = i == 0u && diffuseLobe(material) == LOBE_METAL;
+                let glossy: bool = (i == 0u && diffuseLobe(material) == LOBE_METAL)
+                    || (i == 4u && toonLobe(material) == LOBE_TOON_GLOSSY);
                 if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
                 let p: float = weight / total * lp[i];
                 if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
