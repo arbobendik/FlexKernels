@@ -2217,6 +2217,40 @@ static int shearedLights() {
     }
     return failed;
 }
+// FK #317: rough thin-walled glass at IOR 1.0 must match clear IOR 1.0 control and keep PT == BDPT
+static int thinIor1() {
+    int failed = 0;
+    const Camera saved_cam = camera;
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths, saved_p = paths;
+    W = H = 6, bounces = 4, light_bounces = 4, light_paths = 0, paths = 1, sky_w = sky_h = 0, environment_color = ZERO;
+    camera = {V(0, 0.5f, 2.0f), V(0.15f, 0, 0), V(0, 0.15f, 0), unit(V(0, -0.35f, -1.0f))};
+    Material floor_m = lambert(V(0.8f, 0.8f, 0.8f)), emit_m = lambert(ZERO, 12.0f);
+    double ctrl = 0, ctrl_se = 0;
+    for (int k : {0, 1, 2}) {
+        Material pane = glass(1.0f, V(0.64f, 0.64f, 0.64f));
+        pane.dispersion = -1.0f, pane.roughness = k == 0 ? 0.0f : 0.5f, pane.anisotropy = k == 2 ? 0.8f : 0.0f, pane.tangent = V(1, 0, 0);
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear();
+        offsets.push_back(0);
+        addQuad(0, V(-1.5f, -1.5f, -0.5f), V(1.5f, -1.5f, -0.5f), V(1.5f, 1.5f, -0.5f), V(-1.5f, 1.5f, -0.5f), floor_m, V(0, 0, 1));
+        addQuad(0, V(-1.5f, -1.5f, 0.3f), V(1.5f, -1.5f, 0.3f), V(1.5f, 1.5f, 0.3f), V(-1.5f, 1.5f, 0.3f), pane, V(0, 0, 1));
+        offsets.push_back(uint32_t(tris.size()));
+        addQuad(1, V(-0.6f, 0.8f, 0.9f), V(0.6f, 0.8f, 0.9f), V(0.6f, 1.5f, 0.9f), V(-0.6f, 1.5f, 0.9f), emit_m, V(0, 0, -1));
+        offsets.push_back(uint32_t(tris.size()));
+        for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+        offsets.pop_back();
+        buildLightTree();
+        start_center = ZERO, start_extent = 4, start_camera = camera.origin, bundle_dirs.clear();
+        const Image pt = render(0, 128), bd = render(1, 128);
+        const double pm = pt.whole[0].mean(), pe = pt.whole[0].se(), bm = bd.whole[0].mean(), be = bd.whole[0].se();
+        if (k == 0) ctrl = pm, ctrl_se = pe;
+        const double se_pb = hypot(pe, be), se_pc = hypot(pe, ctrl_se);
+        const char* tag = k == 0 ? "thin ior=1 clear" : k == 1 ? "thinRound ior=1" : "thinBrushed ior=1";
+        failed += line((std::string(tag) + " pt vs bdpt").c_str(), bm, se_pb, pm, pm > 0.05 && fabs(bm - pm) < 4 * se_pb + 0.01);
+        if (k > 0) failed += line((std::string(tag) + " pt vs clear").c_str(), pm, se_pc, ctrl, fabs(pm - ctrl) < 4 * se_pc + 0.01);
+    }
+    camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, paths = saved_p;
+    return failed;
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -2251,7 +2285,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
