@@ -1213,6 +1213,7 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     if (hairy && t.instance == 2) s.hair = V(0, 1, 0), s.geometry_offset = 0;
     s.coverage = t.coverage;
     if (relief && t.instance == 0) s.relief_n = t.n;
+    if (relief && hairy && t.instance == 2) s.relief_n = scaled(t.n, 2.0f * dotv(smooth, t.n)), s.groove = 0.5f;
     s.closure_offset = t.closure_offset, s.closure_count = t.closures;
     s.encloses = t.encloses, s.alone = t.alone, s.volume = t.volume, s.fills = t.fills;
     return s;
@@ -2367,6 +2368,44 @@ static int anisoReciprocity() {
     closure_materials = saved_mats, closure_weights = saved_weights, relief = saved_relief;
     return failed;
 }
+// FK #324: bdptLightSample must not add coat or relief bdptBounced terms on hair under point/ball lamps or sky
+static int hairBounced() {
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths, saved_p = paths;
+    const Camera saved_cam = camera;
+    const bool saved_hairy = hairy, saved_relief = relief;
+    int failed = 0;
+    struct HairCase { const char* name; float coat; bool rel; };
+    const HairCase CASES[] = {{"coat=0", 0.0f, false}, {"coat=0.25", 0.25f, false}, {"coat=1", 1.0f, false}, {"relief", 0.0f, true}};
+    const char* LIGHTS[] = {"point", "ball", "sky"};
+    W = H = 4, bounces = 2, light_bounces = 4, light_paths = 0, paths = 1;
+    for (const HairCase& hc : CASES) for (int lt = 0; lt < 3; lt++) {
+        buildScene('a');
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear();
+        hairy = true, relief = hc.rel;
+        Material m = lambert(V(0.9f, 0.7f, 0.5f));
+        if (hc.coat > 0) m.coat = hc.coat, m.coat_ior = 1.5f, m.coat_roughness = 0.2f, m.coat_tint = ONE;
+        addQuad(2, V(-2, -2, 0), V(2, -2, 0), V(2, 2, 0), V(-2, 2, 0), m, V(0, 0, 1));
+        if (hc.rel) for (Tri& t : tris) t.na = t.nb = t.nc = unit(V(0.5735764f, 0.0f, 0.8191520f));
+        offsets.push_back(uint32_t(tris.size()));
+        for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+        offsets.pop_back();
+        if (lt == 0) lamps.push_back({V(0.4f, 0.7f, 0.6f), ZERO, ZERO, 0, 0, V(9, 9, 9)});
+        else if (lt == 1) lamps.push_back({V(0.4f, 0.7f, 0.6f), ZERO, ZERO, 0.15f, 0, V(90, 90, 90)});
+        else { setSky(16, 8, ONE), sky_texels.assign(16 * 8, ONE), p_sky = 1, buildSkyCdf(); }
+        buildLightTree();
+        camera = Camera{V(0.4f, 0, 1.5f), V(0.15f, 0, 0), V(0, 0.15f, 0), unit(V(-0.4f, 0, -1.5f))};
+        start_center = ZERO, start_extent = 6, start_camera = camera.origin, bundle_dirs.clear();
+        const uint32_t hair_spp = lt == 2 ? 512u : 128u;
+        const Image pt = render(0, hair_spp), bd = render(1, hair_spp);
+        const double ref = pt.whole[0].mean(), got = bd.whole[0].mean(), se = hypot(pt.whole[0].se(), bd.whole[0].se());
+        char label[64];
+        snprintf(label, sizeof label, "hair %s %s", hc.name, LIGHTS[lt]);
+        failed += line(label, got, se, ref, ref > 0.01 && fabs(got - ref) < 4 * se + 0.008 * ref);
+    }
+    W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, paths = saved_p;
+    camera = saved_cam, hairy = saved_hairy, relief = saved_relief;
+    return failed;
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -2401,7 +2440,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
