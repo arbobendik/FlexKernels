@@ -242,30 +242,25 @@ struct BdptGroove { float4 sn_gr; float4 rn_off; }
     var covered: bool = false;
     let mixed: bool = isMixed(faced);
     if (coatUsed()) {
-        var material: Material = faced.material;
-        var total: float = 1.0f;
+        var material: Material = faced.material; var total: float = 1.0f;
         if (mixed) {
             let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
                 surfaceClosureRaw(faced), wavelength, faced.random_state);
-            material = picked.material;
-            total = picked.total;
+            material = picked.material; total = picked.total;
         }
         covered = total > 0.0f && coatCovers(material, faced.random_state);
         if (covered) {
             let to: Toward[2] = {Toward(out_dir, 1.0f, false, false, float3(0.0f)), Toward(out_dir, 0.0f, false, false, float3(0.0f))};
-            var c_lit: float3x3[2];
-            var coat_flags: uint;
+            var c_lit: float3x3[2]; var coat_flags: uint;
             coatOn(faced, material, in_dir, wavelength, uint2(0u), to, c_lit, coat_flags, false, 1u);
             f = c_lit[0] * total;
         }
     }
     if ((covered && !mixed) || (bdptRelief() && reliefStops(faced, out_dir))) return f;
     let refracted: bool = bdptCrosses(faced.geometry_n, in_dir, out_dir);
-    var terms: float3[6];
-    var pdfs: float[6];
+    var terms: float3[6]; var pdfs: float[6];
     if (mixed) {
-        var density: float;
-        var rough: bool;
+        var density: float; var rough: bool;
         mixLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureRaw(faced),
             wavelength, refracted, faced.random_state, terms, pdfs, density, rough);
     } else {
@@ -275,10 +270,16 @@ struct BdptGroove { float4 sn_gr; float4 rn_off; }
         for (var i: uint = 0u; i < 6u; i++) terms[i] *= pdfs[i];
         metalGlossy(faced.material, terms, pdfs);
     }
-    for (var i: uint = 0u; i < 6u; i++) {
-        if (pdfs[i] > 0.0f) f[bdptSlotKind(i, refracted)] += terms[i];
-    }
+    for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) f[bdptSlotKind(i, refracted)] += terms[i];
     return f;
+}
+
+[ForceInline] func bdptHalfBsdf(in_dir: float3, out_dir: float3, n: float3, n_i: float3, HELD material: Material,
+    eta: float2, refracted: bool, out throughputs: float3[6], out pdfs: float[6]) {
+    let h: float3 = select(reflectedHalf(in_dir, out_dir),
+        crossedHalf(- in_dir, out_dir, n_i, eta.x, eta.y, material), refracted);
+    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, facetsAt(in_dir, n_i, h, material), 0u,
+        throughputs, pdfs);
 }
 
 // A material's MIS densities toward out_dir by the kind of bounce: its lobes' with the pair's own half vector as the
@@ -299,8 +300,7 @@ struct BdptGroove { float4 sn_gr; float4 rn_off; }
         let own_groove: bool = ior > 1.0f && dot(material.coat_normal, material.coat_normal) > 0.0f && dot(over, over) < 4.0f * (1.0f - BIAS);
         let sides: uint = select(1u, 2u, own_groove);
         var lobes: float3 = float3(0.0f);
-        var throughputs: float3[6];
-        var pdfs: float[6];
+        var throughputs: float3[6]; var pdfs: float[6];
         if (!in_glass) for (var s: uint = 0u; s < sides; s++) {
             let n_c: float3 = select(n_c0, over - n_c0, s == 1u);
             lobes.y += select(1.0f, 0.5f, own_groove) * material.coat
@@ -348,8 +348,7 @@ struct BdptGroove { float4 sn_gr; float4 rn_off; }
                     let n_out_air: float3 = n_air * select(1.0f, -1.0f, flip_out);
                     if (dot(y, y) == 0.0f || (coat_out && !(dot(n_out_air, y) > 0.0f))) continue;
                     let flux: float = select(1.0f, coatFlux(n_out_air, ior, y, out_dir), coat_out);
-                    let h_xy: float3 = select(reflectedHalf(x, y), crossedHalf(- x, y, n_i, eta_b.x, eta_b.y, mat_b), refracted);
-                    BSDF(x, y, n, mat_b, eta_b.x, eta_b.y, refracted, facetsAt(x, n_i, h_xy, mat_b), 0u, throughputs, pdfs);
+                    bdptHalfBsdf(x, y, n, n_i, mat_b, eta_b, refracted, throughputs, pdfs);
                     metalGlossy(mat_b, throughputs, pdfs);
                     for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) lobes[bdptSlotKind(i, refracted)] += share_s * pdfs[i] * flux;
                 }
@@ -357,18 +356,13 @@ struct BdptGroove { float4 sn_gr; float4 rn_off; }
         }
         return max(lobes, float3(BDPT_LEAST_DENSITY));
     }
-    let h: float3 = select(reflectedHalf(in_dir, out_dir), crossedHalf(- in_dir, out_dir, n_i, eta.x, eta.y, material),
-        refracted);
     // Rough glass's facets stand by one number at every vertex, alike for all strategies
-    var throughputs: float3[6];
-    var pdfs: float[6];
-    BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted, facetsAt(in_dir, n_i, h, material), 0u, throughputs, pdfs);
+    var throughputs: float3[6]; var pdfs: float[6];
+    bdptHalfBsdf(in_dir, out_dir, n, n_i, material, eta, refracted, throughputs, pdfs);
     let aiming: bool = scene.aimUsed() && aim.w > 0.0f && !refracted && dot(aim.xyz, n) * dot(n, - in_dir) > 0.0f;
     if (aiming) for (var i: uint = 0u; i < 6u; i++) if (pdfs[i] > 0.0f) throughputs[i] *= pdfs[i];
     metalGlossy(material, throughputs, pdfs);
-    var density: float3 = float3(0.0f);
-    var all: float = 0.0f;
-    var kind_f: float3 = float3(0.0f);
+    var density: float3 = float3(0.0f); var kind_f: float3 = float3(0.0f); var all: float = 0.0f;
     for (var i: uint = 0u; i < 6u; i++) {
         if (pdfs[i] > 0.0f) {
             let k: uint = bdptSlotKind(i, refracted);
@@ -1148,28 +1142,20 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         !(sampled.pdf > 0.0f), bounceKind(sampled.lobe, sampled.lobe == LOBE_DIFFUSE && refracted) / 6u);
     if (coated) {
         let own: bool = dot(material.coat_normal, material.coat_normal) > 0.0f;
+        let flip: bool = (coat_flags & 4u) != 0u;
         if (bdptRelief() && !own && surfaceGroove(camera) != 0.0f) {
-            var faced_c: Surface = surface;
-            facingRay(faced_c, - o);
-            var G_c: float3;
-            var shown_c: float;
-            if (reliefShown(faced_c, - o, G_c, shown_c, true) && dot(G_c, G_c) < 4.0f * (1.0f - BIAS)) {
-                let s_out: bool = other != ((coat_flags & 4u) != 0u);
-                reweigh *= 2.0f * bdptCoatWall(shown_c, s_out);
-            }
-        } else if (own && sampled.lobe != LOBE_SHEEN_VELVET) {
-            let thick: bool = material.transmission > 0.0f && !isThin(material);
-            let cam_in: bool = thick && dot(- o, surface.geometry_n) > 0.0f;
-            if (!cam_in) {
-                let g_c: float3 = facing(bdptLift(camera), o);
-                let n_c: float3 = facing(normalize(material.coat_normal), g_c);
-                let over: float3 = 2.0f * dot(n_c, g_c) * g_c;
-                if (dot(over, over) < 4.0f * (1.0f - BIAS)) {
-                    let go: float = dot(over, o);
-                    let w_c: float = select(0.0f, bdptCoatWall(2.0f * dot(n_c, o) / go, (coat_flags & 4u) != 0u), go > 0.0f);
-                    reweigh *= 2.0f * w_c;
-                }
-            }
+            var faced_c: Surface = surface; facingRay(faced_c, - o);
+            var G_c: float3; var shown_c: float;
+            if (reliefShown(faced_c, - o, G_c, shown_c, true) && dot(G_c, G_c) < 4.0f * (1.0f - BIAS))
+                reweigh *= 2.0f * bdptCoatWall(shown_c, other != flip);
+        } else if (own && sampled.lobe != LOBE_SHEEN_VELVET
+            && !(material.transmission > 0.0f && !isThin(material) && dot(- o, surface.geometry_n) > 0.0f)) {
+            let g_c: float3 = facing(bdptLift(camera), o);
+            let n_c: float3 = facing(normalize(material.coat_normal), g_c);
+            let over: float3 = 2.0f * dot(n_c, g_c) * g_c;
+            let go: float = dot(over, o);
+            if (dot(over, over) < 4.0f * (1.0f - BIAS))
+                reweigh *= select(0.0f, 2.0f * bdptCoatWall(2.0f * dot(n_c, o) / go, flip), go > 0.0f);
         }
     }
     if (!(sampled.pdf > 0.0f) || coated) {
