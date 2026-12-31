@@ -2121,19 +2121,28 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     return ray;
 }
 // Sheen over a ray leaving a coat: true if scattered back down into it
+[ForceInline] func sheenPick(sheen: float3, albedo: float, out pass: float3) -> float {
+    let s: float3 = max(sheen, float3(0.0f));
+    pass = saturate(1.0f - s * albedo);
+    let p_raw: float = rgb_to_greyscale(s) * albedo;
+    let p_pass: float = rgb_to_greyscale(pass);
+    return select(select(p_raw, p_raw / max(p_raw + p_pass, LEAST_NORMAL),
+        p_raw >= 1.0f - BIAS || any(s > float3(1.0f))), 1.0f, p_raw > 0.0f && !(p_pass > 0.0f));
+}
 [ForceInline] func sheenBack(inout ray: SampleBSDF, m_s: float3, material: Material, state: uint) -> bool {
     let sp: SheenProfile = sheenProfile(ray.unit_direction, m_s, material);
-    let p: float = min(rgb_to_greyscale(material.sheen) * sp.albedo, 1.0f);
+    var pass: float3;
+    let p: float = sheenPick(material.sheen, sp.albedo, pass);
     if (pcg(stream(state, STREAM_COAT + 8u)).value < p) {
         var sw: Weights = {};
-        sw.sheen = material.sheen * sp.most;
+        sw.sheen = max(material.sheen, float3(0.0f)) * sp.most;
         sw.p_sheen_velvet = max(p, LEAST_NORMAL);
         let back: SampleBSDF = sheenVelvetSample(ray.unit_direction, m_s, dot(m_s, ray.unit_direction), material, sw, stream(state, STREAM_COAT + 9u));
         ray.unit_direction = negate(back.unit_direction);
         ray.throughput *= back.throughput;
         return true;
     }
-    ray.throughput *= (1.0f - material.sheen * sp.albedo) / max(1.0f - p, LEAST_NORMAL);
+    ray.throughput *= pass / max(1.0f - p, LEAST_NORMAL);
     return false;
 }
 // Drawn-crossing walk between air (n=1), optional sheen, coat dielectric (n=ior, tint^(1/(2 |n_t.d|)) per crossing), and bare base:
@@ -2196,9 +2205,10 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 above_sheen = false;
                 let w: float3 = negate(ray.unit_direction);
                 let sp: SheenProfile = sheenProfile(w, m_s, material);
-                let p_s: float = min(rgb_to_greyscale(material.sheen) * sp.albedo, 1.0f);
+                var s_pass: float3;
+                let p_s: float = sheenPick(material.sheen, sp.albedo, s_pass);
                 var sw: Weights = {};
-                sw.sheen = material.sheen * sp.most;
+                sw.sheen = max(material.sheen, float3(0.0f)) * sp.most;
                 sw.p_sheen_velvet = max(p_s, LEAST_NORMAL);
                 let s_kind: uint = select(BOUNCE_DIFFUSE, BOUNCE_TRANSMISSION, back);
                 BDPT_ONLY(if (mode == 0u || select(multi, !multi, mode == 1u)))
@@ -2235,7 +2245,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                     above_sheen = sheened;
                     continue;
                 }
-                ray.throughput *= (1.0f - material.sheen * sp.albedo) / max(1.0f - p_s, LEAST_NORMAL);
+                ray.throughput *= s_pass / max(1.0f - p_s, LEAST_NORMAL);
             }
             var to_c: Toward[2] = to;
             [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) if (!own && reliefAhead(m, G, height, to_c[k].l) > 0.0f) to_c[k].density = 0.0f;
