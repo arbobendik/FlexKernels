@@ -2260,7 +2260,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 medium.extinction, counts, t, surface_aim);
             pending = true;
         }
-        let at_caster: bool = scene.manifoldUsed() && scene.isManifoldCaster(hit);
+        let at_caster: bool = scene.manifoldUsed() && scene.isManifoldCaster(hit) && manifoldEligible(joining.surface.material);
         let mixed: bool = fullTarget() && surfaceClosureCount(joining.surface) >= 2u;
         var solved: bool = scene.manifoldUsed() && !at_caster && total > 0.0f && t + 2u <= last && dvcm == 0.0f;
         for (var i: uint = 0u; i < reach && solved; i++) solved = dvc[i] == 0.0f;

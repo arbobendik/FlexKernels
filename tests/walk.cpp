@@ -2490,6 +2490,34 @@ static void thinGlass(int& failed) {
         printf("manifold host left.distance >= 1e-4 skip: %ld drops / %ld checks%s\n", host_skip_drops, host_skip_checks, ok ? "" : "  FAILED");
         host_skip = false;
     }
+    // FK #319: SMS must exclude thin-walled, anisotropic rough, and coated casters consistently (zero SMS bias, PT == SMS)
+    {
+        sun = false, lamp_pos = V(0.10f, 0.0f, 0.7f), lamp_radius = 0.12f, lamp_glow = 20.0f, lamp_sampled = true;
+        map_amp = map_freq = 0, bounces = 5;
+        struct GuardCase { const char* name; float disp, rough, aniso, coat; };
+        const GuardCase CASES[] = {
+            {"thin-walled glass", -1.0f, 0.0f, 0.0f, 0.0f},
+            {"anisotropic rough glass", 0.0f, 0.2f, 0.9f, 0.0f},
+            {"coated glass", 0.0f, 0.0f, 0.0f, 1.0f},
+        };
+        for (const GuardCase& gc : CASES) {
+            buildWalls(1, 6, 4, 0.25f, 0.01f, 0.0f, gc.disp < 0 ? 1.5f : 0.0f);
+            if (gc.disp < 0) mesh.resize(mesh.size() / 2); // Single-sheet thin caster
+            mesh_mat = dielectric(1.5f);
+            mesh_mat.dispersion = gc.disp, mesh_mat.roughness = gc.rough, mesh_mat.anisotropy = gc.aniso, mesh_mat.tangent = V(1, 0, 0);
+            mesh_mat.coat = gc.coat, mesh_mat.coat_roughness = 0.1f, mesh_mat.coat_ior = 1.5f, mesh_mat.coat_tint = V(0.2f, 0.2f, 0.2f);
+            double pm, pse, psd, sm, sse, ssd;
+            manifold_on = false; runRay(V(0, 0, 0.05f), V(0, 0, -1), 1 << 14, pm, pse, psd, 1u << 26);
+            caster_draws = caster_draws_max = sms_lit = 0;
+            manifold_on = true; runRay(V(0, 0, 0.05f), V(0, 0, -1), 1 << 14, sm, sse, ssd, 1u << 26);
+            const double z = fabs(sm - pm) / fmax(hypot(sse, pse), 1e-12);
+            const bool ok = pm > 0.05 && sm == pm;
+            failed += !ok;
+            printf("manifold guard %s: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f)%s\n",
+                gc.name, pm, pse, sm, sse, z, ok ? "" : "  FAILED");
+        }
+        mesh_mat = dielectric(1.5f);
+    }
     lamp_pos = LAMP, lamp_radius = lamp_glow = 0, lamp_sampled = false, map_amp = map_freq = 0;
     sun_pos = SUN, sun_intensity = 1e8f, sun_rad = 50, cdf = true, bounces = 8;
     scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
