@@ -17,6 +17,8 @@ implementing pathtracer;
 // strategies sampling a path sum to 1; the throughputs divide by the densities that sampled them
 // The camera's density is the whole image's (pbrt-v3), one light subpath per camera sample: no light subpath count in
 // any weight; the direct view of an emitter (s = 0, t = 2) weighs 1 as the path tracer's glow, s = 1 with t = 1 none
+// Full BDPT does not support per-ray-kind visibility (veiledUsed: hosts fall back to PT); bdptLightSample still
+// unpacks lightVeils defensively so sampleLightTree's veil bits never corrupt delta light densities or leak veiled lights
 
 // Light subpath vertices kept for connections, y_1 .. y_BDPT_VERTICES, one per bounce of the longest path
 static const uint BDPT_VERTICES = LAST_VERTEX + 1u;
@@ -1584,15 +1586,19 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
 // The light tree's sample at a camera vertex by the path tracer's own weight, and the sky's sample's BSDF over its
 // density alike
 [noinline] func bdptWalked<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, in_dir: float3, HELD light: TreeSample,
-    wavelength: float, competing: bool) -> float3 {
+    wavelength: float, competing: bool, hidden: uint = 0u) -> float3 {
     if (medium) {
+        if ((hidden & 8u) != 0u) return float3(0.0f);
         let phase: float = phaseHG(g, dot(in_dir, light.dir));
         var pdf: float = phase;
         if (scene.aimUsed()) pdf = aimedPdf(scene, bdptAimAt(surface), phase, light.dir);
         return light.radiance * phase * powerHeuristic(light.density, select(0.0f, pdf, competing
             && light.density > 0.0f));
     }
-    if (bdptHairy(scene, surface)) return hairLight(scene, surface, in_dir, light, competing);
+    if (bdptHairy(scene, surface)) {
+        if ((hidden & 2u) != 0u) return float3(0.0f);
+        return hairLight(scene, surface, in_dir, light, competing);
+    }
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
     let facets: Facets = pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength);
@@ -1600,7 +1606,7 @@ func bdptHair<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: f
     var pdfs: float[6];
     return towardLobes(false, bdptRelief(), bdptRelief(), false, in_dir, light.dir, faced, wavelength, eta,
         dot(faced.geometry_n, - in_dir) * dot(faced.geometry_n, light.dir) <= 0.0f, facets, light.density,
-        competing, 6u, 0u, terms, pdfs) * light.radiance;
+        competing, 6u, hidden, terms, pdfs) * light.radiance;
 }
 [noinline] func bdptWalkedSky<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, dir: float3, pdf: float, wavelength: float,
     is_inside: bool, competing: bool, depth: uint) -> float3 {
@@ -1630,8 +1636,10 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
     var crossing: ShadowContext = context;
     if (passing) crossing.lobe |= LOBE_PASSING;
     // The light tree's sample
-    let light: TreeSample = sampleLightTree(scene, p, select(nee.smooth_n, float3(0.0f), medium),
+    var light: TreeSample = sampleLightTree(scene, p, select(nee.smooth_n, float3(0.0f), medium),
         select(nee.geometry_n, float3(0.0f), medium), nee.offset, nee.sided, address, crossing, false);
+    var hidden: uint = 0u;
+    if (scene.veiledUsed()) hidden = lightVeils(scene, light);
     if (scene.shadowsApart() && any(light.radiance > float3(0.0f))) {
         // Whole past what shadow rays pass by and paths meet, as the path tracer's (metBy)
         var met: uint = 0u;
@@ -1643,17 +1651,26 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
             met = metBy(scene, Ray(start, light.dir), shadowLength(light.emitter_point - start), !medium && !hair,
                 left, light.emitter);
         }
-        color = select(1.0f, -1.0f, passing) * beta * bdptWalked(scene, surface, medium, g, in_dir, light, hero, competing && met == 0u)
-            * bdptStrategy(select(0.0f, 1.0f, met < MET_GLOW), 2u);
+        color = select(1.0f, -1.0f, passing) * beta * bdptWalked(scene, surface, medium, g, in_dir, light, hero,
+            competing && met == 0u, hidden) * bdptStrategy(select(0.0f, 1.0f, met < MET_GLOW), 2u);
     }
     if (weighed && any(light.radiance > float3(0.0f))) {
         var f: float3x3;
         if (hair) f = bdptHair(scene, surface, in_dir, light.dir, forward);
         else f = bdptVertexTerms(surface, medium, g, in_dir, light.dir, hero);
+        if (scene.veiledUsed() && hidden != 0u) {
+            if (medium) {
+                if ((hidden & 8u) != 0u) f[0] = float3(0.0f);
+            } else {
+                for (var k: uint = 0u; k < 3u; k++) if (((hidden >> k) & 1u) != 0u) f[k] = float3(0.0f);
+            }
+        }
+        let onward_ok: bool = roughGlassUsed() && !medium && !hair && (!scene.veiledUsed()
+            || ((hidden >> select(1u, 2u, dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, light.dir) <= 0.0f)) & 1u) == 0u);
         if (!(light.density > 0.0f)) {
             // A point light of no radius, no other strategy reaching it
             color += beta * (f[0] + f[1] + f[2]) * light.radiance * bdptStrategy(1.0f, 2u);
-            if (roughGlassUsed() && !medium && !hair) color += beta * bdptOnward(surface, in_dir, light.dir, hero, 0.0f)
+            if (onward_ok) color += beta * bdptOnward(surface, in_dir, light.dir, hero, 0.0f)
                 * light.radiance * bdptStrategy(1.0f, 2u);
         } else {
             let l: float3 = normalize(light.emitter_point - p);
@@ -1674,12 +1691,12 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                     color += beta * f[k] * light.radiance
                         * bdptStrategy(1.0f / (bdptMis(forward[k] / direct) + 1.0f + w_camera), 2u);
                 }
-                if (roughGlassUsed() && !medium && !hair) color += beta * bdptOnward(surface, in_dir, light.dir, hero,
-                    direct) * light.radiance * bdptStrategy(1.0f, 2u);
+                if (onward_ok) color += beta * bdptOnward(surface, in_dir, light.dir, hero, direct)
+                    * light.radiance * bdptStrategy(1.0f, 2u);
             }
         }
-        if ((bdptRelief() || coatUsed()) && !medium && !hair) color += beta * bdptBounced(surface, in_dir, light.dir, hero, light.density)
-            * light.radiance * bdptStrategy(1.0f, 2u);
+        if ((bdptRelief() || coatUsed()) && !medium && !hair) color += beta * bdptBounced(surface, in_dir, light.dir, hero,
+            light.density, hidden) * light.radiance * bdptStrategy(1.0f, 2u);
     }
     // The sky's sample by its CDF, the path tracer's at a surface
     if (environmentMapped(scene) && (scene.fogSkyUsed() || weighed || !medium)) {
