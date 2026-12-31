@@ -1264,6 +1264,24 @@ static const float TIR_GL4_W[4] = {0.1739274226f, 0.3260725774f, 0.3260725774f, 
     }
     return max(mean, float3(0.0f));
 }
+// Cosine mean of what a gloss leaves, 2 * integral_0^1 mu * (1 - glossReturn(r, a, mu)) dmu, over LAYER_NODES[4],
+// blended from 1 - glossMean over r in (0.43, 0.46] so r <= 0.43 stays continuous with the fast rational fit
+func glossLeaveMean(r: float, even: float2) -> float {
+    var mean: float = 0.0f;
+    let aniso: bool = even.x != even.y;
+    for (var i: uint = 0u; i < 4u; i++) {
+        let node: float = LAYER_NODES[i];
+        var ret: float = glossReturn(r, even.x, node).x;
+        if (aniso) ret = 0.5f * (ret + glossReturn(r, even.y, node).x);
+        mean += LAYER_WEIGHTS[i] * (1.0f - ret);
+    }
+    if (r < 0.46f) {
+        var fit: float = glossMean(r, even.x);
+        if (aniso) fit = 0.5f * (fit + glossMean(r, even.y));
+        mean = lerp(1.0f - fit, mean, saturate((r - 0.43f) * (1.0f / 0.03f)));
+    }
+    return max(mean, BIAS);
+}
 // (1 - glossReturn) / (1 - glossMean) of a round gloss alone, in two divisions for their nine, by each quotient's own two terms:
 // c^2 = m^2 + bent / width
 // Fresnel's by cos_t = p / (1 + r), p^2 = 4 r + (1 - r)^2 c^2: F = (s.x^2 t.y^2 + t.x^2 s.y^2) / (2 s.y^2 t.y^2),
@@ -1297,7 +1315,11 @@ static const float TIR_GL4_W[4] = {0.1739274226f, 0.3260725774f, 0.3260725774f, 
 [ForceInline] func safeLayerRatio(num: float3, den: float3) -> float3 {
     return select(float3(0.0f), num / max(den, float3(BIAS)), den > float3(BIAS));
 }
-[ForceInline] func layersLight(HELD w: Weights, l: float3, n_i: float3, mu: float, HELD material: Material) -> float3 {
+// (1 - glossReturn) / glossLeaveMean of a round gloss alone for high IOR (r > 0.43)
+[noinline] func layersLight(r: float, alpha: float, mu: float) -> float {
+    return (1.0f - glossReturn(r, alpha, mu).x) / glossLeaveMean(r, float2(alpha));
+}
+[ForceInline] func layersLightOf(HELD w: Weights, l: float3, n_i: float3, mu: float, HELD material: Material) -> float3 {
     let r: float = max(w.gloss, 0.0f);
     let layered: bool = sheenUsed() && any(w.mean > float3(0.0f));
     let alpha: float = material.roughness * material.roughness;
@@ -1307,6 +1329,7 @@ static const float TIR_GL4_W[4] = {0.1739274226f, 0.3260725774f, 0.3260725774f, 
             let gr: float = glossR(material, 1.0f, q);
             return float3(glossTirLeave(gr, q, alpha, mu).x / glossTirMean(gr, q, alpha));
         }
+        if (r > 0.43f) return float3(layersLight(r, alpha, mu));
         return float3(glossLight(r, alpha, mu));
     }
     return layersLightSlow(w, l, n_i, mu, coldCopy(material));
@@ -1317,12 +1340,16 @@ static const float TIR_GL4_W[4] = {0.1739274226f, 0.3260725774f, 0.3260725774f, 
     if (layered && !(r > 0.0f) && !(w.gloss < 0.0f)) return safeLayerRatio(w.over, w.mean);
     let alpha: float = material.roughness * material.roughness;
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
-    if (!layered && !(w.gloss >= 1.0f) && !(frame.alphas.x > 0.0f)) return float3(glossLight(r, alpha, mu));
+    if (!layered && !(w.gloss >= 1.0f) && !(frame.alphas.x > 0.0f)) {
+        if (r > 0.43f) return float3(layersLight(r, alpha, mu));
+        return float3(glossLight(r, alpha, mu));
+    }
     if (!layered && !(w.gloss >= 1.0f)) {
         let local: float3 = anisotropicLocal(l, frame.tangent, n_i);
         let even: float2 = evenAlphas(frame, alpha);
-        return float3((1.0f - glossAnisoReturn(local, frame.alphas, r))
-            / (1.0f - 0.5f * (glossMean(r, even.x) + glossMean(r, even.y))));
+        let left: float = 1.0f - glossAnisoReturn(local, frame.alphas, r);
+        if (r > 0.43f) return float3(left / glossLeaveMean(r, even));
+        return float3(left / (1.0f - 0.5f * (glossMean(r, even.x) + glossMean(r, even.y))));
     }
     var toward: float = alpha;
     if (frame.alphas.x > 0.0f) {
@@ -1335,7 +1362,9 @@ static const float TIR_GL4_W[4] = {0.1739274226f, 0.3260725774f, 0.3260725774f, 
         let q: float = w.gloss - 1.0f;
         let gr: float = glossR(material, 1.0f, q);
         let even: float2 = evenAlphas(frame, alpha);
-        return float3(glossTirLeave(gr, q, toward, mu).x / (0.5f * (glossTirMean(gr, q, even.x) + glossTirMean(gr, q, even.y))));
+        var tir_mean: float = glossTirMean(gr, q, even.x);
+        if (even.x != even.y) tir_mean = 0.5f * (tir_mean + glossTirMean(gr, q, even.y));
+        return float3(glossTirLeave(gr, q, toward, mu).x / tir_mean);
     }
     let row: SheenRow = sheenRow(material);
     if (w.gloss < 0.0f) return safeLayerRatio(sheenPass(mu, row, material), layersMean(0.0f, n_i, material));
@@ -1748,7 +1777,7 @@ func lobeWeightsSide(in_dir: float3, v: float3, n_i: float3, facets: Facets,
     if ((!through || behind) && material.metallic < 1.0f && (w.gloss > 0.0f || layered_mean)) {
         var at_l: Weights = w;
         if (behind && layered_mean) at_l.over = sheenPass(abs(dot(n_i, l)), sheenRow(material), material);
-        f *= layersLight(at_l, l, n_i, abs(dot(n_i, l)), material);
+        f *= layersLightOf(at_l, l, n_i, abs(dot(n_i, l)), material);
     }
 #ifdef FK_TOON
     // Rough: * its BSDF over Lambert's, in front
@@ -1757,7 +1786,7 @@ func lobeWeightsSide(in_dir: float3, v: float3, n_i: float3, facets: Facets,
         if (w.gloss > 0.0f || layered_mean) {
             var straight: Weights = w;
             if (layered_mean) straight.over = sheenPass(1.0f, sheenRow(material), material);
-            uneven = layersLight(straight, n_i, n_i, 1.0f, material) - 1.0f;
+            uneven = layersLightOf(straight, n_i, n_i, 1.0f, material) - 1.0f;
         }
         f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
     }
