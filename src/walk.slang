@@ -483,6 +483,25 @@ EMPTY(public, Reservoir, emptyReservoir, "Reservoir{}")
 func arrivalLobe(b: uint, prev_lobe: uint) -> uint {
     return select(LOBE_NONE, lobeRead(prev_lobe), b > 0u);
 }
+// The path tracer's limits of bounces by kind, the transparent's T - 1 (T = 0 as 1): it scatters at a vertex as the
+// kinds of the lobes sampled at the vertices before it allow, the last scattering vertex, next to the light, by every
+// lobe. A path's kinds labelling its vertices but the last scattering one, and its transparent passes on every edge but
+// the last, the light's, are within the limits for every strategy sampling it or for none
+[ForceInline] func bounceLimitsOf<S: IScene>(scene: S) -> uint {
+    let limits: uint = scene.bounceLimits();
+    return limits - select(0u, 1u << BOUNCE_TRANSPARENT, extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u);
+}
+[ForceInline] func isWideLobe(lobe: uint) -> bool {
+    return lobe == LOBE_DIFFUSE || lobe == LOBE_SHEEN_VELVET || lobe == LOBE_TOON || lobe == LOBE_METAL;
+}
+[ForceInline] func isMixed(HELD surface: Surface) -> bool { return fullTarget() && surfaceClosureCount(surface) >= 2u; }
+[ForceInline] func isHairy<S: IScene>(scene: S, HELD surface: Surface) -> bool {
+    return scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
+}
+#ifndef FK_HELD
+#define isMixed(s) (fullTarget() && surfaceClosureCount(s) >= 2u)
+#define isHairy(scene, s) ((scene).hairUsed() && dot(surfaceHair(s), surfaceHair(s)) > 0.0f)
+#endif
 
 // A volume alone's face: the second slot alone, leaving into the volume alone around it
 func mediumSides<S: IScene>(scene: S, HELD surface: Surface, n: float3, medium: Medium, filling: uint2, dir: float3,
@@ -1798,7 +1817,7 @@ func hairLight<S: IScene>(scene: S, HELD surface: Surface, in_dir: float3, HELD 
 // => w_k * p / (1 + (s * p / density)^2) a lamp's, w_k * p / (density + s * p) = W * p / (density / s + p) a sky's
 func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavelength: float, eta: float2, refracted: bool,
     HELD facets: Facets, density: float, competing: bool, sky: bool) -> float3 {
-    let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
+    let mixed: bool = isMixed(surface);
     let offset: uint = surfaceClosureOffset(surface);
     let count: uint = select(1u, surfaceClosureCount(surface), mixed);
     var total: float = 1.0f;
@@ -1909,7 +1928,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
 [noinline] func reliefOn(HELD_WGSL_SURF surface: Surface, first: SampleBSDF, wavelength: float, inout to: Toward[2],
     hidden: uint2) -> SampleBSDF {
     var G: float3 = surfaceRelief(surface);
-    let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
+    let mixed: bool = isMixed(surface);
     let glass: bool = surface.material.transmission > 0.0f;
     var ray: SampleBSDF = first;
     var m: float3 = surface.smooth_n;
@@ -2285,7 +2304,7 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
         terms = {};
         pdfs = {};
     } else {
-        let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
+        let mixed: bool = isMixed(surface);
         var mix_density: float = 0.0f;
         var rough: bool;
         if (mixed) {
@@ -4036,10 +4055,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var counts: uint = 0u;
     var manifold_state: uint = 0u;
     var trail: ManifoldTrail = {}; // Of a chain manifold_state counts
-    var limits: uint = scene.bounceLimits();
-    if (extractBits(limits, BOUNCE_TRANSPARENT, 5u) > 0u) {
-        limits -= 1u << BOUNCE_TRANSPARENT;
-    }
+    let limits: uint = bounceLimitsOf(scene);
     // A traced segment through its medium is still to cross, starting with the camera's
     var segment_pending: bool = fullTarget();
     var straight: bool = false;
@@ -4274,13 +4290,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
         }
         var material: Material = surface.material;
-        let hair: bool = scene.hairUsed() && dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f;
+        let hair: bool = isHairy(scene, surface);
         // Light sampled all around: hair, translucent surfaces and transmitting surfaces
         let sided: bool = hair || isTranslucent(material) || material.transmission > 0.0f;
         // The vertex's eta and facets, drawn once for its light, its sky and its bounce; hair's facets for its sky
         // alone
         var eta: float2 = wavelengthEta(material, n_dot_v, wavelength); // A mix's: its picked closure's for its bounce
-        let mixed: bool = fullTarget() && surfaceClosureCount(surface) >= 2u;
+        let mixed: bool = isMixed(surface);
         // Within the bounces: light and a bounce; past them: emission and passes through IOR 1; past those: emission
         let live: bool = b <= last_b && withinLimits(counts, limits);
         let passing: bool = !live && b < LAST_VERTEX + spared
@@ -4684,8 +4700,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             // Delta lobes have no competing light sample, straight transmission keeps the preceding vertex's weights
             // Diffuse, sheen and toon lobes are never delta
-            let spread_out: bool = lobe_index == LOBE_DIFFUSE || lobe_index == LOBE_SHEEN_VELVET
-                || lobe_index == LOBE_TOON || lobe_index == LOBE_METAL;
+            let spread_out: bool = isWideLobe(lobe_index);
             let roughness: float = select(material.roughness, material.coat_roughness, lobe_index == LOBE_COAT);
             // Off a groove's sides by the last of them alone
             let delta: bool = select(!hair && !spread_out && (roughness == 0.0f
