@@ -1072,7 +1072,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
         float gone), "traverseInstanceBVH($0, $1, $2, $4)", "fcptTraverseInstanceBVH($0, $1, $2, $3, $4, $5, $6, $7)") \
     /* Whether some object is hidden from a kind of ray (bounceKind's), which traverseInstanceBVH then passes; what such */ \
     /* objects, their media too, let through of a vertex's shadow ray, of its lobe and depth, up to l; and a light */ \
-    /* sample's ray to the sky for a lobe: past what is hidden from its kind, for a diffuse one from shadow rays */ \
+    /* sample's ray to the sky for a lobe: past what is hidden from its kind, for a diffuse one from shadow rays; */ \
+    /* full BDPT does not support veiledUsed (hosts fall back to the unidirectional path tracer) */ \
     XB(bool, veiledUsed, (), false, "fcptVeiledUsed()") \
     /* Whether any surface has a bump or a normal map (Surface's relief_n) */ \
     XB(bool, reliefUsed, (), reliefFeature(), "fcptReliefUsed()") \
