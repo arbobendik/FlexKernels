@@ -29,8 +29,9 @@
 // its lamp, past a clear body, its image known; F a flat matte sheet of 1 along no axis, 1e-4 below a tinted pane under
 // an even sky, lifted by its corners; Y a matte plate below a rectangle lying in a tilted black ceiling of edge 100,
 // met in single precision; Z a plate below a clear pane and right above that a soft lamp, its image known; 0 a's walls
-// with bumps of 35 degrees, one glossy, one clear coated, and a lamp without size; 5 a's box open to a sky
-// dimmer by the clear panes on the way to it, two of them before the camera; 6 two spot lamps and a soft one.
+// with bumps of 35 degrees, glossy, glass, a translucent leaf, and a lamp without size; 5 a's box open to a sky
+// dimmer by the clear panes on the way to it, two of them before the camera; 6 two spot lamps and a soft one;
+// , two blocks of coated thick glass (IOR 1.5 under coat IOR 2.0, smooth and rough coat).
 // Each frame renders every pixel once by pt_initial_hook (restir_initial with ReSTIR off, the walk through
 // walkCallable) or bdpt_hook at paths() samples per pixel; a pixel's frame value is its addColor plus the splats
 // landing on it, so that per pixel, per 4 x 4 block and over the image the frames give means and standard errors,
@@ -334,6 +335,11 @@ static void buildScene(char id) {
         }
         addQuad(0, V(-1, -1, -1), V(-1, 1, -1), V(-1, 1, 1), V(-1, -1, 1), red, V(1, 0, 0));    // Left
         addQuad(0, V(1, -1, -1), V(1, 1, -1), V(1, 1, 1), V(1, -1, 1), green, V(-1, 0, 0));     // Right
+        if (id == '0') {
+            Material leaf = lambert(V(0.2f, 0.2f, 0.2f));
+            leaf.translucent = V(0.6f, 0.6f, 0.6f);
+            addQuad(0, V(-0.6f, -0.5f, 0.1f), V(0.6f, -0.5f, 0.1f), V(0.6f, 0.5f, 0.1f), V(-0.6f, 0.5f, 0.1f), leaf, V(0, 0, 1));
+        }
         const float side = id == 'd' ? 0.05f : 0.5f, emits = id == 'd' ? 1500 : 15, s = side / 2, y = 0.995f;
         if (!open && id != 's' && id != 'y' && id != '8' && id != '4' && id != '&' && id != '@')
             addQuad(1, V(-s, y, -s), V(s, y, -s), V(s, y, s), V(-s, y, s), lambert(ZERO, emits), V(0, -1, 0));
@@ -709,7 +715,7 @@ static void buildScene(char id) {
                 const V along = unit(fabsf(t.n.y) > 0.5f ? V(1, 0, 0.6f) : crossv(t.n, V(0.4f, 1, 0)));
                 t.na = t.nb = t.nc = scaled(t.n, 0.8191520f) + scaled(along, t.local % 2 ? 0.5735764f : -0.5735764f);
                 if (fabsf(t.n.x) > 0.5f) t.m.ior = 1.5f, t.m.roughness = t.n.x > 0 ? 0 : 0.4f;
-                if (t.n.z > 0.5f) t.m.metallic = 1, t.m.roughness = 0.9f;
+                if (t.n.z > 0.5f && t.m.translucent.x == 0) t.m.metallic = 1, t.m.roughness = 0.9f;
                 if (t.n.z < -0.5f) t.m = glass(1.5f), t.m.roughness = 0.4f;
             }
             lamps.push_back({V(0.5f, 0.6f, 0.3f), ZERO, ZERO, 0, 0, V(3, 3, 3)});
@@ -742,6 +748,13 @@ static void buildScene(char id) {
                 const V along = unit(fabsf(t.n.y) > 0.5f ? V(1, 0, 0) : crossv(t.n, V(0, 1, 0)));
                 t.m.coat_normal = scaled(t.n, sharp ? 0.8191520f : 0.9063078f) + scaled(along, sharp ? 0.5735764f : 0.4226183f);
             }
+        }
+        if (id == ',') {
+            Material m0 = glass(1.5f), m1 = glass(1.5f);
+            m0.roughness = 0.05f, m0.coat = 1, m0.coat_ior = 2.0f, m0.coat_tint = ONE;
+            m1.roughness = 0.30f, m1.coat = 1, m1.coat_ior = 2.0f, m1.coat_roughness = 0.2f, m1.coat_tint = ONE;
+            addBox(2, V(0.4f, -0.6f, 0.25f), V(0.28f, 0.35f, 0.28f), -0.5f, m0);
+            addBox(3, V(-0.45f, -0.55f, -0.3f), V(0.25f, 0.4f, 0.25f), 0.35f, m1);
         }
         if (id == 'u') {
             // A tinted pane of IOR 1 across the box just under the light: every light path's last edge passes it
@@ -1862,6 +1875,80 @@ static int densities() {
         const V got1 = bdptLobesDensity_0(in_c, out1, n, &m, V2(1, 1.5f), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
         failed += line("density bumped coated metal cross-wall", got1.y, 0, 100.0, got1.y > 10.0f && std::isfinite(got1.y));
     }
+    {   // Coated thick glass (g1.5 c2.0 r0.05): coat-glass refraction peak in both directions and inside-glass TIR
+        Material m = glass(1.5f);
+        m.roughness = 0.05f, m.coat = 1, m.coat_ior = 2.0f, m.coat_tint = ONE;
+        const float s_air = 0.6f, c_air = sqrtf(1 - s_air * s_air);
+        const float s_g = s_air / 1.5f, c_g = sqrtf(1 - s_g * s_g);
+        const V d_air = V(s_air, 0, -c_air), d_g = V(s_g, 0, -c_g);
+        const V g_in = bdptLobesDensity_0(d_air, d_g, n, &m, V2(1, 1.5f), true, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        failed += line("density coated thick glass enter", g_in.z, 0, 100.0, g_in.z > 10.0f && std::isfinite(g_in.z));
+        const V g_out = bdptLobesDensity_0(scaled(d_g, -1), scaled(d_air, -1), n, &m, V2(1.5f, 1), true, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        failed += line("density coated thick glass exit", g_out.z, 0, 100.0, g_out.z > 10.0f && std::isfinite(g_out.z));
+        const V tir_in = V(0.8f, 0, 0.6f), tir_out = V(0.8f, 0, -0.6f);
+        const V g_tir = bdptLobesDensity_0(tir_in, tir_out, n, &m, V2(1.5f, 1), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        failed += line("density coated thick glass TIR", g_tir.y, 0, 100.0, g_tir.y > 10.0f && std::isfinite(g_tir.y));
+        // Grazing perturbed shading normal: physical medium side follows geometry_n, local coat mirror follows oriented smooth_n
+        Material mr = m; mr.roughness = 0.0f, mr.coat_roughness = 0.5f;
+        Surface sp = {V(0.6f, 0, 0.8f), V(0, 0, 1), 0, mr, false, 0, 1.0f, false, 0, 0xFFFFFFFFu};
+        const V d_gr = V(sqrtf(0.99f), 0, -0.1f), o_gr = unit(V(-0.95458f, 0, 0.29795f));
+        const V g_fwd = bdptDensity_0(&sp, d_gr, o_gr, 0, Vector<float, 4>(0, 0, 0, 0));
+        const V g_rev = bdptDensity_0(&sp, scaled(o_gr, -1), scaled(d_gr, -1), 0, Vector<float, 4>(0, 0, 0, 0));
+        failed += line("density coated glass perturbed grazing fwd", g_fwd.y, 0, 0.00134, g_fwd.y > 1e-3f && std::isfinite(g_fwd.y));
+        failed += line("density coated glass perturbed grazing rev", g_rev.y, 0, 0.00208, g_rev.y > 1e-3f && std::isfinite(g_rev.y));
+        sp.material.roughness = 0.30f, sp.material.coat_roughness = 0.2f;
+        const V t_fwd = bdptDensity_0(&sp, d_gr, d_gr, 0, Vector<float, 4>(0, 0, 0, 0));
+        const V t_rev = bdptDensity_0(&sp, scaled(d_gr, -1), scaled(d_gr, -1), 0, Vector<float, 4>(0, 0, 0, 0));
+        failed += line("density coated glass perturbed cross fwd", t_fwd.z, 0, 0.025, t_fwd.z > 2.0f * t_rev.z && t_fwd.z > 1e-2f && std::isfinite(t_fwd.z));
+        failed += line("density coated glass perturbed cross rev", t_rev.z, 0, 0.011, t_rev.z > 5e-3f && std::isfinite(t_rev.z));
+    }
+    {   // Coat IOR 1.0 over matte: zero coat mirror density, finite diffuse density matching bare matte
+        Material m = lambert(V(0.8f, 0.8f, 0.8f));
+        m.coat = 1, m.coat_roughness = 0.2f, m.coat_ior = 1.0f, m.coat_tint = scaled(ONE, 0.6f);
+        const V in_g = unit(V(-0.9987492f, 0, -0.05f)), out_g = unit(V(0.9987492f, 0, 0.05f));
+        const V got = bdptLobesDensity_0(in_g, out_g, n, &m, V2(1, 1), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        failed += line("density coat ior 1.0 mirror", got.y, 0, 0.0, std::isfinite(got.y) && got.y <= 1e-11f && got.x > 0.01f);
+        // Tilted coat_normal at coat_ior 1.0 must still match bare matte density at grazing (coatThrough passes straight)
+        Material bare = lambert(V(0.8f, 0.8f, 0.8f));
+        const V bare_d = bdptLobesDensity_0(in_g, out_g, n, &bare, V2(1, 1), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        m.coat_normal = unit(V(-0.6f, 0, 0.8f));
+        const V fwd = bdptLobesDensity_0(in_g, out_g, n, &m, V2(1, 1), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        const V retro = bdptLobesDensity_0(in_g, scaled(in_g, -1), n, &m, V2(1, 1), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        failed += line("density coat ior 1.0 tilted fwd", fwd.x, 0, bare_d.x, std::isfinite(fwd.x) && fabsf(fwd.x - bare_d.x) < 1e-5f && fwd.y <= 1e-11f);
+        failed += line("density coat ior 1.0 tilted retro", retro.x, 0, bare_d.x, std::isfinite(retro.x) && fabsf(retro.x - bare_d.x) < 1e-5f && retro.y <= 1e-11f);
+    }
+    {   // FK #311: per-closure coatCovers in bdptOnward and bdptBounced on mixed closures
+        const auto saved_mats = closure_materials;
+        const auto saved_weights = closure_weights;
+        const bool saved_relief = relief;
+        Material blk_diff = lambert(ZERO), white_diff = lambert(ONE);
+        Material bm = metal(ONE, 0.6f); bm.anisotropy = 0.5f, bm.tangent = V(1, 0, 0);
+        Material c_bm = bm; c_bm.coat = 1, c_bm.coat_roughness = 0, c_bm.coat_ior = 1.5f, c_bm.coat_tint = ZERO;
+        Material c_diff = white_diff; c_diff.coat = 1, c_diff.coat_roughness = 0, c_diff.coat_ior = 1.5f, c_diff.coat_tint = ZERO;
+        const V in_d = unit(V(0.6f, 0, -0.8f)), out_d = unit(V(-0.6f, 0, 0.8f));
+        auto avg = [&](bool onward, const Material& merged, const Material& c0, const Material& c1, bool bumped) {
+            closure_materials = {c0, c1}, closure_weights = {0.5f, 0.5f}, relief = bumped;
+            double sum = 0;
+            const int N = 2048;
+            for (int i = 0; i < N; i++) {
+                Surface s = Surface{bumped ? unit(V(0.5f, 0, 0.8660254f)) : n, n, 1e-4f, merged, false, uint32_t(i * 747796405u + 1u), 1, false, Medium{ZERO, ZERO}, NONE};
+                if (bumped) s.relief_n = n;
+                s.closure_offset = 0, s.closure_count = 2;
+                const V r = onward ? bdptOnward_0(&s, in_d, out_d, 0.0f, 0.0f) : bdptBounced_0(&s, in_d, out_d, 0.0f, 0.0f, 0u);
+                sum += r.x;
+            }
+            return sum / N;
+        };
+        const double l_on = avg(true, blk_diff, c_bm, blk_diff, false);
+        failed += line("bdptOnward coated black metal mix leak", l_on, 0, 0.0, l_on < 1e-6);
+        const double k_on = avg(true, c_diff, c_diff, bm, false);
+        failed += line("bdptOnward uncoated metal sibling kept", k_on, 0, 0.03, k_on > 0.02);
+        const double l_bn = avg(false, blk_diff, c_diff, blk_diff, true);
+        failed += line("bdptBounced bumped coated black mix leak", l_bn, 0, 0.0, l_bn < 1e-6);
+        const double k_bn = avg(false, c_diff, c_diff, white_diff, true);
+        failed += line("bdptBounced bumped uncoated sibling kept", k_bn, 0, 0.02, k_bn > 0.005);
+        closure_materials = saved_mats, closure_weights = saved_weights, relief = saved_relief;
+    }
     return failed;
 }
 // The emission handed to a renderer's Emission pass is the picture of the box and its lamps with every surface black, by
@@ -1951,7 +2038,7 @@ int main(int argc, char** argv) {
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
-        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}%&=@:-", scene) == nullptr) {
+        if ((scene < 'a' || scene > 'z') && strchr("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+^_~{}%&=@:-,", scene) == nullptr) {
             printf("no scene %c  FAILED\n", scene), failed++;
             continue;
         }
