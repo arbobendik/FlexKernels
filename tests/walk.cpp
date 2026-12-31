@@ -361,15 +361,17 @@ bool HookScene_insideVeiled_0(Ray ray, uint32_t kind) {
     }
     return false;
 }
-V HookScene_lobeTransmittance_0(Ray ray, V, Vector<uint32_t, 2>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t kind, bool,
+static uint32_t veiled_lobes = 0;
+V HookScene_lobeTransmittance_0(Ray ray, V, Vector<uint32_t, 2>, uint32_t, uint32_t, uint32_t, uint32_t lobe, uint32_t kind, bool,
     float, float) {
+    veiled_lobes |= 1u << (lobe & 15u);
     shadow_kind = kind == 0 ? 30 : kind;  // A diffuse lobe's as shadow rays
     const V through = shadowThrough(ray, 4294967296.0f, true);
     shadow_kind = 30;
     return through;
 }
 // A world reading the ray's kind: half as bright to rays leaving by any lobe but the diffuse one
-static bool lobe_world = false;
+static bool lobe_world = false, lobe_rgb = false;
 // A sky drawn from cell (1, 0) of its 4 x 2 alone, its draws' directions held to that cell, z up
 static bool one_cell = false;
 static int cell_draws = 0, cell_misses = 0;
@@ -429,6 +431,8 @@ V HookScene_env_map_sample_0(V dir, uint32_t depth, uint32_t lobe) {
     if (trace_lobes && depth <= 1) sky_lobes |= 1u << (lobe & 15u);
     sky_deepest = std::max(sky_deepest, depth & 65535);
     if (escapes_checked) escapes += depth == 0 && lobe == 0, escape_misfits += depth != 0 || lobe != 0 && lobe != 3;
+    if (lobe_rgb) return lobe == 7 ? V(10, 0, 0) : lobe == 1 ? V(0, 10, 0) : (lobe == 2 || lobe == 5) ? V(0, 0, 10)
+        : lobe == 0 ? V(10, 10, 0) : ONE;
     return scaled(ONE, (dotv(below, below) > 0 && !(dotv(dir, below) < 0) ? 0 : sky) * (lobe_world && lobe != 0 && !lobes_alike ? 0.5f : 1)
         * halved(depth + 2));
 }
@@ -2335,6 +2339,66 @@ static void coated(int& failed) {
             k == 0 ? "coat a2=1e-2" : k == 1 ? "coat a2=1e-4" : "metal ctrl a2=1e-4", rcS, badJ, minJ, maxJ, ok ? "" : "  FAILED");
     }
     aiming = false, summing = true, resampled = false;
+    {   // FK #329: mixed && coated sky NEE lobe routing & veiled visibility must inspect picked material
+        const Medium none = {ZERO, ZERO};
+        const int N = 1 << 15;
+        Material trans = lambert(0, 0); trans.translucent = ONE;
+        Material ctrans = trans; ctrans.coat = 1, ctrans.coat_roughness = 0.2f, ctrans.coat_ior = 1.5f, ctrans.coat_tint = ONE;
+        Material clear = dielectric(1.0f);
+        Material glass = dielectric(1.5f); glass.roughness = 0.2f;
+        Material blended_t = ctrans; blended_t.transmission = 0.5f;
+        Material diff = lambert(0.8f, 0);
+        Material cdiff = diff; cdiff.coat = 1, cdiff.coat_roughness = 0.2f, cdiff.coat_ior = 1.5f, cdiff.coat_tint = ONE;
+        Material metal = lambert(0.8f, 0); metal.metallic = 1, metal.roughness = 0.2f;
+        auto check_rgb = [&](const char* name, Material outer, Material c0, Material c1, uint32_t cc) {
+            closure_mats[0] = c0, closure_mats[1] = c1, closure_weights[0] = closure_weights[1] = 0.5f, closure_count = cc;
+            scene = {{ZERO, 1, false, outer, 1, false, none}};
+            const V from(0, 0, 3), dir(0, 0, -1);
+            const Hit hit = HookScene_traverseInstanceBVH_0(Ray{from, dir}, true, 1e30f, true, NO_HIT, true);
+            const Domain dom = {from, from + scaled(dir, hit.distance), hit};
+            lobe_world = lobe_rgb = met_once = true, veils = false, bounces = 2, sky = 1, summing = true, resampled = false;
+            double m[2][3] = {}, se[2][3] = {};
+            for (const bool drawn : {false, true}) {
+                cdf = drawn; double s[3] = {}, s2[3] = {};
+                for (int i = 0; i < N; i++) {
+                    Reservoir r = {}; r.seed = hash(2 * i + 1); Selection sel = {}; sel.sums = true;
+                    walk_hook(dom, r, false, 1, &sel);
+                    for (int k = 0; k < 3; k++) s[k] += sel.color[k], s2[k] += double(sel.color[k]) * sel.color[k];
+                }
+                for (int k = 0; k < 3; k++) m[drawn][k] = s[k] / N, se[drawn][k] = sqrt(fmax(s2[k] / N - m[drawn][k] * m[drawn][k], 0) / N);
+            }
+            met_once = false;
+            bool ok = true;
+            for (int k = 0; k < 3; k++) ok = ok && fabs(m[1][k] - m[0][k]) < 4 * hypot(se[1][k], se[0][k]) + 0.02;
+            failed += !ok;
+            printf("mixed-coat NEE %s: no-nee (%.4f,%.4f,%.4f) nee (%.4f,%.4f,%.4f)%s\n",
+                name, m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], ok ? "" : "  FAILED");
+        };
+        check_rgb("2A ctrl unmixed", ctrans, ctrans, clear, 0);
+        check_rgb("2B ctrl uncoated+clear", blended_t, trans, clear, 2);
+        check_rgb("2C coated-trans+clear", blended_t, ctrans, clear, 2);
+        check_rgb("2D coated-trans+glass", blended_t, ctrans, glass, 2);
+        check_rgb("2F coated-diff+metal", metal, cdiff, metal, 2);
+        // 2E: veiledUsed() on mix(coated-trans+clear) lobe & mix(diff+metal) veiled glossy shell
+        lobe_world = lobe_rgb = false, veils = true, bounces = 2, sky = 1, summing = true, resampled = false;
+        closure_mats[0] = ctrans, closure_mats[1] = clear, closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+        scene = {{ZERO, 1, false, blended_t, 1, false, none}, {ZERO, 5, false, lambert(0, 0), 1, false, none}};
+        scene[1].veiled = 4u; cdf = true; veiled_lobes = 0;
+        { const int saved = furnace_paths; furnace_paths = 1 << 12; furnace("  ", V(0, 0, 3), ZERO, 0.25f, NAN, failed); furnace_paths = saved; }
+        const bool vl_ok = (veiled_lobes & (1u << 7)) != 0 && (veiled_lobes & (1u << 1)) == 0;
+        failed += !vl_ok;
+        printf("mixed-coat NEE 2E veiled lobes: 0x%x (want dt=0x80, no refr=0x2)%s\n", veiled_lobes, vl_ok ? "" : "  FAILED");
+        closure_mats[0] = diff, closure_mats[1] = metal, closure_weights[0] = closure_weights[1] = 0.5f, closure_count = 2;
+        scene = {{ZERO, 1, false, metal, 1, false, none}, {ZERO, 5, false, lambert(0, 0), 1, false, none}};
+        scene[1].veiled = 2u;
+        const int saved_paths = furnace_paths; furnace_paths = N;
+        double vm[2], vse[2];
+        for (const bool drawn : {false, true}) cdf = drawn, vm[drawn] = furnace("  ", V(0, 0, 3), ZERO, 0.25f, NAN, failed), vse[drawn] = furnace_se;
+        const bool vok = fabs(vm[1] - vm[0]) < 4 * hypot(vse[1], vse[0]) + 0.005;
+        failed += !vok;
+        printf("mixed-coat NEE 2E veiled(glossy) mix(diff+metal): no-nee %.4f +- %.4f nee %.4f +- %.4f%s\n", vm[0], vse[0], vm[1], vse[1], vok ? "" : "  FAILED");
+        veils = lobe_world = lobe_rgb = false, closure_count = 0, bounces = 64, furnace_paths = saved_paths;
+    }
 }
 
 static void thinGlass(int& failed) {
