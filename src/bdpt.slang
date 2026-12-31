@@ -54,12 +54,6 @@ static const float BDPT_LEAST_DENSITY = 1e-12f;
     return select(select(0.0f, 1.0f, kind == uint(FK_BDPT_STRATEGY)), w, FK_BDPT_STRATEGY == 0);
 }
 
-// Whether a camera's path may pass no further: past the limit of transparent passes emission is met alone; past a
-// vertex sampling light, no delta, its next vertex tells, as its shadow rays pass without limit
-[ForceInline] func bdptPassed(prev_delta: bool, counts: uint, limits: uint) -> bool {
-    return prev_delta && !withinLimits(counts & (31u << BOUNCE_TRANSPARENT), limits);
-}
-
 // A light subpath's vertex y_index: its surface hit (instance_index == UINT_MAX in a medium) and point, the unit
 // direction toward y_index-1, throughput reaching it, partial weights (y_1's without y_0's light-tree density), noise
 // address, phase g (in a medium) or triangle size (on a surface), and bounce counts
@@ -1241,9 +1235,11 @@ func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir
     on_surface = hit_surface;
     return true;
 }
+// Whether a camera's path may pass no further: past the limit of transparent passes emission is met alone; past a
+// vertex sampling light, no delta, its next vertex tells, as its shadow rays pass without limit
 [ForceInline] func bdptCameraPass<S: IScene>(scene: S, prev_delta: bool, inout counts: uint, limits: uint, ray: Ray,
     skip_surface: bool, inout hit: Hit, viewed: bool, gone: float, inout finished: bool) {
-    if (bdptPassed(prev_delta, counts, limits)) { finished = true; return; }
+    if (prev_delta && !withinLimits(counts & (31u << BOUNCE_TRANSPARENT), limits)) { finished = true; return; }
     counts = counted(counts, BOUNCE_TRANSPARENT);
     hit = scene.traverseInstanceBVH(ray, true, POW32, skip_surface, hit, viewed, KIND_CAMERA, gone);
 }
@@ -1505,13 +1501,6 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     return count;
 }
 
-// A camera vertex's BSDF or phase function toward out_dir by the kind of bounce: f(v, l) |ns.l|, the phase
-func bdptVertexTerms(HELD surface: Surface, medium: bool, g: float, in_dir: float3, out_dir: float3, wavelength: float)
-    -> float3x3 {
-    if (medium) return float3x3(float3(phaseHG(g, dot(in_dir, out_dir))), float3(0.0f), float3(0.0f));
-    return bdptTerms(surface, in_dir, out_dir, wavelength);
-}
-
 // The light tree's sample at a camera vertex by the path tracer's own weight, and the sky's sample's BSDF over its
 // density alike
 [noinline] func bdptWalked<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, in_dir: float3, HELD light: TreeSample,
@@ -1544,6 +1533,7 @@ func bdptVertexTerms(HELD surface: Surface, medium: bool, g: float, in_dir: floa
 [ForceInline] func bdptAny(f: float3x3) -> bool {
     return any(f[0] != float3(0.0f)) || any(f[1] != float3(0.0f)) || any(f[2] != float3(0.0f));
 }
+// A camera vertex's BSDF or phase function toward out_dir by the kind of bounce: f(v, l) |ns.l|, the phase
 [ForceInline] func bdptEvalVertex<S: IScene>(scene: S, HELD surface: Surface, medium: bool, hair: bool, g: float,
     in_dir: float3, dir: float3, hero: float, out forward: float3) -> float3x3 {
     forward = float3(0.0f);
@@ -1557,7 +1547,8 @@ func bdptVertexTerms(HELD surface: Surface, medium: bool, g: float, in_dir: floa
         forward[row] = l.pdf;
         return f;
     }
-    return bdptVertexTerms(surface, medium, g, in_dir, dir, hero);
+    if (medium) return float3x3(float3(phaseHG(g, dot(in_dir, dir))), float3(0.0f), float3(0.0f));
+    return bdptTerms(surface, in_dir, dir, hero);
 }
 [ForceInline] func bdptAccumNee<S: IScene>(scene: S, HELD j: BdptJoining, hair: bool, l: float3, HELD f: float3x3,
     forward_in: float3, radiance: float3, direct: float, emission: float, cos_light: float, dvc: float, hero: float,
@@ -1718,7 +1709,8 @@ func bdptJoined<S: IScene>(scene: S, HELD j: BdptJoining, HELD y: BdptVertex, y_
     let d2: float = dot(to_y, to_y);
     if (!(d2 > 0.0f)) return float3(0.0f);
     let e: float3 = to_y * rsqrt(d2);
-    let f_z: float3x3 = bdptVertexTerms(j.surface, j.medium, j.g, j.in_dir, e, hero);
+    var unused_fwd: float3;
+    let f_z: float3x3 = bdptEvalVertex(scene, j.surface, j.medium, false, j.g, j.in_dir, e, hero, unused_fwd);
     if (!bdptAny(f_z)) return float3(0.0f);
     var light_forward: float3;
     var light_reverse: float3;
@@ -1835,12 +1827,15 @@ func bdptRefound<S: IScene>(scene: S, hit: Hit, light: float3, state: uint, trai
 // A camera vertex's light samples, and its join with a light vertex, each on CUDA in an OptiX direct callable of its own,
 // called from the one place that makes them: OptiX holds the deepest callable's stack twice, which with them inlined was
 // most of the camera subpath's
-func bdptLitCuda(HELD joining: BdptJoining, dvc: float, hero: float, share: float, passing: bool, last: uint) -> float3 {
-    __target_switch { case cuda: __intrinsic_asm "fcptBdptLit($0, $1, $2, $3, $4, $5)"; }
+[ForceInline] func bdptLitCall<S: IScene>(scene: S, HELD joining: BdptJoining, dvc: float, hero: float, share: float,
+    passing: bool, last: uint) -> float3 {
+    __target_switch { case cuda: __intrinsic_asm "fcptBdptLit($0, $1, $2, $3, $4, $5)";
+        default: return bdptLit(scene, joining, dvc, hero, share, passing, last); }
 }
-func bdptJoinedCuda(HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint, HELD start: BdptStart, dvcm: float,
-    dvc: float, hero: float, limits: uint) -> float3 {
-    __target_switch { case cuda: __intrinsic_asm "fcptBdptJoined($0, $1, $2, $3, $4, $5, $6, $7)"; }
+[ForceInline] func bdptJoinedCall<S: IScene>(scene: S, HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint,
+    HELD start: BdptStart, dvcm: float, dvc: float, hero: float, limits: uint) -> float3 {
+    __target_switch { case cuda: __intrinsic_asm "fcptBdptJoined($0, $1, $2, $3, $4, $5, $6, $7)";
+        default: return bdptJoined(scene, joining, y, y_index, start, dvcm, dvc, hero, limits); }
 }
 // One camera sample past its light subpath, count vertices of it kept: its camera subpath from the domain met, segment
 // by segment through the media in three colours, its indices those of the wavelength hero, 0 the d line's; every
@@ -1900,20 +1895,13 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             pending = false;
             // s = 1, then s = j + 2: the strategies of up to L + 2 light vertices
             let dvc_lit: float = bdptParts(dvc, int(reach) - 1);
-            for (var k: uint = 0u; k < select(1u, 2u, scene.shadowsApart()); k++) {
-                __target_switch {
-                case cuda: color += bdptLitCuda(joining, dvc_lit, hero, share, k == 1u, last);
-                default: color += bdptLit(scene, joining, dvc_lit, hero, share, k == 1u, last);
-                }
-            }
+            for (var k: uint = 0u; k < select(1u, 2u, scene.shadowsApart()); k++)
+                color += bdptLitCall(scene, joining, dvc_lit, hero, share, k == 1u, last);
             let joined: uint = select(count, 0u, !joining.medium && isHairy(scene, joining.surface));
             for (var j: uint = 0u; j < joined && joining.t + j <= min(last - 2u, start.limit); j++) {
                 let dvcm_j: float = select(j + 2u <= reach, joining.dvcm, 0.0f);
                 let dvc_j: float = bdptParts(dvc, int(reach) - int(j) - 2);
-                __target_switch {
-                case cuda: color += bdptJoinedCuda(joining, lights[j], j + 1u, start, dvcm_j, dvc_j, hero, limits) / share;
-                default: color += bdptJoined(scene, joining, lights[j], j + 1u, start, dvcm_j, dvc_j, hero, limits) / share;
-                }
+                color += bdptJoinedCall(scene, joining, lights[j], j + 1u, start, dvcm_j, dvc_j, hero, limits) / share;
             }
             if (shift_pending) {
                 shift_pending = false;
@@ -2292,15 +2280,17 @@ func bdptRank(index: uint, n: uint, seed: uint) -> uint {
 }
 
 // On CUDA, each phase of a sample runs in its own OptiX direct callable so their stacks don't sum in one frame
-func bdptLightCuda(seed: uint, bundle: uint2, last: uint, scale: float, share: float, hero: float,
-    spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
+[ForceInline] func bdptLightCall<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, scale: float, share: float,
+    hero: float, spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
     out start: BdptStart) -> uint {
-    __target_switch { case cuda: __intrinsic_asm "fcptBdptLight($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"; }
+    __target_switch { case cuda: __intrinsic_asm "fcptBdptLight($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+        default: return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts,
+            lights, start); }
 }
-func bdptSampleCuda(dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
-    inout color: float3) {
-    __target_switch { case cuda: __intrinsic_asm "fcptBdptSample($0, $1, $2, $3, $4, $5, $6, $7, $8, $9)"; }
+[ForceInline] func bdptSampleCall<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share: float, count: uint,
+    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint, inout color: float3) {
+    __target_switch { case cuda: __intrinsic_asm "fcptBdptSample($0, $1, $2, $3, $4, $5, $6, $7, $8, $9)";
+        default: bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color); }
 }
 
 public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
@@ -2357,19 +2347,12 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
             var lights: BdptVertex[BDPT_VERTICES];
             var start: BdptStart;
             var count: uint = 0u;
-            if (FK_BDPT_STRATEGY != 1 && paired) {
-                let light_scale: float = by * select(scale, 1.0f, parted);
-                __target_switch {
-                case cuda: count = bdptLightCuda(seed, bundle, last, light_scale, share, hero, spectral_weight, parted, parts, lights, start);
-                default: count = bdptLightPath(scene, seed, bundle, last, light_scale, share, hero, spectral_weight, parted, parts, lights, start);
-                }
-            }
+            if (FK_BDPT_STRATEGY != 1 && paired)
+                count = bdptLightCall(scene, seed, bundle, last, by * select(scale, 1.0f, parted), share, hero,
+                    spectral_weight, parted, parts, lights, start);
             if (begun) {
                 var met: float3 = float3(0.0f);
-                __target_switch {
-                case cuda: bdptSampleCuda(path, seed, last, share, count, lights, start, hero, parts, met);
-                default: bdptSample(scene, path, seed, last, share, count, lights, start, hero, parts, met);
-                }
+                bdptSampleCall(scene, path, seed, last, share, count, lights, start, hero, parts, met);
                 let light: float3 = by * finite(pathColor(met, spectral_weight, hero));
                 if (parted) scene.addParting(p, float4(light, 0.0f));
                 else color += light;
@@ -2380,31 +2363,19 @@ public func bdpt<S: IScene>(scene: S, global_invocation_id: uint3) {
 }
 // The rank of pixel p's tile among those whose camera paths pair with a light subpath at sample k: theirs are the bundles'
 // (bdpt), so that by it a renderer keeps what light subpaths need for their pixels alone
-[CudaDeviceExport] public func bdpt_rank_hook(p: uint2, k: uint) -> uint {
-    HookScene scene;
-    return bdptTileRank(scene, p, k);
-}
-[CudaDeviceExport] public func bdpt_light_hook(seed: uint, bundle: uint2, last: uint, scale: float, share: float,
+#define BDPT_HOOK(NAME, FN, P, R, ...) [CudaDeviceExport] public func NAME P -> R { HookScene scene; return FN(scene, __VA_ARGS__); }
+#define BDPT_VOID_HOOK(NAME, FN, P, ...) [CudaDeviceExport] public func NAME P { HookScene scene; FN(scene, __VA_ARGS__); }
+BDPT_HOOK(bdpt_rank_hook, bdptTileRank, (p: uint2, k: uint), uint, p, k)
+BDPT_HOOK(bdpt_light_hook, bdptLightPath, (seed: uint, bundle: uint2, last: uint, scale: float, share: float,
     hero: float, spectral_weight: float3, parted: bool, inout parts: uint, inout lights: BdptVertex[BDPT_VERTICES],
-    out start: BdptStart) -> uint {
-    HookScene scene;
-    return bdptLightPath(scene, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start);
-}
-[CudaDeviceExport] public func bdpt_lit_hook(HELD joining: BdptJoining, dvc: float, hero: float, share: float, passing: bool,
-    last: uint) -> float3 {
-    HookScene scene;
-    return bdptLit(scene, joining, dvc, hero, share, passing, last);
-}
-[CudaDeviceExport] public func bdpt_joined_hook(HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint,
-    HELD start: BdptStart, dvcm: float, dvc: float, hero: float, limits: uint) -> float3 {
-    HookScene scene;
-    return bdptJoined(scene, joining, y, y_index, start, dvcm, dvc, hero, limits);
-}
-[CudaDeviceExport] public func bdpt_sample_hook(dom: Domain, seed: uint, last: uint, share: float, count: uint,
-    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint,
-    inout color: float3) {
-    HookScene scene;
-    bdptSample(scene, dom, seed, last, share, count, lights, start, hero, parts, color);
-}
-[CudaDeviceExport] public func bdpt_hook(global_invocation_id: uint3) { HookScene scene; bdpt(scene, global_invocation_id); }
+    out start: BdptStart), uint, seed, bundle, last, scale, share, hero, spectral_weight, parted, parts, lights, start)
+BDPT_HOOK(bdpt_lit_hook, bdptLit, (HELD joining: BdptJoining, dvc: float, hero: float, share: float, passing: bool,
+    last: uint), float3, joining, dvc, hero, share, passing, last)
+BDPT_HOOK(bdpt_joined_hook, bdptJoined, (HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint,
+    HELD start: BdptStart, dvcm: float, dvc: float, hero: float, limits: uint), float3,
+    joining, y, y_index, start, dvcm, dvc, hero, limits)
+BDPT_VOID_HOOK(bdpt_sample_hook, bdptSample, (dom: Domain, seed: uint, last: uint, share: float, count: uint,
+    inout lights: BdptVertex[BDPT_VERTICES], start: BdptStart, hero: float, inout parts: uint, inout color: float3),
+    dom, seed, last, share, count, lights, start, hero, parts, color)
+BDPT_VOID_HOOK(bdpt_hook, bdpt, (global_invocation_id: uint3), global_invocation_id)
 #endif
