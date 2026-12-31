@@ -254,7 +254,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
 	# surfaces scattering and passing rays straight on
-	build/bdpt-cpu scene=lpqrtwxyz0123689ACDEFGHIKLMNOPQRTVXYZ+ spp=128 out=
+	build/bdpt-cpu scene=lpqrtwxyz0123689ACDEFGHIKLMNOPQRTVXYZ+% spp=128 out=
 	# Coplanar fog box on floor (double pullback and single precision) and stacked fog on thin glass
 	build/bdpt-cpu scene=^_~{} spp=512 out=
 	# Glass clear to shadow rays alone: few paths light a pixel, whose errors 128 samples misjudge at 32 of 576, 2048 at 1
@@ -264,6 +264,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/bdpt-cpu scene=S spp=8192 out=
 	# Media 4000 off the origin, where light scatters within a rounding of its start: every pixel finite
 	build/bdpt-cpu scene=pq mode=bdpt rows=default at=4000 spp=256 out=
+	build/bdpt-cpu 'scene=&' spp=512 out=
 	build/bdpt-s1-cpu scene=aL spp=256 out=
 	build/bdpt-s3-cpu scene=12 spp=256 out=
 	# With 3 bundles (b3) scenes get ~1 splat/pixel at 512 spp under t = 1 alone; 2048 converges a, and wide j and l
