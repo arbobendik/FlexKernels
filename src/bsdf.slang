@@ -3122,9 +3122,7 @@ public func closureMaterial(offset: uint, k: uint) -> Material {
         __requirePrelude("struct Material;\nstatic Material (*fkClosureMaterial)(uint32_t, uint32_t);\n"
             "static float (*fkClosureWeight)(uint32_t, uint32_t);\n");
         __intrinsic_asm "fkClosureMaterial($0, $1)";
-    case cuda:
-    case glsl:
-        __intrinsic_asm "fkClosureMaterial($0, $1)";
+    case cuda: case glsl: __intrinsic_asm "fkClosureMaterial($0, $1)";
     case wgsl: __intrinsic_asm "Material()";
 #ifdef FK_NOISE_LINKED
     case spirv: return fkClosureMaterial(offset, k);
@@ -3133,15 +3131,17 @@ public func closureMaterial(offset: uint, k: uint) -> Material {
 }
 public func closureWeight(offset: uint, k: uint) -> float {
     __target_switch {
-    case cpp:
-    case cuda:
-    case glsl:
-        __intrinsic_asm "fkClosureWeight($0, $1)";
+    case cpp: case cuda: case glsl: __intrinsic_asm "fkClosureWeight($0, $1)";
     case wgsl: return 0.0f;
 #ifdef FK_NOISE_LINKED
     case spirv: return fkClosureWeight(offset, k);
 #endif
     }
+}
+[ForceInline] func closureTotal(offset: uint, count: uint) -> float {
+    var total: float = 0.0f;
+    for (var k: uint = 0u; k < count; k++) total += closureWeight(offset, k);
+    return total;
 }
 
 [ForceInline] func closureAt(offset: uint, k: uint, flipped: bool) -> Material {
@@ -3165,17 +3165,15 @@ public func closureWeight(offset: uint, k: uint) -> float {
     pdfs = {};
     density = 0.0f;
     rough = false;
-    var total: float = 0.0f;
-    for (var k: uint = 0u; k < n_count; k++) {
-        total += closureWeight(offset, k);
-    }
-    if (!(total > 0.0f)) {
-        return;
-    }
+    let total: float = closureTotal(offset, n_count);
+    if (!(total > 0.0f)) return;
+    let v: float3 = negate(in_dir);
+    let n_dot_v: float = dot(n, v);
+    let n_i: float3 = facing(n, v);
     for (var k: uint = 0u; k < n_count; k++) {
         let material: Material = closureAt(offset, k, flipped);
         if (coatCovers(material, random_state)) continue;
-        let eta: float2 = wavelengthEta(material, dot(n, negate(in_dir)), wavelength); // Its own IOR's
+        let eta: float2 = wavelengthEta(material, n_dot_v, wavelength); // Its own IOR's
         float3 throughputs[6];
         float lp[6];
         BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted,
@@ -3187,11 +3185,10 @@ public func closureWeight(offset: uint, k: uint) -> float {
         let round_metal: bool = mixedMetalUsed() && material.metallic > 0.0f && !brushedMetal(material)
             && material.roughness > 0.0f;
         if (round_metal) {
-            let n_i: float3 = facing(n, negate(in_dir));
             let share: float = select(0.0f, translucentShare(material), translucencyUsed());
             let cos_l: float = max(select(dot(n_i, out_dir), - dot(n_i, out_dir), refracted), 0.0f);
             let even: float = select((1.0f - material.metallic) * (1.0f - material.transmission) * (1.0f - share)
-                + material.metallic * metalShare(material.roughness, abs(dot(n, in_dir))) * METAL_SCALE.y * material.roughness,
+                + material.metallic * metalShare(material.roughness, abs(n_dot_v)) * METAL_SCALE.y * material.roughness,
                 (1.0f - material.metallic) * (1.0f - material.transmission) * share, refracted);
             density += weight / total * cos_l * INV_PI * even;
         }
@@ -3237,9 +3234,7 @@ struct ClosurePick {
     var pick: uint = 0u;
     while (pick + 1u < count) {
         let w: float = closureWeight(offset, pick);
-        if (!(u >= w)) {
-            break;
-        }
+        if (!(u >= w)) break;
         u -= w;
         pick++;
     }
@@ -3255,16 +3250,10 @@ struct ClosurePick {
     random_state: uint) -> ClosurePick {
     let flipped: bool = (count & CLOSURE_FLIP) != 0u;
     let n_count: uint = count & ~CLOSURE_FLIP;
-    var total: float = 0.0f;
-    for (var k: uint = 0u; k < n_count; k++) {
-        total += closureWeight(offset, k);
-    }
     var picked: ClosurePick = {};
-    picked.total = total;
-    if (!(total > 0.0f)) {
-        return picked;
-    }
-    let pick: uint = closurePicked(offset, n_count, random_state, total);
+    picked.total = closureTotal(offset, n_count);
+    if (!(picked.total > 0.0f)) return picked;
+    let pick: uint = closurePicked(offset, n_count, random_state, picked.total);
 #ifdef FK_BDPT
     picked.index = pick;
 #endif
