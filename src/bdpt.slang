@@ -764,6 +764,11 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
     return medium;
 }
 
+[ForceInline] func bdptLiftOff(HELD y: BdptVertex, HELD nee: BdptNee, toward: float3, y_medium: bool, dist: float) -> float3 {
+    let s: float = sign(dot(nee.geometry_n, toward));
+    return offFace(y.p + nee.offset * nee.smooth_n * s, nee.geometry_n * s, select(y.g_size, 0.0f, y_medium) + dist);
+}
+
 // Light tracing, t = 1: the light vertex seen through a lens point, splatted at its raster position, each kind of
 // bounce of y_j (j >= 2) within the limits
 // C = beta * f(e, l) |ns.l| / |ng.l| * |ng.e| * We / PDF_lens, PDF_lens the lens point's solid-angle density at y
@@ -779,12 +784,11 @@ func bdptSplat<S: IScene>(scene: S, HELD vertex: BdptVertex, y_index: uint, HELD
     var reverse: float3;
     var nee: BdptNee;
     let f: float3x3 = bdptLightTerms(scene, vertex, seen.origin, - e, hero, forward, reverse, nee);
-    if (all(f[0] == float3(0.0f)) && all(f[1] == float3(0.0f)) && all(f[2] == float3(0.0f))) return;
+    if (!bdptAny(f)) return;
     let y_medium: bool = bdptIsMedium(vertex);
     let cos_y: float = select(abs(dot(nee.geometry_n, e)), 1.0f, y_medium);
     // The vertex lifted toward the camera, the camera ray from the near plane short of it
-    let lifted: float3 = offFace(vertex.p + nee.offset * nee.smooth_n * sign(dot(nee.geometry_n, e)),
-        nee.geometry_n * sign(dot(nee.geometry_n, e)), select(vertex.g_size, 0.0f, y_medium) + sqrt(d2));
+    let lifted: float3 = bdptLiftOff(vertex, nee, e, y_medium, sqrt(d2));
     let toward: float3 = lifted - seen.start;
     let ray: Ray = Ray(seen.start, normalize(toward));
     var filling: uint2;
@@ -1665,47 +1669,46 @@ func bdptLit<S: IScene>(scene: S, HELD j: BdptJoining, dvc: float, hero: float, 
 // z_t-1 and passes up to z_t
 // w = 1 / (Mis(PDF_camera_area) * (dVCM_y + dVC_y * Mis(PDF_y_reverse)) + 1
 //     + Mis(PDF_light_area) * (dVCM_z + dVC_z * Mis(PDF_z_reverse)))
-func bdptJoin<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g: float, HELD nee: BdptNee, in_dir: float3,
-    HELD context: ShadowContext, HELD y: BdptVertex, y_index: uint, HELD start: BdptStart, b: uint, beta: float3,
-    dvcm: float, dvc: float, hero: float, counts: uint, limits: uint, aim: float4) -> float3 {
-    let p: float3 = nee.p;
+func bdptJoined<S: IScene>(scene: S, HELD j: BdptJoining, HELD y: BdptVertex, y_index: uint, HELD start: BdptStart,
+    dvcm: float, dvc: float, hero: float, limits: uint) -> float3 {
+    let p: float3 = j.nee.p;
     let to_y: float3 = y.p - p;
     let d2: float = dot(to_y, to_y);
     if (!(d2 > 0.0f)) return float3(0.0f);
     let e: float3 = to_y * rsqrt(d2);
-    let f_z: float3x3 = bdptVertexTerms(surface, medium, g, in_dir, e, hero);
-    if (all(f_z[0] == float3(0.0f)) && all(f_z[1] == float3(0.0f)) && all(f_z[2] == float3(0.0f))) return float3(0.0f);
+    let f_z: float3x3 = bdptVertexTerms(j.surface, j.medium, j.g, j.in_dir, e, hero);
+    if (!bdptAny(f_z)) return float3(0.0f);
     var light_forward: float3;
     var light_reverse: float3;
     var light_nee: BdptNee;
     let f_y: float3x3 = bdptLightTerms(scene, y, p, e, hero, light_forward, light_reverse, light_nee);
     let y_medium: bool = bdptIsMedium(y);
-    let cos_z: float = select(abs(dot(nee.geometry_n, e)), 1.0f, medium);
+    let cos_z: float = select(abs(dot(j.nee.geometry_n, e)), 1.0f, j.medium);
     let cos_y: float = select(abs(dot(light_nee.geometry_n, e)), 1.0f, y_medium);
-    let lift_y: float3 = offFace(y.p - light_nee.offset * light_nee.smooth_n * sign(dot(light_nee.geometry_n, e)),
-        - light_nee.geometry_n * sign(dot(light_nee.geometry_n, e)), select(y.g_size, 0.0f, y_medium) + sqrt(d2));
-    let lift_z: float3 = select(nee.smooth_n * sign(dot(nee.geometry_n, e)), e, medium);
-    var crossing: ShadowContext = context;
+    let lift_y: float3 = bdptLiftOff(y, light_nee, - e, y_medium, sqrt(d2));
+    let lift_z: float3 = select(j.nee.smooth_n * sign(dot(j.nee.geometry_n, e)), e, j.medium);
+    var crossing: ShadowContext = j.context;
     crossing.lobe |= select(0u, LOBE_PASSING, scene.shadowsApart());
-    let transmitted: float3 = lightTransmittance(scene, p, lift_z, nee.offset, lift_y - (p + nee.offset * lift_z),
+    let transmitted: float3 = lightTransmittance(scene, p, lift_z, j.nee.offset, lift_y - (p + j.nee.offset * lift_z),
         crossing, y.state, noHit());
     if (all(transmitted == float3(0.0f))) return float3(0.0f);
-    var joined: uint = bdptAdd(counts, y.counts);
-    let told: uint = bdptEdge(scene, start, limits, p + nee.offset * lift_z, lift_y, context.own, joined);
+    var joined: uint = bdptAdd(j.counts, y.counts);
+    let told: uint = bdptEdge(scene, start, limits, p + j.nee.offset * lift_z, lift_y, j.context.own, joined);
     var camera_forward: float3;
     var camera_reverse: float3;
-    bdptVertexDensities(scene, surface, medium, g, in_dir, e, hero, camera_forward, camera_reverse, aim);
+    bdptVertexDensities(scene, j.surface, j.medium, j.g, j.in_dir, e, hero, camera_forward, camera_reverse, j.aim);
     let first: float = bdptFirst(scene, y, y_index, light_nee, start);
     var color: float3 = float3(0.0f);
-    for (var kz: uint = 0u; kz < select(3u, 1u, medium); kz++) {
+    for (var kz: uint = 0u; kz < select(3u, 1u, j.medium); kz++) {
         if (all(f_z[kz] == float3(0.0f))) continue;
-        let through_z: uint = counted(joined, bdptKindBits(kz, medium));
+        let through_z: uint = counted(joined, bdptKindBits(kz, j.medium));
         for (var ky: uint = 0u; ky < select(3u, 1u, y_medium); ky++) {
             if (all(f_y[ky] == float3(0.0f)) || !withinLimits(select(through_z,
                 counted(through_z, bdptKindBits(ky, y_medium)), y_index >= 2u), limits)) continue;
             let w_light: float = bdptMis(camera_forward[kz] * cos_y / d2 * bdptRoot(first, y.dvc * light_reverse[ky]));
             let w_cam: float = bdptMis(light_forward[ky] * cos_z / d2 * bdptRoot(dvcm, dvc * camera_reverse[kz]));
-            let camera: float3 = beta * f_z[kz] * cos_y / d2 * transmitted * bdptSky(scene, start, y_index, ky, bdptDepth(scene, b + y_index, told));
+            let camera: float3 = j.beta * f_z[kz] * cos_y / d2 * transmitted * bdptSky(scene, start, y_index, ky,
+                bdptDepth(scene, j.t - 1u + y_index, told));
             color += camera * f_y[ky] * y.beta * bdptStrategy(1.0f / (w_light + 1.0f + w_cam), 4u);
         }
     }
@@ -1721,13 +1724,7 @@ func bdptParts(HELD dvc: float[BDPT_VERTICES], n: int) -> float {
     return sum;
 }
 
-// dVC's parts past a scatter: each one strategy further, times scale, the first the vertex left's dVCM's term
-func bdptShift(inout dvc: float[BDPT_VERTICES], reach: uint, first: float, scale: float) {
-    for (var i: uint = reach - 1u; i > 0u; i--) dvc[i] = dvc[i - 1u] * scale;
-    dvc[0] = first;
-}
-
-// A camera vertex z_t awaiting its connections: what bdptLightSample and bdptJoin read of it
+// A camera vertex z_t awaiting its connections: what bdptLit and bdptJoined read of it
 public struct BdptJoining {
     Surface surface;
     bool medium;
@@ -1800,11 +1797,6 @@ func bdptRefound<S: IScene>(scene: S, hit: Hit, light: float3, state: uint, trai
 // A camera vertex's light samples, and its join with a light vertex, each on CUDA in an OptiX direct callable of its own,
 // called from the one place that makes them: OptiX holds the deepest callable's stack twice, which with them inlined was
 // most of the camera subpath's
-func bdptJoined<S: IScene>(scene: S, HELD joining: BdptJoining, HELD y: BdptVertex, y_index: uint, HELD start: BdptStart,
-    dvcm: float, dvc: float, hero: float, limits: uint) -> float3 {
-    return bdptJoin(scene, joining.surface, joining.medium, joining.g, joining.nee, joining.in_dir, joining.context, y,
-        y_index, start, joining.t - 1u, joining.beta, dvcm, dvc, hero, joining.counts, limits, joining.aim);
-}
 func bdptLitCuda(HELD joining: BdptJoining, dvc: float, hero: float, share: float, passing: bool, last: uint) -> float3 {
     __target_switch { case cuda: __intrinsic_asm "fcptBdptLit($0, $1, $2, $3, $4, $5)"; }
 }
@@ -1886,7 +1878,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             }
             if (shift_pending) {
                 shift_pending = false;
-                bdptShift(dvc, reach, shift_first, shift_scale);
+                // dVC's parts past a scatter: each one strategy further, times scale, the first the vertex left's dVCM's term
+                for (var i: uint = reach - 1u; i > 0u; i--) dvc[i] = dvc[i - 1u] * shift_scale;
+                dvc[0] = shift_first;
             }
         }
         if (finished || b == BDPT_SURFACES) {
