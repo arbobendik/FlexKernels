@@ -738,7 +738,7 @@ func bdptFlight<S: IScene>(scene: S, ray: Ray, distance: float, inout medium: Me
     glowed = float3(0.0f);
     scatter_g = medium.g;
     if (!(distance > 0.0f)) return POW32;
-    let varying: bool = scene.varyingUsed() && any(filling != UINT_MAX);
+    let varying: bool = scene.varyingUsed() && anyFillVarying(filling);
     if (varying) {
         let g_around: float = medium.g;
         var state: uint = tracking;
@@ -769,7 +769,7 @@ func bdptCross<S: IScene>(scene: S, HELD surface: Surface, raw_gn: float3, hit: 
         medium = sides.front;
         filling = sides.fillings.zw;
     }
-    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+    if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
 }
 
 // The medium a light subpath starts in: that past the first face along its first ray arrived at from behind and not
@@ -819,7 +819,7 @@ func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool,
         prev_skip = skip;
         skip = hit;
     }
-    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+    if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
     return medium;
 }
 
@@ -848,7 +848,7 @@ func bdptSplat<S: IScene>(scene: S, HELD vertex: BdptVertex, y_index: uint, HELD
     let ray: Ray = Ray(seen.start, normalize(toward));
     var filling: uint2;
     let camera: Medium = scene.cameraMedium(ray.unit_direction, length(toward), filling);
-    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+    if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
     let transmitted: float3 = scene.shadowTransmittanceIn(ray, length(toward), camera.extinction, filling,
         vertex.state, 0u, LOBE_NONE | select(0u, LOBE_PASSING, scene.shadowsApart()), false, length(toward), 0.0f,
         noHit(), noHit());
@@ -2029,7 +2029,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     hit.distance = length(dom.x1 - dom.x0);
     var filling: uint2;
     var medium: Medium = scene.cameraMedium(ray.unit_direction, hit.distance, filling);
-    if (!scene.varyingUsed()) filling = uint2(UINT_MAX);
+    if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
     var dvcm: float = 1.0f / camera.pdf_dir;
     let reach: uint = min(scene.lightBounces(), BDPT_VERTICES - 1u) + 1u;
     var dvc: float[BDPT_VERTICES];
