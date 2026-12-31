@@ -1299,5 +1299,43 @@ int main() {
         const bool bad_d = !(min_n > 0.0f && max_n <= 1.0f && std::isfinite(min_n) && std::isfinite(max_n)); failed |= bad_d;
         printf("subunit dispersedIor(0.5, 1.43): [%.6f, %.4f]%s\n", min_n, max_n, verdict(bad_d));
     }
+    {   // FK #315: exterior sheen on thick glass gates internal sheen and keeps refraction reciprocity + white furnace
+        const V wa(sqrtf(1 - 0.25f * 0.25f), 0, 0.25f), wg0(-sqrtf(1 - 0.85f * 0.85f), 0, -0.85f);
+        const float sg = sqrtf(1 - 0.25f * 0.25f) / 1.5f; const V ws(-sg, 0, -sqrtf(1 - sg * sg));
+        for (const float r : {0.0f, 0.3f, 0.6f, 1.0f}) {
+            Material m = {WHITE, BLACK, r, 0, 1, 1.5f, BLACK, WHITE, 1, BLACK, WHITE, 0.5f};
+            double f12 = 0, f21 = 0, a12 = 0, a21 = 0, fa = 0, fi = 0; int sh_in = 0;
+            const unsigned N = 1u << 14; const V wg = r == 0 ? ws : wg0;
+            for (unsigned i = 0; i < N; i++) {
+                const uint32_t h = hash(i);
+                const SampleBSDF ca = sampleBSDF(-wa, UP, m, 1, 1.5f, h, Vector<float, 2>(0, 0));
+                const SampleBSDF ci = sampleBSDF(-wg, UP, m, 1.5f, 1, h, Vector<float, 2>(0, 0));
+                fa += ca.throughput.x / N; fi += ci.throughput.x / N; sh_in += ci.lobe == 4u;
+                if (r == 0) { if (ca.refracted) f12 += ca.throughput.x / N; if (ci.refracted) f21 += ci.throughput.x / N; }
+                else {
+                    const V b12 = faceBSDF(-wa, wg, UP, UP, m, 1, 1.5f, h), b21 = faceBSDF(-wg, wa, UP, UP, m, 1.5f, 1, h);
+                    const V g12 = glassToward(-wa, wg, UP, m, 1, 1.5f, true, drawFacets(-wa, UP, m, h), h, 1, false, false);
+                    const V g21 = glassToward(-wg, wa, UP, m, 1.5f, 1, true, drawFacets(-wg, UP, m, h), h, 1, false, false);
+                    f12 += b12.x / fabsf(wg.z) / N; f21 += b21.x / fabsf(wa.z) / N;
+                    a12 += (b12.x + g12.x) / fabsf(wg.z) / N; a21 += (b21.x + g21.x) / fabsf(wa.z) / N;
+                }
+            }
+            const double r1 = r == 0 ? f12 / f21 : f12 / (f21 * 2.25), ra = r == 0 ? r1 : a12 / (a21 * 2.25);
+            const bool bad = !(sh_in == 0 && fabs(r1 - 1) <= 0.02 && fabs(ra - 1) <= 0.06 && fabs(fa - 1) <= 0.02 && fabs(fi - 1) <= 0.02);
+            failed |= bad;
+            printf("thick glass+sheen r=%g: 1b %.4f, all %.4f, furn (%.4f, %.4f), inside sheen %d/%u%s\n", r, r1, ra, fa, fi, sh_in, N, verdict(bad));
+        }
+        for (const float r : {0.6f, 1.0f}) for (const float c : {0.05f, 0.4f}) {
+            Material m1 = {WHITE, BLACK, r, 0, 1, 1.0f, BLACK, WHITE, 1, BLACK, WHITE, 0.5f};
+            const V vb(sqrtf(1 - c * c), 0, -c);
+            double f = 0; for (unsigned i = 0; i < (1u << 14); i++) f += sampleBSDF(-vb, UP, m1, 1, 1, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 14);
+            const bool bad = !(fabs(f - 1) <= 0.02); failed |= bad;
+            printf("ior=1 sheen behind r=%g c=%g: furn %.4f%s\n", r, c, f, verdict(bad));
+        }
+        Material m_lo = {WHITE, BLACK, 0.1f, 0, 1, 1.5f, BLACK, WHITE, 1, BLACK, WHITE, 0.5f};
+        const float ask = bouncesAsked(m_lo, 1.5f, 1, 0.95f);
+        const bool bad_a = !(ask == 1.0f); failed |= bad_a;
+        printf("thick glass+sheen r=0.1 bouncesAsked: %.4f%s\n", ask, verdict(bad_a));
+    }
     return failed;
 }
