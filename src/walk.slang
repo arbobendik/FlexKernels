@@ -950,8 +950,7 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
 [ForceInline] func emptySurface() -> Surface {
     __target_switch { case wgsl: __intrinsic_asm "Surface()"; default: return Surface(); }
 }
-#define SCENE_DECL(T, N, P, W, C, ...) public T N P;
-#define SCENE_DECL_CUDA(T, N, P, C) public T N P;
+#define SCENE_DECL(T, N, P, ...) public T N P;
 #ifdef FK_BDPT
 #define WGSL_SPHERE "uniforms_float.scene_sphere"
 #else
@@ -1099,7 +1098,7 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(uint2, environmentMapSize, (), "uniforms_uint.environment_map_size", "fcptEnvironmentMapSize()") \
     X(float3, ambient, (), "uniforms_float.ambient", "fcptAmbient()") \
     X(uint, maxBounces, (), "uniforms_uint.max_bounces", "fcptMaxBounces()")
-#define SCENE_LIST_4(X, XC, XB) \
+#define SCENE_PASSES(X, XC, XB) \
     X(uint2, renderSize, (), "uniforms_uint.render_size", "fcptRenderSize()") \
     X(uint, frame, (), "uniforms_uint.frame", "fcptFrame()") \
     X(int4, pairing, (int2 texel, uint t), "textureLoad(pairing, $0, $1, 0)", "fcptPairing($0, $1)") \
@@ -1133,16 +1132,7 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(float2, pixelOf, (float3 position, bool previous), "pixelOf($0, $1)", "fcptPixelOf($0, $1)") \
     X(bool, restirUsed, (), "(RESTIR_USED)", "fcptRestirUsed()") \
     X(float3, missed, (int2 p, Domain dom, float scale), "missed($0, $1, $2)", "fcptMissed($0, $1, $2)") \
-    X(void, addColor, (int2 p, float4 color), "addColor($0, $1)", "fcptAddColor($0, $1)")
-#define SCENE_WAVE(XC) \
-    XC(void, waveSave, (uint path, WaveState s, uint key), "fcptWaveSave($0, $1, $2)") \
-    XC(void, waveLoad, (uint path, out WaveState s), "fcptWaveLoad($0, $1)") \
-    XC(void, waveTrailSave, (uint path, ManifoldTrail trail), "fcptWaveTrailSave($0, $1)") \
-    XC(void, waveTrailLoad, (uint path, out ManifoldTrail trail), "fcptWaveTrailLoad($0, $1)") \
-    XC(void, waveSaveRestir, (uint path, WaveRestir s), "fcptWaveSaveRestir($0, $1)") \
-    XC(void, waveLoadRestir, (uint path, out WaveRestir s), "fcptWaveLoadRestir($0, $1)") \
-    XC(uint, waveKey, (Hit hit), "fcptWaveKey($0)")
-#define SCENE_LIST_5(X) \
+    X(void, addColor, (int2 p, float4 color), "addColor($0, $1)", "fcptAddColor($0, $1)") \
     X(uint, queueCountAdd, (uint bin, uint jobs), "atomicAdd(&shift_queue.counts[$0], $1)", \
         "fcptQueueCountAdd($0, $1)") \
     X(uint, queueCountLoad, (uint bin), "atomicLoad(&shift_queue.counts[$0])", "fcptQueueCountLoad($0)") \
@@ -1175,6 +1165,14 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
         "fcptStoreShiftData($0, $1, $2)") \
     X(uint4, reservoirTemporal, (int2 q, uint layer), "textureLoad(reservoir_temp, $0, $1, 0)", \
         "fcptReservoirTemporal($0, $1)")
+#define SCENE_WAVE(XC) \
+    XC(void, waveSave, (uint path, WaveState s, uint key), "fcptWaveSave($0, $1, $2)") \
+    XC(void, waveLoad, (uint path, out WaveState s), "fcptWaveLoad($0, $1)") \
+    XC(void, waveTrailSave, (uint path, ManifoldTrail trail), "fcptWaveTrailSave($0, $1)") \
+    XC(void, waveTrailLoad, (uint path, out ManifoldTrail trail), "fcptWaveTrailLoad($0, $1)") \
+    XC(void, waveSaveRestir, (uint path, WaveRestir s), "fcptWaveSaveRestir($0, $1)") \
+    XC(void, waveLoadRestir, (uint path, out WaveRestir s), "fcptWaveLoadRestir($0, $1)") \
+    XC(uint, waveKey, (Hit hit), "fcptWaveKey($0)")
 #ifdef FK_BDPT
 // The bidirectional walk's camera and film: light tracing's splat, the camera seen from a point, its ray densities,
 // half the extent of the box bounding the scene, about its sphere's centre, a light subpath from the sky or the sun
@@ -1199,51 +1197,46 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
     X(uint, lightBounces, (), "uniforms_uint.light_bounces", "fcptLightBounces()")
 #endif
 #define SCENE_REGEN(X, XC, XB) \
-    XB(bool, regenerates, (), false, "fcptRegenerates()", return false) \
-    X(uint, takeItem, (), "0xFFFFFFFFu", "fcptTakeItem()", return UINT_MAX) \
-    X(void, storePathColor, (uint item, float4 color), "_ = $1", "fcptStorePathColor($0, $1)", ) \
+    XB(bool, regenerates, (), return false, false, "fcptRegenerates()") \
+    X(uint, takeItem, (), return UINT_MAX, "0xFFFFFFFFu", "fcptTakeItem()") \
+    X(void, storePathColor, (uint item, float4 color), , "_ = $1", "fcptStorePathColor($0, $1)") \
     /* The sum of light's parting past dispersive glass (DISPERSION_EVERY), a host's own beside its picture's: whether it keeps */ \
     /* one; sample k's number among a pixel's turns, the same in every pixel, UINT_MAX where k is none; what a turn adds, */ \
     /* its weight in w, and a regenerating launch's by its item, 0 where that is none */ \
-    XB(bool, partsApart, (), false, "fcptPartsApart()", return false) \
-    X(uint, partingTurn, (uint k), "0xFFFFFFFFu", "fcptPartingTurn($0)", return UINT_MAX) \
-    X(void, addParting, (int2 p, float4 parting), "_ = $1", "fcptAddParting($0, $1)", ) \
-    X(void, storeParting, (uint item, float4 parting), "_ = $1", "fcptStoreParting($0, $1)", ) \
-    XC(Shift, walkRegenCallable, (Domain dom, Reservoir r, float scale, inout Selection sel), "fcptWalkRegen($0, $1, $2, $3)", return Shift(float3(0.0f), 0.0f))
-#define SCENE_DEF(T, N, P, W, C, D) public T N P { D; }
-#define SCENE_DEF_CUDA(T, N, P, C, D) public T N P { D; }
-#define SCENE_OVR_HOOK(T, N, P, W, C, D) SCENE_HOOK(T, N, P, W, C, override)
-#define SCENE_OVR_CUDA(T, N, P, C, D) SCENE_CUDA(T, N, P, C, override)
-#define SCENE_OVR_BOOL(T, N, P, W, C, D) SCENE_BOOL(T, N, P, W, C, override)
+    XB(bool, partsApart, (), return false, false, "fcptPartsApart()") \
+    X(uint, partingTurn, (uint k), return UINT_MAX, "0xFFFFFFFFu", "fcptPartingTurn($0)") \
+    X(void, addParting, (int2 p, float4 parting), , "_ = $1", "fcptAddParting($0, $1)") \
+    X(void, storeParting, (uint item, float4 parting), , "_ = $1", "fcptStoreParting($0, $1)") \
+    XC(Shift, walkRegenCallable, (Domain dom, Reservoir r, float scale, inout Selection sel), return Shift(float3(0.0f), 0.0f), "fcptWalkRegen($0, $1, $2, $3)")
+#define SCENE_DEF(T, N, P, D, ...) public T N P { D; }
+#define SCENE_OVR_HOOK(T, N, P, D, W, C) SCENE_HOOK(T, N, P, W, C, override)
+#define SCENE_OVR_CUDA(T, N, P, D, C) SCENE_CUDA(T, N, P, C, override)
+#define SCENE_OVR_BOOL(T, N, P, D, W, C) SCENE_BOOL(T, N, P, W, C, override)
 public interface IScene {
     SCENE_LIST_1(SCENE_DECL, SCENE_DECL)
     public uint bounceLimits();
     // Hair's baked far field: throughput, PDF and a sampled direction; none where FK_HAIR leaves hair out
-    public SampleBSDF connectHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir) {
 #ifdef FK_HAIR
+    public SampleBSDF connectHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir) {
         return connectBakedHair(this, hair, albedo, tint, in_dir, out_dir);
-#else
-        return SampleBSDF();
-#endif
     }
     public SampleBSDF sampleHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state) {
-#ifdef FK_HAIR
         return sampleBakedHair(this, hair, albedo, tint, in_dir, random_state);
-#else
-        return SampleBSDF();
-#endif
     }
+#else
+    public SampleBSDF connectHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir) { return SampleBSDF(); }
+    public SampleBSDF sampleHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state) { return SampleBSDF(); }
+#endif
     // Of a regenerating launch: whether item's pixel's paths part too wide past dispersive glass, by its samples of earlier
     // launches; what a path of it tells: that it met such glass, then that it parted too wide
     public bool foresees(uint item) { return false; }
     public void foretell(uint item, bool wide) {}
 #ifdef FK_RESTIR_PASSES
-    SCENE_LIST_4(SCENE_DECL, SCENE_DECL_CUDA, SCENE_DECL)
-    SCENE_REGEN(SCENE_DEF, SCENE_DEF_CUDA, SCENE_DEF)
+    SCENE_PASSES(SCENE_DECL, SCENE_DECL, SCENE_DECL)
+    SCENE_REGEN(SCENE_DEF, SCENE_DEF, SCENE_DEF)
 #ifdef FK_WAVE
-    SCENE_WAVE(SCENE_DECL_CUDA)
+    SCENE_WAVE(SCENE_DECL)
 #endif
-    SCENE_LIST_5(SCENE_DECL)
 #ifdef FK_BDPT
     SCENE_BDPT(SCENE_DECL)
 #endif
@@ -1274,14 +1267,13 @@ public struct HookScene : IScene {
     override public SampleBSDF sampleHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state);
 #endif
 #ifdef FK_RESTIR_PASSES
-    SCENE_LIST_4(SCENE_HOOK, SCENE_CUDA, SCENE_BOOL)
+    SCENE_PASSES(SCENE_HOOK, SCENE_CUDA, SCENE_BOOL)
     SCENE_REGEN(SCENE_OVR_HOOK, SCENE_OVR_CUDA, SCENE_OVR_BOOL)
     SCENE_BOOL(bool, foresees, (uint item), false, "fcptForesees($0)", override)
     SCENE_HOOK(void, foretell, (uint item, bool wide), "", "fcptForetell($0, $1)", override)
 #ifdef FK_WAVE
     SCENE_WAVE(SCENE_CUDA)
 #endif
-    SCENE_LIST_5(SCENE_HOOK)
 #ifdef FK_BDPT
     SCENE_BDPT(SCENE_HOOK)
 #endif
