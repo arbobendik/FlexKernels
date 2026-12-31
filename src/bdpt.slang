@@ -736,42 +736,6 @@ func bdptLightTerms<S: IScene>(scene: S, HELD vertex: BdptVertex, origin: float3
     return select(6u * k, BOUNCE_VOLUME, medium);
 }
 
-// Free flight over the ray's segment to distance in the medium and its slots: the distance of the collision sampled,
-// past distance where none; the throughput's weight to it, emission met; a varying medium's local coefficients at it
-// and the collision's phase g without overwriting the surrounding medium's
-func bdptFlight<S: IScene>(scene: S, ray: Ray, distance: float, inout medium: Medium, filling: uint2, flight: float,
-    tracking: uint, along: MediumRay, out weight: float3, out glowed: float3, out scatter_g: float) -> float {
-    weight = float3(1.0f);
-    glowed = float3(0.0f);
-    scatter_g = medium.g;
-    if (!(distance > 0.0f)) return POW32;
-    let varying: bool = scene.varyingUsed() && anyFillVarying(filling);
-    if (varying) {
-        let g_around: float = medium.g;
-        var state: uint = tracking;
-        let collision: float = track(scene, medium, filling, ray.origin, ray.unit_direction, distance, state, weight,
-            glowed, along);
-        scatter_g = medium.g;
-        medium.g = g_around;
-        return collision;
-    }
-    var collision: float = POW32;
-    if (any(medium.scatter > 0.0f)) collision = scatterDistance(medium.scatter, flight);
-    weight = flightWeight(medium.scatter, medium.extinction, min(collision, distance), collision < distance);
-    return collision;
-}
-
-// The medium past a face the ray leaves along out_dir, arriving along in_dir: the side mediumSides gives it, as the path
-// tracer switches media
-func bdptCross<S: IScene>(scene: S, HELD surface: Surface, raw_gn: float3, hit: Hit, in_dir: float3, out_dir: float3,
-    inout medium: Medium, inout filling: uint2) {
-    if (!surfaceEncloses(surface)) return;
-    let sides: MediumSides = mediumSides(scene, surface, raw_gn, medium, filling, in_dir, hit);
-    if (dot(out_dir, raw_gn) > 0.0f) { medium = sides.front; filling = sides.fillings.zw; }
-    else { medium = sides.behind; filling = sides.fillings.xy; }
-    if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
-}
-
 // The medium a light subpath starts in: that past the first face along its first ray arrived at from behind and not
 // entered on the way, its volume's, and a volume alone's around it; none past every face
 func bdptStartMedium<S: IScene>(scene: S, ray: Ray, left: Hit, on_surface: bool, out filling: uint2) -> Medium {
@@ -1245,10 +1209,8 @@ func bdptPartsWide(inout parting: float3, inout parts: uint, hero: float, in_dir
     let wide: bool = isWideLobe(sampled.lobe) || sampled.pdf < 0.0f
         || (sampled.pdf > 0.0f && select(material.roughness, material.coat_roughness, sampled.lobe == LOBE_COAT)
         >= RESTIR_ROUGHNESS);
-    if (wide) parting = float3(LEAST_NORMAL);
-    else parting = partingPast(parting, in_dir, sampled.unit_direction, sampled.refracted, eta, material);
-    if (!any(parting != float3(0.0f))) parting = float3(LEAST_NORMAL);
-    if (!(sampled.refracted && is_inside && dot(parting, parting) > DISPERSION_APART * DISPERSION_APART)) return false;
+    if (!stepParting(parting, wide, in_dir, sampled.unit_direction, sampled.refracted, is_inside, eta, material))
+        return false;
     parts = 2u;
     return true;
 }
@@ -1328,13 +1290,10 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         let hit: Hit = scene.traverseInstanceBVH(ray, true, POW32, on_surface, left, false, KIND_CAMERA, 0.0f);
         let state: uint = noiseAddress(seed, BDPT_LIGHT_ADDRESS + 1u + 2u * step);
         // Free flight to the hit, media being closed by surfaces
-        var weight: float3 = float3(1.0f);
-        var glowed: float3;
-        var scatter_g: float = medium.g;
-        var collision: float = POW32;
-        if (hit.instance_index != UINT_MAX) collision = bdptFlight(scene, ray, hit.distance, medium, filling,
-            3.0f * draw(state, NOISE_FLIGHT).value, stream(seed, BDPT_LIGHT_ADDRESS + STREAM_MEDIUM + step),
-            MediumRay(false, LOBE_NONE, 0u, hit.distance, 0.0f), weight, glowed, scatter_g);
+        var weight: float3; var glowed: float3; var scatter_g: float;
+        let collision: float = freeFlight(scene, ray, hit, medium, filling, 3.0f * draw(state, NOISE_FLIGHT).value,
+            stream(seed, BDPT_LIGHT_ADDRESS + STREAM_MEDIUM + step), MediumRay(false, LOBE_NONE, 0u, hit.distance,
+            0.0f), weight, glowed, scatter_g);
         let scattered: bool = collision < hit.distance;
         if (!scattered && hit.instance_index == UINT_MAX) break;
         if (scene.mediaUsed() && (scattered || hit.distance > COPLANAR_EPS)) cop.n = float3(0.0f);
@@ -1475,7 +1434,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             // A straight pass is no vertex: the shadow rays' transmittance over the edge through it
             beta *= sampled.throughput * total;
             if (scene.mediaUsed() && surfaceEncloses(surface)) coplanarRecord(cop, coplanar, medium, filling, raw_gn);
-            bdptCross(scene, surface, raw_gn, hit, in_dir, in_dir, medium, filling);
+            crossMediumFace(scene, surface, raw_gn, hit, in_dir, dot(in_dir, raw_gn) > 0.0f, medium, filling);
             if (!bdptLightPass(count, true, counts, limits, p, hit, true, ray, left, on_surface)) break;
             continue;
         }
@@ -1503,7 +1462,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
             sampled.refracted && !isThin(material) && material.transmission > 0.0f);
         pending = true;
         prev_p = p;
-        bdptCross(scene, surface, raw_gn, hit, in_dir, out_dir, medium, filling);
+        crossMediumFace(scene, surface, raw_gn, hit, in_dir, dot(out_dir, raw_gn) > 0.0f, medium, filling);
         if (scene.mediaUsed()) coplanarResolve(scene, cop, coplanar, surfaceEncloses(surface), p, raw_gn, in_dir,
             out_dir, hit, medium, filling);
         let up: float = sign(dot(out_dir, surface.geometry_n));
@@ -2034,12 +1993,9 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let address: uint = noiseAddress(seed, b);
         // Free flight to the hit from the vertex left (the camera's b - 1 = UINT_MAX), media being closed by surfaces;
         // a varying medium's emission met, the camera's alone, up to t <= last - 1 as the path tracer's
-        var weight: float3 = float3(1.0f);
-        var glowed: float3 = float3(0.0f);
-        var scatter_g: float = medium.g;
-        var collision: float = POW32;
+        var weight: float3; var glowed: float3; var scatter_g: float;
         if (scene.mediaUsed() && (hit.instance_index == UINT_MAX || hit.distance > COPLANAR_EPS)) cop.n = float3(0.0f);
-        if (hit.instance_index != UINT_MAX) collision = bdptFlight(scene, ray, hit.distance, medium, filling,
+        let collision: float = freeFlight(scene, ray, hit, medium, filling,
             3.0f * draw(noiseAddress(seed, b - 1u), NOISE_FLIGHT).value,
             stream(seed, select(b - 1u + STREAM_MEDIUM, STREAM_CAMERA, b == 0u)),
             MediumRay(prev_lobe == LOBE_NONE, lobeRead(prev_lobe), select(select(b - 1u, 0u, b == 0u), depth, scene.passesSeen()), hit.distance,
@@ -2211,7 +2167,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
             // A straight pass, no vertex, as the path tracer's
             beta *= sampled.throughput * total;
             if (scene.mediaUsed() && surfaceEncloses(joining.surface)) coplanarRecord(cop, coplanar, medium, filling, raw_gn);
-            bdptCross(scene, joining.surface, raw_gn, hit, in_dir, in_dir, medium, filling);
+            crossMediumFace(scene, joining.surface, raw_gn, hit, in_dir, dot(in_dir, raw_gn) > 0.0f, medium, filling);
             bdptCameraPass(scene, prev_delta, counts, limits, ray, true, hit, viewed, gone, finished);
             continue;
         }
@@ -2291,19 +2247,11 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         }
         if (t + 1u <= last && total > 0.0f && scene.aimUsed() && !coated && surface_aim.w > 0.0f
             && dot(surface_aim.xyz, joining.surface.smooth_n) * dot(joining.surface.smooth_n, - in_dir) > 0.0f) {
-            let u: float = draw(address, NOISE_AIM).value / scene.aimShare();
-            var toward: float3 = sampled.unit_direction;
-            if (u < 1.0f) toward = sampleAim(surface_aim, drawPair(address, NOISE_PHASE_1));
-            var throughputs: float3[6]; var pdfs: float[6];
-            BSDF(in_dir, toward, joining.surface.smooth_n, material, eta.x, eta.y, false, facets,
-                joining.surface.random_state, throughputs, pdfs);
-            if (u < 1.0f) {
-                sampled = sampleAimLobe(toward, diffuseLobe(material), toonLobe(material), throughputs, pdfs, joining.surface.random_state, u);
-                if (bdptRelief() && reliefStops(joining.surface, toward)) sampled.throughput = float3(0.0f);
-                aimed_here = any(sampled.throughput > float3(0.0f));
-                bounced = 0.0f; zero_dvc = false; unsolved = false; grooved = false;
+            var unaimed: float;
+            if (aimSurfaceLobe(scene, joining.surface, material, in_dir, eta, facets, surface_aim, address,
+                bdptRelief(), grooved, sampled, aimed_here, unaimed)) {
+                bounced = 0.0f; zero_dvc = false; unsolved = false;
             }
-            aimLobe(scene, surface_aim, throughputs, pdfs, grooved, sampled);
         }
         // Restore faced surface before reliefMet for joining (s >= 1) and bdptVertexDensities
         joining.surface.smooth_n = saved_sn;
@@ -2388,7 +2336,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         prev_lobe = sampled.lobe;
         counts_left = counts;
         counts = counted(counts, kind);
-        bdptCross(scene, joining.surface, raw_gn, hit, in_dir, out_dir, medium, filling);
+        crossMediumFace(scene, joining.surface, raw_gn, hit, in_dir, dot(out_dir, raw_gn) > 0.0f, medium, filling);
         if (scene.mediaUsed()) coplanarResolve(scene, cop, coplanar, surfaceEncloses(joining.surface), p, raw_gn,
             in_dir, out_dir, hit, medium, filling);
         let inside_after: bool = is_inside != (sampled.refracted && !through);
