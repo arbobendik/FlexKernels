@@ -1876,13 +1876,16 @@ static int densities() {
         const float co = dotv(y, n_c), eo = 1.5f;
         const V out = scaled(y, eo) + scaled(n_c, sqrtf(1 - eo * eo * (1 - co * co)) - eo * co);
         const V got = bdptLobesDensity_0(in_c, out, n, &m, V2(1, 1.5f), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
-        failed += line("density bumped coated metal r=0.01", got.y, 0, 100.0, got.y > 10.0f && std::isfinite(got.y));
+        failed += line("density bumped coated metal r=0.01", got.y, 0, 5.6, got.y > 4.0f && std::isfinite(got.y));
         // Cross-wall exit through opposite coat groove wall n_c1 = 2 (n_c.n) n - n_c
         const V n_c1 = scaled(n, 2 * dotv(n_c, n)) - n_c;
         const float co1 = dotv(y, n_c1);
         const V out1 = scaled(y, eo) + scaled(n_c1, sqrtf(1 - eo * eo * (1 - co1 * co1)) - eo * co1);
         const V got1 = bdptLobesDensity_0(in_c, out1, n, &m, V2(1, 1.5f), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
-        failed += line("density bumped coated metal cross-wall", got1.y, 0, 100.0, got1.y > 10.0f && std::isfinite(got1.y));
+        failed += line("density bumped coated metal cross-wall", got1.y, 0, 11.0, got1.y > 8.0f && std::isfinite(got1.y));
+        m.coat_roughness = 0.0f;
+        const V got_sm = bdptLobesDensity_0(in_c, out, n, &m, V2(1, 1.5f), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        failed += line("density bumped smooth-coat metal r=0.01", got_sm.y, 0, 1e5, got_sm.y > 1000.0f && std::isfinite(got_sm.y));
     }
     {   // Coated thick glass (g1.5 c2.0 r0.05): coat-glass refraction peak in both directions and inside-glass TIR
         Material m = glass(1.5f);
@@ -1934,6 +1937,40 @@ static int densities() {
         const V retro = bdptLobesDensity_0(in_g, scaled(in_g, -1), n, &m, V2(1, 1), false, Vector<float, 4>(0, 0, 0, 0), ZERO);
         failed += line("density coat ior 1.0 tilted fwd", fwd.x, 0, bare_d.x, std::isfinite(fwd.x) && fabsf(fwd.x - bare_d.x) < 1e-5f && fwd.y <= 1e-11f);
         failed += line("density coat ior 1.0 tilted retro", retro.x, 0, bare_d.x, std::isfinite(retro.x) && fabsf(retro.x - bare_d.x) < 1e-5f && retro.y <= 1e-11f);
+    }
+    {   // FK #326: rough coat convolves non-thick non-delta roughness and glossy toon (preserving toon.x < 0), keeping r=0 delta
+        const V in_d = unit(V(0.4f, 0, -0.9165151f)), out_off = unit(V(0.43f, 0, 0.902829f));
+        const V out_t = unit(V(0.43f, 0, -0.902829f)), out_back = unit(V(-0.4f, 0, 0.9165151f));
+        const Vector<float, 4> z4(0, 0, 0, 0);
+        auto rc = [](Material m, float cr) { m.coat = 1, m.coat_ior = 1.5f, m.coat_roughness = cr, m.coat_tint = ONE; return m; };
+        Material blk = rc(lambert(ZERO), 0.2f), mir = rc(metal(ONE, 0.0f), 0.2f), met = rc(metal(ONE, 0.005f), 0.2f);
+        Material diel = rc(lambert(ZERO), 0.2f); diel.ior = 2.5f, diel.roughness = 0.005f, diel.specular_level = 1.0f;
+        const V d_blk = bdptLobesDensity_0(in_d, out_off, n, &blk, V2(1, 1.0f), false, z4, ZERO);
+        const V d_mir = bdptLobesDensity_0(in_d, out_off, n, &mir, V2(1, 1.5f), false, z4, ZERO);
+        const V d_met = bdptLobesDensity_0(in_d, out_off, n, &met, V2(1, 1.5f), false, z4, ZERO);
+        const V d_diel = bdptLobesDensity_0(in_d, out_off, n, &diel, V2(1, 2.5f), false, z4, ZERO);
+        failed += line("density rc exact mirror stays delta", d_mir.y, 0, d_blk.y, fabsf(d_mir.y - d_blk.y) < 1e-5f);
+        failed += line("density rc sharp metal broadened", d_met.y, 0, 5.0 * d_mir.y, d_met.y > 5.0f * d_mir.y && std::isfinite(d_met.y));
+        failed += line("density rc glossy diel broadened", d_diel.y, 0, 2.5 * d_mir.y, d_diel.y > 2.5f * d_mir.y && std::isfinite(d_diel.y));
+        Material tg = rc(glass(1.5f), 0.2f); tg.roughness = 0.02f, tg.dispersion = -1.0f;
+        Material stg = rc(glass(1.5f), 0.2f); stg.roughness = 0.0f, stg.dispersion = -1.0f;
+        const V d_tg = bdptLobesDensity_0(in_d, out_t, n, &tg, V2(1, 1.5f), true, z4, ZERO);
+        const V d_stg = bdptLobesDensity_0(in_d, out_t, n, &stg, V2(1, 1.5f), true, z4, ZERO);
+        failed += line("density rc thin glass broadened", d_tg.z, 0, 5.0, d_tg.z > 1.0f && std::isfinite(d_tg.z));
+        failed += line("density rc smooth thin glass delta", d_stg.z, 0, 1e-6, d_stg.z <= 2e-6f);
+        Material t0 = rc(lambert(ONE), 0.1f); t0.toon = V(-1.0f, 0.0f, 0.0f);
+        Material t1 = rc(lambert(ONE), 0.2f); t1.toon = V(-1.0f, -0.01f, 0.0f);
+        const V d_t0 = bdptLobesDensity_0(in_d, out_off, n, &t0, V2(1, 1.5f), false, z4, ZERO);
+        const V d_t0b = bdptLobesDensity_0(in_d, out_back, n, &t0, V2(1, 1.5f), false, z4, ZERO);
+        const V d_t1 = bdptLobesDensity_0(in_d, out_off, n, &t1, V2(1, 1.5f), false, z4, ZERO);
+        failed += line("density rc toonGloss(0) broadened", d_t0.x, 0, 5.0, d_t0.x > 1.0f && std::isfinite(d_t0.x));
+        failed += line("density rc toonGloss(0) stays glossy", d_t0b.x, 0, 1e-6, d_t0b.x <= 2e-6f);
+        failed += line("density rc toonGloss(0.01) broadened", d_t1.x, 0, 5.0, d_t1.x > 1.0f && std::isfinite(d_t1.x));
+        Material met1 = metal(ONE, 0.005f), c1 = met1; c1.coat = 1, c1.coat_ior = 1.0f, c1.coat_roughness = 0.2f, c1.coat_tint = ONE;
+        const V out_mir = unit(V(0.4f, 0, 0.9165151f));
+        const V d_m1 = bdptLobesDensity_0(in_d, out_mir, n, &met1, V2(1, 1), false, z4, ZERO);
+        const V d_c1 = bdptLobesDensity_0(in_d, out_mir, n, &c1, V2(1, 1), false, z4, ZERO);
+        failed += line("density rc coat_ior 1.0 unbroadened", d_c1.y, 0, d_m1.y, fabsf(d_c1.y - d_m1.y) < 1e-3f * d_m1.y);
     }
     {   // FK #311: per-closure coatCovers in bdptOnward and bdptBounced on mixed closures
         const auto saved_mats = closure_materials;
@@ -2480,6 +2517,62 @@ static int hairBounced() {
     camera = saved_cam, hairy = saved_hairy, relief = saved_relief;
     return failed;
 }
+// FK #326: rough coat over non-thick sharp base lobes (metal, aniso metal, glossy dielectric, thin glass, glossy toon)
+// and controls (smooth coat, exact mirror r=0, thick glass, rough metal) must match PT and BDPT
+static int coatRoughness() {
+    int failed = 0;
+    const Camera saved_cam = camera;
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths, saved_p = paths;
+    W = H = 8, bounces = 6, light_bounces = 6, light_paths = 0, paths = 1, sky_w = sky_h = 0, environment_color = ZERO;
+    camera = {V(0, -0.85f, 0.95f), V(1, 0, 0), V(0, 0, 1), V(0, 1, 0)};
+    const Material wall = lambert(V(0.75f, 0.75f, 0.75f));
+    auto rc = [](Material m, float cr) { m.coat = 1, m.coat_ior = 1.5f, m.coat_roughness = cr, m.coat_tint = ONE; return m; };
+    Material m_met = rc(metal(V(0.75f, 0.75f, 0.75f), 0.005f), 0.2f);
+    Material m_aniso = rc(metal(V(0.75f, 0.75f, 0.75f), 0.01f), 0.2f); m_aniso.anisotropy = 0.8f, m_aniso.tangent = V(1, 0, 0);
+    Material m_diel = rc(lambert(ZERO), 0.2f); m_diel.ior = 2.5f, m_diel.roughness = 0.005f, m_diel.specular_level = 1.0f;
+    Material m_tglass = rc(glass(1.5f, V(0.75f, 0.75f, 0.75f)), 0.2f); m_tglass.roughness = 0.02f, m_tglass.dispersion = -1.0f;
+    Material m_toon0 = rc(wall, 0.1f); m_toon0.toon = V(-1.0f, 0.0f, 0.0f);
+    Material m_toon1 = rc(wall, 0.2f); m_toon1.toon = V(-1.0f, -0.01f, 0.0f);
+    Material c_smooth = rc(metal(V(0.75f, 0.75f, 0.75f), 0.005f), 0.0f);
+    Material c_mirror = rc(metal(V(0.75f, 0.75f, 0.75f), 0.0f), 0.2f);
+    Material c_thick = rc(glass(1.5f, V(0.75f, 0.75f, 0.75f)), 0.2f); c_thick.roughness = 0.02f;
+    Material c_rough = rc(metal(V(0.75f, 0.75f, 0.75f), 0.3f), 0.3f);
+    struct Case { const char* name; Material m; bool pane; };
+    const Case CASES[] = {
+        {"rc metal(0.005) c=0.2", m_met, false}, {"rc anisoMetal(0.01,0.8) c=0.2", m_aniso, false},
+        {"rc glossyDiel(0.005) c=0.2", m_diel, false}, {"rc thinGlass(0.02) c=0.2", m_tglass, true},
+        {"rc toonGloss(0) c=0.1", m_toon0, false}, {"rc toonGloss(0.01) c=0.2", m_toon1, false},
+        {"ctrl smoothCoat metal(0.005)", c_smooth, false}, {"ctrl exactMirror(0) c=0.2", c_mirror, false},
+        {"ctrl thickGlass(0.02) c=0.2", c_thick, true}, {"ctrl roughMetal(0.3) c=0.3", c_rough, false},
+    };
+    const float lamp_r_box = 0.22f, rad = 18.0f / (PI_F * lamp_r_box * lamp_r_box);
+    for (const Case& tc : CASES) {
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear();
+        offsets.push_back(0);
+        addQuad(0, V(-1, -1, 0), V(-1, 1, 0), V(-1, 1, 2), V(-1, -1, 2), wall, V(1, 0, 0));
+        addQuad(0, V(1, -1, 0), V(1, -1, 2), V(1, 1, 2), V(1, 1, 0), wall, V(-1, 0, 0));
+        addQuad(0, V(-1, -1, 0), V(1, -1, 0), V(1, -1, 2), V(-1, -1, 2), wall, V(0, 1, 0));
+        addQuad(0, V(-1, -1, 0), V(1, -1, 0), V(1, 1, 0), V(-1, 1, 0), wall, V(0, 0, 1));
+        addQuad(0, V(-1, -1, 2), V(-1, 1, 2), V(1, 1, 2), V(1, -1, 2), wall, V(0, 0, -1));
+        addQuad(0, V(-1, 1, 0), V(1, 1, 0), V(1, 1, 2), V(-1, 1, 2), tc.pane ? wall : tc.m, V(0, -1, 0));
+        if (tc.pane) addQuad(0, V(-0.9f, 0.2f, 0.1f), V(0.9f, 0.2f, 0.1f), V(0.9f, 0.2f, 1.9f), V(-0.9f, 0.2f, 1.9f), tc.m, V(0, -1, 0));
+        offsets.push_back(uint32_t(tris.size()));
+        boxes.push_back(boundsOf(0, uint32_t(tris.size())));
+        offsets.pop_back();
+        lamps.push_back({V(0.35f, 0.15f, 1.55f), ZERO, ZERO, lamp_r_box, 0, V(rad, rad, rad)});
+        buildLightTree();
+        start_center = V(0, 0, 1), start_extent = 3, start_camera = camera.origin, bundle_dirs.clear();
+        const Image pt = render(0, 512), bd = render(1, 512);
+        const double pm = pt.whole[0].mean(), pe = pt.whole[0].se(), bm = bd.whole[0].mean(), be = bd.whole[0].se();
+        const double se = hypot(pe, be), z = (bm - pm) / fmax(se, 1e-12);
+        const bool ok = pm > 0.5 && fabs(bm - pm) < 3.5 * se + 0.01 * pm && be < 4.0 * pe + 0.15;
+        char label[96];
+        snprintf(label, sizeof label, "%s (z=%+.2f)", tc.name, z);
+        failed += line(label, bm, se, pm, ok);
+    }
+    camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, paths = saved_p;
+    return failed;
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -2514,7 +2607,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() + coatRoughness() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
