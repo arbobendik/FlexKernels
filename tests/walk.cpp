@@ -1904,7 +1904,147 @@ static void coated(int& failed) {
     const bool veil_ok = v_got[0] > 0.5 && fabs(v_got[0] - v_got[1]) < 4 * hypot(v_se[0], v_se[1]) + 0.002;
     failed += !veil_ok;
     printf("coated metal, shell hidden from glossy: %.5f +- %.5f sampled, %.5f +- %.5f unsampled%s\n", v_got[1], v_se[1], v_got[0], v_se[0], veil_ok ? "" : "  FAILED");
+    // Rough coat (r=0.3) under a glass sheet with SMS: must not double-count caustics
+    {   const auto kept_sms = std::make_tuple(scene, mesh, mesh_lo, mesh_hi, mesh_mat, sky, sun_rad, cdf, sun, bounces, manifold_on, veils, summing, resampled);
+        Material coat = lambert(0, 0); coat.coat = 1, coat.coat_roughness = 0.3f, coat.coat_ior = 1.5f, coat.coat_tint = ONE;
+        const Medium none = {ZERO, ZERO};
+        scene = {{V(0, 0, -100), 100, false, coat, 1, false, none}};
+        const V up(0, 0, 1), a(-1, -1, 1), b(1, -1, 1), c(1, 1, 1), d(-1, 1, 1);
+        mesh = {{{a, b, c}, {up, up, up}}, {{a, c, d}, {up, up, up}}}, mesh_lo = V(-1, -1, 0.999f), mesh_hi = V(1, 1, 1.001f), mesh_mat = dielectric(1.5f);
+        bounces = 2, sky = 0, sun = false, cdf = true, veils = false, summing = true, resampled = false;
+        sun_w = 16, sun_h = 8, sun_col = 4, sun_row = 0, sun_rad = 50.0f;
+        auto runCoat = [](int N, double& se) {
+            const V cam(0, 0, 0.5f), dir(0, 0, -1);
+            const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
+            Domain dom = {cam, cam + scaled(dir, h.distance), h};
+            double sum = 0, sum2 = 0;
+            for (int i = 0; i < N; i++) {
+                Reservoir path = {}; path.seed = hash(uint32_t(3 * i + 101)), path.path = stratumOf(i);
+                Selection sel = {}; sel.random_state = hash(uint32_t(3 * i + 103)); sel.sums = true;
+                walk_hook(dom, path, false, 1, &sel);
+                const double y = sel.color.x;
+                sum += y, sum2 += y * y;
+            }
+            const double mean = sum / N; se = sqrt(fmax(sum2 / N - mean * mean, 0.0) / N); return mean;
+        };
+        double p_se = 0, s_se = 0;
+        manifold_on = false; const double c_pt = runCoat(1 << 17, p_se);
+        manifold_on = true; const double c_sms = runCoat(1 << 15, s_se);
+        const double cz = fabs(c_sms - c_pt) / hypot(p_se, s_se);
+        const bool cok = c_pt > 0 && cz <= 4.0;
+        failed += !cok;
+        printf("rough coat r=0.3 SMS: PT %.5f +- %.5f, SMS %.5f +- %.5f (ratio %.4f, z=%.2f)%s\n", c_pt, p_se, c_sms, s_se, c_sms / c_pt, cz, cok ? "" : "  FAILED");
+        std::tie(scene, mesh, mesh_lo, mesh_hi, mesh_mat, sky, sun_rad, cdf, sun, bounces, manifold_on, veils, summing, resampled) = kept_sms;
+    }
+    // Rough coat (r=0.3) ReSTIR reconnections + pairwise shift beside sheen and own coat normal
+    {   const Medium none = {ZERO, ZERO};
+        Material plain = lambert(0, 0); plain.coat = 1, plain.coat_roughness = 0.3f, plain.coat_ior = 1.5f, plain.coat_tint = ONE;
+        bounces = 2, sky = 1, cdf = false, veils = false, summing = false, resampled = true, sun = false, lamp_radius = lamp_glow = 0;
+        for (const int mode : {0, 1}) {
+            Material other = plain;
+            if (mode == 0) other.sheen = ONE, other.sheen_roughness = 0.3f;
+            else other.coat_normal = V(0.5f, 0, 0.8660254f);
+            const auto view = [&](int k) { scene = {{V(0, 0, -3), 2.0f, false, k ? other : plain, 1, false, none}}; };
+            std::vector<std::pair<Domain, Reservoir>> paths[2];
+            for (const int k : {0, 1}) view(k), keeping = &paths[k], furnace("  ", ZERO, V(0, 0, -1), 0, NAN, failed);
+            keeping = nullptr;
+            int reconnected = 0;
+            for (const auto& [dom, r] : paths[0]) reconnected += (r.path >> 10 & 3) != 0;
+            for (const int k : {0, 1}) {
+                int bad = 0; double off = 0, off2 = 0;
+                const size_t n = paths[k].size();
+                for (size_t i = 0; i < n; i++) {
+                    const auto& [dom, r] = paths[k][i];
+                    const auto& [odom, y] = paths[1 - k][i];
+                    Selection sel = {};
+                    view(1 - k); const float there = r.w > 0 ? walk_hook(odom, r, true, 1, &sel).f[0] : 0;
+                    view(k); const float here = y.w > 0 ? walk_hook(dom, y, true, 1, &sel).f[0] : 0;
+                    if (r.w > 0) bad += !(fabsf(walk_hook(dom, r, true, 1, &sel).f[0] - r.f[0]) <= 1e-3f * r.f[0]);
+                    const double moved = (r.w > 0 ? r.w * r.f[0] * (r.f[0] / (r.f[0] + there) - 1) : 0)
+                        + (here > 0 ? y.w * here * y.f[0] / (y.f[0] + here) : 0);
+                    off += moved / n, off2 += moved * moved / n;
+                }
+                const double se = sqrt(fmax(off2 - off * off, 0.0) / n);
+                const bool ok = reconnected > 0 && bad == 0 && fabs(off) < 4 * se + 1e-5;
+                failed += !ok;
+                printf("rough coat ReSTIR shift (%s, px %d): rc=%d, bad=%d, off %.5f +- %.5f%s\n",
+                    mode ? "own normal" : "sheen", k, reconnected, bad, off, se, ok ? "" : "  FAILED");
+            }
+        }
+    }
     veils = summing = resampled = false, cdf = true, bounces = 64;
+    // Coated thin glass and coated translucent: coat on both faces -> Helmholtz reciprocity (cos 0.95 vs -0.15) and exact furnace
+    for (const int kind : {0, 1}) {
+        Material m = kind == 0 ? mk(0.2f, 0, 0.3f, 1.5f) : mk(0.1f, 0, 1, 1.5f);
+        if (kind == 0) m.albedo = scaled(ONE, 0.3f), m.translucent = scaled(ONE, 0.7f), m.roughness = 0.5f, m.specular_level = 0;
+        else m.albedo = ONE, m.transmission = 1, m.roughness = 0.3f, m.specular_level = 1, m.dispersion = -1;
+        m.coat_tint = V(0.8f, 0.6f, 0.4f);
+        const float cv = 0.95f, cl = -0.15f;
+        const V v(sqrtf(1 - cv * cv), 0, cv), l(-sqrtf(1 - cl * cl), 0, cl), n(0, 0, 1);
+        const int NR = 1 << 17;
+        double sv[3] = {}, qv[3] = {}, sl[3] = {}, ql[3] = {}; uint32_t st = 41u + kind;
+        for (int i = 0; i < NR; i++) {
+            Surface S = {n, n, 0, m, false, st = pcg(st).state, 1.0f, false, 0, 0xFFFFFFFFu};
+            auto run = [&](V a, V d, double* s, double* q) {
+                FixedArray<Toward_0, 2> to = {{{d, 1, false, false, ZERO}, {}}}; FixedArray<Matrix<float, 3, 3>, 2> clit; uint32_t cf = 0;
+                coatOn_0(&S, &m, scaled(a, -1), 0, Vector<uint32_t, 2>(0, 0), &to, &clit, &cf, false);
+                const V r = clit[0].rows[0] + clit[0].rows[1] + clit[0].rows[2];
+                const double inv = 1.0 / fabs(double(d.z)), x[3] = {r.x * inv, r.y * inv, r.z * inv};
+                for (int c = 0; c < 3; c++) s[c] += x[c], q[c] += x[c] * x[c];
+            };
+            run(v, l, sv, qv); S.random_state = st = pcg(st).state; run(l, v, sl, ql);
+        }
+        for (int c = 0; c < 3; c++) {
+            const double av = sv[c] / NR, al = sl[c] / NR, se = sqrt((qv[c] / NR - av * av + ql[c] / NR - al * al) / NR);
+            const bool ok = av > 0 && al > 0 && fabs(av - al) < 4 * se + 1e-4;
+            failed += !ok;
+            printf("coated %s reciprocity ch%d: %.5f vs %.5f (ratio %.3f, %.2f SE)%s\n", kind ? "thin glass" : "translucent", c, av, al, al > 0 ? av / al : 0, se > 0 ? (av - al) / se : 0, ok ? "" : "  FAILED");
+        }
+    }
+    {   // Full walkPaths furnace on coated translucent, coated thin glass (rough & smooth), and coated+sheened thin glass
+        veils = false, sky = 1, lamp_radius = lamp_glow = 0, lamp_sampled = false, closure_count = 0, bounces = 64, cdf = true, summing = true, resampled = false;
+        for (const int k : {0, 1, 2, 3}) {
+            Material m = mk(k == 2 ? 0.0f : 0.2f, 0, 1, 1.5f); m.coat_ior = k == 3 ? 1.5f : 2.0f;
+            if (k == 0) m.albedo = scaled(ONE, 0.4f), m.translucent = scaled(ONE, 0.6f), m.specular_level = 0;
+            else m.albedo = ONE, m.transmission = 1, m.roughness = k == 2 ? 0.0f : 0.3f, m.specular_level = 1, m.dispersion = -1;
+            if (k == 3) m.sheen = ONE, m.sheen_roughness = 0.3f;
+            scene = {{ZERO, 1, false, m, 1, false, Medium{ZERO, ZERO}}};
+            furnace(k == 0 ? "coated translucent furnace" : k == 1 ? "coated rough thin glass furnace" : k == 2 ? "coated smooth thin glass furnace" : "coated+sheen thin glass furnace", V(0, 0, 3), ZERO, 0.3f, 1, failed);
+        }
+    }
+    {   // Opposite-face coat & sheen transmission NEE must use BOUNCE_TRANSMISSION for visibility and MIS competition
+        Material m = mk(0.3f, 0, 1, 1.5f); m.albedo = ZERO, m.translucent = ONE, m.specular_level = 0, m.sheen = ONE, m.sheen_roughness = 0.3f;
+        const float b = 25.0f / 57.29578f; const V v(0.5f, 0, 0.8660254f), l(0.5f, 0, -0.8660254f), n(0, 0, 1);
+        double sum[4] = {}; const uint32_t masks[4] = {0u, 4u, 3u, 3u << 4}; // none, hide trans, hide diff+gloss, block diff+gloss MIS
+        for (int i = 0; i < 8192; i++) for (int k = 0; k < 4; k++) {
+            Surface S = {V(sinf(b), 0, cosf(b)), n, 0, m, false, hash(i + 1), 1.0f, false, 0, 0xFFFFFFFFu};
+            S.relief_n = V(0, 0, 2 * cosf(b)), S.groove = 1.0f;
+            FixedArray<Toward_0, 2> to = {{{l, 1.0f, true, false, ZERO}, {}}}; FixedArray<Matrix<float, 3, 3>, 2> clit; uint32_t cf = 0;
+            coatOn_0(&S, &m, scaled(v, -1), 0, Vector<uint32_t, 2>(masks[k], 0), &to, &clit, &cf, false);
+            sum[k] += clit[0].rows[2].x;
+        }
+        const bool ok = sum[0] > 1.0 && sum[1] == 0.0 && sum[2] == sum[0] && sum[3] == sum[0];
+        failed += !ok;
+        printf("coated back-face trans masks: open=%.4f hideT=%.4f hideDG=%.4f blockDG=%.4f%s\n", sum[0], sum[1], sum[2], sum[3], ok ? "" : "  FAILED");
+    }
+    // Coated IOR 1 transmitting pane with occluder_rule: exact furnace = 1.000 (full and partial coat) and tinted Beer-Lambert
+    veils = false, occluder_rule = true, bounces = 64, summing = true, resampled = false, sky = 1, lamp_radius = lamp_glow = 0, lamp_sampled = false, closure_count = 0;
+    for (const int k : {0, 1, 2}) {
+        Material m = dielectric(1.0f);
+        m.coat = k == 1 ? 0.5f : 1.0f, m.coat_roughness = k == 0 ? 0.0f : 0.2f, m.coat_ior = 1.5f;
+        m.coat_tint = k == 2 ? scaled(ONE, 0.5f) : ONE;
+        scene = {{ZERO, 0.5f, false, lambert(1, 0), 1, false, Medium{ZERO, ZERO}}, {ZERO, 1, false, m, 1, false, Medium{ZERO, ZERO}}};
+        if (k < 2) {
+            cdf = true;
+            furnace(k == 0 ? "coated IOR 1 pane, occluders" : "half-coated IOR 1 pane, occluders", V(0, 0, 3), ZERO, 0.3f, 1, failed);
+        } else {
+            cdf = false;
+            const double unsampled = furnace("tinted coated IOR 1 pane, unsampled", V(0, 0, 3), ZERO, 0.3f, NAN, failed);
+            cdf = true;
+            furnace("tinted coated IOR 1 pane, occluders", V(0, 0, 3), ZERO, 0.3f, unsampled, failed);
+        }
+    }
+    occluder_rule = false;
 }
 
 static void thinGlass(int& failed) {
