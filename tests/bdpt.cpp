@@ -2517,12 +2517,13 @@ static int hairBounced() {
     camera = saved_cam, hairy = saved_hairy, relief = saved_relief;
     return failed;
 }
-// FK #326: rough coat over non-thick sharp base lobes (metal, aniso metal, glossy dielectric, thin glass, glossy toon)
-// and controls (smooth coat, exact mirror r=0, thick glass, rough metal) must match PT and BDPT
+// FK #326 + #335: rough coat over sharp base lobes (metal, aniso metal, glossy dielectric, thin/thick/dispersive glass,
+// glossy toon, principled diffuse+gloss) and controls must match PT and BDPT with bounded SE and positive radiance
 static int coatRoughness() {
     int failed = 0;
     const Camera saved_cam = camera;
     const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths, saved_p = paths;
+    const bool saved_disp = dispersion_on;
     W = H = 8, bounces = 6, light_bounces = 6, light_paths = 0, paths = 1, sky_w = sky_h = 0, environment_color = ZERO;
     camera = {V(0, -0.85f, 0.95f), V(1, 0, 0), V(0, 0, 1), V(0, 1, 0)};
     const Material wall = lambert(V(0.75f, 0.75f, 0.75f));
@@ -2570,6 +2571,52 @@ static int coatRoughness() {
         snprintf(label, sizeof label, "%s (z=%+.2f)", tc.name, z);
         failed += line(label, bm, se, pm, ok);
     }
+    // FK #335: open area-light geometry exposes (r/cr)^4 starvation, fireflies, and dispersive negative radiance
+    W = H = 4, bounces = 8, light_bounces = 8;
+    camera = {V(0, 0, 2.0f), V(0.02f, 0, 0), V(0, 0.02f, 0), V(0, 0, -1)};
+    Material o_m005 = rc(metal(ONE, 0.005f), 0.4f), o_m02 = rc(metal(ONE, 0.02f), 0.4f), o_m4 = rc(metal(ONE, 0.4f), 0.4f);
+    Material o_thin = rc(glass(1.5f, ONE), 0.4f); o_thin.roughness = 0.02f, o_thin.dispersion = -1.0f;
+    Material o_g133 = rc(glass(1.33f, ONE), 0.3f); o_g133.roughness = 0.02f;
+    Material o_g177 = rc(glass(1.77f, ONE), 0.3f); o_g177.roughness = 0.02f;
+    Material o_disp = rc(glass(1.5f, ONE), 0.3f); o_disp.roughness = 0.05f, o_disp.dispersion = 0.2f;
+    Material o_prin = rc(lambert(V(0.6f, 0.6f, 0.6f)), 0.4f); o_prin.ior = 1.5f, o_prin.roughness = 0.005f, o_prin.specular_level = 1.0f;
+    struct OpenCase { const char* name; Material m; bool trans; bool disp; };
+    const OpenCase OPEN[] = {
+        {"rc335 metal(0.005) c=0.4", o_m005, false, false}, {"rc335 metal(0.02) c=0.4", o_m02, false, false},
+        {"rc335 thinGlass(0.02) c=0.4", o_thin, true, false}, {"rc335 thick(1.33,0.02) c=0.3", o_g133, true, false},
+        {"rc335 thick(1.77,0.02) c=0.3", o_g177, true, false}, {"rc335 disp(0.05,0.2) c=0.3", o_disp, true, true},
+        {"rc335 principled(0.005) c=0.4", o_prin, false, false}, {"rc335 ctrl metal(0.4) c=0.4", o_m4, false, false},
+    };
+    const Material emit = lambert(ZERO, 30.0f);
+    for (const OpenCase& tc : OPEN) {
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear();
+        dispersion_on = tc.disp;
+        offsets.push_back(0);
+        const bool thin = tc.m.dispersion < 0.0f;
+        addQuad(0, V(-1, -1, 0), V(1, -1, 0), V(1, 1, 0), V(-1, 1, 0), tc.m, V(0, 0, 1));
+        if (tc.trans && !thin) addQuad(0, V(-1, -1, -0.4f), V(-1, 1, -0.4f), V(1, 1, -0.4f), V(1, -1, -0.4f), tc.m, V(0, 0, -1));
+        offsets.push_back(uint32_t(tris.size()));
+        boxes.push_back(boundsOf(0, uint32_t(tris.size())));
+        const uint32_t t0 = uint32_t(tris.size());
+        if (tc.trans) addQuad(1, V(-0.6f, -0.6f, -2.0f), V(0.6f, -0.6f, -2.0f), V(0.6f, 0.6f, -2.0f), V(-0.6f, 0.6f, -2.0f), emit, V(0, 0, 1));
+        else addQuad(1, V(-0.6f, -0.6f, 3.5f), V(-0.6f, 0.6f, 3.5f), V(0.6f, 0.6f, 3.5f), V(0.6f, -0.6f, 3.5f), emit, V(0, 0, -1));
+        boxes.push_back(boundsOf(t0, uint32_t(tris.size())));
+        buildLightTree();
+        start_center = V(0, 0, 0), start_extent = 5, start_camera = camera.origin, bundle_dirs.clear();
+        const Image pt = render(0, 1024), bd = render(1, 1024);
+        bool ok = true;
+        double worst_z = 0, pm0 = pt.whole[0].mean(), bm0 = bd.whole[0].mean(), se0 = hypot(pt.whole[0].se(), bd.whole[0].se());
+        for (int c = 0; c < (tc.disp ? 3 : 1); c++) {
+            const double pm = pt.whole[c].mean(), pe = pt.whole[c].se(), bm = bd.whole[c].mean(), be = bd.whole[c].se();
+            const double se = hypot(pe, be), z = (bm - pm) / fmax(se, 1e-12);
+            if (fabs(z) > fabs(worst_z)) worst_z = z;
+            ok = ok && pm > 0.1 && bm > 0.0 && fabs(bm - pm) < 3.5 * se + 0.01 * pm && be < 3.0 * pe + 0.05;
+        }
+        char label[96];
+        snprintf(label, sizeof label, "%s (z=%+.2f)", tc.name, worst_z);
+        failed += line(label, bm0, se0, pm0, ok);
+    }
+    dispersion_on = saved_disp;
     camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, paths = saved_p;
     return failed;
 }
