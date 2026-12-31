@@ -1812,7 +1812,7 @@ func lobeWeightsSide(in_dir: float3, v: float3, n_i: float3, facets: Facets,
 // lost of roughDiffuse
 [ForceInline] func roughLost(r: float) -> float { return 0.2153052f * r / (1.0f + 0.2877934f * r); }
 
-[ForceInline] func roughExcess(x: float3) -> float3 { return x * select(float3(0.1f), float3(0.43f), x > float3(0.0f)); }
+[ForceInline] func roughExcess(x: float3) -> float3 { return max(x * select(float3(0.1f), float3(0.43f), x > float3(0.0f)), float3(-0.5f)); }
 
 // A rough diffuse's BSDF over Lambert's: Fujii's Oren-Nayar and the bounces between its facets (Portsmouth, Kutz and
 // Hill 2024), as Blender's: white returns 1 toward every view, a color less than its albedo
@@ -1874,6 +1874,7 @@ func diffuseOf(l: float3, v: float3, n_i: float3, n: float3, HELD_MAT material: 
             var straight: Weights = w;
             if (layered_mean) straight.over = sheenPass(1.0f, sheenRow(material), material);
             uneven = layersLight(straight, n_i, n_i, n, 1.0f, material) - 1.0f;
+            if (w.gloss >= 1.0f) uneven = min(uneven, float3(0.35f));
         }
         f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
     }
