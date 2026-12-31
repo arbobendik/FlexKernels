@@ -12,7 +12,7 @@ static V scaled(V a, float s) { return V(a.x * s, a.y * s, a.z * s); }
 static Medium outside = {V(0.3f, 0.3f, 0.3f), V(0.7f, 0.7f, 0.7f)};  // Medium outside all volumes
 static Medium cam_fog = {ZERO, ZERO, 0.0f};
 static uint32_t max_bounces = 4;
-static bool mapped_sky = false;
+static bool mapped_sky = false, relief_on = false, world_reads_path = false;
 struct Ball { V center; float radius; Material mat; bool encloses; Medium vol; };
 static std::vector<Ball> balls;
 
@@ -20,6 +20,8 @@ Medium HookScene_outsideMedium_0(Hit) { return outside; }
 bool fcptMediaUsed() { return true; }
 bool fcptCameraMediaUsed() { return true; }
 bool fcptFogSkyUsed() { return true; }
+bool fcptReliefUsed() { return relief_on; }
+bool fcptWorldReadsPath() { return world_reads_path; }
 bool HookScene_restirUsed_0() { return true; }
 uint32_t HookScene_maxBounces_0() { return max_bounces; }
 Medium HookScene_cameraMedium_0(V, float, Vector<uint32_t, 2>* filling) {
@@ -57,7 +59,13 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool, float max_len, bool surface, 
 Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint32_t, uint32_t, V, Vector<float, 2>) {
     const Ball& b = balls[hit.instance_index];
     const V n = scaled(origin - b.center, 1.0f / b.radius);
-    return Surface{n, n, 1e-4f, b.mat, false, state, 1.0f, b.encloses, b.vol, 0xFFFFFFFFu};
+    Surface s{n, n, 1e-4f, b.mat, false, state, 1.0f, b.encloses, b.vol, 0xFFFFFFFFu};
+    if (relief_on) {
+        const V bump(n.x + 0.8f, n.y, n.z);
+        const float inv = 1.0f / sqrtf(bump.x * bump.x + bump.y * bump.y + bump.z * bump.z);
+        s.smooth_n = scaled(bump, inv), s.relief_n = n;
+    }
+    return s;
 }
 V HookScene_env_map_sample_0(V, uint32_t, uint32_t) { return ONE; }
 Vector<uint32_t, 2> HookScene_environmentMapSize_0() { return Vector<uint32_t, 2>(4, 2); }
@@ -191,6 +199,60 @@ static int testFogSuffixReplay() {
     return failed;
 }
 
+// FK #332: coatOn and grooved kinds must not clobber sky_on before END_SKY full_suffix checks
+static int testCoatSkySuffixReplay() {
+    const Material diffuse = {scaled(ONE, 0.8f), ZERO, 1, 0, 0, 1, ONE, ONE, 1, ZERO, ZERO, 0.5f, 0, 0, ZERO};
+    Material coated = diffuse;
+    coated.coat = 1.0f, coated.coat_roughness = 0.25f, coated.coat_ior = 1.5f, coated.coat_tint = ONE;
+    const V cam(0, 0, 1), down(0, 0, -1);
+    int failed = 0;
+    cam_fog = {ZERO, ZERO, 0}, outside = {ZERO, ZERO, 0}, max_bounces = 3, mapped_sky = true;
+    for (const int mode : {0, 1, 2}) {
+        relief_on = mode == 2, world_reads_path = mode == 2;
+        balls = {{V(0, 0, -2), 2.0f, diffuse, false, {ZERO, ZERO, 0}},
+                 {V(1.5f, 0, 0.3f), 1.0f, mode == 1 ? coated : diffuse, false, {ZERO, ZERO, 0}}};
+        const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, down}, true, 1e30f, false,
+            {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0}, false);
+        const Domain dom{cam, cam + scaled(down, h.distance), h, 0.0f};
+        const int N = 16384;
+        int sky_rc = 0, dropped = 0;
+        double diff_sum = 0, diff2_sum = 0;
+        for (int i = 0; i < N; i++) {
+            Reservoir s0 = {}; s0.seed = hash(700000u + uint32_t(i));
+            Selection sel0 = {}; sel0.random_state = hash(800000u + uint32_t(i));
+            walk_hook(dom, s0, false, 1.0f, &sel0);
+            Reservoir r0 = sel0.r;
+            if (sel0.w_sum > 0.0f && r0.f.x > 0.0f) r0.w = sel0.w_sum / r0.f.x;
+            Reservoir s1 = {}; s1.seed = hash(900000u + uint32_t(i));
+            Selection sel1 = {}; sel1.random_state = hash(1000000u + uint32_t(i));
+            walk_hook(dom, s1, false, 1.0f, &sel1);
+            Reservoir r1 = sel1.r;
+            if (sel1.w_sum > 0.0f && r1.f.x > 0.0f) r1.w = sel1.w_sum / r1.f.x;
+            Selection sh01_sel = {}; sh01_sel.r = r0;
+            const Shift s01 = r0.w > 0.0f ? walk_hook(dom, r0, true, 1.0f, &sh01_sel) : Shift{};
+            if (r0.w > 0.0f && ((r0.path >> 10) & 3u) == 1u && ((r0.path >> 12) & 7u) == 4u) {
+                sky_rc++;
+                if (!(s01.jac > 0.0f) || !(s01.f.x > 0.0f)) dropped++;
+            }
+            Selection sh10_sel = {}; sh10_sel.r = r1;
+            const Shift s10 = r1.w > 0.0f ? walk_hook(dom, r1, true, 0.0f, &sh10_sel) : Shift{};
+            const double ref = r1.w > 0.0f ? double(r1.w) * r1.f.x : 0.0;
+            const double m_prev = s01.f.x > 0.0f ? double(r0.w) * s01.f.x * r0.f.x / (r0.f.x + s01.f.x) : 0.0;
+            const double m_curr = r1.w > 0.0f ? double(r1.w) * r1.f.x * (s10.f.x > 0.0f ? r1.f.x / (r1.f.x + s10.f.x) : 1.0) : 0.0;
+            const double d = (m_prev + m_curr) - ref;
+            diff_sum += d, diff2_sum += d * d;
+        }
+        const double off = diff_sum / N, se = sqrt(fmax(0.0, diff2_sum / N - off * off) / N);
+        const bool ok = sky_rc > 100 && dropped == 0 && fabs(off) < 4 * se;
+        failed += !ok;
+        printf("sky_on full_suffix (%s): %d/%d dropped, MIS off %+.5f +- %.5f (z=%+.2f)%s\n",
+            mode == 0 ? "uncoated ctrl" : mode == 1 ? "coated" : "grooved kinds",
+            dropped, sky_rc, off, se, se > 0 ? off / se : 0.0, ok ? "" : "  FAILED");
+    }
+    relief_on = false, world_reads_path = false;
+    return failed;
+}
+
 int main() {
     using V = Vector<float, 3>;
     const V up(0, 0, 1), ZERO(0, 0, 0), ONE(1, 1, 1);
@@ -239,6 +301,6 @@ int main() {
         }
     printf("media: %d of %d sides left into differ from flex-cuda-pt's, %d of 32 faces rebuilt wrong%s\n", differ,
         cases, turns, differ || turns ? "  FAILED" : "");
-    const int suffix_failed = testFogSuffixReplay();
+    const int suffix_failed = testFogSuffixReplay() + testCoatSkySuffixReplay();
     return differ != 0 || turns != 0 || suffix_failed != 0;
 }
