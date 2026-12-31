@@ -1360,6 +1360,10 @@ static bool manifold_on = false;
 static uint32_t manifold_caster = NONE;
 static long manifold_refound_hits = 0;
 bool fcptManifoldUsed() { return manifold_on; }
+static bool veiled_on = false;
+static uint32_t lamp_veiled = 0;
+bool fcptVeiledUsed() { return veiled_on; }
+uint32_t HookScene_lightHidden_0(Hit) { return lamp_veiled; }
 bool HookScene_isManifoldCaster_0(Hit hit) { return manifold_on && !hit.is_point_light && hit.instance_index == manifold_caster; }
 V HookScene_manifoldCallable_0(ManifoldVertex_0, uint32_t, V, V) { return ZERO; }
 bool HookScene_manifoldRefound_0(ManifoldTrail_0, V, Hit, uint32_t) { manifold_refound_hits++; return manifold_on; }
@@ -2127,6 +2131,76 @@ static int mixedDispersion() {
     closure_materials = saved_mats, closure_weights = saved_weights;
     return failed;
 }
+// FK #322: bdptLightSample must unpack lightVeils when veiledUsed() is true (preserving delta light.density == 0
+// and masking f[k], bdptWalked, bdptOnward, and bdptBounced by the light's hidden ray-visibility bits)
+static int bdptVeils() {
+    int failed = 0;
+    const Camera saved_cam = camera;
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces;
+    const bool saved_apart = apart, saved_vol = volumes, saved_veiled = veiled_on;
+    const uint32_t saved_lv = lamp_veiled;
+    const Medium saved_med = camera_medium;
+    W = H = 4, bounces = 1, light_bounces = 0, sky_w = sky_h = 0, environment_color = ZERO;
+    camera = {V(0, 0, 1.5f), V(0.1f, 0, 0), V(0, 0.1f, 0), V(0, 0, -1)};
+    const auto run = [](const Material& mat, V lpos, float lr, V lval, uint32_t lv, bool is_apart, bool is_vol) {
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear(), sun = NONE;
+        apart = is_apart, volumes = is_vol, veiled_on = true, lamp_veiled = lv;
+        camera_medium = is_vol ? Medium{V(0.5f, 0.5f, 0.5f), V(0.5f, 0.5f, 0.5f), 0.0f} : Medium{ZERO, ZERO};
+        offsets.push_back(0);
+        addQuad(0, V(-1, -1, 0), V(1, -1, 0), V(1, 1, 0), V(-1, 1, 0), mat, V(0, 0, 1));
+        if (is_apart) {
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(1, V(8, 8, -9), V(9, 8, -9), V(9, 9, -9), V(8, 9, -9), lambert(ZERO), V(0, 0, 1));
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(2, V(8, 8, -8), V(9, 8, -8), V(9, 9, -8), V(8, 9, -8), lambert(ZERO), V(0, 0, 1));
+            offsets.push_back(uint32_t(tris.size()));
+            addQuad(3, V(0.5f, -2, -0.2f), V(0.5f, 2, -0.2f), V(0.5f, 2, 2), V(0.5f, -2, 2), lambert(ZERO), V(-1, 0, 0));
+        }
+        offsets.push_back(uint32_t(tris.size()));
+        for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+        offsets.pop_back();
+        lamps.push_back({lpos, ZERO, ZERO, lr, 0, lval});
+        buildLightTree();
+        return render(1, 16).whole[0].mean();
+    };
+    const Material diff = lambert(ONE), met = metal(ONE, 0.35f);
+    Material rglass = glass(1.5f); rglass.roughness = 0.25f;
+    Material cdiff = lambert(ONE); cdiff.coat = 1, cdiff.coat_roughness = 0.25f, cdiff.coat_ior = 1.5f, cdiff.coat_tint = ONE;
+    const V dl(25, 25, 25), fl(5e5f, 5e5f, 5e5f);
+    const float fr = 2e-3f;
+    const double d0 = run(diff, V(0.8f, 0, 0.8f), 0, dl, 0, false, false);
+    const double d_hg = run(diff, V(0.8f, 0, 0.8f), 0, dl, 2, false, false);
+    const double d_hd = run(diff, V(0.8f, 0, 0.8f), 0, dl, 1, false, false);
+    failed += line("bdpt veils delta diffuse (hide glossy)", d_hg, 0, d0, d0 > 0.1 && fabs(d_hg - d0) < 1e-5);
+    failed += line("bdpt veils delta diffuse (hide diffuse)", d_hd, 0, 0.0, d_hd < 1e-6);
+    const double f_hd = run(diff, V(0.8f, 0, 0.8f), fr, fl, 1, false, false);
+    failed += line("bdpt veils finite diffuse (hide diffuse)", f_hd, 0, 0.0, f_hd < 1e-6);
+    const double m0 = run(met, V(0.15f, 0, 1.0f), 0, dl, 0, false, false);
+    const double m_hd = run(met, V(0.15f, 0, 1.0f), 0, dl, 1, false, false);
+    const double m_hg = run(met, V(0.4f, 0, 0.9f), fr, fl, 2, false, false);
+    failed += line("bdpt veils delta rough metal (hide diffuse)", m_hd, 0, m0, m0 > 0.1 && fabs(m_hd - m0) < 1e-5);
+    failed += line("bdpt veils finite rough metal (hide glossy)", m_hg, 0, 0.0, m_hg < 1e-6);
+    const double g0 = run(rglass, V(0.0f, 0, -0.8f), 0, dl, 0, false, false);
+    const double g_hdg = run(rglass, V(0.0f, 0, -0.8f), 0, dl, 3, false, false);
+    const double g_ht = run(rglass, V(0.25f, 0, -0.8f), fr, fl, 4, false, false);
+    failed += line("bdpt veils delta rough glass (hide diff+gloss)", g_hdg, 0, g0, g0 > 0.05 && fabs(g_hdg - g0) < 1e-5);
+    failed += line("bdpt veils finite rough glass (hide trans)", g_ht, 0, 0.0, g_ht < 1e-6);
+    const double c_h = run(cdiff, V(0.4f, 0, 0.9f), fr, fl, 7, false, false);
+    failed += line("bdpt veils finite coated (hide all)", c_h, 0, 0.0, c_h < 1e-6);
+    const double v0 = run(lambert(ZERO), V(0.4f, 0, 0.8f), 0, dl, 0, false, true);
+    const double v_hd = run(lambert(ZERO), V(0.4f, 0, 0.8f), 0, dl, 1, false, true);
+    const double v_hv = run(lambert(ZERO), V(0.4f, 0, 0.8f), fr, fl, 8, false, true);
+    failed += line("bdpt veils delta volume (hide diffuse)", v_hd, 0, v0, v0 > 0.02 && fabs(v_hd - v0) < 1e-5);
+    failed += line("bdpt veils finite volume (hide volume)", v_hv, 0, 0.0, v_hv < 1e-6);
+    const double w0 = run(diff, V(1.0f, 0, 0.8f), fr, fl, 0, true, false);
+    const double w_hd = run(diff, V(1.0f, 0, 0.8f), fr, fl, 1, true, false);
+    failed += line("bdpt veils walked apart (open ctrl)", w0, 0, 0.1, w0 > 0.1);
+    failed += line("bdpt veils walked apart (hide diffuse)", w_hd, 0, 0.0, w_hd < 1e-6);
+    camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb;
+    apart = saved_apart, volumes = saved_vol, veiled_on = saved_veiled, lamp_veiled = saved_lv;
+    camera_medium = saved_med;
+    return failed;
+}
 // The emission handed to a renderer's Emission pass is the picture of the box and its lamps with every surface black, by
 // both methods
 static int heard(uint32_t spp) {
@@ -2440,7 +2514,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
