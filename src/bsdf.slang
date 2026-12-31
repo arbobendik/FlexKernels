@@ -609,10 +609,8 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
 // t projected off n, any perpendicular where t lies along n
 [ForceInline] func perpendicular(t: float3, n: float3) -> float3 {
     let projected: float3 = t - n * dot(n, t);
-    if (dot(projected, projected) > 0.0f) {
-        return normalize(projected);
-    }
-    return normalize(tangentToWorld(float3(1.0f, 0.0f, 0.0f), n));
+    if (dot(projected, projected) > 0.0f) return normalize(projected);
+    return tangentOf(n);
 }
 
 // Tangent frame of the normal map from the triangle's edges and UV deltas
@@ -877,8 +875,10 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
         G1_l = maskingG1(reflect(in_dir, ggx_n), n_i, 1.0f, material.roughness * material.roughness, frame);
     }
     // A thin sheet's reflection is a closure of its own beside it
+    // l behind n_i's sheet, on whichever side of it: l - (n_i_dot_l + |n_i_dot_l|) * n_i
     if (isThin(material)) {
-        return HalfTerms(v_dot_h, thinned(reflect(in_dir, ggx_n), n_i), float3(0.0f), G1_l, over);
+        let mirrored: float3 = reflect(in_dir, ggx_n);
+        return HalfTerms(v_dot_h, mirrored - (dot(mirrored, n_i) + abs(dot(mirrored, n_i))) * n_i, float3(0.0f), G1_l, over);
     }
     return HalfTerms(v_dot_h, refracted, F_dielectric, G1_l, over);
 }
@@ -1328,24 +1328,28 @@ static const float2 METAL_TURNS = float2(0.3709f, 0.2013f);  // e of each
     return smithG1(alpha, max(side * dot(n_i, l), 0.0f));
 }
 
+// Microfacet NDF D(h), anisotropic where frame is set else isotropic GGX
+[ForceInline] func microfacetD(h: float3, n: float3, alpha: float, frame: AnisotropicFrame) -> float {
+    if (frame.alphas.x > 0.0f) return anisotropicD(anisotropicLocal(h, frame.tangent, n), frame.alphas);
+    return trowbridgeReitz(alpha, n, h);
+}
+
 // Each lobe by three functions under each other: XBSDF, its throughput toward l, XSample, sampleBSDF's case drawing
 // it, and XPDF, its solid angle PDF, 0 for delta lobes; all three on the weights of one half vector
 
 // PDF_VNDF of the half vector h, the refraction's and the reflection's
 [CudaDeviceExport] public func vndfPDF(v: float3, h: float3, n_i: float3, n_i_dot_v: float, alpha: float,
     frame: AnisotropicFrame, v_dot_h: float) -> float {
-    let n_dot_h: float = dot(n_i, h);
     // visible = G1_v * D
     // => PDF_VNDF = visible * v_dot_h / n_dot_v
-    if (frame.alphas.x > 0.0f) {
-        // Anisotropic G1_v * D, the VNDF's numerator
-        let visible: float = anisotropicG1(anisotropicLocal(v, frame.tangent, n_i), frame.alphas)
-            * anisotropicD(anisotropicLocal(h, frame.tangent, n_i), frame.alphas);
-        return select(0.0f, visible * v_dot_h / n_i_dot_v, v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
-    }
+    let aniso: bool = frame.alphas.x > 0.0f;
+    if (!((aniso || alpha > 0.0f) && v_dot_h > 0.0f && dot(n_i, h) > 0.0f && n_i_dot_v > 0.0f)) return 0.0f;
     // PDF_VNDF = G1_v * v_dot_h * D / n_dot_v
-    return select(0.0f, smithG1(alpha, n_i_dot_v) * v_dot_h * trowbridgeReitz(alpha, n_i, h) / n_i_dot_v,
-        alpha > 0.0f && v_dot_h > 0.0f && n_dot_h > 0.0f && n_i_dot_v > 0.0f);
+    var g1: float;
+    // Anisotropic G1_v * D, the VNDF's numerator
+    if (aniso) g1 = anisotropicG1(anisotropicLocal(v, frame.tangent, n_i), frame.alphas);
+    else g1 = smithG1(alpha, n_i_dot_v);
+    return g1 * microfacetD(h, n_i, alpha, frame) * v_dot_h / n_i_dot_v;
 }
 
 #ifdef FK_TOON
@@ -1357,13 +1361,6 @@ static const float2 METAL_TURNS = float2(0.3709f, 0.2013f);  // e of each
     let g: float = s * (acos(min(mu, 1.0f)) - s * mu + 2.0f / 3.0f * (mu * (1.0f + s + s * s) / (1.0f + s) - 1.0f));
     return (0.2877934f - g * INV_PI) / 0.2153052f;
 }
-
-// What a rough face's facets return of the light they send one another: of a leaf's what it passes too, as a share of a
-// white face is no darker colour
-[ForceInline] func roughColor(material: Material) -> float3 { return min(material.albedo + material.translucent, float3(1.0f)); }
-
-// lost of roughDiffuse
-[ForceInline] func roughLost(r: float) -> float { return 0.2153052f * r / (1.0f + 0.2877934f * r); }
 
 [ForceInline] func roughExcess(x: float3) -> float3 { return x * select(float3(0.1f), float3(0.43f), x > float3(0.0f)); }
 
@@ -1384,7 +1381,8 @@ static const float2 METAL_TURNS = float2(0.3709f, 0.2013f);  // e of each
     let mu_v: float = max(dot(n_i, v), 0.0f);
     let t: float = dot(v, l) - mu_v * mu_l;
     let a: float = 1.0f / (1.0f + 0.2877934f * r);
-    let lost: float = roughLost(r);
+    // lost of roughDiffuse
+    let lost: float = 0.2153052f * r * a;
     let single: float = a * (1.0f + r * select(t, t / max(max(mu_v, mu_l), LEAST_NORMAL), t > 0.0f));
     let loss: float2 = float2(roughLoss(mu_v), roughLoss(mu_l));
     let seen: float3 = roughExcess(a * r * uneven * (loss.x - 1.0f));
@@ -1424,7 +1422,10 @@ static const float2 METAL_TURNS = float2(0.3709f, 0.2013f);  // e of each
             if (layered_mean) straight.over = sheenPass(1.0f, sheenRow(material), material);
             uneven = layersLight(straight, n_i, n_i, 1.0f, material) - 1.0f;
         }
-        f *= roughDiffuse(l, v, n_i, roughColor(material), material.diffuse_roughness, uneven);
+        // What a rough face's facets return of the light they send one another: of a leaf's what it passes too, as a share of a
+        // white face is no darker colour
+        f *= roughDiffuse(l, v, n_i, min(material.albedo + material.translucent, float3(1.0f)),
+            material.diffuse_roughness, uneven);
     }
 #endif
     // A round metal's even bounce in front: + rebound * S(l, r)
@@ -1752,8 +1753,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     // => throughput = refract_weight * G1_l * sqrt(albedo)
     // ior = 1 => G1_l = 1
     // thin => the density of what leaves, all of it: throughput = refract_weight * sqrt(albedo)
-    var masking: float = select(G1_l, 1.0f, material.ior == 1.0f);
-    if (isThin(material)) masking = 1.0f;
+    let masking: float = select(G1_l, 1.0f, material.ior == 1.0f || isThin(material));
     return w.refract_weight * masking * sqrt(material.albedo) / w.p_refract;
 }
 
@@ -1770,25 +1770,21 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     }
     return refractedHalf(v, out_dir, n_i, eta_i, eta_o);
 }
-// l behind n_i's sheet, on whichever side of it: l - (n_i_dot_l + |n_i_dot_l|) * n_i
-[ForceInline] func thinned(l: float3, n_i: float3) -> float3 {
-    return l - (dot(l, n_i) + abs(dot(l, n_i))) * n_i;
-}
 // PDF = p_refract * (PDF_REFLECT(l mirrored) + PDF_REFLECT(l)), the reflection's densities of both that leave as l
 [CudaDeviceExport] public func thinPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame,
     w: Weights) -> float {
-    if (!(dot(l, n_i) < 0.0f)) {
-        return 0.0f;
+    let n_dot_l: float = dot(l, n_i);
+    if (!(n_dot_l < 0.0f)) return 0.0f;
+    let n_dot_v: float = dot(n_i, v);
+    var total: float = 0.0f;
+    // PDF_VNDF(h) / (4 * v_dot_h), h the half vector of v and l, 0 where it lies below n_i's plane
+    for (var mirrored: uint = 0u; mirrored < 2u; mirrored++) {
+        let h: float3 = normalize(v + l - select(0.0f, 2.0f * n_dot_l, mirrored == 0u) * n_i);
+        let v_dot_h: float = dot(v, h);
+        let pdf_h: float = vndfPDF(v, h, n_i, n_dot_v, alpha, frame, v_dot_h);
+        if (pdf_h > 0.0f) total += pdf_h / (4.0f * v_dot_h);
     }
-    return w.p_refract * (reflectedPDF(v, l - 2.0f * dot(l, n_i) * n_i, n_i, alpha, frame)
-        + reflectedPDF(v, l, n_i, alpha, frame));
-}
-// PDF_VNDF(h) / (4 * v_dot_h), h the half vector of v and l, 0 where it lies below n_i's plane
-[ForceInline] func reflectedPDF(v: float3, l: float3, n_i: float3, alpha: float, frame: AnisotropicFrame) -> float {
-    let h: float3 = normalize(v + l);
-    let v_dot_h: float = dot(v, h);
-    let pdf_h: float = vndfPDF(v, h, n_i, dot(n_i, v), alpha, frame, v_dot_h);
-    return select(0.0f, pdf_h / (4.0f * v_dot_h), pdf_h > 0.0f);
+    return w.p_refract * total;
 }
 
 // Refractive case of sampleBSDF, through its half vector ggx_n
@@ -2005,8 +2001,7 @@ func facetPDF(v: float3, h: float3, l: float3, n: float3, alpha: float, frame: A
     let v_dot_h: float = dot(v, h);
     let l_dot_h: float = dot(l, h);
     let denom: float = eta_a * v_dot_h + eta_b * l_dot_h;
-    return select(trowbridgeReitz(alpha, n, h), anisotropicD(anisotropicLocal(h, frame.tangent, n), frame.alphas),
-        frame.alphas.x > 0.0f) / max(facetArea(v, n, alpha, frame), LEAST_NORMAL)
+    return microfacetD(h, n, alpha, frame) / max(facetArea(v, n, alpha, frame), LEAST_NORMAL)
         * select(0.25f, v_dot_h * eta_b * eta_b * -l_dot_h / max(denom * denom, LEAST_NORMAL), l_dot_h < 0.0f);
 }
 
