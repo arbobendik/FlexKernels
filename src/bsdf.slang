@@ -808,9 +808,7 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
     // view = P(theta_v)
     let view: float = toonP(angleTo(n_i, v), a, s);
     var axis: float3 = n_i;
-    if (glossy) {
-        axis = normalize(2.0f * dot(n_i, v) * n_i - v);
-    }
+    if (glossy) axis = normalize(2.0f * dot(n_i, v) * n_i - v);
     return ToonProfile(glossy, a, s, b, 2.0f * PI * toonIntegral(b, a, s, glossy), view, axis);
 }
 // A toon of mark w != 0
@@ -829,13 +827,15 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
 //      - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s beyond a, glossy
 [CudaDeviceExport] public func toonIntegral(t: float, a: float, s: float, glossy: bool) -> float {
     // 1 - cos(x) = 2 * sin(x / 2)^2, no 0 for the least toon
-    let half: float = sin(min(t, a) / 2.0f);
-    var integral: float = select(sin(min(t, a)) * sin(min(t, a)) / 2.0f, 2.0f * half * half, glossy);
+    let c: float = min(t, a);
+    let half: float = sin(c / 2.0f);
+    var integral: float = select(sin(c) * sin(c) / 2.0f, 2.0f * half * half, glossy);
     if (t > a && s > 0.0f) {
-        if (glossy) integral += (1.0f + a / s) * (cos(a) - cos(t)) - ((sin(t) - t * cos(t)) - (sin(a) - a * cos(a))) / s;
-        else integral += (1.0f + a / s) * (cos(2.0f * a) - cos(2.0f * t)) / 4.0f
-            - ((sin(2.0f * t) / 8.0f - t * cos(2.0f * t) / 4.0f) - (sin(2.0f * a) / 8.0f - a * cos(2.0f * a) / 4.0f))
-            / s;
+        let k: float = select(2.0f, 1.0f, glossy);
+        let ka: float = k * a;
+        let kt: float = k * t;
+        integral += ((1.0f + a / s) * (cos(ka) - cos(kt))
+            - ((sin(kt) - kt * cos(kt)) - (sin(ka) - ka * cos(ka))) / (k * s)) / (k * k);
     }
     return integral;
 }
@@ -1716,12 +1716,9 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     // t = t - (G(t) - target) / (P(t) * sin(t) * cos(t)), P(t) * sin(t) glossy, 8 steps from (a + b) / 2
     let a: float = profile.a;
     let target: float = random_t.x * profile.norm / (2.0f * PI);
-    var core: float = 0.0f;
-    if (profile.glossy) {
-        core = acos(clamp(1.0f - target, -1.0f, 1.0f));
-    } else {
-        core = asin(min(sqrt(2.0f * target), 1.0f));
-    }
+    var core: float;
+    if (profile.glossy) core = acos(clamp(1.0f - target, -1.0f, 1.0f));
+    else core = asin(min(sqrt(2.0f * target), 1.0f));
     var t: float = select((a + profile.b) / 2.0f, core, core < a);
     for (var k: int = 0; k < 8; k++) {
         let slope: float = toonP(t, a, profile.s) * sin(t) * select(cos(t), 1.0f, profile.glossy);
@@ -2345,23 +2342,27 @@ struct Toward {
 // => n(λ) = n_d + (n_d - 1) dispersion (1 / λ^2 - 1 / λ_d^2) / (1 / λ_F^2 - 1 / λ_C^2)
 [CudaDeviceExport] public func dispersedIor(ior: float, dispersion: float, wavelength: float) -> float {
     // From 1 on flat: the colour of its part past the point, met by every index as at the d line, as Bidirectional takes it off
-    if (!(dispersion > 0.0f) || wavelength >= 1.0f) {
-        return ior;
-    }
+    if (!(dispersion > 0.0f) || wavelength >= 1.0f) return ior;
     let b: float = (ior - 1.0f) * dispersion / (1.0f / (LINE_F * LINE_F) - 1.0f / (LINE_C * LINE_C));
     let n: float = ior + b * (1.0f / (wavelength * wavelength) - 1.0f / (LINE_D * LINE_D));
     // Cauchy's curve falls below 1, and below 0, at Abbe numbers under 0.66
     return select(n, max(n, 1.0f), ior >= 1.0f);
 }
 
-// w(λ), linear between the nodes
-[CudaDeviceExport] public func wavelengthWeights(wavelength: float) -> float3 {
+// Base offset and fraction into a 3-channel spectral table over [WAVELENGTH_LEAST, +80 steps]
+[ForceInline] func spectralIndex(wavelength: float, out t: float) -> uint {
     let x: float = clamp((wavelength - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f, 80.0f);
     let i: uint = min(uint(x), 79u);
-    let k: uint = 3u * i;
-    let a: float3 = float3(WAVELENGTH_WEIGHTS[k], WAVELENGTH_WEIGHTS[k + 1u], WAVELENGTH_WEIGHTS[k + 2u]);
-    let b: float3 = float3(WAVELENGTH_WEIGHTS[k + 3u], WAVELENGTH_WEIGHTS[k + 4u], WAVELENGTH_WEIGHTS[k + 5u]);
-    return a + (b - a) * (x - float(i));
+    t = x - float(i);
+    return 3u * i;
+}
+
+// w(λ), linear between the nodes
+[CudaDeviceExport] public func wavelengthWeights(wavelength: float) -> float3 {
+    var t: float;
+    let k: uint = spectralIndex(wavelength, t);
+    return mix(float3(WAVELENGTH_WEIGHTS[k], WAVELENGTH_WEIGHTS[k + 1u], WAVELENGTH_WEIGHTS[k + 2u]),
+        float3(WAVELENGTH_WEIGHTS[k + 3u], WAVELENGTH_WEIGHTS[k + 4u], WAVELENGTH_WEIGHTS[k + 5u]), t);
 }
 
 // u in bin i, CDF_i <= u < CDF_i+1: λ = λ_i + Δ (u - CDF_i) / (CDF_i+1 - CDF_i), p(λ) = (CDF_i+1 - CDF_i) / Δ
@@ -2371,11 +2372,7 @@ struct Toward {
     var high: uint = 79u;
     while (low < high) {
         let middle: uint = (low + high + 1u) / 2u;
-        if (WAVELENGTH_CDF[middle] <= u) {
-            low = middle;
-        } else {
-            high = middle - 1u;
-        }
+        if (WAVELENGTH_CDF[middle] <= u) low = middle; else high = middle - 1u;
     }
     let mass: float = WAVELENGTH_CDF[low + 1u] - WAVELENGTH_CDF[low];
     return float2(WAVELENGTH_LEAST + WAVELENGTH_STEP * (float(low) + (u - WAVELENGTH_CDF[low]) / mass),
@@ -2399,12 +2396,10 @@ public static const uint STREAM_WAVELENGTH = 512u;
 // integral w_c(λ) r(λ) dλ = rgb_c, 0 <= r(λ) <= max(rgb) for rgb >= 0
 // r(λ) = dot(rgb, S_i + (S_i+1 - S_i) * (x - i)), x = (λ - 0.38) / 0.005
 TABLED() [CudaDeviceExport] public func upsample(rgb: float3, wavelength: float) -> float {
-    let x: float = clamp((frac(wavelength) - WAVELENGTH_LEAST) / WAVELENGTH_STEP, 0.0f, 80.0f);
-    let i: uint = min(uint(x), 79u);
-    let k: uint = 3u * i;
-    let a: float3 = float3(SPECTRAL_PRIMARIES[k], SPECTRAL_PRIMARIES[k + 1u], SPECTRAL_PRIMARIES[k + 2u]);
-    let b: float3 = float3(SPECTRAL_PRIMARIES[k + 3u], SPECTRAL_PRIMARIES[k + 4u], SPECTRAL_PRIMARIES[k + 5u]);
-    return dot(rgb, a + (b - a) * (x - float(i)));
+    var t: float;
+    let k: uint = spectralIndex(frac(wavelength), t);
+    return dot(rgb, mix(float3(SPECTRAL_PRIMARIES[k], SPECTRAL_PRIMARIES[k + 1u], SPECTRAL_PRIMARIES[k + 2u]),
+        float3(SPECTRAL_PRIMARIES[k + 3u], SPECTRAL_PRIMARIES[k + 4u], SPECTRAL_PRIMARIES[k + 5u]), t));
 }
 
 // Indices at the path's wavelength past its first dispersive hit, at the material's IOR before (wavelength 0)
@@ -2421,9 +2416,7 @@ func wavelengthIor(HELD_MAT material: Material, wavelength: float) -> float {
 // Colour at accumulation: f_c = w_c(λ) / p(λ) * upsample(f, λ), f the light a path of λ's indices brings by the scene's
 // three colours: E_λ[f_c] = f_c, so that tints and media multiply as on any path; of wavelength 0 unchanged
 [CudaDeviceExport] public func pathColor(f: float3, weight: float3, wavelength: float) -> float3 {
-    if (wavelength > 0.0f) {
-        return weight * upsample(f, wavelength);
-    }
+    if (wavelength > 0.0f) return weight * upsample(f, wavelength);
     return f;
 }
 
