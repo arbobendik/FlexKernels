@@ -1891,7 +1891,7 @@ func bdptRefound<S: IScene>(scene: S, hit: Hit, light: float3, state: uint, trai
         if (!held) return false;
     }
     var met: ManifoldTrail = trail;
-    met.kind = 1u | ((state - 1u) << 2u);
+    met.kind = 1u | ((state - 1u) << 2u) | select(0u, trail.kind, manifoldGrooved(scene));
     met.wavelength = select(hero, 1.0f, hero == 0.0f);
     return scene.manifoldRefound(met, light, hit, seed);
 }
@@ -2197,6 +2197,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let saved_gr: float = surfaceGroove(joining.surface);
         let saved_off: float = joining.surface.geometry_offset;
         if (bdptRelief()) reliefMet(joining.surface, in_dir, true);
+        let mirrored: bool = manifoldGrooved(scene) && any(joining.surface.smooth_n != saved_sn);
         var eta: float2 = wavelengthEta(joining.surface.material, dot(joining.surface.smooth_n, - in_dir), hero);
         var material: Material = joining.surface.material;
         var total: float = 1.0f;
@@ -2406,6 +2407,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 if (manifold_state >= 1u && manifold_state <= MANIFOLD_CHAIN && material.roughness == 0.0f
                     && sampled.lobe == select(LOBE_REFLECT, LOBE_REFRACT, refracting)) {
                     trail.at[manifold_state - 1u] = ManifoldPoint(hit.uv, hit.instance_index, hit.triangle_index);
+                    if (mirrored) trail.kind |= 1u << (manifold_state + 15u);
                     manifold_state++;
                 } else manifold_state = 0u;
             } else {
