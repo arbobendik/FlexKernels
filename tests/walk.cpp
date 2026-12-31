@@ -88,7 +88,8 @@ static bool veils = false, veils_alone = false; static uint32_t shadow_kind = 30
 bool fcptVeiledUsed() { return veils; }
 static float bumps = 0;  // The angle a normal map leans every normal by, to +x or away from it by chance
 static bool flattened = false;  // As before the groove: walk-cpu bumps before
-bool fcptReliefUsed() { return bumps != 0 && !flattened; }
+static bool map_grooved = false;  // Whether a mesh's mapped normal paints a relief, too
+bool fcptReliefUsed() { return (bumps != 0 || map_grooved) && !flattened; }
 // Shapes that shadow rays pass by: a light past one is its light sample's alone to the kinds of rays that meet it, past its
 // own glow the paths'; and all to a lamp casting none
 static bool shadowless = false, lamp_unshadowed = false;
@@ -173,10 +174,10 @@ Hit HookScene_traverseInstanceBVH_0(Ray ray, bool lamps, float max_len, bool sur
 // A mesh's normal mapped as a host maps it, the same to its paths and to SMS: tilted along x by map_amp sin(map_freq x),
 // by map_tilt and by map_len per unit of the length of the segment arriving past 1, as a bump's step grows; none at
 // map_amp 0
-static float map_amp = 0, map_freq = 0, map_tilt = 0, map_len = 0;
+static float map_amp = 0, map_freq = 0, map_tilt = 0, map_len = 0; static bool map_flat = false;  // Flat where it would lean to +x
 bool fcptManifoldNormalUsed() { return true; }
 static V mappedRaw(V p, float length) {
-    return V(-map_amp * sinf(map_freq * p.x) - map_tilt - map_len * (length - 1), 0, 1);
+    return V(-map_amp * (map_flat ? fmaxf(sinf(map_freq * p.x), 0) : sinf(map_freq * p.x)) - map_tilt - map_len * (length - 1), 0, 1);
 }
 Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit hit, float length) {
     if (map_amp == 0 || hit.instance_index != MESH_INST) return Matrix<float, 4, 4>(0.0f);
@@ -186,7 +187,7 @@ Matrix<float, 4, 4> HookScene_manifoldNormal_0(Hit hit, float length) {
     const float face = e1.x * e2.y - e1.y * e2.x < 0 ? -1 : 1;  // On the side the triangle faces
     const V n = scaled(mappedRaw(p, length), face * inv);
     const auto d = [&](V raw) { return scaled(raw - scaled(n, dotv(n, raw)), face * inv); };  // Of the unit normal
-    const V dx = d(V(-map_amp * map_freq * cosf(map_freq * p.x), 0, 0)), dl = d(V(-map_len, 0, 0));
+    const V dx = d(V(map_flat && sinf(map_freq * p.x) <= 0 ? 0 : -map_amp * map_freq * cosf(map_freq * p.x), 0, 0)), dl = d(V(-map_len, 0, 0));
     return Matrix<float, 4, 4>(n.x, n.y, n.z, 0, dx.x * e1.x, dx.y * e1.x, dx.z * e1.x, 0, dx.x * e2.x,
         dx.y * e2.x, dx.z * e2.x, 0, dl.x, dl.y, dl.z, 0);
 }
@@ -200,8 +201,9 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
         const Tri& tr = mesh[hit.triangle_index];
         const V ng = scaled(normv(crossv(tr.p[1] - tr.p[0], tr.p[2] - tr.p[0])), mesh_mirrored ? -1 : 1);
         const Vector<float, 4> mapped = HookScene_manifoldNormal_0(hit, hit.distance).rows[0];
-        const V ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z) : normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y));
+        const V even = normv(tr.n[0] + scaled(tr.n[1] - tr.n[0], hit.uv.x) + scaled(tr.n[2] - tr.n[0], hit.uv.y)), ns = map_amp != 0 ? V(mapped.x, mapped.y, mapped.z) : even;
         Surface surface = {ns, ng, mesh_lift, mesh_mat, false, state, 1.0f, mesh_encloses, mesh_vol, 0xFFFFFFFFu};
+        if (map_grooved && !(ns.x == even.x && ns.y == even.y && ns.z == even.z)) surface.relief_n = even;  // As a host's, none where flat
         if (mesh_halved && tr.p[0].x < 0) surface.material.ior = 1.2f;
         if (mesh_tinted) surface.material.albedo = scaled(ONE, expf(-hit.distance) * (dotv(dir, ng) > 0 ? 0.5f : 1.0f));
         if (hit.triangle_index == mesh_light) surface.material.emissive = scaled(ONE, 5);
@@ -2903,12 +2905,110 @@ static void glossyToonLobes(int& failed) {
     lobe_world = lobes_alike = false, resampled = false, summing = false, bounces = 64, fkBounceLimits = saved_limits;
 }
 
+// Normal-mapped glass with High Fidelity Caustics on vs off: furnace through 20-deg waves at 60 deg (exact 1.0),
+// rough waves under a small sun, smooth waves flat in places, mirror's back guard, and a 2-face wavy glass slab
+static void mappedGlass(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    auto buildSheet = [](int nx, int ny, float x0, float x1, float y0, float y1, float z0) {
+        mesh.clear(); mesh_lo = V(x0 - 1e-4f, y0 - 1e-4f, z0 - 1e-4f); mesh_hi = V(x1 + 1e-4f, y1 + 1e-4f, z0 + 1e-4f);
+        const V up(0, 0, 1);
+        for (int iy = 0; iy < ny; iy++) for (int ix = 0; ix < nx; ix++) {
+            const float xa = x0 + (x1 - x0) * ix / nx, xb = x0 + (x1 - x0) * (ix + 1) / nx;
+            const float ya = y0 + (y1 - y0) * iy / ny, yb = y0 + (y1 - y0) * (iy + 1) / ny;
+            mesh.push_back({{V(xa, ya, z0), V(xb, ya, z0), V(xb, yb, z0)}, {up, up, up}});
+            mesh.push_back({{V(xa, ya, z0), V(xb, yb, z0), V(xa, yb, z0)}, {up, up, up}});
+        }
+    };
+    auto runRay = [](V cam, V dir, int N, double& mean, double& se, uint32_t off) {
+        const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
+        const Domain dom = {cam, cam + scaled(dir, h.distance), h};
+        double sum = 0, sum2 = 0;
+        for (int i = 0; i < N; i++) {
+            const uint32_t k = uint32_t(i) + off;
+            Reservoir path = {}; path.seed = hash(3 * k + 101), path.path = stratumOf(i);
+            Selection sel = {}; sel.random_state = hash(3 * k + 103); sel.sums = true;
+            walk_hook(dom, path, false, 1, &sel);
+            const double v = sel.color.x + sel.glow.x;
+            sum += v, sum2 += v * v;
+        }
+        mean = sum / N; se = sqrt(fmax(sum2 / N - mean * mean, 0) / N);
+    };
+    camera_fog = world = mesh_vol = none, mesh_encloses = false, bounces = 8, map_grooved = true;
+    // 1. White furnace and upper-hemisphere sky seen through clear normal-mapped glass (IOR 1.5, waves 20 deg) at 60 deg
+    buildSheet(96, 1, -2.0f, 2.0f, -2.0f, 2.0f, 0.5f);
+    scene.clear(), mesh_mat = dielectric(1.5f), sky = 1, sun_rad = 0, cdf = false, sun = false;
+    map_amp = tanf(20.0f * 3.14159265f / 180.0f), map_freq = 8.0f, map_flat = false, map_tilt = 0, map_len = 0;
+    for (const bool upper : {false, true}) {
+        below = upper ? V(0, 0, -1) : ZERO;
+        const V dir = normv(V(sinf(60.0f * 3.14159265f / 180.0f), 0, cosf(60.0f * 3.14159265f / 180.0f)));
+        double off_m = 0, off_s2 = 0, on_m = 0, on_s2 = 0;
+        const int N = 1 << 14;
+        for (int i = 0; i < N; i++) {
+            const float x = -0.39f + 0.78f * (i + 0.5f) / N;
+            const V cam = V(x, 0, 0.5f) - scaled(dir, 0.5f);
+            const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
+            const Domain dom = {cam, cam + scaled(dir, h.distance), h};
+            for (const bool on : {false, true}) {
+                manifold_on = on;
+                Reservoir path = {}; path.seed = hash(3u * uint32_t(i) + (on ? 201u : 101u)), path.path = stratumOf(i);
+                Selection sel = {}; sel.random_state = hash(3u * uint32_t(i) + (on ? 203u : 103u)); sel.sums = true;
+                walk_hook(dom, path, false, 1, &sel);
+                const double v = sel.color.x + sel.glow.x;
+                if (on) on_m += v, on_s2 += v * v; else off_m += v, off_s2 += v * v;
+            }
+        }
+        off_m /= N; on_m /= N;
+        const double off_se = sqrt(fmax(off_s2 / N - off_m * off_m, 0) / N), on_se = sqrt(fmax(on_s2 / N - on_m * on_m, 0) / N);
+        const double z = fabs(on_m - off_m) / fmax(hypot(on_se, off_se), 1e-12);
+        const bool ok = upper ? (off_m > 0 && z <= 3.5) : (fabs(off_m - 1.0) <= 3 * off_se + 0.005 && fabs(on_m - 1.0) <= 3 * on_se + 0.005);
+        failed += !ok;
+        printf("mapped glass %s 60 deg: PT %.5f +- %.5f, SMS %.5f +- %.5f%s%s\n", upper ? "seen through" : "furnace",
+            off_m, off_se, on_m, on_se, upper ? "" : " of 1.00000", ok ? "" : "  FAILED");
+    }
+    below = ZERO;
+    // 2-4. Floor under mapped glass: rough waves, smooth flat-in-places waves (0.151 due), and mirror's back guard
+    buildSheet(96, 1, -2.0f, 2.0f, -2.0f, 2.0f, 1.0f);
+    scene = {{V(0, 0, -100), 100, false, lambert(0.8f, 0), 1, false, none}};
+    sky = 0, cdf = true, sun_rad = 50, sun_w = 16, sun_h = 8, sun_row = 0, sun_col = 4, bounces = 1;
+    auto cmp = [&](const char* name, V cam, V dir, double due, int n_sms = 1 << 16) {
+        double pm, pse, sm, sse;
+        manifold_on = false; runRay(cam, dir, 1 << 17, pm, pse, 0);
+        manifold_on = true; runRay(cam, dir, n_sms, sm, sse, 1u << 20);
+        const double ref = due > 0 ? due : pm, ref_se = due > 0 ? 0.001 : pse;
+        const double z = fabs(sm - ref) / fmax(hypot(sse, ref_se), 1e-12);
+        const bool ok = pm > 0 && z <= 3.5;
+        failed += !ok;
+        printf("mapped glass %s: PT %.5f +- %.5f, SMS %.5f +- %.5f (z=%.2f)%s\n", name, pm, pse, sm, sse, z, ok ? "" : "  FAILED");
+    };
+    mesh_mat = dielectric(1.5f), mesh_mat.roughness = 0.05f, map_amp = 0.5f, map_freq = 8.0f, map_flat = false;
+    cmp("rough waves", V(0, 0, 0.5f), V(0, 0, -1), 0);
+    mesh_mat.roughness = 0, map_flat = true;
+    cmp("flat in places", V(-0.05f, 0, 0.5f), V(0, 0, -1), 0.151);
+    map_flat = false, mesh_mat = lambert(1, 0), mesh_mat.metallic = 1, mesh_mat.roughness = 0.1f, map_amp = 1e-6f, map_tilt = -0.3f;
+    cdf = false, sun_rad = 0, lamp_sampled = true, lamp_pos = V(-1.84f, 0, 0.7f), lamp_radius = 0.1f, lamp_glow = 100;
+    cmp("mirror back guard", V(0, 0, 0.3f), V(0, 0, -1), 0);
+    // 5. Two-face wavy glass slab (2m wide, z=0.3..0.5, 20-deg 2cm waves) under angled distant sun
+    mesh.clear(); mesh_lo = V(-1.0001f, -1.0001f, 0.2999f); mesh_hi = V(1.0001f, 1.0001f, 0.5001f);
+    const V up(0, 0, 1), dn(0, 0, -1);
+    mesh.push_back({{V(-1, -1, 0.5f), V(1, -1, 0.5f), V(1, 1, 0.5f)}, {up, up, up}});
+    mesh.push_back({{V(-1, -1, 0.5f), V(1, 1, 0.5f), V(-1, 1, 0.5f)}, {up, up, up}});
+    mesh.push_back({{V(-1, -1, 0.3f), V(1, 1, 0.3f), V(1, -1, 0.3f)}, {dn, dn, dn}});
+    mesh.push_back({{V(-1, -1, 0.3f), V(-1, 1, 0.3f), V(1, 1, 0.3f)}, {dn, dn, dn}});
+    mesh_mat = dielectric(1.5f), mesh_encloses = true, bounces = 8, map_tilt = 0;
+    map_amp = tanf(20.0f * 3.14159265f / 180.0f), map_freq = 2.0f * 3.14159265f / 0.02f;
+    lamp_pos = V(4e5f, 0, 5e5f), lamp_radius = 2e4f, lamp_glow = 50;
+    cmp("wavy slab 39 deg", V(0, 0, 0.1f), V(0, 0, -1), 0, 1 << 15);
+    map_grooved = map_flat = lamp_sampled = manifold_on = mesh_encloses = false, map_amp = map_freq = map_tilt = lamp_radius = lamp_glow = 0;
+    lamp_pos = LAMP, cdf = true, sun_rad = 0, sky = 1, bounces = 8;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "toon")) return glossyToonLobes(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "scaled")) return scaledReconnection(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "point")) return pointCaustics(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "mapped")) return mappedGlass(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "mixed")) return sameMixed(failed), metalMixed(failed), mixedDispersion(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "bumps")) return flattened = argc > 2, bumped(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "coated")) return coated(failed), failed;
@@ -4588,6 +4688,17 @@ int main(int argc, char** argv) {
         check("mapped normal waving along x", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
         map_amp = 1e-6f, map_len = 2, sun_row = 1;
         check("mapped normal tilted by the length arriving", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 16, false, false, bent(2000));
+        map_grooved = true, map_amp = 0.5f, map_len = 0, map_freq = 8, sun_row = 0, mesh_mat.roughness = 0.05f;
+        check("grooves of a mapped normal, rough glass", V(0, 0, 0.5f), V(0, 0, -1), 1, 1 << 17);
+        // Waves flat where they would lean to +x, which show no groove there: 0.151 by 2^23 rays
+        map_flat = true, mesh_mat.roughness = 0;
+        check("grooves of a normal mapped flat in places", V(-0.05f, 0, 0.5f), V(0, 0, -1), 1, 1 << 17, false, false, 0.151);
+        // A guard: off a mirror's back, whose normals look away, all leaning one way and seen from the other, so that the side they
+        // paint shows itself to three quarters of what a flat one would
+        map_flat = false; const Material glass = mesh_mat; mesh_mat = lambert(1, 0), mesh_mat.metallic = 1, mesh_mat.roughness = 0.1f, map_amp = 1e-6f, map_tilt = -0.3f;
+        cdf = false, sun_rad = 0, lamp_sampled = true, lamp_pos = V(-1.84f, 0, 0.7f), lamp_radius = 0.1f, lamp_glow = 100;
+        check("grooves of a mapped normal, a mirror's back", V(0, 0, 0.3f), V(0, 0, -1), 1, 1 << 17);
+        mesh_mat = glass, cdf = true, sun_rad = 50, lamp_sampled = map_grooved = false, lamp_pos = LAMP, lamp_radius = lamp_glow = map_tilt = 0;
         // A map so fine that its solutions lie under 1e-4 of their distance apart: all the light of a sheet of 8 waves, off
         // to the side where they turn it to the sun
         const float half = 6e-4f, wave = 1.5e-4f, aside = 0.2f;
