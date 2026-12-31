@@ -1270,5 +1270,34 @@ int main() {
         failed |= bad;
         printf("hdr sheen non-negative: range [%.4f, %.4f], velvet mu=0.2077 max_b %.3f%s\n", min_v, max_v, max_b, verdict(bad));
     }
+    {   // FK #314: subunit base IOR (< 1.0) keeps front-side layering, reciprocity, furnace, and positive spectral domain
+        struct SubCase { const char* name; float r, met, sheen, spec, c2; };
+        for (const SubCase sc : {SubCase{"plastic r=0.3", 0.3f, 0, 0, 1, 0.2f}, {"plastic r=0.5", 0.5f, 0, 0, 1, 0.2f},
+                 {"sheen opaque", 0.3f, 0, 1, 1, 0.2f}, {"met=0.5 sheen", 0.3f, 0.5f, 1, 1, 0.2f},
+                 {"spec=0 r=0.3", 0.3f, 0, 0, 0, 0.2f}, {"low r=0.01", 0.01f, 0, 0, 1, 0.866f}}) {
+            const V v1(sqrtf(1 - 0.9f * 0.9f), 0, 0.9f), v2(sqrtf(1 - sc.c2 * sc.c2), 0, sc.c2);
+            Material m = {WHITE, BLACK, sc.r, sc.met, 0, 0.5f, BLACK, WHITE, sc.spec, BLACK, sc.sheen > 0 ? WHITE : BLACK, 0.5f};
+            double f12 = 0, f21 = 0, furn1 = 0, furn2 = 0;
+            for (unsigned i = 0; i < (1u << 16); i++) {
+                f12 += faceBSDF(-v1, v2, UP, UP, m, 1, 0.5f, hash(i)).x / sc.c2 / (1 << 16);
+                f21 += faceBSDF(-v2, v1, UP, UP, m, 1, 0.5f, hash(i)).x / 0.9f / (1 << 16);
+                furn1 += sampleBSDF(-v1, UP, m, 1, 0.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 16);
+                furn2 += sampleBSDF(-v2, UP, m, 1, 0.5f, hash(i), Vector<float, 2>(0, 0)).throughput.x / (1 << 16);
+            }
+            const double ratio = f12 / f21; const bool bad = !(fabs(ratio - 1) <= 0.02 && fabs(furn1 - 1) <= 0.02 && fabs(furn2 - 1) <= 0.02);
+            failed |= bad; printf("subunit ior=0.5 %s: ratio %.4f, furn (%.4f, %.4f)%s\n", sc.name, ratio, furn1, furn2, verdict(bad));
+        }
+        for (const float ior : {0.0f, 1e-8f}) {
+            Material m = {WHITE, BLACK, 0.3f, 0, 0, ior, BLACK, WHITE, 1, BLACK, BLACK, 0.5f, 0.8f, 0, V(1, 0, 0)};
+            const V v1(sqrtf(1 - 0.8f * 0.8f), 0, 0.8f), v2(sqrtf(1 - 0.3f * 0.3f), 0, 0.3f);
+            double furn = 0; bool ok = std::isfinite(faceBSDF(-v1, v2, UP, UP, m, 1, ior, 7).x);
+            for (unsigned i = 0; i < (1u << 14); i++) { const float t = sampleBSDF(-v1, UP, m, 1, ior, hash(i), Vector<float, 2>(0, 0)).throughput.x; ok &= std::isfinite(t); furn += t / (1 << 14); }
+            const bool bad = !(ok && fabs(furn - 1) <= 0.02); failed |= bad; printf("subunit tiny ior=%g aniso=0.8 r=0.3: furn %.4f%s\n", ior, furn, verdict(bad));
+        }
+        float min_n = 1e9f, max_n = -1e9f;
+        for (int i = 0; i <= 80; i++) { const float n = dispersedIor(0.5f, 1.43f, 0.38f + 0.005f * i); min_n = fminf(min_n, n); max_n = fmaxf(max_n, n); }
+        const bool bad_d = !(min_n > 0.0f && max_n <= 1.0f && std::isfinite(min_n) && std::isfinite(max_n)); failed |= bad_d;
+        printf("subunit dispersedIor(0.5, 1.43): [%.6f, %.4f]%s\n", min_n, max_n, verdict(bad_d));
+    }
     return failed;
 }

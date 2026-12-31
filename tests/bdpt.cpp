@@ -1905,6 +1905,15 @@ static int densities() {
         const V t_rev = bdptDensity_0(&sp, scaled(d_gr, -1), scaled(d_gr, -1), 0, Vector<float, 4>(0, 0, 0, 0));
         failed += line("density coated glass perturbed cross fwd", t_fwd.z, 0, 0.025, t_fwd.z > 2.0f * t_rev.z && t_fwd.z > 1e-2f && std::isfinite(t_fwd.z));
         failed += line("density coated glass perturbed cross rev", t_rev.z, 0, 0.011, t_rev.z > 5e-3f && std::isfinite(t_rev.z));
+        // FK #314: coated subunit thick glass (ior=0.5, coat_ior=1.5) preserves n_g < 1 in BDPT density
+        Material ms = glass(0.5f); ms.roughness = 0.05f, ms.coat = 1, ms.coat_ior = 1.5f, ms.coat_tint = ONE;
+        const float sa = 0.3f, ca = sqrtf(1 - sa * sa), sg = sa / 0.5f, cg = sqrtf(1 - sg * sg);
+        const V da(sa, 0, -ca), dg(sg, 0, -cg);
+        const V si = bdptLobesDensity_0(da, dg, n, &ms, V2(1, 0.5f), true, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        const V so = bdptLobesDensity_0(scaled(dg, -1), scaled(da, -1), n, &ms, V2(0.5f, 1), true, Vector<float, 4>(0, 0, 0, 0), ZERO);
+        const float j_due = (1.0f / (0.5f * 0.5f)) * (ca / cg);
+        failed += line("density coated subunit glass enter", si.z, 0, 6659.0, si.z > 100.0f && std::isfinite(si.z));
+        failed += line("density coated subunit glass exit/enter", so.z / fmaxf(si.z, 1e-9f), 0, j_due, fabsf(so.z / fmaxf(si.z, 1e-9f) - j_due) < 0.05f * j_due);
     }
     {   // Coat IOR 1.0 over matte: zero coat mirror density, finite diffuse density matching bare matte
         Material m = lambert(V(0.8f, 0.8f, 0.8f));
