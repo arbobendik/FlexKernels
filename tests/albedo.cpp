@@ -15,9 +15,9 @@ const double ROUNDING = 1e-5;  // Of single precision, in a sum near 1
 // A round metal's loss toward a light leaves white in [0.9957, 1 + 2^-22], and its ball loss at most 0.0024
 const double METAL_REST = 0.0043, METAL_OVER = 1.0 / (1 << 22);
 const double METAL_WHOLE_REST = 0.0043, METAL_BALL_REST = 0.0024;  // Toward a view and over a ball
-// How far a white metal under a sheen, or under a velvet, may lie off 1 of one light, by metalUnder's fits
-const double UNDER_REST = 0.051, VELVET_REST = 0.056;
-const double SKY_REST = 0.011, BRUSHED_SKY_REST = 0.017;  // And of an even sky, as a mean over views
+// How far a white metal under a sheen, or under a velvet, may lie off 1 of one light, by metalUnder's Sinkhorn table
+const double UNDER_REST = 0.022, VELVET_REST = 0.032;
+const double SKY_REST = 0.010, BRUSHED_SKY_REST = 0.012;  // And of an even sky, as a mean over views
 // What the fits of a layer's return and of its mean leave: everywhere, and wider only at a light of cosine 0.05
 const double FIT_REST = 0.01;
 const double GLOSS_REST = 0.0012;  // A white plastic toward a view lies below 1 by the fit of its gloss's mean, most at roughness 0.2
@@ -924,9 +924,9 @@ int main() {
     for (const float r : {0.1f, 0.2f, 0.35f, 0.5f, 0.75f, 1.0f}) for (const float c : {1.0f, 0.3f, 0.1f, 0.03f, 0.005f}) failed |= wholeRow(r, c);
     // Over a white metal, even and stretched
     const Layers METALS_UNDER[] = {
-        {"sheen over metal", 0.3f, 1.5f, 1, 0.3f}, {"sheen over metal", 1, 1.5f, 1, 0.3f},
-        {"velvet over metal", 0.3f, 1.5f, 1, 0.3f, 1}, {"velvet over metal", 1, 1.5f, 1, 0.3f, 1},
-        {"sheen over brushed metal, along", 0.6f, 1.5f, 1, 0.3f, 0, 0.8f},
+        {"sheen over metal", 0.25f, 1.5f, 1, 0.3f}, {"sheen over metal", 0.3f, 1.5f, 1, 0.3f},
+        {"sheen over metal", 1, 1.5f, 1, 0.3f}, {"velvet over metal", 0.3f, 1.5f, 1, 0.3f, 1},
+        {"velvet over metal", 1, 1.5f, 1, 0.3f, 1}, {"sheen over brushed metal, along", 0.6f, 1.5f, 1, 0.3f, 0, 0.8f},
         {"velvet over brushed metal, along", 0.6f, 1.5f, 1, 0.6f, 1, 0.8f},
         {"velvet over brushed metal, across", 0.6f, 1.5f, 1, 0.6f, 1, -0.8f}};
     const auto metalUnderLayers = [](const Layers& a) {
@@ -940,6 +940,23 @@ int main() {
         const Material m = metalUnderLayers(a);
         failed |= lightRow(a.name, m, a.roughness, c, 0, true, false, false,
             a.velvet > 0 ? VELVET_REST : UNDER_REST);
+    }
+    {   // FK #286: colored sheen over white metal & Helmholtz reciprocity f(v,l) == f(l,v) (round and brushed)
+        const V v(sqrtf(1 - 0.9f * 0.9f), 0, 0.9f), l(-sqrtf(1 - 0.2f * 0.2f) * 0.8f, sqrtf(1 - 0.2f * 0.2f) * 0.6f, 0.2f);
+        for (const float aniso : {0.0f, 0.8f}) {
+            Material m = {WHITE, BLACK, aniso > 0 ? 0.6f : 0.25f, 1, 0, 1.5f, BLACK, WHITE, 1, BLACK, V(1.0f, 0.4f, 0.1f), 0.3f, aniso, 0, V(1, 0, 0), 0};
+            Material bare = m; bare.sheen = BLACK; Material s_only = m; s_only.albedo = BLACK;
+            // Isolate the metal-under-sheen coupling p(v)*metalUnder(v,l) by cancelling stochastic brushed height-exit leaves
+            const V mv = faceBSDF(-v, l, UP, UP, m, 1, 1.5f, 13u) - faceBSDF(-v, l, UP, UP, s_only, 1, 1.5f, 13u);
+            const V ml = faceBSDF(-l, v, UP, UP, m, 1, 1.5f, 13u) - faceBSDF(-l, v, UP, UP, s_only, 1, 1.5f, 13u);
+            const V bv = faceBSDF(-v, l, UP, UP, bare, 1, 1.5f, 13u), bl = faceBSDF(-l, v, UP, UP, bare, 1, 1.5f, 13u);
+            const V rvl = aniso > 0 ? V(mv.x / bv.x, mv.y / bv.y, mv.z / bv.z) : mv * V(1.0f / l.z);
+            const V rlv = aniso > 0 ? V(ml.x / bl.x, ml.y / bl.y, ml.z / bl.z) : ml * V(1.0f / v.z);
+            const float asym = fmaxf(fabsf(rvl.x - rlv.x), fmaxf(fabsf(rvl.y - rlv.y), fabsf(rvl.z - rlv.z)));
+            const bool rok = asym < 1e-5f * fmaxf(rvl.x, 1.0f);
+            failed |= !rok;
+            printf("colored sheen over %s metal reciprocity: asym %.2g%s\n", aniso > 0 ? "brushed" : "round", asym, verdict(!rok));
+        }
     }
     for (const float c : LIGHTS) {
         Material lambert = {WHITE, BLACK, 1, 0, 0, 1, BLACK, WHITE, 1}, leaf = lambert;
