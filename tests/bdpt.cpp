@@ -1028,16 +1028,12 @@ static double hitLamp(const Lamp& l, const double o[3], const double d[3], doubl
         const double p[3] = {o[0] + t * d[0] - c[0], o[1] + t * d[1] - c[1], o[2] + t * d[2] - c[2]};
         return p[0] * p[0] + p[1] * p[1] + p[2] * p[2] <= double(l.r) * l.r ? t : -1;
     }
-    const double a[3] = {l.a.x, l.a.y, l.a.z}, b[3] = {l.b.x, l.b.y, l.b.z};
-    const double n[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
-    const double facing = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
-    if (!(facing > 0)) return -1;
-    const double t = (L[0] * n[0] + L[1] * n[1] + L[2] * n[2]) / facing;
-    if (!(t > LAMP_BIAS)) return -1;
-    const double p[3] = {o[0] + t * d[0] - c[0], o[1] + t * d[1] - c[1], o[2] + t * d[2] - c[2]};
-    const double u = (p[0] * a[0] + p[1] * a[1] + p[2] * a[2]) / (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]),
-        v = (p[0] * b[0] + p[1] * b[1] + p[2] * b[2]) / (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
-    return (l.shape == 1 ? fmax(u * u, v * v) : u * u + v * v) <= 1 ? t : -1;
+    Light lt = {};
+    lt.position = l.c, lt.variance = l.r;
+    const float t = rayLight(lt, Vector<float, 4>(l.a.x, l.a.y, l.a.z, l.shape == 2 ? 1.0f : 0.0f),
+        Vector<float, 4>(l.b.x, l.b.y, l.b.z, 0.0f),
+        Ray{V(float(o[0]), float(o[1]), float(o[2])), V(float(d[0]), float(d[1]), float(d[2]))}, 1e9f, float(gone));
+    return t < 1e9f ? double(t) : -1;
 }
 static bool leftTri(Hit left, uint32_t i) {
     return left.instance_index != NONE && left.is_point_light == 0 && left.triangle_index == i;
@@ -1252,8 +1248,9 @@ Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint
         const bool start = startsLight(state, depth, length);
         const V d = point - l.c, n = crossv(l.a, l.b);
         if (l.shape == 1 || l.shape == 2) {
-            const float u = dotv(d, l.a) / dotv(l.a, l.a), v = dotv(d, l.b) / dotv(l.b, l.b);
-            lamp_off += fabsf(dotv(d, unit(n))) > 1e-5f
+            const float nn = dotv(n, n);
+            const float u = dotv(crossv(d, l.b), n) / nn, v = dotv(crossv(l.a, d), n) / nn;
+            lamp_off += !(nn > 0) || fabsf(dotv(d, unit(n))) > 1e-5f
                 || (l.shape == 1 ? fmaxf(fabsf(u), fabsf(v)) : u * u + v * v) > 1 + 1e-5f;
             lamp_behind += start && dotv(dir, n) <= 0;
         } else {
@@ -2118,6 +2115,108 @@ static int bouncedWorld() {
     W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, camera = saved_cam;
     return failed;
 }
+// FK #313: rayLight solves the sheared plane system via triple products (keeping thin valid lights and rejecting
+// collinear/zero/non-finite axes with 0 NaNs) and matches triangulated parallelogram MIS in PT and BDPT
+static int shearedLights() {
+    int failed = 0;
+    struct ShapeCase { const char* name; V a, b; bool ellipse; };
+    const float c45 = 0.70710678f, s45 = 0.70710678f, c30 = 0.8660254f, s30 = 0.5f;
+    const ShapeCase CASES[] = {
+        {"rayLight ortho rect", V(1.5f, 0, 0), V(0, 0.7f, 0), false},
+        {"rayLight ortho ellipse", V(1.5f, 0, 0), V(0, 0.7f, 0), true},
+        {"rayLight sheared 45 rect", V(1, 0, 0), V(c45, s45, 0), false},
+        {"rayLight sheared 30 rect", V(1, 0, 0), V(c30, s30, 0), false},
+        {"rayLight sheared 45 disk", V(1, 0, 0), V(c45, s45, 0), true},
+        {"rayLight sheared 30 disk", V(1, 0, 0), V(c30, s30, 0), true},
+        {"rayLight sheared 30 ellipse", V(2, 0, 0), V(0.6f * c30, 0.6f * s30, 0), true},
+    };
+    for (const ShapeCase& sc : CASES) {
+        Light lt = {}; lt.position = ZERO;
+        const Vector<float, 4> ar(sc.a.x, sc.a.y, sc.a.z, sc.ellipse ? 1.0f : 0.0f), br(sc.b.x, sc.b.y, sc.b.z, 0.0f);
+        const int G = 160;
+        const float span = 4.0f, step = 2 * span / G;
+        int hits = 0, fp = 0, fn = 0;
+        const double ax = sc.a.x, ay = sc.a.y, bx = sc.b.x, by = sc.b.y, det = ax * by - ay * bx;
+        for (int iy = 0; iy < G; iy++) for (int ix = 0; ix < G; ix++) {
+            const float x = -span + (ix + 0.5f) * step, y = -span + (iy + 0.5f) * step;
+            const float t = rayLight(lt, ar, br, Ray{V(x, y, -2.0f), V(0, 0, 1)}, 1e9f, 0.0f);
+            const bool hit = t < 1e9f;
+            const double u = (x * by - y * bx) / det, v = (ax * y - ay * x) / det;
+            const double metric = sc.ellipse ? (u * u + v * v) : fmax(fabs(u), fabs(v));
+            hits += hit, fp += hit && metric > 1.0 + 1e-5, fn += !hit && metric < 1.0 - 1e-5;
+        }
+        const double area_hit = hits * double(step) * step;
+        const double area_true = (sc.ellipse ? M_PI : 4.0) * double(lengthv(crossv(sc.a, sc.b)));
+        const double ratio = area_hit / area_true;
+        failed += line(sc.name, ratio, 0, 1.0, fabs(ratio - 1.0) < 0.02 && fp == 0 && fn == 0);
+    }
+    {   // Thin valid lights (nonzero cross product where Gram dot(b,b) rounds to 1): must hit at t=2 with finite PDF
+        Light lt = {}; lt.position = ZERO;
+        int bad = 0;
+        for (float eps : {1e-4f, 1e-7f}) for (float e : {0.0f, 1.0f}) {
+            const V a(1, 0, 0), b(1, eps, 0);
+            const Vector<float, 4> ar(a.x, a.y, a.z, e), br(b.x, b.y, b.z, 0.0f);
+            const float t0 = rayLight(lt, ar, br, Ray{V(0, 0, -2), V(0, 0, 1)}, 1e9f, 0.0f);
+            const float t1 = rayLight(lt, ar, br, Ray{V(0.5f, 0.5f * eps, -2), V(0, 0, 1)}, 1e9f, 0.0f);
+            const float t2 = rayLight(lt, ar, br, Ray{V(1.5f, 1.5f * eps, -2), V(0, 0, 1)}, 1e9f, 0.0f);
+            const float pdf = solidAngle(1.0f, scaled(crossv(a, b), e > 0 ? float(2 * M_PI) : 8.0f), V(0, 0, 2));
+            bad += !(t0 == 2.0f && t1 == 2.0f && std::isfinite(t2) && t2 >= 1e9f && std::isfinite(pdf) && pdf > 0);
+        }
+        failed += line("rayLight thin valid lights", double(bad), 0, 0.0, bad == 0);
+    }
+    {   // Exact collinear, zero-axis, and non-finite axes: must miss cleanly with zero NaNs
+        const V DEG[][2] = {{V(1, 0, 0), V(2, 0, 0)}, {V(1, 0, 0), V(-4, 0, 0)}, {V(1, 0, 0), ZERO},
+            {V(1, 0, 0), V(NAN, 0, 0)}, {V(1, 0, 0), V(INFINITY, 1, 0)}};
+        int bad = 0;
+        Light lt = {}; lt.position = ZERO;
+        for (const auto& pair : DEG) for (float e : {0.0f, 1.0f}) {
+            const float t = rayLight(lt, Vector<float, 4>(pair[0].x, pair[0].y, pair[0].z, e),
+                Vector<float, 4>(pair[1].x, pair[1].y, pair[1].z, 0.0f), Ray{V(0, 0, -2), V(0, 0, 1)}, 1e9f, 0.0f);
+            bad += !(std::isfinite(t) && t >= 1e9f);
+        }
+        failed += line("rayLight degenerate axes", double(bad), 0, 0.0, bad == 0);
+    }
+    if (BDPT_STRATEGY == 0) { // Full-MIS PT + BDPT on 30-deg sheared RECTANGLE lamp vs 2-triangle parallelogram
+        const Camera saved_cam = camera;
+        const float saved_spread = spread;
+        const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths, saved_p = paths;
+        spread = 1.0f, W = H = 12, bounces = 4, light_bounces = 30, light_paths = 0, paths = 1, sky_w = sky_h = 0, environment_color = ZERO;
+        const V lc(0, 1.0f, 0), la(0.8f, 0, 0), lb(0.8f * c30, 0, -0.8f * s30), glow(12, 12, 12);
+        // cross(la, lb) = (0, +0.32, 0) -> front (-cross) faces -Y (down toward floor at y = 0)
+        for (const bool is_mirror : {false, true}) {
+            double m_val[4] = {}, m_se[4] = {};
+            for (const int use_lamp : {0, 1}) {
+                tris.clear(), offsets.clear(), lamps.clear(), boxes.clear();
+                offsets.push_back(0);
+                addQuad(0, V(-3, 0, -3), V(3, 0, -3), V(3, 0, 3), V(-3, 0, 3), is_mirror ? metal(ONE, 0.0f) : lambert(ONE), V(0, 1, 0));
+                offsets.push_back(uint32_t(tris.size()));
+                if (use_lamp) {
+                    lamps.push_back({lc, la, lb, 0, 1, glow});
+                } else {
+                    addQuad(1, lc - la - lb, lc + la - lb, lc + la + lb, lc - la + lb, lambert(ZERO, 12), V(0, -1, 0));
+                    offsets.push_back(uint32_t(tris.size()));
+                }
+                for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+                offsets.pop_back();
+                buildLightTree();
+                camera = Camera{V(0, 1.0f, 1.0f), V(0.75f, 0, 0), V(0, 0.75f, 0), unit(V(0, -1.0f, -0.5f))};
+                start_center = ZERO, start_extent = 6, start_camera = camera.origin, bundle_dirs.clear();
+                for (int which : {0, 1}) {
+                    const Image im = render(which, 128);
+                    m_val[use_lamp * 2 + which] = im.whole[0].mean(), m_se[use_lamp * 2 + which] = im.whole[0].se();
+                }
+            }
+            for (int which : {0, 1}) {
+                const double ref = m_val[which], got = m_val[2 + which], se = hypot(m_se[which], m_se[2 + which]);
+                char label[64];
+                snprintf(label, sizeof label, "sheared 30 rect %s %s vs tri", is_mirror ? "mirror" : "diffuse", which ? "bdpt" : "pt");
+                failed += line(label, got, se, ref, ref > 0.1 && fabs(got - ref) < 4 * se + 0.02 * ref);
+            }
+        }
+        spread = saved_spread, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, paths = saved_p, camera = saved_cam;
+    }
+    return failed;
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -2152,7 +2251,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + mixedDispersion() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
