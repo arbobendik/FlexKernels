@@ -175,7 +175,7 @@ $(CXX) -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections $(1)
 @echo "$@ leaves to tests/defaults.mjs:" $$(nm -C $@ | sed -nE 's/^\S+ [WV] (HookScene_(\w+)_0|(fcpt\w+))\(.*/\2\3/p' | sort -u)
 endef
 build/dispersion-cpu build/summing-cpu build/scatternee-cpu build/flight-cpu \
-		build/shadowmedia-cpu build/media-cpu build/pathray-cpu build/closures-cpu: build/%-cpu: tests/%.cpp build/cpp-restir/hooks.o
+		build/shadowmedia-cpu build/media-cpu build/pathray-cpu build/closures-cpu build/hair-cpu: build/%-cpu: tests/%.cpp build/cpp-restir/hooks.o
 	$(PROGRAM)
 build/bdpt-cpu build/bundles-cpu: build/%-cpu: tests/%.cpp build/cpp-bdpt/hooks.o
 	$(PROGRAM)
@@ -225,7 +225,7 @@ test: test-cpu test-wgsl test-vulkan $(CUDA_TEST)
 
 test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/coverage-cpu build/noise-cpu \
 		build/pathray-cpu build/media-cpu build/shadowmedia-cpu \
-		build/flight-cpu build/scatternee-cpu build/walk-cpu \
+		build/flight-cpu build/scatternee-cpu build/walk-cpu build/hair-cpu \
 		build/summing-cpu build/passes-cpu build/dispersion-cpu build/closures-cpu \
 		build/bdpt-cpu build/bdpt-s1-cpu build/bdpt-s3-cpu build/bundles-cpu
 	$< < tests/golden-cuda.txt > build/cpu.txt
@@ -239,6 +239,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/flight-cpu
 	build/scatternee-cpu
 	build/walk-cpu
+	build/hair-cpu
 	build/summing-cpu
 	build/passes-cpu
 	build/dispersion-cpu
