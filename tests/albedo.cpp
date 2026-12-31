@@ -1221,5 +1221,54 @@ int main() {
             failed |= bad;
         }
     }
+    {   // FK #318: HDR sheen (> 1) keeps BSDF, metalUnder, emissionPass, occluderTransmittance finite & non-negative, and preserves un-sheened base PDFs
+        const V v1(sqrtf(1 - 0.9f * 0.9f), 0, 0.9f), l1(sqrtf(1 - 0.2f * 0.2f), 0, 0.2f);
+        const V v2(sqrtf(1 - 0.5f * 0.5f), 0, 0.5f), l2(sqrtf(1 - 0.6f * 0.6f), 0, 0.6f);
+        bool bad = false; double min_v = 1e9, max_v = -1e9;
+        for (const float vel : {0.0f, 1.0f}) for (const V sh : {V(3, 0, 0), V(5, 0, 0), V(10, 0, 0), V(20, 0, 0), V(5, 5, 5)}) {
+            const bool gb_free = sh.y == 0 && sh.z == 0;
+            for (const float met : {0.0f, 1.0f}) {
+                Material m = {WHITE, BLACK, 0.5f, met, 0, 1.5f, BLACK, WHITE, 1, BLACK, sh, 0.5f, 0, 0, V(1, 0, 0), vel};
+                for (int pair = 0; pair < 2; pair++) {
+                    const V vi = pair ? v2 : v1, lo = pair ? l2 : l1;
+                    FixedArray<V, 6> t; FixedArray<float, 6> p;
+                    BSDF(-vi, lo, UP, m, 1, 1.5f, false, drawFacets(-vi, UP, m, 7), 7, &t, &p);
+                    for (int k = 0; k < 6; k++) if (p[k] > 0) for (int c = 0; c < 3; c++) {
+                        const double val = t[k][c] * p[k];
+                        min_v = fmin(min_v, val); max_v = fmax(max_v, val);
+                        if (!std::isfinite(val) || val < 0 || val > 100) bad = true;
+                    }
+                    if (met == 0 && gb_free && !(p[0] > 0)) bad = true;
+                    const SampleBSDF s = sampleBSDF(-vi, UP, m, 1, 1.5f, 7, Vector<float, 2>(0, 0));
+                    for (int c = 0; c < 3; c++) if (!std::isfinite(s.throughput[c]) || s.throughput[c] < 0) bad = true;
+                }
+                const V ep = emissionPass(v2, UP, m);
+                Material g1 = {WHITE, BLACK, 0, 0, 1, 1, BLACK, WHITE, 1, BLACK, sh, 0.5f, 0, 0, V(1, 0, 0), vel};
+                const V oc = occluderTransmittance(-v2, UP, g1, 1);
+                for (int c = 0; c < 3; c++) {
+                    if (!std::isfinite(ep[c]) || ep[c] < 0 || ep[c] > 1 || !std::isfinite(oc[c]) || oc[c] < 0 || oc[c] > 1) bad = true;
+                }
+            }
+        }
+        const float mu = 0.2077f;
+        const V vm(sqrtf(1 - mu * mu), 0, mu);
+        Material mh = {WHITE, BLACK, 0.5f, 0, 0, 1.5f, BLACK, WHITE, 1, BLACK, V(5, 0, 0), 0.5f, 0, 0, V(1, 0, 0), 1};
+        double max_b = 0;
+        for (int i = 0; i < 4096; i++) {
+            const SampleBSDF s = sampleBSDF(-vm, UP, mh, 1, 1.5f, hash(i), Vector<float, 2>(0, 0));
+            if (!std::isfinite(s.throughput.z) || s.throughput.z < 0) bad = true;
+            max_b = fmax(max_b, double(s.throughput.z));
+        }
+        if (!(max_b > 0 && max_b < 25)) bad = true;
+        for (const V lsh : {V(1, 0, 0), V(1, 1, 1)}) {
+            Material ml = {WHITE, BLACK, 0.5f, 0, 0, 1.5f, BLACK, WHITE, 1, BLACK, lsh, 0.5f, 0, 0, V(1, 0, 0), 1};
+            const Facets f = drawFacets(-vm, UP, ml, 7);
+            const SheenProfile sp = sheenProfile(vm, UP, ml);
+            const Weights w = lobeWeights(-vm, vm, UP, f, f.h, anisotropicFrame(ml, UP), sp, ml, 1, 1.5f);
+            if (w.p_sheen_velvet != rgb_to_greyscale(lsh) * sp.albedo) bad = true;
+        }
+        failed |= bad;
+        printf("hdr sheen non-negative: range [%.4f, %.4f], velvet mu=0.2077 max_b %.3f%s\n", min_v, max_v, max_b, verdict(bad));
+    }
     return failed;
 }

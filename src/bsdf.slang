@@ -931,7 +931,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // A layer returns r of the light on it, of which what lies above passes o and sends the rest back to it:
 // out = r * o * A, below = (1 - r) * A, A = sum_k (r * (1 - o))^k = 1 / (1 - r * (1 - o)), out + below = 1
 [ForceInline] func layerAgain(r: float3, o: float3) -> float3 {
-    return 1.0f / max(1.0f - r * (1.0f - o), float3(BIAS));
+    return 1.0f / max(1.0f - r * saturate(1.0f - o), float3(BIAS));
 }
 
 // One half vector ggx_n's dielectric terms
@@ -1045,7 +1045,10 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 #else
     let base_component: float = reflect_component + diffuse_component + refract_component;
 #endif
-    let p_sheen_velvet: float = select(min(sheen_component, 1.0f), 1.0f,
+    let hdr_sheen: bool = material.sheen.x > 1.0f || material.sheen.y > 1.0f || material.sheen.z > 1.0f;
+    let p_sheen_velvet: float = select(select(sheen_component,
+        sheen_component / max(sheen_component + base_component, LEAST_NORMAL),
+        sheen_component >= 1.0f - BIAS || hdr_sheen), 1.0f,
         sheen_component > 0.0f && !(base_component > 0.0f));
     let base_component_inv: float = (1.0f - p_sheen_velvet) / max(base_component, LEAST_NORMAL);
     let p_diffuse: float = diffuse_component * base_component_inv;
@@ -1115,7 +1118,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 
 // The light at cosine mu that a sheen or a velvet passes
 [ForceInline] func sheenPass(mu: float, HELD row: SheenRow, HELD_MAT material: Material) -> float3 {
-    return 1.0f - material.sheen * sheenAlbedo(mu, row);
+    return saturate(1.0f - max(material.sheen, float3(0.0f)) * sheenAlbedo(mu, row));
 }
 
 // What a surface's own coat and sheen pass of its emission toward v, for a host to weigh it by before mixing it with others':
@@ -1174,7 +1177,7 @@ static const float LAYER_WEIGHTS[4] = {0.013621f, 0.100178f, 0.349875f, 0.536326
         mean += LAYER_WEIGHTS[i] * layersLeave(sheenPass(mu, row, material), mu, r, select(even.x, even.y, (i & 1u) != 0u),
             row, material);
     }
-    return max(mean, float3(BIAS));
+    return max(mean, float3(0.0f));
 }
 // (1 - glossReturn) / (1 - glossMean) of a round gloss alone, in two divisions for their nine, by each quotient's own two terms:
 // c^2 = m^2 + bent / width
@@ -1206,9 +1209,12 @@ static const float LAYER_WEIGHTS[4] = {0.013621f, 0.100178f, 0.349875f, 0.536326
     let lit: float = 2.0f * more.x * more.y * all;
     return (lit - (less.x * more.y + less.y * more.x) * open) * whole / (lit * (whole - kept));
 }
+[ForceInline] func safeLayerRatio(num: float3, den: float3) -> float3 {
+    return select(float3(0.0f), num / max(den, float3(BIAS)), den > float3(BIAS));
+}
 [ForceInline] func layersLight(HELD w: Weights, l: float3, n_i: float3, mu: float, HELD material: Material) -> float3 {
     let r: float = max(w.gloss, 0.0f);
-    let layered: bool = sheenUsed() && w.mean.x > 0.0f;
+    let layered: bool = sheenUsed() && any(w.mean > float3(0.0f));
     let alpha: float = material.roughness * material.roughness;
     if (!layered && (!anisotropyUsed() || material.anisotropy == 0.0f || !(alpha > 0.0f)))
         return float3(glossLight(r, alpha, mu));
@@ -1216,8 +1222,8 @@ static const float LAYER_WEIGHTS[4] = {0.013621f, 0.100178f, 0.349875f, 0.536326
 }
 [noinline] func layersLightSlow(w: Weights, l: float3, n_i: float3, mu: float, material: Material) -> float3 {
     let r: float = max(w.gloss, 0.0f);
-    let layered: bool = sheenUsed() && w.mean.x > 0.0f;
-    if (layered && !(r > 0.0f) && !(w.gloss < 0.0f)) return w.over / w.mean;
+    let layered: bool = sheenUsed() && any(w.mean > float3(0.0f));
+    if (layered && !(r > 0.0f) && !(w.gloss < 0.0f)) return safeLayerRatio(w.over, w.mean);
     let alpha: float = material.roughness * material.roughness;
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
     if (!layered && !(frame.alphas.x > 0.0f)) return float3(glossLight(r, alpha, mu));
@@ -1235,8 +1241,8 @@ static const float LAYER_WEIGHTS[4] = {0.013621f, 0.100178f, 0.349875f, 0.536326
         toward = stretchedAlpha(frame.alphas, x2 / max(x2 + local.y * local.y, LEAST_NORMAL), mu);
     }
     let row: SheenRow = sheenRow(material);
-    if (w.gloss < 0.0f) return sheenPass(mu, row, material) / layersMean(0.0f, n_i, material);
-    return layersLeave(w.over, mu, r, toward, row, material) / w.mean;
+    if (w.gloss < 0.0f) return safeLayerRatio(sheenPass(mu, row, material), layersMean(0.0f, n_i, material));
+    return safeLayerRatio(layersLeave(w.over, mu, r, toward, row, material), w.mean);
 }
 
 // A metal under a sheen or velvet sends their light out by its lobe K, whose own integral is 1: alike from both sides,
@@ -1311,8 +1317,8 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
         u = max(0.5f * (u + float4(dot(k0, q), dot(k1, q), dot(k2, q), dot(k3, q))), float4(1e-4f));
     }
     let r: float4 = u - sq;
-    let pv: float = 1.0f - s * av;
-    let pl: float = 1.0f - s * al_a;
+    let pv: float = max(1.0f - s * av, 0.0f);
+    let pl: float = max(1.0f - s * al_a, 0.0f);
     let rv0: float = select(select(r.x, r.y, kv == 1u), r.z, kv == 2u);
     let rv1: float = select(select(r.y, r.z, kv == 1u), r.w, kv == 2u);
     let rl0: float = select(select(r.x, r.y, kl == 1u), r.z, kl == 2u);
@@ -1326,7 +1332,7 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
         uv = max(uv * ((1.0f + ev) / (1.0f - ev)), 1e-4f);
         ul = max(ul * ((1.0f + el) / (1.0f - el)), 1e-4f);
     }
-    return pl / (uv * ul);
+    return select(0.0f, pl / (uv * ul), pv > 0.0f && pl > 0.0f);
 }
 // p(l) / (u(v) * u(l)) for a metal under a sheen or velvet, whose weights already hold p(v)
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
@@ -1372,7 +1378,7 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
         dv = sc * (lv.x * lv.x - lv.y * lv.y) * (0.12f + sqrt(mv));
         dl = sc * (ll.x * ll.x - ll.y * ll.y) * (0.12f + sqrt(ml));
     }
-    let sheen: float3 = material.sheen;
+    let sheen: float3 = max(material.sheen, float3(0.0f));
     let rx: float = metalSolve1(sheen.x, a_n, av, al_a, k0, k1, k2, k3, kv, tv, kl, tl, aniso, dv, dl);
     if (sheen.x == sheen.y && sheen.x == sheen.z) return float3(rx);
     return float3(rx,
@@ -1417,9 +1423,10 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
     var sheen_component: float = 0.0f;
     var sheen: float3 = float3(0.0f);
     if (sheen_profile.on) {
-        scale = 1.0f - material.sheen * sheen_profile.albedo;
-        sheen_component = rgb_to_greyscale(material.sheen) * sheen_profile.albedo;
-        sheen = material.sheen * sheen_profile.most;
+        let s: float3 = max(material.sheen, float3(0.0f));
+        scale = saturate(1.0f - s * sheen_profile.albedo);
+        sheen_component = rgb_to_greyscale(s) * sheen_profile.albedo;
+        sheen = s * sheen_profile.most;
     }
     var toon_component: float = 0.0f;
     var toon: float3 = float3(0.0f);
@@ -1627,7 +1634,7 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
     let behind: bool = through && share > 0.0f;
     var f: float3 = select(w.diffuse_weight, w.translucent_weight, behind)
         * (select(material.albedo, material.translucent, behind) / side);
-    let layered_mean: bool = sheenUsed() && w.mean.x > 0.0f;
+    let layered_mean: bool = sheenUsed() && any(w.mean > float3(0.0f));
     if ((!through || behind) && material.metallic < 1.0f && (w.gloss > 0.0f || layered_mean)) {
         var at_l: Weights = w;
         if (behind && layered_mean) at_l.over = sheenPass(abs(dot(n_i, l)), sheenRow(material), material);
@@ -1680,7 +1687,7 @@ func metalSolve1(s: float, a_n: float4, av: float, al_a: float,
     let dir: float3 = tangentToWorld(float3(cosine_hemisphere.x, toward, cosine_hemisphere.z), n_i);
     // w toward dir, not toward its half vector's reflection
     var toward_dir: Weights = w;
-    if (sheenUsed() && w.mean.x > 0.0f && !through) toward_dir.over = sheenPass(max(dot(n_i, dir), 0.0f), sheenRow(material), material);
+    if (sheenUsed() && any(w.mean > float3(0.0f)) && !through) toward_dir.over = sheenPass(max(dot(n_i, dir), 0.0f), sheenRow(material), material);
     return SampleBSDF(dir, diffuseBSDF(dir, v, n_i, material, toward_dir), random_state, through,
         select(diffuseLobe(material), LOBE_DIFFUSE_TRANSMISSION, through),
         diffusePDF(toward, n_i_dot_v, material, w));
@@ -2749,7 +2756,7 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
         let v: float3 = negate(toward);
         let sheen_profile: SheenProfile = sheenProfile(v, facing(n, v), material);
         if (sheen_profile.on) {
-            through *= 1.0f - material.sheen * sheen_profile.albedo;
+            through *= saturate(1.0f - max(material.sheen, float3(0.0f)) * sheen_profile.albedo);
         }
 #ifdef FK_TOON
         if (isToon(material)) {
