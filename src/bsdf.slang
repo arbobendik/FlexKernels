@@ -892,16 +892,15 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
 // Clamped: the dip takes a dark metal of a low tint below 0 past mu_82, a tint above 1 above 1
 // => F_metal = clamp(albedo + (1 - albedo) * (1 - mu)^5 - (1 - specular_tint) * edge * 7^7 / 6^6 * mu * (1 - mu)^6,
 //    0, 1)
+[ForceInline] func metalEdge(albedo: float3) -> float3 {
+    return albedo + (1.0f - albedo) * (7776.0f / 16807.0f);
+}
 [ForceInline] func metalFresnelOf(albedo: float3, tint: float3, v_dot_h: float) -> float3 {
     let mu_h: float = min(abs(v_dot_h), 1.0f);
     let grazing: float = (1.0f - mu_h) * (1.0f - mu_h);
-    let edge: float3 = albedo + (1.0f - albedo) * (7776.0f / 16807.0f);
     return clamp(albedo + (1.0f - albedo) * grazing * grazing * (1.0f - mu_h)
-        - (1.0f - tint) * edge * mu_h * grazing * grazing * grazing * (823543.0f / 46656.0f),
+        - (1.0f - tint) * metalEdge(albedo) * mu_h * grazing * grazing * grazing * (823543.0f / 46656.0f),
         float3(0.0f), float3(1.0f));
-}
-[ForceInline] func metalFresnel(material: Material, v_dot_h: float) -> float3 {
-    return metalFresnelOf(material.albedo, material.specular_tint, v_dot_h);
 }
 
 // The lobes' weights and shares of one half vector's terms, over lobeWeights' terms free of it
@@ -1145,9 +1144,8 @@ static const float2 METAL_TURNS = float2(0.3709f, 0.2013f);  // e of each
     return !behind && material.metallic > 0.0f && sheenUsed() && rgb_to_greyscale(material.sheen) > 0.0f;
 }
 // p(w) and 1 / sqrt(M(w)) of it, as one product, under a sheen or velvet
-[ForceInline] func metalSeen(w: float3, n_i: float3, mean: float3, HELD material: Material, HELD frame: AnisotropicFrame,
-    passed: bool) -> float3 {
-    let row: SheenRow = sheenRow(material);
+[ForceInline] func metalSeen(w: float3, n_i: float3, mean: float3, HELD row: SheenRow, HELD material: Material,
+    HELD frame: AnisotropicFrame, passed: bool) -> float3 {
     let mu: float = clamp(dot(n_i, w), 0.0f, 1.0f);
     let pass: float3 = sheenPass(mu, row, material);
     let across: float3 = anisotropicLocal(w, frame.tangent, n_i) * float3(frame.alphas, 0.0f);
@@ -1169,9 +1167,10 @@ static const float2 METAL_TURNS = float2(0.3709f, 0.2013f);  // e of each
 // p(l) / sqrt(M(v) * M(l)) for a metal under layers, whose weights hold p(v); mean drawFacets', A where all is metal
 [noinline] func metalUnder(v: float3, l: float3, n_i: float3, known: float3, material: Material) -> float3 {
     let frame: AnisotropicFrame = anisotropicFrame(material, n_i);
+    let row: SheenRow = sheenRow(material);
     var mean: float3 = known;
     if (material.metallic < 1.0f || !(known.x > 0.0f)) mean = layersMean(0.0f, n_i, material);
-    return metalSeen(v, n_i, mean, material, frame, false) * metalSeen(l, n_i, mean, material, frame, true);
+    return metalSeen(v, n_i, mean, row, material, frame, false) * metalSeen(l, n_i, mean, row, material, frame, true);
 }
 
 // Facets of half vector h with what the layers pass toward h's reflection, without their mean,
@@ -1255,7 +1254,7 @@ static const float2 METAL_TURNS = float2(0.3709f, 0.2013f);  // e of each
                 F_metal = metalReflected(vn, n_i, half_v, ht.v_dot_h, ht.G1_l, material.albedo,
                     material.specular_tint, round);
             } else {
-                F_metal = metalFresnel(material, ht.v_dot_h);
+                F_metal = metalFresnelOf(material.albedo, material.specular_tint, ht.v_dot_h);
             }
         }
         leaving = facetWeights(ht, layered, material, scale, sheen_component, toon_component, rebound,
@@ -1645,8 +1644,7 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 // => F = clamp(albedo + (1 - albedo) / 21 - (1 - specular_tint) * edge * 823543 / 5878656, 0, 1)
 [ForceInline] func metalMean(material: Material) -> float3 {
     return clamp(material.albedo + (1.0f - material.albedo) / 21.0f - (1.0f - material.specular_tint)
-        * (material.albedo + (1.0f - material.albedo) * (7776.0f / 16807.0f)) * (823543.0f / 5878656.0f),
-        float3(0.0f), float3(1.0f));
+        * metalEdge(material.albedo) * (823543.0f / 5878656.0f), float3(0.0f), float3(1.0f));
 }
 
 // Share S(mu, r) of a round metal's bounce toward mu and of its even part:
@@ -2015,14 +2013,10 @@ struct Toward {
     float3 lit;
 }
 
-// What a facet of glass, or METAL, mirrors or passes, and glass's chance to draw it
+// What a facet of glass, or METAL, mirrors or passes
 [ForceInline] func facetFresnel<let METAL: bool>(material: Material, half: HalfTerms, passes: bool) -> float3 {
-    if (METAL) return metalFresnel(material, half.v_dot_h);
+    if (METAL) return metalFresnelOf(material.albedo, material.specular_tint, half.v_dot_h);
     return select(half.F_dielectric, 1.0f - half.F_dielectric, passes);
-}
-[ForceInline] func facetShare<let METAL: bool>(F: float3) -> float {
-    if (METAL) return 1.0f;
-    return rgb_to_greyscale(F);
 }
 
 // A ray off a facet of rough glass, or METAL, that another one stops from height by the number stopped, bounced on until it
@@ -2058,7 +2052,7 @@ struct Toward {
                 let F: float3 = facetFresnel<METAL>(material, half, beyond);
                 let pdf: float = facetPDF(v, h, toward.l, n, alpha, frame, eta_a, eta_b)
                     * leavingChance(select(height, 1.0f - height, beyond), toward.l, select(n, negate(n), beyond), alpha, frame);
-                let ratio: float = select(0.0f, pdf * facetShare<METAL>(F) / toward.density, toward.competing);
+                let ratio: float = select(0.0f, pdf * select(rgb_to_greyscale(F), 1.0f, METAL) / toward.density, toward.competing);
                 toward.lit += ray.throughput * F * select(float3(1.0f), sqrt(material.albedo), beyond)
                     * (pdf / select(1.0f + ratio * ratio, toward.density * (1.0f + ratio), toward.sky));
             }
@@ -2070,12 +2064,13 @@ struct Toward {
         let h: float3 = halfVector(v, n, alpha, frame, float2(random_1.value, random_2.value));
         let half: HalfTerms = halfTerms(ray.unit_direction, v, n, h, frame, material, eta_a, eta_b, r * r, eta_level, float3(1.0f), false);
         // Glass mirrors by the chance F, a metal always
-        let F: float = facetShare<METAL>(half.F_dielectric);
+        let F: float = select(rgb_to_greyscale(half.F_dielectric), 1.0f, METAL);
         let passes: bool = random_f.value >= F;
+        let pick_f: float = select(F, 1.0f - F, passes);
         ray.throughput *= select(float3(1.0f), sqrt(material.albedo), passes) * facetFresnel<METAL>(material, half, passes)
-            / select(F, 1.0f - F, passes);
+            / pick_f;
         ray.unit_direction = select(normalize(reflect(ray.unit_direction, h)), half.refracted, passes);
-        ray.pdf = -select(F, 1.0f - F, passes) * facetPDF(v, h, ray.unit_direction, n, alpha, frame, eta_a, eta_b);
+        ray.pdf = -pick_f * facetPDF(v, h, ray.unit_direction, n, alpha, frame, eta_a, eta_b);
         ray.refracted = ray.refracted != passes;
         height = select(height, 1.0f - height, passes);
     }
@@ -2432,20 +2427,17 @@ func sampleBakedHair<S: IScene>(scene: S, hair: float3, albedo: float3, tint: fl
 [CudaDeviceExport] public func occluderTransmittance(toward: float3, n: float3, material: Material, coverage: float) -> float3 {
     var through: float3 = float3(0.0f);
     if (material.ior == 1.0f) {
-        through = straightThrough(material);
         let v: float3 = negate(toward);
-        let sheen_profile: SheenProfile = sheenProfile(v, facing(n, v), material);
-        if (sheen_profile.on) {
-            through *= 1.0f - material.sheen * sheen_profile.albedo;
-        }
+        let n_i: float3 = facing(n, v);
+        let row: SheenRow = sheenRow(material);
+        through = straightThrough(material);
+        if (row.on) through *= sheenPass(dot(n_i, v), row, material);
 #ifdef FK_TOON
-        if (isToon(material)) {
-            through *= 1.0f - min(abs(material.toon.x), 1.0f);
-        }
+        if (isToon(material)) through *= 1.0f - min(abs(material.toon.x), 1.0f);
 #endif
         if (coatUsed() && material.coat > 0.0f) {
             let n_c: float3 = coatNormal(material, n);
-            through *= coatPass(v, facing(n, v), n_c, abs(dot(n_c, toward)), sheenRow(material), material);
+            through *= coatPass(v, n_i, n_c, abs(dot(n_c, toward)), row, material);
         }
     }
     return through * coverage + (1.0f - coverage);
