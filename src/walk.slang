@@ -5113,11 +5113,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // An opaque vertex's aim at the sun, and its lobe's PDF without: the light samples' rival as they weigh it
             var aim: float4 = float4(0.0f); var unaimed: float = 0.0f; var aimed_here: bool = false;
             if (scene.aimUsed() && nee && !mixed && !hair && material.transmission == 0.0f
-                && !isTranslucent(material)) {
+                && !isTranslucent(material) && !coatCovers(material, surface.random_state)) {
                 aim = scene.aim(ray.origin + surface.geometry_offset * select(1.0f, -1.0f, is_inside) * liftNormal(scene, surface));
                 if (!(dot(aim.xyz, surface.smooth_n) * n_dot_v > 0.0f)) aim.w = 0.0f;
             }
-            if (coatUsed() && coated) aim = float4(0.0f);
             if (mixed && !hair && (grooves || connect || arrived)) {
                 let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
                     surfaceClosureRaw(surface), wavelength, surface.random_state);
@@ -5394,7 +5393,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // With the count, not at each vertex: a straight pass keeps both, x's
                 if (!replay && manifold_state == 1u) { trail = {}; trail.x = ray.origin; trail.kind = 1u; }
                 // Nor does one take a ray that rough glass's facets bounced on
-                if (((roughGlassUsed() || scene.reliefUsed() || coatUsed()) && bounced > 0.0f) || grooved || (coatUsed() && coated && mixed)) manifold_state = 0u;
+                if (((roughGlassUsed() || scene.reliefUsed() || coatUsed()) && bounced > 0.0f) || grooved || (mixed && !hair && coatCovers(material, surface.random_state))) manifold_state = 0u;
             }
             if (scene.aimUsed()) manifold_state = (manifold_state & ~AIMED) | aimed;
         } else {

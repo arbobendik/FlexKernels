@@ -468,6 +468,12 @@ static bool fog_sky = true;  // Whether fog samples a mapped sky
 bool fcptFogSkyUsed() { return fog_sky; }
 bool fcptManifoldUsed() { return manifold_on; }
 bool fcptSubsurfaceUsed() { return subsurface; }
+static bool aiming = false; static float aim_width = 0.0f; static V aim_dir = V(0, 0, 1);
+bool fcptAimUsed() { return aiming; }
+float HookScene_aimShare_0() { return aiming ? 0.5f : 0.0f; }
+Vector<float, 4> HookScene_aim_0(V) {
+    return aiming ? Vector<float, 4>(aim_dir.x, aim_dir.y, aim_dir.z, aim_width) : Vector<float, 4>(0, 0, 0, 0);
+}
 Matrix<float, 3, 3> HookScene_worldNormals_0(uint32_t inst, uint32_t tri) { return inst == MESH_INST ? triMat(mesh[tri].n) : Matrix<float, 3, 3>(0.0f); }
 uint32_t HookScene_manifoldMaterial_0(Hit hit) { return mesh_halved && mesh[hit.triangle_index].p[0].x < 0; }
 bool HookScene_isManifoldCaster_0(Hit hit) { return mesh.empty() ? hit.instance_index == 1 : hit.instance_index == MESH_INST; }
@@ -2300,6 +2306,35 @@ static void coated(int& failed) {
         furnace(aniso > 0 ? "tinted thinBrushed IOR 1, occluders" : "tinted thinRound IOR 1, occluders", V(0, 0, 3), ZERO, 0.3f, unsampled, failed);
     }
     occluder_rule = false;
+    // FK #331: ReSTIR coated connect/arrived replay must suppress aim so aimLobe is not applied to LOBE_COAT
+    for (const int k : {0, 1, 2}) {
+        sky = 0, lamp_radius = lamp_glow = 0, lamp_sampled = false, closure_count = 0, bounces = 4, cdf = false, summing = false, resampled = true;
+        aiming = true, aim_dir = normv(V(0.2f, 0.3f, -0.93f)), aim_width = k == 0 ? 1e-2f : 1e-4f;
+        Material m = lambert(0.5f, 1.0f);
+        if (k < 2) m.coat = 1, m.coat_roughness = 0.35f, m.coat_ior = 1.5f, m.coat_tint = ONE;
+        else m.metallic = 1, m.roughness = 0.35f, m.specular_tint = ONE;
+        scene = {{ZERO, 4, true, m, 1, false, Medium{ZERO, ZERO}}};
+        std::vector<std::pair<Domain, Reservoir>> kept;
+        keeping = &kept;
+        furnace("  ", V(0, 0, -2), V(0, 0, 4), 0.2f, NAN, failed);
+        keeping = nullptr;
+        int rcS = 0, badJ = 0;
+        float minJ = 1e30f, maxJ = 0;
+        for (const auto& [dom, r] : kept) {
+            if ((r.path >> 10 & 3) != 1) continue;
+            rcS++;
+            Selection sel = {};
+            const Shift shift = walk_hook(dom, r, true, 1, &sel);
+            const bool okJ = shift.jac > 0 && fabsf(shift.jac - 1.0f) <= 2e-3f && fabsf(shift.f[0] / shift.jac - r.f[0]) <= 2e-3f * r.f[0];
+            badJ += !okJ;
+            if (shift.jac > 0) minJ = fminf(minJ, shift.jac), maxJ = fmaxf(maxJ, shift.jac);
+        }
+        const bool ok = rcS > 0 && badJ == 0;
+        failed += !ok;
+        printf("coated ReSTIR aim (%s): rcS=%d badJ=%d J=[%.5f, %.5f]%s\n",
+            k == 0 ? "coat a2=1e-2" : k == 1 ? "coat a2=1e-4" : "metal ctrl a2=1e-4", rcS, badJ, minJ, maxJ, ok ? "" : "  FAILED");
+    }
+    aiming = false, summing = true, resampled = false;
 }
 
 static void thinGlass(int& failed) {
