@@ -4244,15 +4244,15 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     return fail;
 }
 
-#ifdef FK_WAVE
-#define WAVE_LOCALS(X) X(Ray, ray) X(Hit, hit) X(float, spread) X(float, width) \
+#define PATH_LOCALS(X) X(Ray, ray) X(Hit, hit) X(float, spread) X(float, width) \
     X(float3, scatter_in) X(float3, extinction_in) X(float, g_in) X(uint2, filling) X(float3, throughput) \
     X(float, density) X(float, wavelength) X(float3, spectral_weight) X(NEEVertex, nee_vertex) X(Vertex, prev) \
     X(bool, is_inside)
+#ifdef FK_WAVE
 #define WAVE_FIELD(T, n) T n;
 public struct WaveState {
     float2 raster;  // First, its 8-byte alignment leaving no tail padding: room for a second media slot in 256 bytes
-    WAVE_LOCALS(WAVE_FIELD)
+    PATH_LOCALS(WAVE_FIELD)
     uint camera_b; uint b; float3 color; float3 glow; uint seed; uint rpath;
     uint manifold_state; uint counts;
 };
@@ -4280,8 +4280,8 @@ func waveReservoir(s: WaveSample, seed: uint) -> Reservoir {
 // The launch's walk: the vertex to suspend at, whether resumed, whether suspended, not kept
 public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool suspended; };
 #endif
-[ForceInline] func pathStart(dom: Domain, r: Reservoir, out ray: Ray, out hit: Hit, out spread: float, out width: float,
-    out scatter_in: float3, out extinction_in: float3,
+[ForceInline] func pathStart<S: IScene>(scene: S, dom: Domain, r: Reservoir, replay: bool, out ray: Ray, out hit: Hit,
+    out spread: float, out width: float, out scatter_in: float3, out extinction_in: float3,
     out g_in: float, out filling: uint2, out throughput: float3, out density: float, out is_inside: bool,
     out wavelength: float, out spectral_weight: float3, out nee_vertex: NEEVertex, out threshold: float,
     out prev: Vertex, out chain: Reservoir, out chain_throughput: float3) {
@@ -4307,6 +4307,12 @@ public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool
     is_inside = false;
     wavelength = 0.0f;
     spectral_weight = float3(1.0f);
+    // A sample's part of one wavelength takes it from the camera on
+    if (scene.dispersionUsed() && !replay && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u) {
+        let drawn: float2 = pathWavelength(r);
+        wavelength = drawn.x;
+        spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
+    }
     // Light sampling at the vertex the ray left, none at the camera
     nee_vertex = NEEVertex(VERTEX_VIEWED, 0.0f, dom.x0, float3(0.0f), 0.0f);
     threshold = 0.0f;
@@ -4346,16 +4352,6 @@ func partingPast(parting: float3, d: float3, dir: float3, refracted: bool, eta: 
 func pathWavelength(r: Reservoir) -> float2 {
     return sampleWavelength((float(extractBits(r.path, PATH_STRATUM, 7u))
         + pcg(stream(r.seed, STREAM_WAVELENGTH)).value) / 128.0f);
-}
-
-// A sample's part of one wavelength takes it from the camera on
-[ForceInline] func partStart<S: IScene>(scene: S, r: Reservoir, replay: bool, inout wavelength: float,
-    inout spectral_weight: float3) {
-    if (scene.dispersionUsed() && !replay && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u) {
-        let drawn: float2 = pathWavelength(r);
-        wavelength = drawn.x;
-        spectral_weight = wavelengthWeights(drawn.x) / drawn.y;
-    }
 }
 
 // Walk a path from dom. Generating, every path is resampled into sel with its reconnection vertex (Sec. 6.1).
@@ -4469,29 +4465,16 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
 #else
     let reservoirs: bool = RESAMPLE && !sel.sums;
 #endif
-    var ray: Ray;
-    var hit: Hit;
-    var spread: float;
-    var width: float;
-    var scatter_in: float3;
+#define PATH_VAR(T, n) var n: T;
+    PATH_LOCALS(PATH_VAR)
     // Varying medium's tracking weight and emission up to the hit
     var weight: float3 = float3(0.0f);
     var glowed: float3 = float3(0.0f);
-    var extinction_in: float3;
-    var g_in: float;
-    var filling: uint2;
     var turned: bool = false;
-    var throughput: float3;
-    var density: float;
-    var is_inside: bool;
-    var wavelength: float;
-    var spectral_weight: float3;
     // The F line's direction less the d line's along P_d, not 0 once it met dispersive glass
     var parting: float3 = float3(0.0f);
-    var nee_vertex: NEEVertex;
     var threshold: float = 0.0f;
     var reconnection: float3 = float3(0.0f);
-    var prev: Vertex;
     var chain: Reservoir = emptyReservoir();
     var chain_throughput: float3 = float3(0.0f);
     var crossed_n: float3 = float3(0.0f);
@@ -4499,28 +4482,6 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     var before_extinction: float3 = float3(0.0f);
     var before_g: float = 0.0f;
     var before_filling: uint2 = uint2(0u);
-#ifdef FK_WAVE
-    if (wave.resume) {
-#define WAVE_LOAD(T, n) n = wave.s.n;
-        WAVE_LOCALS(WAVE_LOAD)
-        if (RESAMPLE) {
-            chain = waveReservoir(wave.x.chain, r.seed);
-            chain_throughput = wave.x.chain_throughput;
-            threshold = wave.x.threshold;
-        }
-        // Constant where the scene has no volume or dispersion, a resumed path's too
-        if (!scene.mediaUsed()) { scatter_in = float3(0.0f); extinction_in = float3(0.0f); g_in = 0.0f; }
-        if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
-        if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight = float3(1.0f); }
-        else if (wavelength == 0.0f) { parting = spectral_weight; fail.jac = select(0.0f, 1.0f, any(parting != float3(0.0f))); }
-    } else
-#endif
-    {
-        pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
-            throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, chain,
-            chain_throughput);
-        partStart(scene, r, replay, wavelength, spectral_weight);
-    }
     var camera_b: uint = UINT_MAX;
     // Bounces by kind against Cycles' limits, past which a vertex meets emission alone, as one past T transparent
     // passes, T = 0 as 1
@@ -4533,30 +4494,45 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
     }
     // The camera's segment through its medium is still to cross, at each path's start
     var camera_pending: bool = fullTarget();
-#ifdef FK_WAVE
-    if (wave.resume) {
-        counts = wave.s.counts;
-        camera_pending = false;
-        if (scene.manifoldUsed() || scene.aimUsed()) manifold_state = wave.s.manifold_state;
-        if (scene.manifoldUsed()) scene.waveTrailLoad(wave_path, trail);
-    }
-#endif
     var raster: float2 = dom.raster;
     var path_done: bool = false;
     // The vertices subsurface scattering spares the bounces
     var spared: uint = 0u;
-    var seg_pending: bool = camera_pending;
-    var seg_straight: bool = false;
-    let unified_seg: bool = scene.cameraMediaUsed();
 #ifdef FK_WAVE
     if (wave.resume) {
+#define WAVE_LOAD(T, n) n = wave.s.n;
+        PATH_LOCALS(WAVE_LOAD)
+        if (RESAMPLE) {
+            chain = waveReservoir(wave.x.chain, r.seed);
+            chain_throughput = wave.x.chain_throughput;
+            threshold = wave.x.threshold;
+        }
+        // Constant where the scene has no volume or dispersion, a resumed path's too
+        if (!scene.mediaUsed()) { scatter_in = float3(0.0f); extinction_in = float3(0.0f); g_in = 0.0f; }
+        if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
+        if (!scene.dispersionUsed()) { wavelength = 0.0f; spectral_weight = float3(1.0f); }
+        else if (wavelength == 0.0f) { parting = spectral_weight; fail.jac = select(0.0f, 1.0f, any(parting != float3(0.0f))); }
+        counts = wave.s.counts;
+        camera_pending = false;
+        if (scene.manifoldUsed() || scene.aimUsed()) manifold_state = wave.s.manifold_state;
+        if (scene.manifoldUsed()) scene.waveTrailLoad(wave_path, trail);
         camera_b = wave.s.camera_b;
         raster = wave.s.raster;
         if (scene.subsurfaceUsed()) {
             spared = wave.s.manifold_state >> 8u;
             manifold_state &= 255u;
         }
+    } else
+#endif
+    {
+        pathStart(scene, dom, r, replay, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
+            throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev, chain,
+            chain_throughput);
     }
+    var seg_pending: bool = camera_pending;
+    var seg_straight: bool = false;
+    let unified_seg: bool = scene.cameraMediaUsed();
+#ifdef FK_WAVE
     for (var b: uint = select(camera_b + 1u, wave.s.b, wave.resume); ; b++) {
 #else
     for (var b: uint = camera_b + 1u; ; b++) {
@@ -4572,10 +4548,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             fail.jac = 0.0f;
             parting = float3(0.0f);
-            pathStart(dom, r, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
+            pathStart(scene, dom, r, replay, ray, hit, spread, width, scatter_in, extinction_in, g_in, filling,
                 throughput, density, is_inside, wavelength, spectral_weight, nee_vertex, threshold, prev,
                 chain, chain_throughput);
-            partStart(scene, r, replay, wavelength, spectral_weight);
             camera_pending = fullTarget();
             seg_pending = camera_pending;
             seg_straight = false;
@@ -4630,7 +4605,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             // No wavelength, no weight of it: in its place what the path knows of its parting
             if (scene.dispersionUsed() && wavelength == 0.0f) spectral_weight = parting;
 #define WAVE_SAVE(T, n) wave.s.n = n;
-            WAVE_LOCALS(WAVE_SAVE)
+            PATH_LOCALS(WAVE_SAVE)
             if (RESAMPLE) {
                 wave.x.chain = waveSample(chain);
                 wave.x.chain_throughput = chain_throughput;
