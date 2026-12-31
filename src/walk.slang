@@ -653,6 +653,15 @@ struct CoplanarMedium {
     else if (!coplanar && !encloses && !reflects) crossCoplanar(scene, p, raw_gn, in_dir, hit, medium, filling);
     c.n = float3(0.0f);
 }
+[ForceInline] func coplanarShadow<S: IScene>(scene: S, inout context: ShadowContext, c: CoplanarMedium, coplanar: bool,
+    probe_far: bool, p: float3, raw_gn: float3, in_dir: float3, hit: Hit, medium: Medium, filling: uint2) {
+    if (coplanar) shadowCoplanar(context, in_dir, c.before.extinction, c.filling);
+    else if (probe_far) {
+        var far_m: Medium = medium; var far_f: uint2 = filling;
+        if (crossCoplanar(scene, p, raw_gn, in_dir, hit, far_m, far_f))
+            shadowCoplanar(context, -in_dir, far_m.extinction, far_f);
+    }
+}
 
 // T(d) = exp(-extinction * d), free flight by channel c of probability 1 / 3, PDF_c(t) = scatter_c * exp(-scatter_c * t)
 // PDF(t) = sum_c scatter_c * exp(-scatter_c * t) / 3, P(t > d) = sum_c exp(-scatter_c * d) / 3
@@ -2370,13 +2379,9 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 let past: bool = (started_in != back) != !air_light;
                 let h_k: uint = select(hidden.x, hidden.y, k == 1u);
                 if (air_light || both) {
-                    let flip: bool = !air_light;
-                    let m_l: float3 = select(m, -m, flip);
-                    let G_l: float3 = select(G, -G, flip);
-                    let h_l: float = select(height, 1.0f - height, flip);
-                    let c_l: float3 = select(c, -c, flip);
-                    let over_l: float3 = select(over, -over, flip);
-                    let m_s_l: float3 = select(m_s, -m_s, flip);
+                    let s: float = select(1.0f, -1.0f, !air_light);
+                    let m_l: float3 = s * m; let G_l: float3 = s * G; let h_l: float = select(height, 1.0f - height, !air_light);
+                    let c_l: float3 = s * c; let over_l: float3 = s * over; let m_s_l: float3 = s * m_s;
                     if (!own && reliefAhead(m_l, G_l, h_l, to[k].l) > 0.0f) continue;
                     var drop_other: bool;
                     BDPT_ONLY(var way_bounced: bool;)
@@ -4844,14 +4849,10 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (nee && used) {
             context = shadowContext(scene, surface, turned, extinction_in, filling, ray.unit_direction, seen_b,
                 arrivalLobe(b, prev.lobe), seen_length, width, hit, hair);
-            if (coplanar) shadowCoplanar(context, ray.unit_direction, cop.before.extinction, cop.filling);
-            else if (scene.mediaUsed() && !point_light_lighting && scatter && !hair && !surfaceEncloses(surface) && (sided || mixed)) {
-                var far_m: Medium = Medium(scatter_in, extinction_in, g_in);
-                var far_f: uint2 = filling;
-                if (crossCoplanar(scene, ray.origin, select(surface.geometry_n, -surface.geometry_n, turned),
-                    ray.unit_direction, hit, far_m, far_f))
-                    shadowCoplanar(context, -ray.unit_direction, far_m.extinction, far_f);
-            }
+            coplanarShadow(scene, context, cop, coplanar,
+                scene.mediaUsed() && !point_light_lighting && scatter && !hair && !surfaceEncloses(surface) && (sided || mixed),
+                ray.origin, select(surface.geometry_n, -surface.geometry_n, turned), ray.unit_direction, hit,
+                Medium(scatter_in, extinction_in, g_in), filling);
         }
         // Then the sky's, sampled by its CDF: a walk's own; replaying, the stored direction at x_k or a forced reconnection to the
         // one drawn independently of the vertex (unit Jacobian). Both toward the lobes from one place (towardLobes)
