@@ -1983,11 +1983,18 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     return true;
 }
 
+#ifdef FK_BDPT
+#define BDPT_ONLY(...) __VA_ARGS__
+#define BDPT_COMMA(...) , __VA_ARGS__
+#else
+#define BDPT_ONLY(...)
+#define BDPT_COMMA(...)
+#endif
 // What a side m sends of light arriving along in_dir toward a light sample, met there along l and its flux by over of toward's,
 // split into scalar register outputs by bounce kind (d_out diffuse, g_out glossy, t_out transmission)
 [ForceInline] func reliefSeen(in_dir: float3, l: float3, m: float3, material: Material, eta: float2, beyond: bool, past: bool,
     facets: Facets, state: uint, throughput: float3, over: float, hidden: uint, toward: Toward,
-    out d_out: float3, out g_out: float3, out t_out: float3) {
+    out d_out: float3, out g_out: float3, out t_out: float3 BDPT_COMMA(slot_mask: uint = 63u)) {
     let density: float = toward.density / over;
     d_out = float3(0.0f);
     g_out = float3(0.0f);
@@ -1997,7 +2004,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     BSDF(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, terms, pdfs);
     let metal: bool = diffuseLobe(material) == LOBE_METAL;
     let bent: uint = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
-    if (bouncesOn(material, eta.x, eta.y) && ((hidden >> (bent / 6u)) & 1u) == 0u) {
+    if (bouncesOn(material, eta.x, eta.y) && ((hidden >> (bent / 6u)) & 1u) == 0u BDPT_ONLY(&& (slot_mask & 6u) != 0u)) {
         let g_lit: float3 = throughput * glassToward(in_dir, l, m, material, eta.x, eta.y, beyond, facets, state, density,
             toward.competing && metAlso(hidden >> 4u, bent), toward.sky);
         if (past) t_out += g_lit;
@@ -2005,7 +2012,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     }
     for (var k: uint = 0u; k < 6u; k++) {
         let kind: uint = select(bent, BOUNCE_DIFFUSE, !past && (k == 3u || k == 4u || (k == 0u && !metal)));
-        if (!(pdfs[k] > 0.0f) || ((hidden >> (kind / 6u)) & 1u) != 0u) continue;
+        if (!(pdfs[k] > 0.0f) || ((hidden >> (kind / 6u)) & 1u) != 0u BDPT_ONLY(|| ((slot_mask >> k) & 1u) == 0u)) continue;
         let ratio: float = select(0.0f, pdfs[k] / density, toward.competing && metAlso(hidden >> 4u, kind));
         let add: float3 = throughput * terms[k] * (pdfs[k] / select(1.0f + ratio * ratio, density * (1.0f + ratio), toward.sky));
         if (kind == BOUNCE_DIFFUSE) d_out += add;
@@ -2085,13 +2092,6 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
 [ForceInline] func coatFlux(over: float3, ior: float, y: float3, l: float3) -> float {
     return abs(dot(over, l) / (ior * ior * dot(over, y)));
 }
-#ifdef FK_BDPT
-#define BDPT_ONLY(...) __VA_ARGS__
-#define BDPT_COMMA(...) , __VA_ARGS__
-#else
-#define BDPT_ONLY(...)
-#define BDPT_COMMA(...)
-#endif
 // Light at a coat's surface along d, from outside or within, until it leaves on either side: bumped coat as a glass groove;
 // on_other is true when the ray exits from the opposite groove wall
 [ForceInline] func coatThrough(d: float3, outside: bool, sure: bool, painted: bool, c: float3, over: float3, alpha: float, ior: float,
@@ -2203,7 +2203,17 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     var flipped: bool = false;
     var back: bool = false;
     var own_out: uint = 0u;
-    BDPT_ONLY(var multi: bool = false;)
+#ifdef FK_BDPT
+    var multi: bool = false;
+    var sharp_slots: uint = 0u;
+    if (ior > 1.0f && alpha_c > 0.0f) {
+        let aspect: float = select(1.0f, sqrt(max(1.0f - 0.9f * abs(bare.anisotropy), 1e-6f)), anisotropyUsed());
+        if (bare.roughness > 0.0f && bare.roughness * bare.roughness * aspect < alpha_c) sharp_slots |= 6u;
+#ifdef FK_TOON
+        if (bare.toon.x < 0.0f) sharp_slots |= 16u;
+#endif
+    }
+#endif
     for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
         BDPT_ONLY(if (i > 0u) multi = true;)
         var c: float3 = select(m, n_c, own);
@@ -2320,7 +2330,13 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 if (!own && reliefAhead(m_l, G_l, h_l, to[k].l) > 0.0f) continue;
                 BDPT_ONLY(var way_bounced: bool;)
                 let way: SampleBSDF = coatThrough(negate(to[k].l), true, true, false, c_l, over_l, alpha_c, ior, stream(state, STREAM_COAT + 3u), float3(0.0f), hidden, none, drop, drop_other, BOUNCE_GLOSSY BDPT_COMMA(way_bounced));
-                BDPT_ONLY(if (mode != 0u && select(!(multi || way_bounced), multi || way_bounced, mode == 1u)) continue;)
+#ifdef FK_BDPT
+                let step_multi: bool = multi || way_bounced;
+                var slots: uint = 63u;
+                if (mode == 1u) slots = select(63u & ~sharp_slots, 0u, step_multi);
+                else if (mode == 2u) slots = select(sharp_slots, 63u, step_multi);
+                if (slots == 0u) continue;
+#endif
                 let y: float3 = negate(way.unit_direction);
                 if (!way.refracted || !(dot(m_l, y) > 0.0f) || (own && grooved && reliefAhead(m_l, G_l, h_l, y) > 0.0f)) continue;
                 var w_nee: float3 = carried * coatTint(material, dot(n_t_l, y)) * way.throughput;
@@ -2328,17 +2344,22 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 var r0: float3;
                 var r1: float3;
                 var r2: float3;
-                reliefSeen(along, y, m_base, bare, eta, beyond, past, facets, state, w_nee, coatFlux(over_l, ior, y, to[k].l), h_k, to[k], r0, r1, r2);
+                reliefSeen(along, y, m_base, bare, eta, beyond, past, facets, state, w_nee, coatFlux(over_l, ior, y, to[k].l), h_k, to[k], r0, r1, r2 BDPT_COMMA(slots));
                 lit[k][0] += r0;
                 lit[k][1] += r1;
                 lit[k][2] += r2;
             } else if (glass || leaf) {
-                BDPT_ONLY(if (mode != 0u && select(!multi, multi, mode == 1u)) continue;)
+#ifdef FK_BDPT
+                var slots: uint = 63u;
+                if (mode == 1u) slots = select(63u & ~sharp_slots, 0u, multi);
+                else if (mode == 2u) slots = select(sharp_slots, 63u, multi);
+                if (slots == 0u) continue;
+#endif
                 if (grooved && reliefAhead(-m, -G, 1.0f - height, to[k].l) > 0.0f) continue;
                 var r0: float3;
                 var r1: float3;
                 var r2: float3;
-                reliefSeen(along, to[k].l, m_base, bare, eta, beyond, past, facets, state, carried, 1.0f, h_k, to[k], r0, r1, r2);
+                reliefSeen(along, to[k].l, m_base, bare, eta, beyond, past, facets, state, carried, 1.0f, h_k, to[k], r0, r1, r2 BDPT_COMMA(slots));
                 lit[k][0] += r0;
                 lit[k][1] += r1;
                 lit[k][2] += r2;
@@ -2349,6 +2370,9 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         ray.throughput *= carried;
         if (i == 0u) first_delta = !(abs(ray.pdf) > 0.0f);
         if (all(ray.throughput == float3(0.0f))) return ray;
+#ifdef FK_BDPT
+        if (abs(ray.pdf) > 0.0f && ((sharp_slots >> lobeSlot(ray.lobe)) & 1u) != 0u) multi = true;
+#endif
         if ((glass || leaf) && (in_glass != ray.refracted)) {
             if (both) {
                 // Thin / translucent: coat mirrored on both faces, cross into the opposite face's coat
