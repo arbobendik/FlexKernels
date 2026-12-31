@@ -231,29 +231,34 @@ struct BdptGroove { float4 sn_gr; float4 rn_off; }
     return bounceKind(slotLobe(i), i == 0u && refracted) / 6u;
 }
 
+[ForceInline] func bdptCoatEval(HELD faced: Surface, in_dir: float3, out_dir: float3, wavelength: float,
+    density: float, hidden: uint, mode: uint, out lit: float3x3) -> bool {
+    lit = float3x3(0.0f);
+    if (!coatUsed()) return false;
+    var material: Material = faced.material; var total: float = 1.0f; var part: float = 1.0f;
+    if (isMixed(faced)) {
+        let offset: uint = surfaceClosureOffset(faced); let count: uint = surfaceClosureCount(faced);
+        let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, offset, count, wavelength, faced.random_state);
+        material = picked.material; total = picked.total;
+        if (mode == 2u) part = closureShare(offset, count, faced.random_state, total);
+    }
+    if (!(total > 0.0f && coatCovers(material, faced.random_state))) return false;
+    let weigh: bool = mode == 2u && density > 0.0f;
+    let to: Toward[2] = {Toward(out_dir, select(1.0f, density / part, weigh), weigh, false, float3(0.0f)),
+        Toward(out_dir, 0.0f, false, false, float3(0.0f))};
+    var c_lit: float3x3[2]; var coat_flags: uint;
+    coatOn(faced, material, in_dir, wavelength, uint2(hidden, 0u), to, c_lit, coat_flags, false, mode);
+    lit = c_lit[0] * total;
+    return true;
+}
 // f(v, l) * |ns.l| toward out_dir of v = -in_dir at the wavelength's indices by the kind of bounce (rows), the facets drawn
 // from v by the surface's random_state: the path tracer's light sample of unit radiance lobe by lobe, unweighted
 [noinline] func bdptTerms(HELD surface: Surface, in_dir: float3, out_dir: float3, wavelength: float) -> float3x3 {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    var f: float3x3 = float3x3(0.0f);
-    var covered: bool = false;
+    var f: float3x3;
     let mixed: bool = isMixed(faced);
-    if (coatUsed()) {
-        var material: Material = faced.material; var total: float = 1.0f;
-        if (mixed) {
-            let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
-                surfaceClosureCount(faced), wavelength, faced.random_state);
-            material = picked.material; total = picked.total;
-        }
-        covered = total > 0.0f && coatCovers(material, faced.random_state);
-        if (covered) {
-            let to: Toward[2] = {Toward(out_dir, 1.0f, false, false, float3(0.0f)), Toward(out_dir, 0.0f, false, false, float3(0.0f))};
-            var c_lit: float3x3[2]; var coat_flags: uint;
-            coatOn(faced, material, in_dir, wavelength, uint2(0u), to, c_lit, coat_flags, false, 1u);
-            f = c_lit[0] * total;
-        }
-    }
+    let covered: bool = bdptCoatEval(faced, in_dir, out_dir, wavelength, 0.0f, 0u, 1u, f);
     if ((covered && !mixed) || (bdptRelief() && reliefStops(faced, out_dir))) return f;
     let refracted: bool = bdptCrosses(faced.geometry_n, in_dir, out_dir);
     var terms: float3[6]; var pdfs: float[6];
@@ -372,7 +377,7 @@ struct BdptGroove { float4 sn_gr; float4 rn_off; }
 [noinline] func bdptOnward(HELD surface: Surface, in_dir: float3, out_dir: float3, wavelength: float, direct: float) -> float3 {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    if ((!(fullTarget() && surfaceClosureCount(faced) >= 2u) && coatCovers(faced.material, faced.random_state))
+    if ((!isMixed(faced) && coatCovers(faced.material, faced.random_state))
         || (bdptRelief() && reliefStops(faced, out_dir))) return float3(0.0f);
     let refracted: bool = bdptCrosses(faced.geometry_n, in_dir, out_dir);
     return facetsToward(in_dir, out_dir, faced, wavelength, eta, refracted,
@@ -386,27 +391,8 @@ struct BdptGroove { float4 sn_gr; float4 rn_off; }
     -> float3 {
     var faced: Surface = surface;
     let eta: float2 = bdptFace(faced, in_dir, wavelength);
-    if (coatUsed()) {
-        var material: Material = faced.material;
-        var total: float = 1.0f;
-        var part: float = 1.0f;
-        if (fullTarget() && surfaceClosureCount(faced) >= 2u) {
-            let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
-                surfaceClosureCount(faced), wavelength, faced.random_state);
-            material = picked.material;
-            total = picked.total;
-            part = closureShare(surfaceClosureOffset(faced), surfaceClosureCount(faced), faced.random_state, total);
-        }
-        if (total > 0.0f && coatCovers(material, faced.random_state)) {
-            let to: Toward[2] = {
-                Toward(out_dir, select(1.0f, density / part, density > 0.0f), density > 0.0f, false, float3(0.0f)),
-                Toward(out_dir, 0.0f, false, false, float3(0.0f))};
-            var c_lit: float3x3[2];
-            var coat_flags: uint;
-            coatOn(faced, material, in_dir, wavelength, uint2(hidden, 0u), to, c_lit, coat_flags, false, 2u);
-            return (c_lit[0][0] + c_lit[0][1] + c_lit[0][2]) * total;
-        }
-    }
+    var c_lit: float3x3;
+    if (bdptCoatEval(faced, in_dir, out_dir, wavelength, density, hidden, 2u, c_lit)) return c_lit[0] + c_lit[1] + c_lit[2];
     if (surfaceGroove(faced) == 0.0f) return float3(0.0f);
     let facets: Facets = pathFacets(in_dir, faced.smooth_n, faced.material, faced.random_state, wavelength);
     return reliefToward(in_dir, out_dir, faced, wavelength, eta, facets, select(1.0f, density, density > 0.0f),
@@ -2107,21 +2093,15 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         var grooved: bool = false;
         if (t + 1u <= last && total > 0.0f && coated && (coat_flags & 8u) != 0u) {
             bounced = sampled.pdf;
-            if (fullTarget() && surfaceClosureCount(joining.surface) >= 2u) bounced *= closureShare(surfaceClosureOffset(joining.surface),
+            if (isMixed(joining.surface)) bounced *= closureShare(surfaceClosureOffset(joining.surface),
                 surfaceClosureCount(joining.surface), joining.surface.random_state, total);
-            sampled.pdf = 0.0f;
-            zero_dvc = true;
-            grooved = true;
+            sampled.pdf = 0.0f; zero_dvc = true; grooved = true;
         }
         if (t + 1u <= last && total > 0.0f && bdptRelief() && !coated && reliefStops(joining.surface, sampled.unit_direction)) {
-            sampled.throughput *= total;
-            total = 1.0f;
+            sampled.throughput *= total; total = 1.0f;
             var none: Toward = Toward(float3(0.0f), 0.0f, false, false, float3(0.0f));
             sampled = reliefOn(joining.surface, sampled, hero, none, 0u);
-            bounced = - sampled.pdf;
-            sampled.pdf = 0.0f;
-            zero_dvc = true;
-            grooved = true;
+            bounced = - sampled.pdf; sampled.pdf = 0.0f; zero_dvc = true; grooved = true;
         }
         if (t + 1u <= last && total > 0.0f && scene.aimUsed() && !coated && surface_aim.w > 0.0f
             && dot(surface_aim.xyz, joining.surface.smooth_n) * dot(joining.surface.smooth_n, - in_dir) > 0.0f) {
