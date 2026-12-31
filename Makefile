@@ -250,7 +250,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/bdpt-cpu scene=k rows=default spread=0.03 spp=512 out=
 	# Light rays in bundles of 64 seldom light a pixel, but then by many at once: at 128 samples its error is misjudged at 15
 	# to 22 of 576 pixels, at 512 at 7, at 2048 at 4 but for 8 of one row
-	build/bdpt-cpu scene=acnosuvW7 spp=512 out=
+	build/bdpt-cpu scene=acnosuvW7- spp=512 out=
 	# Sun, smooth normals, alpha and panes, media, dispersion, Principled walls, cornell.blend, sheen, translucent, toon,
 	# coat and soft lamps, limits by kind and passes, rays sampled to a smooth face's wrong side,
 	# surfaces scattering and passing rays straight on
@@ -260,6 +260,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	# Glass clear to shadow rays alone: few paths light a pixel, whose errors 128 samples misjudge at 32 of 576, 2048 at 1
 	build/bdpt-cpu scene=B spp=2048 out=
 	build/bdpt-cpu scene=JU spp=2048 out=
+	build/bdpt-cpu scene=@: spp=2048 out=
 	# Two tinted panes that part light a little, past a bounce: a wavelength a path, whose colours 128 samples leave 15 % off
 	build/bdpt-cpu scene=S spp=8192 out=
 	# Media 4000 off the origin, where light scatters within a rounding of its start: every pixel finite
@@ -268,7 +269,7 @@ test-cpu: build/parity-cpu build/parity-untoon-cpu build/albedo-cpu build/covera
 	build/bdpt-s1-cpu scene=aL spp=256 out=
 	build/bdpt-s3-cpu scene=12 spp=256 out=
 	# With 3 bundles (b3) scenes get ~1 splat/pixel at 512 spp under t = 1 alone; 2048 converges a, and wide j and l
-	build/bdpt-s3-cpu scene=a spp=2048 out=
+	build/bdpt-s3-cpu scene=a=: spp=2048 out=
 	build/bdpt-s3-cpu scene=jl wide=100 spp=2048 out=
 	node tests/compare.mjs tests/golden-cuda.txt build/cpu.txt
 	node tests/compare.mjs tests/golden-wgsl.txt build/cpu.txt 58
