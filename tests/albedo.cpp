@@ -1119,14 +1119,14 @@ int main(int argc, char** argv) {
             Material m0 = {WHITE, BLACK, 0.3f, 1, 0, 1.5f, BLACK, WHITE, 1, BLACK, WHITE,
                 velvet > 0 ? 0.1f : 0.3f, 0.0f, 0, V(1, 0, 0), velvet};
             Material m1 = m0; m1.anisotropy = 0.001f;
-            const float u0 = metalUnder_0(cv, cv, UP, UP, WHITE, &m0).x;
-            const float u1 = metalUnder_0(cv, cv, UP, UP, WHITE, &m1).x;
+            const float u0 = metalUnder_0(cv, cv, UP, UP, &m0).x;
+            const float u1 = metalUnder_0(cv, cv, UP, UP, &m1).x;
             max_jump = fmax(max_jump, fabs(u1 - u0) / u0);
             for (const float a : {0.2f, 0.8f, 0.99f}) {
                 Material ma = m0; ma.anisotropy = a;
                 Material mb = ma; mb.anisotropy = -a; mb.anisotropic_rotation = 0.25f;
-                const float ua = metalUnder_0(ov, ol, UP, UP, WHITE, &ma).x;
-                const float ub = metalUnder_0(ov, ol, UP, UP, WHITE, &mb).x;
+                const float ua = metalUnder_0(ov, ol, UP, UP, &ma).x;
+                const float ub = metalUnder_0(ov, ol, UP, UP, &mb).x;
                 max_swap = fmax(max_swap, fabs(ub - ua) / ua);
             }
         }
