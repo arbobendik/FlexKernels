@@ -361,13 +361,18 @@ public static const float VELVET_LEAST = 0.01f;
     F4(138u, 0.0f, 0.0f, 0.0f, 0.0f) F4(139u, 0.0f, 0.0f, 3.35173e-37f, 1.16604e-24f) F4(140u, 3.3994e-17f, 1.6423e-12f, 1.93988e-09f, 2.40242e-07f) \
     F4(141u, 7.14224e-06f, 8.33758e-05f, 0.00051761f, 0.00207299f) F4(142u, 0.00607771f, 0.0141988f, 0.0280109f, 0.0485893f) F4(143u, 0.0762827f, 0.110697f, 0.150843f, 0.195364f)
 #ifdef FK_NOISE_LINKED
-#define TABLE_F4(i, a, b, c, d) case i: return float4(a, b, c, d);
+#define TABLE_F4(i, a, b, c, d) let v_##i: float4 = float4(a, b, c, d);
 [noinline] func velvetBlock(q: uint) -> float4 {
-    switch (q) {
     VELVET_ALBEDO_DATA(TABLE_F4)
-    default: return float4(0.0f);
-    }
+    var r: float4;
+    TABLE_BSEARCH144(q, r, v_)
+    return r;
 }
+#undef TABLE_BSEARCH144
+#undef TABLE_BSEARCH16
+#undef TABLE_BSEARCH8
+#undef TABLE_BSEARCH4
+#undef TABLE_BSEARCH2
 [ForceInline] func velvetAt(idx: uint) -> float {
     let v: float4 = velvetBlock(idx >> 2u);
     let c: uint = idx & 3u;
