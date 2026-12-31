@@ -2211,9 +2211,9 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         var c: float3 = select(m, n_c, own);
         var over: float3 = select(2.0f * m, 2.0f * dot(n_c, g) * g, own);
         var m_s: float3 = select(m, g, own);
-        var n_t: float3 = select(m, g, own);
         state = pcg(state).state;
         if (!within) {
+            var bounce_out: bool = false;
             if (above_sheen) {
                 above_sheen = false;
                 let w: float3 = negate(ray.unit_direction);
@@ -2242,44 +2242,42 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                     ray.throughput *= hit_s.throughput;
                     ray.lobe = LOBE_SHEEN_VELVET;
                     ray.pdf = hit_s.pdf;
-                    if (own || !reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) { exited = true; break; }
-                    flipped = !flipped;
-                    above_sheen = sheened;
-                    continue;
-                }
-                ray.throughput *= (1.0f - material.sheen * sp.albedo) / max(1.0f - p_s, LEAST_NORMAL);
+                    bounce_out = true;
+                } else ray.throughput *= (1.0f - material.sheen * sp.albedo) / max(1.0f - p_s, LEAST_NORMAL);
             }
-            var to_c: Toward[2] = to;
-            [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) if (!own && reliefAhead(m, G, height, to_c[k].l) > 0.0f) to_c[k].density = 0.0f;
-            var c_lit: float3[2];
-            var met_other: bool;
-            BDPT_ONLY(var met_bounced: bool;)
-            let met: SampleBSDF = coatThrough(ray.unit_direction, true, false, !symmetric && i == 0u, c, over, alpha_c, ior, stream(state, STREAM_COAT + 4u), ray.throughput, hidden, to_c, c_lit, met_other, select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, back) BDPT_COMMA(met_bounced, select(0u, mode, !multi)));
-            BDPT_ONLY(if (met_bounced) multi = true;)
-            if (own) own_out = select(0u, 4u, met_other);
-            [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
-                if (sheened) c_lit[k] *= sheenPass(max(dot(m_s, to[k].l), 0.0f), sheenRow(material), material);
-                if (back) lit[k][2] += c_lit[k]; else lit[k][1] += c_lit[k];
-            }
-            ray.unit_direction = met.unit_direction;
-            ray.lobe = LOBE_COAT;
-            within = met.refracted;
-            if (!within) {
-                BDPT_ONLY(if (mode == 1u) return ray;)
-                ray.pdf = abs(met.pdf);
-                if (i == 0u) first_delta = !(ray.pdf > 0.0f);
-                if (sheened && sheenBack(ray, m_s, material, state)) { first_delta = false; continue; }
-                let smooth_hit: bool = !(ray.pdf > 0.0f);
-                if (own || !reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) {
-                    is_bounced = own || sheened || i > 0u || (alpha_c > 0.0f && smooth_hit);
-                    exited = true;
-                    break;
+            if (!bounce_out) {
+                var to_c: Toward[2] = to;
+                [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) if (!own && reliefAhead(m, G, height, to_c[k].l) > 0.0f) to_c[k].density = 0.0f;
+                var c_lit: float3[2];
+                var met_other: bool;
+                BDPT_ONLY(var met_bounced: bool;)
+                let met: SampleBSDF = coatThrough(ray.unit_direction, true, false, !symmetric && i == 0u, c, over, alpha_c, ior, stream(state, STREAM_COAT + 4u), ray.throughput, hidden, to_c, c_lit, met_other, select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, back) BDPT_COMMA(met_bounced, select(0u, mode, !multi)));
+                BDPT_ONLY(if (met_bounced) multi = true;)
+                if (own) own_out = select(0u, 4u, met_other);
+                [ForceUnroll] for (var k: uint = 0u; k < 2u; k++) {
+                    if (sheened) c_lit[k] *= sheenPass(max(dot(m_s, to[k].l), 0.0f), sheenRow(material), material);
+                    if (back) lit[k][2] += c_lit[k]; else lit[k][1] += c_lit[k];
                 }
+                ray.unit_direction = met.unit_direction;
+                ray.lobe = LOBE_COAT;
+                within = met.refracted;
+                if (!within) {
+                    BDPT_ONLY(if (mode == 1u) return ray;)
+                    ray.pdf = abs(met.pdf);
+                    if (i == 0u) first_delta = !(ray.pdf > 0.0f);
+                    if (sheened && sheenBack(ray, m_s, material, state)) { first_delta = false; continue; }
+                    is_bounced = own || sheened || i > 0u || (alpha_c > 0.0f && !(ray.pdf > 0.0f));
+                    bounce_out = true;
+                }
+            }
+            if (bounce_out) {
+                if (own || !reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) { exited = true; break; }
+                is_bounced = true;
                 flipped = !flipped;
                 above_sheen = sheened;
                 continue;
             }
-            ray.throughput *= coatTint(material, dot(n_t, ray.unit_direction));
+            ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
             if (own && grooved) reliefPick(ray.unit_direction, state, !symmetric && i == 0u, m, G, height);
         }
         // The bare base, met from within the coat or from inside glass
@@ -2303,14 +2301,13 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 let c_l: float3 = select(c, -c, flip);
                 let over_l: float3 = select(over, -over, flip);
                 let m_s_l: float3 = select(m_s, -m_s, flip);
-                let n_t_l: float3 = select(n_t, -n_t, flip);
                 if (!own && reliefAhead(m_l, G_l, h_l, to[k].l) > 0.0f) continue;
                 BDPT_ONLY(var way_bounced: bool;)
                 let way: SampleBSDF = coatThrough(negate(to[k].l), true, true, false, c_l, over_l, alpha_c, ior, stream(state, STREAM_COAT + 3u), float3(0.0f), hidden, none, drop, drop_other, BOUNCE_GLOSSY BDPT_COMMA(way_bounced));
                 BDPT_ONLY(if (mode != 0u && select(!(multi || way_bounced), multi || way_bounced, mode == 1u)) continue;)
                 let y: float3 = negate(way.unit_direction);
                 if (!way.refracted || !(dot(m_l, y) > 0.0f) || (own && grooved && reliefAhead(m_l, G_l, h_l, y) > 0.0f)) continue;
-                var w_nee: float3 = carried * coatTint(material, dot(n_t_l, y)) * way.throughput;
+                var w_nee: float3 = carried * coatTint(material, dot(m_s_l, y)) * way.throughput;
                 if (sheened) w_nee *= sheenPass(max(dot(m_s_l, to[k].l), 0.0f), sheenRow(material), material);
                 reliefSeen(along, y, m_base, bare, eta, beyond, past, facets, state, w_nee, coatFlux(over_l, ior, y, to[k].l), h_k, to[k], lit[k]);
             } else if (glass || leaf) {
@@ -2328,7 +2325,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
             if (both) {
                 // Thin / translucent: coat mirrored on both faces, cross into the opposite face's coat
                 back = !back;
-                m = -m; G = -G; g = -g; n_c = -n_c; c = -c; over = -over; m_s = -m_s; n_t = -n_t;
+                m = -m; G = -G; g = -g; n_c = -n_c; c = -c; over = -over; m_s = -m_s;
                 height = 1.0f - height;
             } else {
                 // Leaving toward the back / glass interior
@@ -2355,7 +2352,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
             if (reliefNext(false, m, G, height, state, ray, out_side, crossed, i)) continue;
             if (all(ray.throughput == float3(0.0f))) return ray;
         }
-        ray.throughput *= coatTint(material, dot(n_t, ray.unit_direction));
+        ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
         var up_other: bool;
         BDPT_ONLY(var up_bounced: bool;)
         let up: SampleBSDF = coatThrough(ray.unit_direction, false, false, false, c, over, alpha_c, ior, stream(state, STREAM_COAT + 5u), float3(0.0f), hidden, none, drop, up_other, BOUNCE_GLOSSY BDPT_COMMA(up_bounced));
@@ -2365,7 +2362,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         ray.unit_direction = up.unit_direction;
         within = !up.refracted;
         if (within) {
-            ray.throughput *= coatTint(material, dot(n_t, ray.unit_direction));
+            ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
             if (i >= RELIEF_BOUNCES && !grooveRoulette(ray.throughput, state, 0.90f)) return ray;
             if (own && grooved) reliefPick(ray.unit_direction, state, false, m, G, height);
             continue;
@@ -5911,6 +5908,8 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
     var r: Reservoir = emptyReservoir();
     var dom: Domain = {};
     var wave: WaveWalk; wave.stop = UINT_MAX; wave.resume = false; wave.suspended = false;
+    var seen: float3 = float3(0.0f);
+    var run: bool = true;
     // Seeds the selection, and its reservoir where no path is selected
     let pixel_seed: uint = stream(hash(scene.frame()), path);
     if (resume) {
@@ -5933,20 +5932,14 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
         sel.random_state = stream(pixel_seed, STREAM_SELECT);
         sel.r.seed = stream(pixel_seed, 0u);
         if (partingDue(scene, scene.frame() * scene.samples())) scene.addParting(p, float4(0.0f, 0.0f, 0.0f, 1.0f));
-        var seen: float3 = float3(0.0f);
-        if (!beginPath(scene, p, path, scene.frame() * scene.samples(), dom, scale, r, dom, seen)) {
-            scene.addColor(p, float4(seen, 1.0f));
-            if (!sel.sums) scene.storeReservoirInitial(p, finalize(sel, 1.0f), dom.hit);
-            scene.waveSave(path, wave.s, UINT_MAX);
-            return;
-        }
+        run = beginPath(scene, p, path, scene.frame() * scene.samples(), dom, scale, r, dom, seen);
     }
     // Resumed, a vertex further each, a part begun at a later wave too; to its end in the last
     wave.stop = select(stop, select(wave.s.b + 1u, stop, stop == UINT_MAX), resume);
     wave.resume = resume;
     var next: uint = 0u;
     var told: float3 = float3(0.0f);
-    for (;;) {
+    while (run) {
         var ended: Shift;
         // By the hook alone, which a host may bind: through sel the compiler keeps both walks, where only one can run. The
         // later parts of a resampled sample past dispersive glass sum by the walk that resamples (sel.sums), as elsewhere
@@ -5964,13 +5957,9 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
             scene.waveSave(path, wave.s, scene.waveKey(wave.s.hit));
             return;
         }
-        if (!scene.dispersionUsed()) {
-            break;
-        }
+        if (!scene.dispersionUsed()) break;
         next = nextPart(scene, sel, r, ended.jac, path, scene.frame() * scene.samples(), scene.restirUsed(), told);
-        if ((next & PART_NEXT) == 0u) {
-            break;
-        }
+        if ((next & PART_NEXT) == 0u) break;
         // Its three colours are the pixel's by now, not kept over the part's traces
         if (next != PART_NEXT) scene.addColor(p, float4(told * scale, 1.0f));
         // The next part of a sample past dispersive glass, suspended at its first vertex as a path is, so that it goes on
@@ -5980,7 +5969,7 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
         scene.currentDomain(p, dom);
         seedDomain(scene, p, r.seed, dom);
     }
-    let seen: float3 = sel.glow / float(scene.samples());
+    seen += sel.glow / float(scene.samples());
     if (next == PART_TOLD) scene.addParting(p, float4(told, 0.0f));
     else scene.addColor(p, float4(select(seen, seen + sel.color, sel.sums), 1.0f));
     // Its hit the path's own, none once resumed: CUDA, which alone has waves, stores none
