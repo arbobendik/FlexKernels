@@ -207,7 +207,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
         var total: float = 1.0f;
         if (fullTarget() && surfaceClosureCount(faced) >= 2u) {
             let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
-                surfaceClosureCount(faced), wavelength, faced.random_state);
+                surfaceClosureRaw(faced), wavelength, faced.random_state);
             material = picked.material;
             total = picked.total;
         }
@@ -227,7 +227,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     if ((fullTarget() && surfaceClosureCount(faced) >= 2u)) {
         var density: float;
         var rough: bool;
-        mixLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureCount(faced),
+        mixLobes(in_dir, out_dir, faced.smooth_n, surfaceClosureOffset(faced), surfaceClosureRaw(faced),
             wavelength, refracted, faced.random_state, terms, pdfs, density, rough);
     } else {
         BSDF(in_dir, out_dir, faced.smooth_n, faced.material, eta.x, eta.y, refracted,
@@ -360,7 +360,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
         var part: float = 1.0f;
         if (fullTarget() && surfaceClosureCount(faced) >= 2u) {
             let picked: ClosurePick = closuresPick(in_dir, faced.smooth_n, surfaceClosureOffset(faced),
-                surfaceClosureCount(faced), wavelength, faced.random_state);
+                surfaceClosureRaw(faced), wavelength, faced.random_state);
             material = picked.material;
             total = picked.total;
             part = closureShare(surfaceClosureOffset(faced), surfaceClosureCount(faced), faced.random_state, total);
@@ -395,7 +395,7 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
     var total: float = 0.0f;
     var density: float3 = float3(0.0f);
     for (var k: uint = 0u; k < count; k++) {
-        let closure: Material = closureMaterial(offset, k);
+        let closure: Material = closureAt(offset, k, surfaceFlipped(faced));
         let weight: float = closureWeight(offset, k);
         total += weight;
         // Each closure refracts by its own IOR
@@ -1156,7 +1156,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
     var material: Material = camera.material;
     var reweigh: float = 1.0f;
     if ((fullTarget() && surfaceClosureCount(camera) >= 2u)) {
-        material = closureMaterial(surfaceClosureOffset(camera), picked);
+        material = closureAt(surfaceClosureOffset(camera), picked, surfaceFlipped(camera));
         eta = wavelengthEta(material, dot(camera.smooth_n, o), wavelength);  // The picked closure's own IOR's
         reweigh = select(0.0f, closureWeight(surfaceClosureOffset(camera), picked) / picked_weight,
             picked_weight > 0.0f);
@@ -1219,7 +1219,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         var closure: Material = faced.material;
         var weight: float = 1.0f;
         if (mixed) {
-            closure = closureMaterial(offset, k);
+            closure = closureAt(offset, k, surfaceFlipped(faced));
             weight = closureWeight(offset, k);
         }
         total += weight;
@@ -1228,7 +1228,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
             let n_i: float3 = faced.smooth_n * sign(dot(faced.smooth_n, v));
             let facets: Facets = drawFacets(in_dir, faced.smooth_n, closure, state);
             if (!coatCovers(closure, state)) passing += weight * lobeWeights(in_dir, v, n_i, facets, facets.h,
-                anisotropicFrame(closure, n_i), sheenProfile(v, n_i, closure), closure, 1.0f, 1.0f).p_refract;
+                anisotropicFrame(closure, faced.smooth_n), sheenProfile(v, n_i, closure), closure, 1.0f, 1.0f).p_refract;
         }
     }
     // Exactly 1 where none passes, under fast math too
@@ -1446,7 +1446,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         var facets: Facets;
         if ((fullTarget() && surfaceClosureCount(surface) >= 2u)) {
             let pick: ClosurePick = closuresPick(in_dir, surface.smooth_n, surfaceClosureOffset(surface),
-                surfaceClosureCount(surface), hero, state);
+                surfaceClosureRaw(surface), hero, state);
             total = pick.total;
             if (!(total > 0.0f)) break;
             material = pick.material;
@@ -2201,7 +2201,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         var facets: Facets;
         if ((fullTarget() && surfaceClosureCount(joining.surface) >= 2u)) {
             let picked: ClosurePick = closuresPick(in_dir, joining.surface.smooth_n, surfaceClosureOffset(joining.surface),
-                surfaceClosureCount(joining.surface), hero, joining.surface.random_state);
+                surfaceClosureRaw(joining.surface), hero, joining.surface.random_state);
             total = picked.total;
             material = picked.material;
             facets = picked.facets;
