@@ -332,7 +332,9 @@ SURFACE_FIELD(Medium, volume, surfaceVolume, Medium())
 SURFACE_FIELD(uint, fills, surfaceFills, UINT_MAX)
 SURFACE_FIELD(float3, hair, surfaceHair, float3(0.0f))
 SURFACE_FIELD(uint, closure_offset, surfaceClosureOffset, 0u)
-SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
+SURFACE_FIELD(uint, closure_count, surfaceClosureRaw, 0u)
+[ForceInline] func surfaceClosureCount(HELD surface: Surface) -> uint { return nonWgsl(surface.closure_count & ~CLOSURE_FLIP, 0u); }
+[ForceInline] func surfaceFlipped(HELD surface: Surface) -> bool { return nonWgsl((surface.closure_count & CLOSURE_FLIP) != 0u, false); }
 [ForceInline] func surfaceRelief(HELD surface: Surface) -> float3 { return reliefVal3(surface.relief_n); }
 [ForceInline] func surfaceGroove(HELD surface: Surface) -> float { return reliefVal1(surface.groove); }
 #ifndef FK_HELD
@@ -342,7 +344,9 @@ SURFACE_FIELD(uint, closure_count, surfaceClosureCount, 0u)
 #define surfaceFills(s) nonWgsl((s).fills, UINT_MAX)
 #define surfaceHair(s) nonWgsl((s).hair, float3(0.0f))
 #define surfaceClosureOffset(s) nonWgsl((s).closure_offset, 0u)
-#define surfaceClosureCount(s) nonWgsl((s).closure_count, 0u)
+#define surfaceClosureRaw(s) nonWgsl((s).closure_count, 0u)
+#define surfaceClosureCount(s) nonWgsl((s).closure_count & ~CLOSURE_FLIP, 0u)
+#define surfaceFlipped(s) nonWgsl(((s).closure_count & CLOSURE_FLIP) != 0u, false)
 #define surfaceRelief(s) reliefVal3((s).relief_n)
 #define surfaceGroove(s) reliefVal1((s).groove)
 #endif
@@ -917,13 +921,17 @@ func uncovered(inout surface: Surface, u: float) {
 // leaves the face on the side the ray comes from: offset * n.g > 0
 func facingRay(inout surface: Surface, dir: float3) {
     let facing: float = facingSign(surface.material.transmission, surface.geometry_n, dir);
+    var flip: float = facing;
     surface.smooth_n *= facing;
     surface.geometry_n *= facing;
     if (!(surface.material.transmission > 0.0f) && dot(surface.smooth_n, surface.geometry_n) < 0.0f) {
         let away: bool = dot(surface.smooth_n, dir) > 0.0f;
         surface.smooth_n = select(surface.smooth_n, - surface.smooth_n, away);
+        if (away) flip = -flip;
         surface.geometry_offset = select(- abs(surface.geometry_offset), abs(surface.geometry_offset), away);
     }
+    surface.material.anisotropic_rotation *= flip;
+    if (fullTarget() && flip < 0.0f) surface.closure_count ^= CLOSURE_FLIP;
 }
 
 // A bump stands for the relief it paints. Its normal n over the mesh's g is one side of a groove whose other one has
@@ -1911,7 +1919,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         var at: float2 = eta;
         var weight: float = 1.0f;
         if (mixed) {
-            material = closureMaterial(offset, k);
+            material = closureAt(offset, k, surfaceFlipped(surface));
             at = wavelengthEta(material, dot(surface.smooth_n, negate(in_dir)), wavelength);
             weight = closureWeight(offset, k);
         }
@@ -2020,12 +2028,14 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     for (var i: uint = 0u; i <= RELIEF_MOST; i++) {
         if (!reliefNext(passes, m, G, height, state, ray, out_side, crossed, i)) return ray;
         var material: Material = surface.material;
+        material.anisotropic_rotation *= out_side;
         var eta: float2 = wavelengthEta(surface.material, - out_side * dot(m, ray.unit_direction), wavelength);
         var facets: Facets;
         var throughput: float3 = ray.throughput;
         if (mixed) {
+            let raw: uint = surfaceClosureRaw(surface);
             let picked: ClosurePick = closuresPick(ray.unit_direction, m, surfaceClosureOffset(surface),
-                surfaceClosureCount(surface), wavelength, state);
+                select(raw, raw ^ CLOSURE_FLIP, out_side < 0.0f), wavelength, state);
             material = picked.material;
             facets = picked.facets;
             eta = wavelengthEta(material, - out_side * dot(m, ray.unit_direction), wavelength);
@@ -2168,6 +2178,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         m = facing(m, select(negate(in_dir), in_dir, started_in));
         G = 2.0f * m;
     } else if (dot(m, G) < 0.0f) m = -m;
+    var m_sign: float = select(1.0f, -1.0f, dot(m, surface.smooth_n) < 0.0f);
     var g: float3 = normalize(G);
     var n_c: float3 = facing(normalize(select(m, material.coat_normal, own)), g);
     var state: uint = stream(surface.random_state, STREAM_COAT + 2u);
@@ -2278,6 +2289,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         // The bare base, met from within the coat or from inside glass
         let along: float3 = ray.unit_direction;
         let m_base: float3 = select(m, -m, in_glass);
+        bare.anisotropic_rotation = material.anisotropic_rotation * select(m_sign, -m_sign, in_glass);
         let n_g: float = wavelengthIor(bare, wavelength);
         let eta: float2 = select(wavelengthEta(bare, - dot(m_base, along), wavelength), select(float2(ior, n_g), float2(n_g, ior), in_glass), glass && !thin);
         let facets: Facets = pathFacets(along, m_base, bare, state, wavelength);
@@ -2334,6 +2346,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                 // Thin / translucent: coat mirrored on both faces, cross into the opposite face's coat
                 back = !back;
                 m = -m; G = -G; g = -g; n_c = -n_c; c = -c; over = -over; m_s = -m_s; n_t = -n_t;
+                m_sign = -m_sign;
                 height = 1.0f - height;
             } else {
                 // Leaving toward the back / glass interior
@@ -2421,7 +2434,7 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     var mat: Material = surface.material; var at_eta: float2 = eta; var at_facets: Facets = facets; var total: float = 1.0f;
     if (fullTarget() && surfaceClosureCount(surface) >= 2u) {
         let picked: ClosurePick = closuresPick(in_dir, surface.smooth_n, surfaceClosureOffset(surface),
-            surfaceClosureCount(surface), wavelength, surface.random_state);
+            surfaceClosureRaw(surface), wavelength, surface.random_state);
         mat = picked.material; at_facets = picked.facets; at_eta = picked.eta; total = picked.total;
         if (coatCovers(mat, surface.random_state)) return float3(0.0f);
     }
@@ -2481,7 +2494,7 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
         var mix_density: float = 0.0f;
         var rough: bool;
         if (mixed) {
-            mixLobes(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength,
+            mixLobes(in_dir, dir, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureRaw(surface), wavelength,
                 refracted, surface.random_state, terms, pdfs, mix_density, rough);
         } else {
             rough = bouncesOn(surface.material, eta.x, eta.y);
@@ -3190,7 +3203,7 @@ func manifoldBSDFWeight(HELD st: ManifoldShade, HELD mat: Material, refracting: 
     if (refracting && (same_geom || !(n_i_dot_l < 0.0f) || !(l_dot_h < 0.0f))) return float3(0.0f);
     if (!refracting && (!same_geom || !(n_i_dot_l > 0.0f))) return float3(0.0f);
     if (refracting && st.eta.x * st.eta.x * (1.0f - v_dot_h * v_dot_h) >= st.eta.y * st.eta.y) return float3(0.0f);
-    let alpha: float = mat.roughness * mat.roughness; let frame: AnisotropicFrame = anisotropicFrame(mat, st.n_i);
+    let alpha: float = mat.roughness * mat.roughness; let frame: AnisotropicFrame = anisotropicFrame(mat, st.n_s);
     let w: Weights = lobeWeights(-st.v_p, st.v_p, st.n_i, facetsAt(-st.v_p, st.n_i, st.h, mat), st.h, frame,
         sheenProfile(st.v_p, st.n_i, mat), mat, st.eta.x, st.eta.y);
     let g1_v: float = maskingG1(st.v_p, st.n_i, 1.0f, alpha, frame);
@@ -3236,7 +3249,7 @@ func manifoldVertexWeight(HELD v: ManifoldVertex, wi_x: float3, out passes: bool
     passes = wrongSide(v.is_inside, false, wi_x, v.surface.geometry_n);
     if (fullTarget() && v.mixed) {
         var density_x: float; var terms: float3[6]; var lobes: float[6]; var rough: bool;
-        mixLobes(v.in_dir, wi_x, v.surface.smooth_n, surfaceClosureOffset(v.surface), surfaceClosureCount(v.surface),
+        mixLobes(v.in_dir, wi_x, v.surface.smooth_n, surfaceClosureOffset(v.surface), surfaceClosureRaw(v.surface),
             v.wavelength, passes, v.surface.random_state, terms, lobes, density_x, rough);
         var f_mixed: float3 = float3(0.0f);
         for (var i: uint = 0u; i < 6u; i++) { if ((slots >> i & 1u) != 0u) f_mixed += terms[i]; }
@@ -4722,6 +4735,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var saved_groove: float = 0.0f;
         var saved_state: uint = 0u;
         var saved_closures: uint = 0u;
+        var saved_rot: float = 0.0f;
         var saved_dir: float3 = float3(0.0f);
         var saved_eta: float2 = float2(0.0f);
         var carried: float3 = float3(1.0f);
@@ -4732,7 +4746,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         if (coatUsed() && draws && (leaves || lamp_on || sky_on)) {
             var coat_part: float = 1.0f;
             if (mixed) {
-                cached_pick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureCount(surface), wavelength, surface.random_state);
+                cached_pick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface), surfaceClosureRaw(surface), wavelength, surface.random_state);
                 has_pick = true;
                 if (cached_pick.total > 0.0f && coatCovers(cached_pick.material, surface.random_state)) {
                     material = cached_pick.material;
@@ -4778,7 +4792,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var at_facets: Facets = Facets(float3(0.0f), float3(0.0f), float3(0.0f));
             if (mixed && turn > 0u) {
                 let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
-                    saved_closures, wavelength, surface.random_state);
+                    select(saved_closures, saved_closures ^ CLOSURE_FLIP, out_side < 0.0f), wavelength, surface.random_state);
                 surface.material = picked.material;
                 surface.closure_count = 0u;
                 at_facets = picked.facets;
@@ -4820,7 +4834,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 var picked: ClosurePick;
                 if (coatUsed() && has_pick) picked = cached_pick;
                 else picked = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, surface.random_state);
+                    surfaceClosureRaw(surface), wavelength, surface.random_state);
                 at_mat = picked.material;
                 at_facets = picked.facets;
                 at_eta = picked.eta;
@@ -4843,8 +4857,9 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     saved_G = surfaceRelief(surface);
                     saved_groove = surfaceGroove(surface);
                     saved_state = surface.random_state;
-                    saved_closures = surfaceClosureCount(surface);
+                    saved_closures = surfaceClosureRaw(surface);
                 }
+                saved_rot = surface.material.anisotropic_rotation;
                 if (keep_dir) saved_dir = ray.unit_direction;
                 if (keep_eta) saved_eta = eta;
                 // The world as each lobe's ray sees it takes the sky's further bounces by their kinds, all at once
@@ -4859,6 +4874,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 surface.random_state, left, out_side, crossed, turn)) break;
             ray.unit_direction = left.unit_direction;
             carried = left.throughput;
+            if (!mixed) surface.material.anisotropic_rotation = saved_rot * out_side;
             eta = wavelengthEta(surface.material, - out_side * dot(surface.smooth_n, ray.unit_direction), wavelength);
         }
         if (scene.reliefUsed() && grooved && !(coatUsed() && coated)) {
@@ -4867,6 +4883,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 surface.relief_n = saved_G;
                 surface.groove = saved_groove;
                 surface.random_state = saved_state;
+                surface.material.anisotropic_rotation = saved_rot;
                 if (mixed) {
                     surface.material = material;
                     surface.closure_count = saved_closures;
@@ -4994,7 +5011,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             if (coatUsed() && coated) aim = float4(0.0f);
             if (mixed && !hair && (grooves || connect || arrived)) {
                 let picked: ClosurePick = closuresPick(ray.unit_direction, surface.smooth_n, surfaceClosureOffset(surface),
-                    surfaceClosureCount(surface), wavelength, surface.random_state);
+                    surfaceClosureRaw(surface), wavelength, surface.random_state);
                 closure_total = picked.total;
                 if (closure_total > 0.0f) {
                     material = picked.material;
@@ -5121,7 +5138,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     let mis_refracted: bool = refracted || (isTranslucent(material) && lobe_index == LOBE_DIFFUSE
                         && dot(surface.smooth_n, dir) * n_dot_v < 0.0f);
                     mis_pdf = closuresDensity(ray.unit_direction, dir, surface.smooth_n, surfaceClosureOffset(surface),
-                        surfaceClosureCount(surface), wavelength, mis_refracted, surface.random_state);
+                        surfaceClosureRaw(surface), wavelength, mis_refracted, surface.random_state);
                 }
             }
             if (nee && !delta && !wrong_side) {
