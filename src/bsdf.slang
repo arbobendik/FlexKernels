@@ -441,15 +441,19 @@ public float inverseSqrt(float x) {
 // A light's area over its triangle's of the same corners: 1, of a rectangle (w 1) 8, of an ellipse (w 2) 2 PI
 [ForceInline] public float areaOver(uint w) { return select(select(1.0f, 8.0f, w == 1u), 2.0f * PI, w >= 2u); }
 // Whether any surface of the scene has a feature: a constant a consumer's shader defines, true where it defines none
-#define FEATURE(USED, GLSL, WGSL) [ForceInline] public bool USED() { \
-    __target_switch { GLSL WGSL default: return true; } }
+#define FEATURE(USED, DEFAULT, BODY) [ForceInline] public bool USED() { \
+    __target_switch { BODY default: return DEFAULT; } }
 #define ON_GLSL(NAME) case glsl: __intrinsic_asm NAME;
 // A macro before the generated text, whose PRELUDE makes it true where the consumer defines none
 #define ON_HOST(PRELUDE, NAME) case cuda: case cpp: __requirePrelude(PRELUDE); __intrinsic_asm NAME;
 #ifdef FK_RESTIR_PASSES
 #define ON_WGSL(NAME) case wgsl: __intrinsic_asm NAME;
+#define ON_FCPT_HOST(CALL) case cuda: case cpp: __intrinsic_asm CALL;
+#define ON_FCPT_CUDA(CALL) case cuda: __intrinsic_asm CALL;
 #else
 #define ON_WGSL(NAME)
+#define ON_FCPT_HOST(CALL)
+#define ON_FCPT_CUDA(CALL)
 #endif
 // On SPIR-V the importing module says so by its pipeline's constants: true alone would compile the sheen's table
 // into every scene, over half of a plain one's walk
@@ -460,124 +464,48 @@ extern public bool fkAnisotropyUsed();
 extern public bool fkTranslucencyUsed();
 extern public bool fkCoatUsed();
 extern public bool fkMixedMetalUsed();
+extern public bool fkRoughGlassUsed();
+extern public bool fkThinUsed();
+#ifdef FK_TOON
+extern public bool fkRoughDiffuseUsed();
+#endif
 #define ON_SPIRV(NAME) case spirv: return NAME();
 #else
 #define ON_SPIRV(NAME)
 #endif
-FEATURE(sheenUsed, ON_SPIRV(fkSheenUsed) ON_GLSL("(SHEEN)") ON_HOST("#ifndef FK_SHEEN\n#define FK_SHEEN true\n#endif\n", "(FK_SHEEN)"), ON_WGSL("(SHEEN)"))
-FEATURE(velvetUsed, ON_SPIRV(fkVelvetUsed) ON_GLSL("(VELVET)") ON_HOST("#ifndef FK_VELVET\n#define FK_VELVET true\n#endif\n", "(FK_VELVET)"), )
-FEATURE(anisotropyUsed, ON_SPIRV(fkAnisotropyUsed) ON_GLSL("(ANISOTROPY)") ON_HOST("#ifndef FK_ANISOTROPY\n#define FK_ANISOTROPY true\n#endif\n", "(FK_ANISOTROPY)"), ON_WGSL("(ANISOTROPY)"))
-FEATURE(translucencyUsed, ON_SPIRV(fkTranslucencyUsed) ON_GLSL("(TRANSLUCENT)") ON_HOST("#ifndef FK_TRANSLUCENT\n#define FK_TRANSLUCENT true\n#endif\n", "(FK_TRANSLUCENT)"), ON_WGSL("(TRANSLUCENT)"))
-FEATURE(coatUsed, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT true\n#endif\n", "(FK_COAT)"), ON_WGSL("(COAT)"))
+FEATURE(sheenUsed, true, ON_SPIRV(fkSheenUsed) ON_GLSL("(SHEEN)") ON_HOST("#ifndef FK_SHEEN\n#define FK_SHEEN true\n#endif\n", "(FK_SHEEN)") ON_WGSL("(SHEEN)"))
+FEATURE(velvetUsed, true, ON_SPIRV(fkVelvetUsed) ON_GLSL("(VELVET)") ON_HOST("#ifndef FK_VELVET\n#define FK_VELVET true\n#endif\n", "(FK_VELVET)"))
+FEATURE(anisotropyUsed, true, ON_SPIRV(fkAnisotropyUsed) ON_GLSL("(ANISOTROPY)") ON_HOST("#ifndef FK_ANISOTROPY\n#define FK_ANISOTROPY true\n#endif\n", "(FK_ANISOTROPY)") ON_WGSL("(ANISOTROPY)"))
+FEATURE(translucencyUsed, true, ON_SPIRV(fkTranslucencyUsed) ON_GLSL("(TRANSLUCENT)") ON_HOST("#ifndef FK_TRANSLUCENT\n#define FK_TRANSLUCENT true\n#endif\n", "(FK_TRANSLUCENT)") ON_WGSL("(TRANSLUCENT)"))
+FEATURE(coatUsed, true, ON_SPIRV(fkCoatUsed) ON_GLSL("(COAT)") ON_HOST("#ifndef FK_COAT\n#define FK_COAT true\n#endif\n", "(FK_COAT)") ON_WGSL("(COAT)"))
 // Whether a surface of several closures has a whole metal among them, which a mix's density then counts by the view
 // (closuresLobes): no, where the consumer doesn't say so, as a scene without one pays for the text that never runs in it
-[ForceInline] public bool mixedMetalUsed() {
-    __target_switch {
-    ON_SPIRV(fkMixedMetalUsed)
-    ON_HOST("#ifndef FK_MIXED_METAL\n#define FK_MIXED_METAL false\n#endif\n", "(FK_MIXED_METAL)")
-    default: return false;
-    }
-}
-FEATURE(dispersiveUsed, , ON_WGSL("(DISPERSION)"))
-FEATURE(lampsFeature, , ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
-FEATURE(flatLampsFeature, , ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
+FEATURE(mixedMetalUsed, false, ON_SPIRV(fkMixedMetalUsed) ON_HOST("#ifndef FK_MIXED_METAL\n#define FK_MIXED_METAL false\n#endif\n", "(FK_MIXED_METAL)"))
+FEATURE(dispersiveUsed, true, ON_WGSL("(DISPERSION)"))
+FEATURE(lampsFeature, true, ON_WGSL("(LAMPS)"))  // Point lights and lamps of an area
+FEATURE(flatLampsFeature, true, ON_WGSL("(FLAT_LAMPS)"))  // Lamps of an area or soft ones; without them all are balls
 // Bumps lit as the relief they stand for: a constant on wgsl, elsewhere the scene's own word (reliefUsed)
-[ForceInline] public bool reliefFeature() { __target_switch { ON_WGSL("(RELIEF)") default: return false; } }
+FEATURE(reliefFeature, false, ON_WGSL("(RELIEF)"))
 // Whether some surface is rough and clear or a metal of anisotropy: a walk's consumer without any leaves out what their
 // facets bounce on, so that a wrong no loses that light
-#ifdef FK_NOISE_LINKED
-extern public bool fkRoughGlassUsed();
-#endif
-[ForceInline] public bool roughGlassUsed() {
-    __target_switch {
-#ifdef FK_NOISE_LINKED
-    case spirv: return fkRoughGlassUsed();
-#endif
-#ifdef FK_RESTIR_PASSES
-    case cuda: __intrinsic_asm "fcptRoughGlassUsed()";
-    case cpp: __intrinsic_asm "fcptRoughGlassUsed()";
-#endif
-    case glsl: __intrinsic_asm "(ROUGH_GLASS)";
-    case wgsl: __intrinsic_asm "(ROUGH_GLASS)";
-    default: return true;
-    }
-}
+FEATURE(roughGlassUsed, true, ON_SPIRV(fkRoughGlassUsed) ON_FCPT_HOST("fcptRoughGlassUsed()") ON_GLSL("(ROUGH_GLASS)") case wgsl: __intrinsic_asm "(ROUGH_GLASS)";)
 #ifdef FK_TOON
 // Whether any surface's diffuse is rough; on CUDA the consumer's FK_ROUGH_DIFFUSE, true where it defines none, before the
 // PTX, in which a roughness that is 0 everywhere still leaves the term
-#ifdef FK_NOISE_LINKED
-extern public bool fkRoughDiffuseUsed();
-#endif
-[ForceInline] func roughDiffuseUsed() -> bool {
-    __target_switch {
-#ifdef FK_NOISE_LINKED
-    case spirv: return fkRoughDiffuseUsed();
-#endif
-    case cuda:
-        __requirePrelude("#ifndef FK_ROUGH_DIFFUSE\n#define FK_ROUGH_DIFFUSE true\n#endif\n");
-        __intrinsic_asm "(FK_ROUGH_DIFFUSE)";
-    default: return true;
-    }
-}
+FEATURE(roughDiffuseUsed, true, ON_SPIRV(fkRoughDiffuseUsed) case cuda: __requirePrelude("#ifndef FK_ROUGH_DIFFUSE\n#define FK_ROUGH_DIFFUSE true\n#endif\n"); __intrinsic_asm "(FK_ROUGH_DIFFUSE)";)
 #endif
 // Whether some surface is a sheet of no thickness (isThin)
-#ifdef FK_NOISE_LINKED
-extern public bool fkThinUsed();
-#endif
-[ForceInline] public bool thinUsed() {
-    __target_switch {
-#ifdef FK_NOISE_LINKED
-    case spirv: return fkThinUsed();
-#endif
-#ifdef FK_RESTIR_PASSES
-    case cuda: __intrinsic_asm "fcptThinUsed()";
-#endif
-    case cpp: return true;
-    default: return false;
-    }
-}
+FEATURE(thinUsed, false, ON_SPIRV(fkThinUsed) ON_FCPT_CUDA("fcptThinUsed()") case cpp: return true;)
 // Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
-[ForceInline] public bool absorptiveUsed() {
-    __target_switch {
-#ifdef FK_RESTIR_PASSES
-    case wgsl: __intrinsic_asm "(ABSORPTION)";
-#endif
-    case cpp: return true;
-    default: return false;
-    }
-}
-public float unshared(float x) {
-    __target_switch {
-    case wgsl: __intrinsic_asm "$0";
-    default: return x;
-    }
-}
-public float3 negate(float3 x) {
-    __target_switch {
-    case wgsl: __intrinsic_asm "(-$0)";
-    default: return -x;
-    }
-}
-public float3 mix(float3 e1, float3 e2, float e3) {
-    __target_switch {
-    case wgsl: __intrinsic_asm "mix($0, $1, $2)";
-    default: return e1 * (1.0f - e3) + e2 * e3;
-    }
-}
-public float sign(float e) {
-    __target_switch {
-    case wgsl: __intrinsic_asm "sign($0)";
-    default: return select(select(0.0f, -1.0f, e < 0.0f), 1.0f, e > 0.0f);
-    }
-}
+FEATURE(absorptiveUsed, false, ON_WGSL("(ABSORPTION)") case cpp: return true;)
+#define WGSL_OP(SIG, ASM, BODY) public SIG { __target_switch { case wgsl: __intrinsic_asm ASM; default: return BODY; } }
+WGSL_OP(float unshared(float x), "$0", x)
+WGSL_OP(float3 negate(float3 x), "(-$0)", -x)
+WGSL_OP(float3 mix(float3 e1, float3 e2, float e3), "mix($0, $1, $2)", e1 * (1.0f - e3) + e2 * e3)
+WGSL_OP(float sign(float e), "sign($0)", select(select(0.0f, -1.0f, e < 0.0f), 1.0f, e > 0.0f))
 // n on w's side of the face, n itself where w runs along it
 [ForceInline] public func facing(n: float3, w: float3) -> float3 { return select(n, negate(n), dot(n, w) < 0.0f); }
-public uint insertBits(uint e, uint newbits, uint offset, uint count) {
-    __target_switch {
-    case wgsl: __intrinsic_asm "insertBits($0, $1, $2, $3)";
-    default: return (e & ~(((1u << count) - 1u) << offset)) | ((newbits & ((1u << count) - 1u)) << offset);
-    }
-}
+WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertBits($0, $1, $2, $3)", (e & ~(((1u << count) - 1u) << offset)) | ((newbits & ((1u << count) - 1u)) << offset))
 
 [CudaDeviceExport] public func rgb_to_greyscale(rgb: float3) -> float {
     return dot(rgb, float3(0.299, 0.587, 0.114));
