@@ -1928,6 +1928,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
     // strategy but the light sample there shares what the ray off it meets
     var apart: bool = false;
     var prev_lobe: uint = LOBE_NONE;
+    var clear_path: bool = scene.clearRoughness() >= 0.0f;
     var t: uint = 1u;
     // The bounces by kind up to z_t-1 and the passes up to here (counts), those but z_t-1's and the passes past it
     // (counts_left): z_t-1's label, the lobe it sampled, and the last edge's passes uncounted where it is the last
@@ -1994,7 +1995,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
                 finished = true;
                 continue;
             }
-            viewed = false;
+            viewed = false; clear_path = false;
             manifold_state = 0u;
             let p: float3 = ray.origin + collision * in_dir;
             dvcm *= select(dot(p - prev.p, p - prev.p), 0.0f, apart);
@@ -2029,7 +2030,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (hit.instance_index == UINT_MAX) {
             // Escaped after z_t-1: s = 0 against the sky's sample from it and its light subpaths
             // A camera ray's, on a transparent film: its share told once a sample, by its part of three colours (hero 0)
-            if (t <= last && lit && !(prev_lobe == LOBE_NONE && scene.clears(select(0.0f,
+            if (t <= last && lit && !((prev_lobe == LOBE_NONE || clear_path) && scene.clears(select(0.0f,
                 clearShare(beta) / float(scene.samples()), hero == 0.0f)))
                 && !bdptRefound(scene, hit, in_dir, manifold_state, trail, hero, hash(stream(seed, b + STREAM_MANIFOLD)))) {
                 var w_camera: float = bdptMis(bdptSkyEmission(scene, prev.p, in_dir) * share * bdptParts(dvc, int(reach)));
@@ -2081,7 +2082,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         if (isHairy(scene, joining.surface)) {
             // A hair's vertex as the path tracer's, no light subpath's strategy reaching it or the paths up to it
             if (!withinLimits(counts, limits)) { finished = true; continue; }
-            viewed = false;
+            viewed = false; clear_path = false;
             manifold_state = 0u;
             dvcm = 0.0f;
             for (var i: uint = 0u; i < reach; i++) dvc[i] = 0.0f;
@@ -2277,6 +2278,7 @@ func bdptSample<S: IScene>(scene: S, dom: Domain, seed: uint, last: uint, share:
         let next_ray: Ray = Ray(p + faced_off * select(nee.smooth_n, - nee.smooth_n, inside_after != through),
             out_dir);
         if (scene.manifoldUsed() && manifold_state == 1u) trail.x = next_ray.origin;
+        clear_path = clear_path && sampled.lobe == LOBE_REFRACT && material.roughness <= scene.clearRoughness();
         bdptCameraStep(scene, nee, !(sampled.pdf > 0.0f) && !apart, sampled.lobe, kind, next_ray, true, false,
             prev, prev_delta, prev_lobe, counts_left, counts, ray, t, hit);
     }

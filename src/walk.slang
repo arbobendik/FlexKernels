@@ -403,6 +403,7 @@ public static const uint VERTEX_VIEWED = 16u;
 public static const uint VERTEX_LAMPS = 32u;
 // The ray passed a surface straight since, where shadow rays may pass one by (shadowlessUsed)
 static const uint VERTEX_PASSED = 64u;
+static const uint VERTEX_CLEAR = 128u;
 // What stands before a light that shadow rays pass by: a bit for each kind of rays, by bounce / 6, whose paths meet it, to
 // which the light sample then brings the light alone, or a glowing face of the light's own object, past which paths alone do
 static const uint MET_KINDS = 15u;
@@ -1409,6 +1410,7 @@ public interface IScene {
     // launches; what a path of it tells: that it met such glass, then that it parted too wide
     public bool foresees(uint item) { return false; }
     public void foretell(uint item, bool wide) {}
+    public float clearRoughness() { return -1.0f; }
     // Optional exact analytic free-flight (or survival weight replay to stop_t when replay_through); false leaves state
     public bool analyticFlight(uint filling, bool is_alone, float3 origin, float3 direction, float distance,
         float stop_t, bool replay_through, inout uint state, inout float along, inout float3 weight,
@@ -1450,6 +1452,7 @@ public struct HookScene : IScene {
         default: return NO_BOUNCE_LIMITS;
         }
     }
+    [ForceInline] override public float clearRoughness() { __target_switch { case cuda: __intrinsic_asm "fcptClearRoughness()"; default: return -1.0f; } }
 #ifdef FK_CPU
     // The CPU tests' own hair: declared without a body, its intrinsic making Slang call the tests' C++ symbol
     __target_intrinsic(wgsl, "SampleBSDF()")
@@ -3042,8 +3045,7 @@ func veiled<S: IScene>(scene: S, HELD vertex: NEEVertex, dir: float3, length: fl
 }
 
 // Whether the sky an escape toward dir meets after vertex b is lit, or a camera ray's clear, whose share is still to tell
-[noinline] func skyLit<S: IScene>(scene: S, dir: float3, b: uint, lobe: uint) -> bool {
-    return (lobe == LOBE_NONE && scene.clears(0.0f)) || any(environment(scene, dir
+[noinline] func skyLit<S: IScene>(scene: S, dir: float3, b: uint, lobe: uint, clear: bool = false) -> bool { return ((lobe == LOBE_NONE || clear) && scene.clears(0.0f)) || any(environment(scene, dir
         , b, lobe | select(scene.flagsEscapes(), LOBE_ESCAPE, 0u)
         ) != float3(0.0f));
 }
@@ -4473,7 +4475,7 @@ func escape<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: 
     let fail: Shift = Shift(float3(0.0f), 0.0f);
     // Told once a sample, by its first part, as in view(): past a mix's clear closure the part of one wavelength is still the
     // camera's too
-    if (prev.lobe == LOBE_NONE && scene.clears(select(clearShare(pathColor(throughput, spectral_weight, wavelength)) * scale / density,
+    if ((prev.lobe == LOBE_NONE || nee_vertex.has(VERTEX_CLEAR)) && scene.clears(select(clearShare(pathColor(throughput, spectral_weight, wavelength)) * scale / density,
         0.0f, replay || (scene.dispersionUsed() && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u)))) {
         return fail;
     }
@@ -4584,7 +4586,7 @@ public struct WaveWalk { WaveState s; WaveRestir x; uint stop; bool resume; bool
     if (scene.dispersionUsed() && !replay && extractBits(r.path, PATH_STRATIFIED, 1u) == 1u)
         takeWavelength(r, wavelength, spectral_weight);
     // Light sampling at the vertex the ray left, none at the camera
-    nee_vertex = NEEVertex(VERTEX_VIEWED, 0.0f, dom.x0, float3(0.0f), 0.0f);
+    nee_vertex = NEEVertex(VERTEX_VIEWED | select(0u, VERTEX_CLEAR, scene.clearRoughness() >= 0.0f), 0.0f, dom.x0, float3(0.0f), 0.0f);
     threshold = 0.0f;
     prev = Vertex(LOBE_NONE, 0.0f, 0.0f, false);
     // Template for generated paths reconnecting at the first vertex meeting both footprint criteria
@@ -5270,6 +5272,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 let dir: float3 = select(light.dir, sky.dir, upward);
                 let refracted: bool = select(dot(surface.geometry_n, - ray.unit_direction) * dot(surface.geometry_n, dir) <= 0.0f,
                     wrongSide(is_inside, false, dir, surface.geometry_n), upward);
+                if (upward && refracted && nee_vertex.has(VERTEX_CLEAR) && material.transmission > 0.0f && material.roughness <= scene.clearRoughness()) continue;
                 var terms: float3[6];
                 var pdfs: float[6];
                 let seen: float3 = towardLobes(upward, scene.reliefUsed(), upward && kinds, upward && kinds,
@@ -5507,12 +5510,13 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                         surfaceClosureRaw(surface), wavelength, mis_refracted, surface.random_state);
                 }
             }
+            let clear_kept: bool = nee_vertex.has(VERTEX_CLEAR) && (straight || (lobe_index == LOBE_REFRACT && material.roughness <= scene.clearRoughness()));
             if (nee && !delta && !wrong_side) {
                 nee_vertex = NEEVertex(VERTEX_LIT | select(0u, VERTEX_AROUND, sided) | select(0u, VERTEX_LAST, b >= last_b)
-                    | select(VERTEX_SKY, 0u, hair), mis_pdf, ray.origin,
+                    | select(VERTEX_SKY, 0u, hair) | select(0u, VERTEX_CLEAR, clear_kept), mis_pdf, ray.origin,
                     lit_n, select(surface.geometry_offset, - surface.geometry_offset, behind));
             } else if (wrong_side || !unbent) {
-                nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent) | select(0u, ~((1u << VERTEX_KIND) - 1u), scene.veiledUsed());
+                nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent) | select(0u, VERTEX_CLEAR, clear_kept) | select(0u, ~((1u << VERTEX_KIND) - 1u), scene.veiledUsed());
                 if (!straight && (scene.passesSeen() || scene.lampsUsed() || scene.veiledUsed())) {
                     nee_vertex.origin = ray.origin;
                 }
@@ -5648,9 +5652,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         // traces it for what it meets alone, past which a vertex or medium collision ends it; one whose light sample takes
         // no sky traces it where the sky is lit
         var last: bool = (live && b >= last_b && ((nee && !unsampled) || !scatter)) || (!live && !passing);
-        if (live && last && scatter && (hair || !environmentMapped(scene))) {
-            last = !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), lobeRead(prev.lobe));
-        }
+        if (live && last && scatter && (hair || nee_vertex.has(VERTEX_CLEAR) || !environmentMapped(scene))) last = !skyLit(scene, ray.unit_direction, seenDepth(scene, b, spared, counts), lobeRead(prev.lobe), nee_vertex.has(VERTEX_CLEAR));
         // One of casters SMS solves past, whose light samples left their light out, traces it too
         if (scene.manifoldUsed() && !replay && live && (manifold_state & 15u) >= 2u) last = false;
         if (replay && last) {
