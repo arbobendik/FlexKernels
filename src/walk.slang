@@ -859,6 +859,7 @@ float interpolate(float a, float b, float t) {
 #ifdef FK_RESTIR
 // Ray sphere intersection test.
 func raySphere(center: float3, radius: float, ray: Ray, max_len: float) -> float {
+    if (!(radius > 0.0f)) return POW32;
     let L: float3 = center - ray.origin;
     let tca: float = dot(L, ray.unit_direction);
     let perp: float3 = L - tca * ray.unit_direction;
@@ -1732,7 +1733,9 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
     var shadow: float3;
     var emitter: Hit = noHit();
     var emitter_point: float3 = float3(0.0f);
-    if (lamp && shape == 0u) {
+    var delta_denom: float = 0.0f;
+    let soft_delta: bool = lamp && shape == 3u && !(scene.light(leaf.y).variance > 0.0f);
+    if (lamp && (shape == 0u || soft_delta)) {
         let light: Light = scene.light(leaf.y);
         // A sphere, which the face's plane may cut, drawn from the unlifted point and lifted to the side drawn
         if (sided) {
@@ -1740,10 +1743,19 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
             start = origin + select(geometry_offset, 0.0f, light.variance > 0.0f) * lift_n;
         }
         if (light.variance == 0.0f) {
-            // Delta light at the center: radiance / PDF = I / (d^2 * P(light))
-            sample.dir = normalize(light.position - start);
-            shadow = sample.dir * shadowLength(light.position - start);
-            sample.radiance = light.color * light.intensity / (dot(light.position - start, light.position - start) * probability);
+            // Delta light at the center: radiance / PDF = I / (d^2 * P(light)), density 0 (no competing path)
+            let to_light: float3 = light.position - start;
+            let d2: float = dot(to_light, to_light);
+            if (!(d2 > 0.0f)) return sample;
+            sample.dir = to_light * rsqrt(d2);
+            shadow = sample.dir * shadowLength(to_light);
+            if (fullTarget()) {
+                emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
+                emitter_point = light.position;
+                delta_denom = d2 * probability;
+            } else {
+                sample.radiance = light.color * light.intensity / (d2 * probability);
+            }
         } else {
             let random_uv: float2 = drawPair(init_random_state, NOISE_LIGHT_U);
             sample.dir = sampleSphere(light.position, light.variance, start, random_uv.x, random_uv.y);
@@ -1786,7 +1798,8 @@ func skyPast<S: IScene>(scene: S, origin: float3, HELD surface: Surface, is_insi
     if (emitter.instance_index != UINT_MAX && (!scene.shadowFirst() || !all(transmitted == float3(0.0f)))) {
         let surface: Surface = scene.lightSurfaceAt(emitter, emitter_point, init_random_state, sample.dir,
             context.depth, length(emitter_point - origin));
-        sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / sample.density;
+        let denom: float = select(sample.density, delta_denom, delta_denom > 0.0f);
+        sample.radiance = select(emitted(scene, surface.material.emissive, sample.dir, surface.smooth_n), float3(0.0f), surface.skip) / denom;
     }
     sample.radiance = select(sample.radiance * transmitted, float3(0.0f), all(transmitted == float3(0.0f)));
     var met: uint = 0u;
@@ -1863,9 +1876,10 @@ public func lightPdf<S: IScene, let REGEN: bool>(scene: S, origin: float3, smoot
     }
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-    if (lamp && shape == 0u) {
+    if (lamp && (shape == 0u || shape == 3u)) {
         let light: Light = scene.light(leaf.y);
-        return probability * sphereDensity(light.position, light.variance, start);
+        if (!(light.variance > 0.0f)) return probability;
+        if (shape == 0u) return probability * sphereDensity(light.position, light.variance, start);
     }
     var triangle_index: uint = UINT_MAX;
     if (!lamp) {
@@ -3523,7 +3537,8 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     }
     // A light no path meets, a lamp of no size, is SMS's whole, trials without a bound; under a mapped normal, roulette
     // starts at MANIFOLD_TRIALS so E[trials] <= 2 M + 1 stays small while keeping E[N] = 1 / p exact
-    let unmet: bool = !is_distant && L_hit.instance_index == UINT_MAX;
+    let delta_L: bool = !is_distant && all(L_n == float3(0.0f));
+    let unmet: bool = delta_L;
     var bumped: uint = 0u;
     var p_none: float = 1.0f;
     var seed_prev: float3 = x;
@@ -3582,7 +3597,8 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
     if (((L_hidden >> (manifoldKind(c, c.k, true) / 6u)) & 1u) != 0u) return float3(0.0f);
     var L_term: float3 = sky_rad;
     var sun_dist: float = POW32;
-    if (!is_distant && L_hit.instance_index == UINT_MAX) {
+    if (delta_L && L_hit.instance_index == UINT_MAX) {
+        if (!(last_d2 > 0.0f)) return float3(0.0f);
         L_term = L_rad / (last_d2 * last_d2);
     } else if (L_hit.instance_index != UINT_MAX) {
         var L_pt: float3 = L_vec; var L_dist: float = last_d2; var L_scale: float = 1.0f;
@@ -3591,6 +3607,9 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
             sun_dist = raySphere(light.position, light.variance, Ray(last_p, last_wo_p), POW32);
             if (!(sun_dist < POW32)) return float3(0.0f);
             L_pt = last_p + last_wo_p * sun_dist; L_dist = sun_dist;
+        } else if (delta_L) {
+            if (!(last_d2 > 0.0f)) return float3(0.0f);
+            L_scale = 1.0f / (last_d2 * last_d2);
         } else {
             let facing: float = dot(L_n, last_wo_p);
             if (L_one_sided && !(facing > 0.0f || last_d2 < -2.0f * L_r * facing)) return float3(0.0f);
@@ -3776,7 +3795,10 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
                     let light: Light = scene.light(leaf.y);
                     soft = shape == 3u && light.variance > 0.0f;
                     if (light.variance == 0.0f) {
-                        L_vec = light.position; L_rad = light.color * light.intensity / prob; ok = true;
+                        L_vec = light.position;
+                        if (fullTarget()) { L_rad = float3(1.0f / prob); L_hit = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f); }
+                        else L_rad = light.color * light.intensity / prob;
+                        ok = true;
                     } else if (shape == 0u && light.variance >= MANIFOLD_SUN) {
                         let u1: float = random(rng);
                         L_vec = sampleSphere(light.position, light.variance, v.x, u1, random(rng));

@@ -121,11 +121,11 @@ public struct BdptStart {
     public uint slot;
     public float cos;
     // 0 an emitter, omega its normal at y_0, 1 the sky, 2 the sun, the two at infinity toward omega, 3 a soft lamp, a
-    // beam toward -omega
+    // beam toward -omega, 4 a delta point or spot lamp at p
     public uint kind;
     public float3 omega;
     public float4 lamp;  // A soft lamp's centre and radius
-    public float size;  // What its ray's start errs by (offFace), 0 of a soft lamp or at infinity, starting past a margin
+    public float size;  // What its ray's start errs by (offFace), 0 of a soft lamp, delta lamp or at infinity, starting past a margin
     // For a world reading Light Path: the lobe y_1 scatters by toward y_2, and the one light crossing its face takes
     public uint first;
     public uint crossing;
@@ -635,18 +635,21 @@ func bdptEmission<S: IScene>(scene: S, hit: Hit, light_point: float3, p: float3,
     if (!(probability > 0.0f)) return 0.0f;
     let lamp: bool = scene.lampsUsed() && leaf.x == 2u;
     let shape: uint = select(0u, leaf.w, scene.lampsUsed());
-    if (lamp && shape == 0u) {
+    if (lamp && (shape == 0u || shape == 3u)) {
         let light: Light = scene.light(leaf.y);
-        if (!(light.variance > 0.0f && light.variance < BDPT_SUN)) {
-            return 0.0f;
+        if (light.variance == 0.0f) {
+            cos_light = 1.0f;
+            return probability * 0.25f * INV_PI * bdptWithin(scene, node, out_dir);
         }
-        cos_light = dot(normalize(light_point - light.position), out_dir);
-        return select(0.0f, probability / (4.0f * PI * light.variance * light.variance) * cos_light * INV_PI
-            * bdptWithin(scene, node, out_dir), cos_light > 0.0f);
-    }
-    if (lamp && shape == 3u) {
+        if (shape == 0u) {
+            if (!(light.variance > 0.0f && light.variance < BDPT_SUN)) {
+                return 0.0f;
+            }
+            cos_light = dot(normalize(light_point - light.position), out_dir);
+            return select(0.0f, probability / (4.0f * PI * light.variance * light.variance) * cos_light * INV_PI
+                * bdptWithin(scene, node, out_dir), cos_light > 0.0f);
+        }
         // The beam's: the ray's point across out_dir at the centre within the radius
-        let light: Light = scene.light(leaf.y);
         let across: float3 = light_point + dot(light.position - light_point, out_dir) * out_dir - light.position;
         cos_light = 1.0f;
         return select(0.0f, probability / (PI * light.variance * light.variance) * 0.25f * INV_PI
@@ -694,6 +697,7 @@ func bdptFirst<S: IScene>(scene: S, HELD vertex: BdptVertex, y_index: uint, HELD
     if (start.kind == 1u) return vertex.dvcm * environmentPdf(scene, start.omega);
     if (start.kind == 2u) return vertex.dvcm * bdptNeePdf(scene, nee, start.slot, vertex.p + start.omega);
     if (start.kind == 3u) return vertex.dvcm * bdptNeePdf(scene, nee, start.slot, bdptSoftPoint(start, vertex.p));
+    if (start.kind == 4u) return vertex.dvcm * bdptNeePdf(scene, nee, start.slot, start.p);
     // The density of a direction, not of y_0: the camera's side samples from the start lifted off y_1 and meets the
     // light where the same direction leads. y_0 itself lies aside from there, in the light's plane at a lift's distance
     let start_p: float3 = nee.p + nee.offset * nee.smooth_n * sign(dot(nee.geometry_n, vertex.l));
@@ -1040,6 +1044,7 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         if (lamp && shape >= 2u) random_uv = bdptConcentric(random_uv);
     }
     // Below a half-sphere's a flat lamp's spread is the bundle's own patch, its 8 x 8 grid over all of it, shifted
+    let raw_dir: float2 = random_dir;
     var spread: float = 1.0f;
     if (lamp && (shape == 1u || shape == 2u)) spread = scene.lightSpread(leaf.y);
     if (spread < 1.0f) {
@@ -1056,11 +1061,31 @@ func bdptEmit<S: IScene>(scene: S, address: uint, bundle: uint2, out start: Bdpt
         sqrt(random_dir.x) * sin(2.0f * PI * random_dir.y));
     pdf_dir = cos_light * INV_PI / spread;
     var normal: float3;
-    // The lamps bdptEmission gives no density, the sun's, start none
-    if (lamp && shape == 0u && !(scene.light(leaf.y).variance > 0.0f && scene.light(leaf.y).variance < BDPT_SUN)) {
-        return false;
-    }
     let cone: LightBounds = scene.lightBounds(node);
+    if (lamp && (shape == 0u || shape == 3u)) {
+        let light: Light = scene.light(leaf.y);
+        if (light.variance == 0.0f) {
+            // Delta point or spot lamp at light.position: uniform on sphere or within spot cone
+            if (cone.cos_theta_o > -1.0f) dir = bdptCone(cone, shared, bundle.y, raw_dir);
+            else dir = mul(bdptCap(bundle.y, raw_dir), bdptTurn(shared));
+            start.p = light.position;
+            start.kind = 4u;
+            start.omega = float3(0.0f);
+            start.cos = 1.0f;
+            start.size = 0.0f;
+            start.slot = j;
+            pdf_area = probability;
+            pdf_dir = 0.5f * INV_PI / (1.0f - cone.cos_theta_o);
+            emitter = Hit(float2(0.0f), leaf.y, 0u, 1u, 0.0f);
+            at = light.position;
+            span = 1.0f;
+            return pdf_area > 0.0f && pdf_dir > 0.0f;
+        }
+        // The lamps bdptEmission gives no density, the sun's, start none
+        if (shape == 0u && !(light.variance > 0.0f && light.variance < BDPT_SUN)) {
+            return false;
+        }
+    }
     if (lamp && shape == 3u) {
         // A soft lamp (Cycles' soft falloff): its emitter is the disk facing each receiver, of its radius r about its
         // centre c, so no surface. A beam instead: omega uniform on the sphere (PDF 1 / (4 PI)) from a uniform point of
@@ -1289,7 +1314,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
     // Over the share of camera paths a light subpath pairs with (the light-subpath strategies' count n_L = share
     // against the camera's n_C = 1): the C strategies s = 0 and s = 1 enter the light side through these alone
     var dvcm: float = 1.0f / (emission * share);
-    var dvc: float = start.cos / (emission * share);
+    var dvc: float = select(start.cos / (emission * share), 0.0f, start.kind == 4u);
     // Off a triangle or a lamp past no margin, as where a wall may stand; a soft lamp's beam, from no surface, past it
     var ray: Ray = Ray(offFace(start.p, start.omega, start.size), dir);
     var left: Hit = emitter;
@@ -1400,7 +1425,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         let v_counts: uint = select(counts, 0u, count == 0u);
         if (scattered) {
             // y_count+1 in the medium: dVCM * Mis(d^2), its distance density outside the weights
-            if (count > 0u || start.kind == 0u) dvcm *= dot(to_prev, to_prev);
+            if (count > 0u || start.kind == 0u || start.kind == 4u) dvcm *= dot(to_prev, to_prev);
             if (count == 0u && start.kind == 3u && !bdptSoftSends(start, p)) break;
             count++;
             lights[count - 1u] = BdptVertex(float2(0.0f), UINT_MAX, 0u, POW32, p, - ray.unit_direction, beta,
@@ -1508,7 +1533,7 @@ func bdptLightPath<S: IScene>(scene: S, seed: uint, bundle: uint2, last: uint, s
         // infinity without the first edge's distance
         let cos_in: float = abs(dot(raw_gn, in_dir));
         if (!(cos_in > 0.0f)) break;
-        if (count > 0u || start.kind == 0u) dvcm *= dot(to_prev, to_prev);
+        if (count > 0u || start.kind == 0u || start.kind == 4u) dvcm *= dot(to_prev, to_prev);
         dvcm /= cos_in;
         dvc /= cos_in;
         let tri_size: float = largest(scene.worldTriangle(hit.instance_index, hit.triangle_index));
@@ -1744,14 +1769,18 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
         }
         let onward_ok: bool = roughGlassUsed() && !medium && !hair && (!scene.veiledUsed()
             || ((hidden >> select(1u, 2u, dot(surface.geometry_n, - in_dir) * dot(surface.geometry_n, light.dir) <= 0.0f)) & 1u) == 0u);
-        if (!(light.density > 0.0f)) {
-            // A point light of no radius, no other strategy reaching it
+        let delta: bool = !(light.density > 0.0f);
+        let to_light: float3 = light.emitter_point - p;
+        let d2: float = dot(to_light, to_light);
+        if (light.emitter.instance_index == UINT_MAX || !(d2 > 0.0f)) {
+            // No emitter or zero distance: no other strategy reaching it
             color += beta * (f[0] + f[1] + f[2]) * light.radiance * bdptStrategy(1.0f, 2u);
             if (onward_ok) color += beta * bdptOnward(surface, in_dir, light.dir, hero, 0.0f)
                 * light.radiance * bdptStrategy(1.0f, 2u);
         } else {
-            let l: float3 = normalize(light.emitter_point - p);
-            let direct: float = bdptNeePdf(scene, nee, scene.lightSlot(light.emitter), light.emitter_point);
+            let l: float3 = normalize(to_light);
+            let direct: float = bdptNeePdf(scene, nee, scene.lightSlot(light.emitter), light.emitter_point)
+                * select(1.0f, d2, delta);
             if (direct > 0.0f) {
                 var cos_light: float;
                 let emission: float = bdptEmission(scene, light.emitter, light.emitter_point, p, - l, cos_light);
@@ -1765,10 +1794,11 @@ func bdptLightSample<S: IScene>(scene: S, HELD surface: Surface, medium: bool, g
                     var w_camera: float = 0.0f;
                     if (emission > 0.0f) w_camera = bdptMis(emission * share * cos_z / (direct * cos_light)
                         * bdptRoot(dvcm, dvc * reverse[k]));
+                    let w_s0: float = select(bdptMis(forward[k] / direct), 0.0f, delta);
                     color += beta * f[k] * light.radiance
-                        * bdptStrategy(1.0f / (bdptMis(forward[k] / direct) + 1.0f + w_camera), 2u);
+                        * bdptStrategy(1.0f / (w_s0 + 1.0f + w_camera), 2u);
                 }
-                if (onward_ok) color += beta * bdptOnward(surface, in_dir, light.dir, hero, direct)
+                if (onward_ok) color += beta * bdptOnward(surface, in_dir, light.dir, hero, select(direct, 0.0f, delta))
                     * light.radiance * bdptStrategy(1.0f, 2u);
             }
         }
