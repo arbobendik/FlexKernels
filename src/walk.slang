@@ -2457,6 +2457,14 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     return sw;
 }
 // Sheen over a ray leaving a coat: true if scattered back down into it
+[ForceInline] func sheenPick(sheen: float3, albedo: float, out pass: float3) -> float {
+    let s: float3 = max(sheen, float3(0.0f));
+    pass = saturate(1.0f - s * albedo);
+    let p_raw: float = rgb_to_greyscale(s) * albedo;
+    let p_pass: float = rgb_to_greyscale(pass);
+    return select(select(p_raw, p_raw / max(p_raw + p_pass, LEAST_NORMAL),
+        p_raw >= 1.0f - BIAS || any(s > float3(1.0f))), 1.0f, p_raw > 0.0f && !(p_pass > 0.0f));
+}
 [ForceInline] func sheenBack(inout ray: SampleBSDF, m_s: float3, material: Material, state: uint) -> bool {
     var pass: float3; var p: float;
     let sw: Weights = sheenWeights(ray.unit_direction, m_s, material, pass, p);
@@ -3533,11 +3541,7 @@ func manifoldBSDFWeight(HELD st: ManifoldShade, HELD mat: Material, refracting: 
     if (refracting) {
         let denom: float = st.eta.x * v_dot_h + st.eta.y * l_dot_h;
         let jac_ho: float = st.eta.y * st.eta.y * abs(l_dot_h) / max(denom * denom, LEAST_NORMAL);
-        var f_m: float3 = w.refract_weight * sqrt(mat.albedo) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
-        if (sheenUsed() && rgb_to_greyscale(mat.sheen) > 0.0f && bouncesOn(mat, st.eta.x, st.eta.y)
-            && !isThin(mat) && st.eta.y == 1.0f && st.eta.x != 1.0f)
-            f_m *= sheenExitPass(max(dot(negate(st.n_i), st.wo_p), 0.0f), sheenRow(mat), mat);
-        return f_m;
+        return w.refract_weight * sqrt(mat.albedo) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
     }
     return w.F * carried * (g1_v * g1_l / (4.0f * n_i_dot_v));
 }
