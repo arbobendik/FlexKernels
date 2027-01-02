@@ -688,8 +688,8 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // The Ve argument is the view direction in tangent space, where the normal is (0, 0, 1).
     // Section 3.2: transforming the view direction to the hemisphere configuration.
     let stretched: float3 = float3(alpha * Ve.x, alpha * Ve.y, Ve.z);
-    if (!(dot(stretched, stretched) > 0.0f)) return float3(0.0f, 0.0f, 1.0f);
-    let Vh: float3 = normalize(stretched);
+    let seen: bool = dot(stretched, stretched) > 0.0f;
+    let Vh: float3 = normalize(select(float3(0.0f, 0.0f, 1.0f), stretched, seen));
     // Section 4.1: orthonormal basis (with special case if cross product is zero).
     let lensq: float = Vh.x * Vh.x + Vh.y * Vh.y;
     let T1: float3 = select(float3(1.0f, 0.0f, 0.0f), float3(-Vh.y, Vh.x, 0.0f) * inverseSqrt(lensq), lensq > 0.0f);
@@ -704,7 +704,7 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     // Section 4.3: reprojection onto hemisphere.
     let Nh: float3 = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - unshared(t1) * unshared(t1) - t2 * t2)) * Vh;
     // Section 3.4: transforming the normal back to the ellipsoid configuration.
-    return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+    return select(float3(0.0f, 0.0f, 1.0f), normalize(float3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z))), seen);
 }
 
 // Corresponding PDF is: pdf = cos(theta) / PI
@@ -1886,8 +1886,8 @@ func lobeWeightsSide(in_dir: float3, v: float3, n_i: float3, facets: Facets,
 
 // G1 = 2 * n_dot_w / (n_dot_w + sqrt(alpha_x^2 * w.x^2 + alpha_y^2 * w.y^2 + n_dot_w^2))
 [CudaDeviceExport] public func anisotropicG1(w: float3, alphas: float2) -> float {
-    if (!(w.z > 0.0f)) return 0.0f;
-    return 2.0f * w.z / (w.z + length(float3(alphas.x * w.x, alphas.y * w.y, w.z)));
+    let z: float = max(w.z, 0.0f);
+    return 2.0f * z / max(z + length(float3(alphas.x * w.x, alphas.y * w.y, z)), LEAST_NORMAL);
 }
 
 // G1_l, the masking toward l on side of n_i, 1 above and -1 below: the reflection's and the refraction's
