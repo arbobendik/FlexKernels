@@ -707,34 +707,129 @@ func flightThrough(scatter: float3, extinction: float3, distance: float, passing
     return float3(r * cos(angle), r * sin(angle), z);
 }
 func isotropic(random_state: uint) -> float3 { return uniformSphere(drawPair(random_state, NOISE_PHASE_1)); }
-// Henyey-Greenstein phase function, mu = cos(theta) between the ray before and after scattering
-// p(mu) = (1 - g^2) / (4 * PI * (1 + g^2 - 2 * g * mu)^(3/2))
-func phaseHG(g: float, mu: float) -> float {
-    // g = 0 => p(mu) = 1 / (4 * PI)
-    if (abs(g) < 1e-3f) {
-        return 0.25f * INV_PI;
-    }
+// Pure Henyey-Greenstein phase function, mu = cos(theta), |g| < 1
+func phaseHGBare(g: float, mu: float) -> float {
+    if (abs(g) < 1e-3f) return 0.25f * INV_PI;
     let x: float = 1.0f + g * g - 2.0f * g * mu;
     return (1.0f - g * g) * 0.25f * INV_PI / (x * sqrt(x));
 }
-// Sample Henyey-Greenstein phase function around dir
-// PDF = p(mu)
-func samplePhase(g: float, dir: float3, random_state: uint, out pdf: float) -> float3 {
-    if (abs(g) < 1e-3f) {
-        pdf = 0.25f * INV_PI;
-        return isotropic(random_state);
+func sampleHGCos(g: float, u: float) -> float {
+    if (abs(g) < 1e-3f) return 1.0f - 2.0f * u;
+    let s: float = (1.0f - g * g) / (1.0f - g + 2.0f * g * u);
+    return clamp((1.0f + g * g - s * s) / (2.0f * g), -1.0f, 1.0f);
+}
+// Draine phase function (alpha = 0 -> HG, g = 0 & alpha = 1 -> Rayleigh)
+func phaseDraine(g: float, alpha: float, mu: float) -> float {
+    if (alpha < 1e-3f) return phaseHGBare(g, mu);
+    let g2: float = g * g; let x: float = max(1.0f + g2 - 2.0f * g * mu, 1e-12f);
+    return (1.0f - g2) * (1.0f + alpha * mu * mu) * 0.25f * INV_PI
+        / ((1.0f + alpha * (1.0f + 2.0f * g2) / 3.0f) * x * sqrt(x));
+}
+func sampleDraineCos(g: float, alpha: float, u: float) -> float {
+    if (alpha < 1e-3f) return sampleHGCos(g, u);
+    if (abs(g) < 1e-2f) {
+        let ia: float = 1.0f / alpha; let b: float = (3.0f + alpha) * ia * (0.5f - u);
+        let s: float = pow(max(b + sqrt(b * b + ia * ia * ia), 1e-30f), 1.0f / 3.0f);
+        return clamp(ia / s - s, -1.0f, 1.0f);
     }
-    let uv: float2 = drawPair(random_state, NOISE_PHASE_1);
-    // CDF(mu) = 2 * PI * integral_-1^mu p(t) dt
-    //         = (1 - g^2) / (2 * g) * (1 / sqrt(1 + g^2 - 2 * g * mu) - 1 / (1 + g))
-    //
-    // CDF(mu) = u
-    // => square = sqrt(1 + g^2 - 2 * g * mu) = (1 - g^2) / (1 - g + 2 * g * u)
-    // => mu = (1 + g^2 - square^2) / (2 * g)
-    let square: float = (1.0f - g * g) / (1.0f - g + 2.0f * g * uv.x);
-    let mu: float = clamp((1.0f + g * g - square * square) / (2.0f * g), -1.0f, 1.0f);
-    let r: float = sqrt(max(1.0f - mu * mu, 0.0f));
-    let angle: float = 2.0f * PI * uv.y;
+    let g2: float = g * g; let g4: float = g2 * g2; let p: float = 1.0f + g2; let t1a: float = alpha * (g4 - 1.0f);
+    let t2: float = -1296.0f * (g2 - 1.0f) * (alpha - alpha * g2) * t1a * (4.0f * g2 + alpha * p * p);
+    let t3: float = 3.0f * g2 * (1.0f + g * (2.0f * u - 1.0f))
+        + alpha * (2.0f + g2 + g * g2 * (1.0f + 2.0f * g2) * (2.0f * u - 1.0f));
+    let t4a: float = 432.0f * t1a * t1a * t1a + t2 + 432.0f * (alpha * (1.0f - g2)) * t3 * t3;
+    let t10: float = alpha * (2.0f * g4 - g2 - g2 * g4); let t4b: float = 144.0f * t10;
+    let t4c: float = pow(max(t4a + sqrt(max(-4.0f * t4b * t4b * t4b + t4a * t4a, 0.0f)), 1e-30f), 1.0f / 3.0f);
+    let t6: float = (2.0f * t1a + 60.476210f * t10 / t4c + t4c * 0.26456684f) / (alpha * (1.0f - g2));
+    let t5: float = max(6.0f * p + t6, 1e-30f);
+    let t7: float = max(6.0f * p - 8.0f * t3 / (alpha * (g2 - 1.0f) * sqrt(t5)) - t6, 0.0f);
+    let d: float = sqrt(t7) - sqrt(t5);
+    return clamp((p - 0.25f * d * d) / (2.0f * g), -1.0f, 1.0f);
+}
+// Approximate Mie (HG + Draine fit for water droplets of diameter d in um): (g_hg, g_d, alpha, w)
+func mieParams(d: float) -> float4 {
+    var r: float4;
+    if (d <= 0.1f) r = float4(13.8f * d * d, 1.1456f * d * sin(9.29044f * d), 250.0f,
+        0.252977f - 312.983f * pow(max(d, 0.0f), 4.3f));
+    else if (d < 1.5f) {
+        let l: float = log(d);
+        let c: float = 1.19692f * cos((l - 0.238604f) * (l + 1.00667f) / (0.507522f - 0.15677f * l))
+            + 1.37932f * l + 0.0625835f;
+        r = float4(0.862f - 0.143f * l * l, 0.379685f * cos(c) + 0.344213f, 250.0f,
+            0.146209f * cos(3.38707f * l + 2.11193f) + 0.316072f + 0.0778917f * l);
+    } else if (d < 5.0f) {
+        let l: float = log(d); let ll: float = log(l);
+        r = float4(0.0604931f * ll + 0.940256f, 0.500411f - 0.081287f / (-2.0f * l + tan(l) + 1.27551f),
+            7.30354f * l + 6.31675f, 0.026914f * (l - cos(5.68947f * (ll - 0.0292149f))) + 0.3764f);
+    } else r = float4(exp(-0.0990567f / (d - 1.67154f)), exp(-2.20679f / (d + 3.91029f) - 0.428934f),
+        exp(3.62489f - 8.29288f / (d + 5.52825f)), exp(-0.599085f / (d - 0.641583f) - 0.665888f));
+    return float4(clamp(r.x, -0.999f, 0.999f), clamp(r.y, -0.999f, 0.999f), max(r.z, 0.0f), clamp(r.w, 0.0f, 1.0f));
+}
+// Packed 2-param phase decode: Draine 0x5xxxxxxx (g, alpha) and Fournier-Forand 0x6xxxxxxx (IOR, v, c3)
+func draineParams(bits: uint) -> float2 {
+    let t: float = float(bits & 16383u) / 16380.0f;
+    return float2((float((bits >> 14u) & 16383u) / 8190.0f - 1.0f) * 0.999f, t / max(1.0f - t, 1e-4f));
+}
+func ffCoeffs(bits: uint) -> float3 {
+    let b: float = float((bits >> 14u) & 16383u) / 16380.0f * 0.499f;
+    let t: float = float(bits & 16383u) / 16380.0f;
+    let n: float = max(1.001f, 1.0f + 0.5f * t / max(1.0f - t, 1e-4f));
+    let d90: float = 2.0f / (3.0f * (n - 1.0f) * (n - 1.0f)); let d180: float = 2.0f * d90;
+    let v: float = select(-log(max(2.0f * b * (d90 - 1.0f) + 1.0f, 1e-30f)) / log(d90), -2.0f * b, abs(d90 - 1.0f) < 1e-4f);
+    return float3(n, v, select((pow(d180, -v) - 1.0f) / (d180 - 1.0f), -v, abs(d180 - 1.0f) < 1e-4f));
+}
+func ffEval(mu: float, c: float3, out cdf: float) -> float {
+    let sh2: float = 0.5f * (1.0f - mu); let delta: float = 4.0f * sh2 / (3.0f * (c.x - 1.0f) * (c.x - 1.0f));
+    let pdv: float = pow(max(delta, 1e-30f), c.y); let md: float = 1.0f - delta; let mp: float = 1.0f - pdv;
+    var pf: float;
+    if (abs(md) < 1e-3f) {
+        cdf = 1.0f + c.y * (1.0f - sh2) * (1.0f - 0.5f * (c.y + 1.0f) * md);
+        pf = c.y * ((c.y - 1.0f) - (c.y + 1.0f) / sh2) * (0.125f * INV_PI)
+            + c.y * (c.y + 1.0f) * md * (2.0f * (c.y - 1.0f) - (2.0f * c.y + 1.0f) / sh2) * (INV_PI / 24.0f);
+    } else {
+        cdf = (1.0f - pdv * delta - mp * sh2) / (md * pdv);
+        pf = (c.y * md - mp + (delta * mp - c.y * md) / sh2) * (0.25f * INV_PI) / (md * md * pdv);
+    }
+    cdf += c.z * 0.125f * mu * (1.0f - mu * mu);
+    return pf + c.z * (0.0625f * INV_PI) * (3.0f * mu * mu - 1.0f);
+}
+func sampleFFCos(u: float, c: float3) -> float {
+    var mu: float = 0.64278761f;
+    for (var i: int = 0; i < 20; i++) {
+        var cdf: float = 0.0f; let pf: float = ffEval(mu, c, cdf);
+        var next: float = mu + 0.5f * INV_PI * (cdf - u) / max(pf, 1e-30f);
+        if (next >= 1.0f) next = max(0.5f * (mu + 1.0f), 0.99f);
+        if (next <= -1.0f) next = max(next, -0.999999f);
+        if (abs(mu - next) < 1e-6f || next == 1.0f) return next;
+        mu = next;
+    }
+    return mu;
+}
+// Volume phase: |g| < 1.5 HG, 2 Rayleigh, <= -2 Mie (d = -g - 2), 0x5xxxxxxx Draine, 0x6xxxxxxx Fournier-Forand
+func phaseHG(g: float, mu: float) -> float {
+    if (abs(g) < 1.5f) return phaseHGBare(g, mu);
+    if (g == 2.0f) return 0.1875f * INV_PI * (1.0f + mu * mu);
+    if (g <= -2.0f) { let m: float4 = mieParams(-g - 2.0f); return (1.0f - m.w) * phaseHGBare(m.x, mu) + m.w * phaseDraine(m.y, m.z, mu); }
+    let bits: uint = asuint(g);
+    if ((bits >> 28u) == 5u) { let d: float2 = draineParams(bits); return phaseDraine(d.x, d.y, mu); }
+    if (abs(mu) >= 1.0f) return 0.0f;
+    var unused: float; return max(ffEval(mu, ffCoeffs(bits), unused), 0.0f);
+}
+// Sample volume phase function around dir, PDF = p(mu)
+func samplePhase(g: float, dir: float3, random_state: uint, out pdf: float) -> float3 {
+    if (abs(g) < 1e-3f) { pdf = 0.25f * INV_PI; return isotropic(random_state); }
+    let uv: float2 = drawPair(random_state, NOISE_PHASE_1); var mu: float;
+    if (abs(g) < 1.5f) mu = sampleHGCos(g, uv.x);
+    else if (g == 2.0f) mu = sampleDraineCos(0.0f, 1.0f, uv.x);
+    else if (g <= -2.0f) {
+        let m: float4 = mieParams(-g - 2.0f);
+        if (uv.x < m.w) mu = sampleDraineCos(m.y, m.z, uv.x / max(m.w, 1e-30f));
+        else mu = sampleHGCos(m.x, (uv.x - m.w) / max(1.0f - m.w, 1e-30f));
+    } else {
+        let bits: uint = asuint(g);
+        if ((bits >> 28u) == 5u) { let d: float2 = draineParams(bits); mu = sampleDraineCos(d.x, d.y, uv.x); }
+        else mu = sampleFFCos(uv.x, ffCoeffs(bits));
+    }
+    let r: float = sqrt(max(1.0f - mu * mu, 0.0f)); let angle: float = 2.0f * PI * uv.y;
     pdf = phaseHG(g, mu);
     return normalize(tangentToWorld(float3(r * cos(angle), mu, r * sin(angle)), dir));
 }
