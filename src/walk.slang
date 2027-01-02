@@ -1415,6 +1415,13 @@ public interface IScene {
         inout Medium medium) {
         return false;
     }
+    // Optional in-place pass for a varying volume-only face (coverage 0, non-zero majorant): fills key, alone slot, face normal
+    public bool volumePass(Hit hit, out float3 face_n, out uint fills, out bool alone) {
+        face_n = float3(0.0f);
+        fills = UINT_MAX;
+        alone = false;
+        return false;
+    }
 #ifdef FK_RESTIR_PASSES
     SCENE_PASSES(SCENE_DECL, SCENE_DECL, SCENE_DECL)
     SCENE_REGEN(SCENE_DEF, SCENE_DEF, SCENE_DEF)
@@ -1453,6 +1460,8 @@ public struct HookScene : IScene {
     override public bool analyticFlight(uint filling, bool is_alone, float3 origin, float3 direction, float distance,
         float stop_t, bool replay_through, inout uint state, inout float along, inout float3 weight,
         inout Medium medium);
+    __target_intrinsic(wgsl, "false")
+    override public bool volumePass(Hit hit, out float3 face_n, out uint fills, out bool alone);
 #else
     [ForceInline] override public bool analyticFlight(uint filling, bool is_alone, float3 origin, float3 direction,
         float distance, float stop_t, bool replay_through, inout uint state, inout float along, inout float3 weight,
@@ -1460,6 +1469,12 @@ public struct HookScene : IScene {
         __target_switch {
         case cuda: __intrinsic_asm "fcptAnalyticFlight($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
         default: return false;
+        }
+    }
+    [ForceInline] override public bool volumePass(Hit hit, out float3 face_n, out uint fills, out bool alone) {
+        __target_switch {
+        case cuda: __intrinsic_asm "fcptVolumePass($0, $1, $2, $3)";
+        default: face_n = float3(0.0f); fills = UINT_MAX; alone = false; return false;
         }
     }
 #endif
@@ -4636,7 +4651,7 @@ func pathWavelength(r: Reservoir) -> float2 {
 
 // Crosses a segment's medium (if any), handles sky escape, or advances to the next hit.
 // Shared between camera and bounce segments when camera media are used so crossMedium inlines once.
-[ForceInline] func finishSegment<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: bool,
+[ForceInline] func finishSegmentStep<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: bool,
     stop: uint, rc: uint, end: uint, end_type: uint, scale: float, HELD chain: Reservoir,
     chain_throughput: float3, is_inside: bool, from_camera: bool, straight: bool, reservoirs: bool,
     inout filling: uint2, inout b: uint, inout ray: Ray, inout hit: Hit, inout throughput: float3,
@@ -4699,6 +4714,74 @@ func pathWavelength(r: Reservoir) -> float2 {
         select(glowed, float3(0.0f), !from_camera && b >= seg_last), spread, density, spectral_weight,
         wavelength, ray, throughput, width, sel);
     return false;
+}
+[ForceInline] func finishSegment<S: IScene, let RESAMPLE: bool>(scene: S, HELD r: Reservoir, replay: bool,
+    stop: uint, rc: uint, end: uint, end_type: uint, scale: float, HELD chain: Reservoir,
+    chain_throughput: float3, inout is_inside: bool, from_camera: bool, straight: bool, reservoirs: bool,
+    inout filling: uint2, inout b: uint, inout ray: Ray, inout hit: Hit, inout throughput: float3,
+    inout density: float, inout weight: float3, inout glowed: float3, inout scatter_in: float3,
+    inout extinction_in: float3, inout g_in: float, inout width: float, inout spread: float,
+    inout prev: Vertex, inout nee_vertex: NEEVertex, inout sel: Selection, wavelength: float,
+    spectral_weight: float3, limits: uint, inout counts: uint, inout manifold_state: uint,
+    inout trail: ManifoldTrail, inout spared: uint, inout cop: CoplanarMedium, out ended: Shift) -> bool {
+    var seg_from_camera: bool = from_camera;
+    var seg_straight: bool = straight;
+    for (;;) {
+        if (finishSegmentStep<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain,
+            chain_throughput, is_inside, seg_from_camera, seg_straight, reservoirs, filling, b, ray, hit,
+            throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
+            nee_vertex, sel, wavelength, spectral_weight, limits, counts, manifold_state, trail, spared,
+            cop.n, ended)) return true;
+        if ((!RESAMPLE || sel.sums) && !replay && !scene.veiledUsed() && scene.mediaUsed() && scene.varyingUsed()
+            && !withinSubsurface(scene, g_in) && hit.instance_index != UINT_MAX
+            && !(scene.lampsUsed() && hit.is_point_light == 1u)) {
+            var face_n: float3;
+            var face_fills: uint;
+            var face_alone: bool;
+            if (scene.volumePass(hit, face_n, face_fills, face_alone)) {
+                b++;
+                let last_b: uint = lastVertex(scene, counts, reservoirs) + spared;
+                let live: bool = b <= last_b && withinLimits(counts, limits);
+                let passing: bool = !live && b < LAST_VERTEX + spared
+                    && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u);
+                if (!(live || passing)) return true;
+                let leaving: bool = dot(ray.unit_direction, face_n) > 0.0f;
+                prev = Vertex(prev.lobe, 0.0f, abs(dot(face_n, ray.unit_direction)), leaving);
+                is_inside = !leaving;
+                coplanarRecord(cop, isCoplanar(cop, hit.distance, face_n),
+                    Medium(scatter_in, extinction_in, g_in), filling, face_n);
+                if (face_alone) {
+                    if (leaving) filling.y = scene.outsideAlone(hit);
+                    else filling.y = face_fills;
+                } else {
+                    if (leaving) {
+                        let out_m: Medium = scene.outsideMedium(hit);
+                        scatter_in = out_m.scatter; extinction_in = out_m.extinction; g_in = out_m.g;
+                        filling.x = select(UINT_MAX, scene.outsideFills(hit), fillingTracked(scene));
+                    } else {
+                        scatter_in = float3(0.0f); extinction_in = float3(0.0f); g_in = 0.0f;
+                        filling.x = face_fills;
+                    }
+                }
+                if (!fillingTracked(scene)) filling = uint2(UINT_MAX);
+                if (scene.shadowlessUsed()) nee_vertex.flags |= VERTEX_PASSED;
+                counts = counted(counts, BOUNCE_TRANSPARENT);
+                var survival_probability: float = survivalProbability(abs(throughput), density);
+                if (scene.aimUsed() && (manifold_state & AIMED) != 0u) survival_probability = 1.0f;
+                if (survival_probability < 1.0f && survival_probability <= draw(noiseAddress(r.seed, b), NOISE_RR).value) {
+                    return true;
+                }
+                density *= survival_probability;
+                hit = scene.traverseInstanceBVH(ray, true, POW32, true, hit, nee_vertex.has(VERTEX_VIEWED),
+                    nee_vertex.kind(), select(0.0f, distance(nee_vertex.origin
+                        + nee_vertex.offset * nee_vertex.smooth_n, ray.origin), scene.lampsUsed()));
+                seg_from_camera = false;
+                seg_straight = true;
+                continue;
+            }
+        }
+        return false;
+    }
 }
 
 // A path's end in walkPaths: its shift returned, or where the walk regenerates the next path begun at the loop's head
@@ -4845,7 +4928,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     chain_throughput, is_inside, from_camera, seg_straight, reservoirs, filling, b, ray, hit,
                     throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                     nee_vertex, sel, wavelength, spectral_weight, limits, counts, manifold_state, trail, spared,
-                    cop.n, ended)) {
+                    cop, ended)) {
                     END_WALK(ended);
                 }
                 if (from_camera) camera_b = b;
@@ -5617,7 +5700,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 chain_throughput, is_inside, false, straight, reservoirs, filling, b, ray, hit,
                 throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sel, wavelength, spectral_weight, limits, counts, manifold_state, trail, spared,
-                cop.n, ended)) {
+                cop, ended)) {
                 END_WALK(ended);
             }
         }
