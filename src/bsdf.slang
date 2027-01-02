@@ -89,6 +89,8 @@ __extern_cpp public struct Material {
 #ifdef FK_TOON
     // Blender's roughness of the diffuse, in [0, 1], Lambert's at 0
     __extern_cpp public float diffuse_roughness = 0.0f;
+    __extern_cpp public float film = 0.0f;
+    __extern_cpp public float film_ior = 1.0f;
 #endif
 };
 
@@ -525,6 +527,7 @@ extern public bool fkRoughGlassUsed();
 extern public bool fkThinUsed();
 #ifdef FK_TOON
 extern public bool fkRoughDiffuseUsed();
+extern public bool fkFilmUsed();
 #endif
 #define ON_SPIRV(NAME) case spirv: return NAME();
 #else
@@ -550,6 +553,7 @@ FEATURE(roughGlassUsed, true, ON_SPIRV(fkRoughGlassUsed) ON_FCPT_HOST("fcptRough
 // Whether any surface's diffuse is rough; on CUDA the consumer's FK_ROUGH_DIFFUSE, true where it defines none, before the
 // PTX, in which a roughness that is 0 everywhere still leaves the term
 FEATURE(roughDiffuseUsed, true, ON_SPIRV(fkRoughDiffuseUsed) case cuda: __requirePrelude("#ifndef FK_ROUGH_DIFFUSE\n#define FK_ROUGH_DIFFUSE true\n#endif\n"); __intrinsic_asm "(FK_ROUGH_DIFFUSE)";)
+FEATURE(filmUsed, false, ON_SPIRV(fkFilmUsed) case cuda: __requirePrelude("#ifndef FK_FILM\n#define FK_FILM false\n#endif\n"); __intrinsic_asm "(FK_FILM)"; case cpp: return true;)
 #endif
 // Whether some surface is a sheet of no thickness (isThin)
 FEATURE(thinUsed, false, ON_SPIRV(fkThinUsed) ON_FCPT_CUDA("fcptThinUsed()") case cpp: return true;)
@@ -930,6 +934,56 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
     return 1.0f / max(1.0f - r * saturate(1.0f - o), float3(BIAS));
 }
 
+#ifdef FK_TOON
+static const float FILM_U[6] = {2.04198f, 2.14687f, 1.64753f, 1.77584f, 1.90185f, 2.26970f};
+static const float FILM_S[6] = {0.64118f, 0.26131f, 0.33304f, 0.46174f, 0.30096f, 0.35821f};
+static const float3 FILM_A[6] = {float3(-0.26098f, 0.23432f, 0.26989f), float3(0.04037f, -0.05845f, 0.27821f), float3(1.34012f, -0.32448f, 0.00915f),
+    float3(0.04034f, 0.99545f, -0.14839f), float3(-0.26449f, 0.26815f, -0.08235f), float3(0.10464f, -0.11499f, 0.67348f)};
+[ForceInline] func filmFace(c: float, eta: float) -> float3 {
+    let e2: float = eta * eta; let t: float = sqrt(max(e2 - 1.0f + c * c, 0.0f));
+    return float3((c - t) / max(c + t, 1e-30f), (e2 * c - t) / max(e2 * c + t, 1e-30f), t / eta);
+}
+[noinline] func filmFresnel(c: float, nm: float, n_film: float, n_out: float, n: float3, k: float3, g: float3) -> float3 {
+    let x: float = min(nm, 1.0f); let e: float = 1.0f + (n_film / n_out - 1.0f) * x * x * (3.0f - 2.0f * x);
+    let top: float3 = filmFace(max(c, 1e-4f), e); let c2: float = top.z;
+    var as_re: float3; var as_im: float3; var ap_re: float3; var ap_im: float3;
+    if (g.x < 0.0f) {
+        let lo: float3 = filmFace(c2, n.x / e);
+        as_re = float3(lo.x); as_im = float3(0.0f); ap_re = float3(lo.y); ap_im = float3(0.0f);
+    } else {
+        let k2: float3 = k * k; let n2: float3 = n * n; let w: float = e * c2;
+        let f0: float3 = ((n - e) * (n - e) + k2) / ((n + e) * (n + e) + k2); let size: float3 = sqrt(metalFresnelOf(f0, g / metalEdge(f0), c2));
+        let t1: float3 = n2 - k2 - e * e * (1.0f - c2 * c2); let t2: float3 = sqrt(t1 * t1 + 4.0f * n2 * k2);
+        let u: float3 = sqrt(max((t2 + t1) * 0.5f, float3(0.0f))); let v: float3 = sqrt(max((t2 - t1) * 0.5f, float3(0.0f)));
+        let sr: float3 = w * w - t2 + 1e-12f; let si: float3 = -2.0f * w * v; let sl: float3 = max(sqrt(sr * sr + si * si), float3(1e-30f));
+        let pr: float3 = ((n2 + k2) * c2) * ((n2 + k2) * c2) - e * e * t2 + 1e-12f; let pi: float3 = 2.0f * w * (2.0f * n * k * u - (n2 - k2) * v);
+        let pl: float3 = max(sqrt(pr * pr + pi * pi), float3(1e-30f));
+        as_re = size * sr / sl; as_im = size * si / sl; ap_re = size * pr / pl; ap_im = size * pi / pl;
+    }
+    let r2s: float = top.x * top.x; let r2p: float = top.y * top.y; let D: float = 2.0f * e * n_out * nm * c2 * 1e-3f;
+    let Rs: float3 = as_re * as_re + as_im * as_im; let Rp: float3 = ap_re * ap_re + ap_im * ap_im;
+    let c0s: float3 = (1.0f - r2s) * (1.0f - Rs) / max(1.0f - r2s * Rs, float3(1e-7f)); let c0p: float3 = (1.0f - r2p) * (1.0f - Rp) / max(1.0f - r2p * Rp, float3(1e-7f));
+    let qsr: float3 = -top.x * as_re; let qsi: float3 = -top.x * as_im; let qpr: float3 = -top.y * ap_re; let qpi: float3 = -top.y * ap_im;
+    var zsr: float3 = qsr; var zsi: float3 = qsi; var zpr: float3 = qpr; var zpi: float3 = qpi; var ts: float3 = float3(1.0f); var tp: float3 = float3(1.0f);
+    for (var m: int = 1; m <= 3; m++) {
+        let md: float = float(m) * D; var s_re: float3 = float3(0.0f); var s_im: float3 = float3(0.0f);
+        for (var j: int = 0; j < 6; j++) {
+            let env: float = exp(-(FILM_S[j] * md) * (FILM_S[j] * md)); let ang: float = 2.0f * PI * FILM_U[j] * md;
+            s_re += FILM_A[j] * (env * cos(ang)); s_im += FILM_A[j] * (env * sin(ang));
+        }
+        ts += 2.0f * (zsr * s_re - zsi * s_im); tp += 2.0f * (zpr * s_re - zpi * s_im);
+        let nsr: float3 = zsr * qsr - zsi * qsi; zsi = zsr * qsi + zsi * qsr; zsr = nsr;
+        let npr: float3 = zpr * qpr - zpi * qpi; zpi = zpr * qpi + zpi * qpr; zpr = npr;
+    }
+    return saturate(1.0f - 0.5f * (c0s * ts + c0p * tp));
+}
+[ForceInline] func metalFilm(material: Material, v_dot_h: float) -> float3 {
+    let g: float3 = metalFresnelOf(material.albedo, material.specular_tint, 1.0f / 7.0f); let r: float3 = min(material.albedo, float3(0.999f)); let q: float3 = sqrt(r);
+    let n: float3 = lerp((1.0f + q) / (1.0f - q), (1.0f - r) / (1.0f + r), g); let k: float3 = sqrt(max((r * (n + 1.0f) * (n + 1.0f) - (n - 1.0f) * (n - 1.0f)) / (1.0f - r), float3(0.0f)));
+    return filmFresnel(abs(v_dot_h), material.film, material.film_ior, 1.0f, n, k, g);
+}
+#endif
+
 // One half vector ggx_n's dielectric terms
 [ForceInline] func halfTerms(in_dir: float3, v: float3, n_i: float3, ggx_n: float3, frame: AnisotropicFrame,
     material: Material, eta_i: float, eta_o: float, f0: float, eta_level: float, over: float3, layered: bool) -> HalfTerms {
@@ -948,6 +1002,12 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
         let F_level: float = fresnel(cosine, 1.0f, eta_level);
         F_dielectric = material.specular_tint * f0 + (1.0f - material.specular_tint * f0)
             * (F_level - f0) / (1.0f - f0);
+#ifdef FK_TOON
+        if (filmUsed() && material.film > 0.1f) {
+            let F: float3 = filmFresnel(cosine, material.film, material.film_ior, min(eta_i, eta_o), float3(eta_level), float3(0.0f), float3(-1.0f));
+            F_dielectric = F * (1.0f + (material.specular_tint - 1.0f) * saturate((1.0f - F) / max(1.0f - f0, 1e-7f)));
+        }
+#endif
         // Try refraction through the properly oriented half vector, where the material transmits short of total internal
         // reflection
         if (material.transmission > 0.0f) {
@@ -1703,8 +1763,18 @@ func metalResidual(s: float, a_n: float4, K: float4x4) -> float4 {
             if (BOUNCE && round.x > 0.0f) {
                 F_metal = metalReflected(vn, dot(n_i, half_v), ht.v_dot_h, ht.G1_l, material.albedo,
                     material.specular_tint, round);
+#ifdef FK_TOON
+                if (filmUsed() && material.film > 0.1f) {
+                    let gv: float = smithG1(round.x * round.x, max(vn, 1e-6f));
+                    F_metal += (metalFilm(material, ht.v_dot_h) - metalFresnelOf(material.albedo, material.specular_tint, ht.v_dot_h))
+                        / max(gv + ht.G1_l - gv * ht.G1_l, LEAST_NORMAL);
+                }
+#endif
             } else {
                 F_metal = metalFresnelOf(material.albedo, material.specular_tint, ht.v_dot_h);
+#ifdef FK_TOON
+                if (filmUsed() && material.film > 0.1f) F_metal = metalFilm(material, ht.v_dot_h);
+#endif
             }
         }
         leaving = facetWeights(ht, layered, sheen_behind, rough_glass, material, scale, sheen_component, toon_component,
@@ -2621,6 +2691,9 @@ struct Toward {
 
 // What a facet of glass, or METAL, mirrors or passes
 [ForceInline] func facetFresnel<let METAL: bool>(material: Material, half: HalfTerms, passes: bool) -> float3 {
+#ifdef FK_TOON
+    if (METAL && filmUsed() && material.film > 0.1f) return metalFilm(material, half.v_dot_h);
+#endif
     if (METAL) return metalFresnelOf(material.albedo, material.specular_tint, half.v_dot_h);
     return select(half.F_dielectric, 1.0f - half.F_dielectric, passes);
 }

@@ -399,6 +399,7 @@ export public uint fkBlueNoise(uint x, uint y, uint t) { return NOISE_UNBOUND; }
 export public uint fkBlueNoiseSize() { return 512u; }
 export public bool fkRoughGlassUsed() { return true; }
 export public bool fkRoughDiffuseUsed() { return true; }
+export public bool fkFilmUsed() { return true; }
 export public bool fkThinUsed() { return true; }
 export public bool fkSheenUsed() { return true; }
 export public bool fkVelvetUsed() { return true; }

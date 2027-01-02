@@ -1618,6 +1618,36 @@ int main(int argc, char** argv) {
         failed |= bad_h;
         printf("tir roughDiffuse hdr-sheen=10: min=%.4f neg=%d%s\n", min_h, neg_h, verdict(bad_h));
     }
+    // #506 thin film: smooth dielectric & metal vs Cycles section 3 within 0.003, glass reciprocity <= 1e-5, F + T = 1
+    {
+        struct Row { int metal; float nm, ior, deg, r, g, b; };
+        const Row FILM[] = {
+            {0, 200, 1.33f, 0, .0328f, .0404f, .0292f}, {0, 200, 1.33f, 45, .0261f, .0409f, .0509f}, {0, 200, 1.33f, 75, .1747f, .1969f, .2360f},
+            {0, 200, 2.0f, 0, .1419f, .2106f, .1093f}, {0, 400, 1.33f, 0, .0178f, .0401f, .0129f}, {0, 400, 2.0f, 45, .2428f, .1244f, .1578f},
+            {0, 600, 1.33f, 75, .2208f, .2533f, .1776f}, {0, 600, 2.0f, 0, .0634f, .1510f, .1370f},
+            {1, 200, 1.33f, 0, .7978f, .5092f, .0935f}, {1, 200, 2.0f, 45, .6983f, .1182f, .3657f}, {1, 400, 1.33f, 75, .9005f, .4060f, .2512f},
+            {1, 400, 2.0f, 0, .6597f, .4773f, .2331f}, {1, 600, 1.33f, 45, .7489f, .3520f, .2045f}, {1, 600, 2.0f, 75, .6277f, .5204f, .3726f}};
+        double worst = 0, glass_diff = 0, energy_err = 0;
+        for (const Row& tc : FILM) {
+            Material m = {tc.metal ? V(0.8f, 0.5f, 0.2f) : BLACK, BLACK, 0, float(tc.metal), 0, 1.5f, BLACK, WHITE, 1};
+            m.film = tc.nm, m.film_ior = tc.ior;
+            const float rad = tc.deg * float(PI / 180), c = cosf(rad), s = sinf(rad);
+            const V f = normalWeights(V(-s, 0, -c), UP, m, 1.0f, 1.5f).F;
+            worst = fmax(worst, fmax(fabs(f.x - tc.r), fmax(fabs(f.y - tc.g), fabs(f.z - tc.b))));
+        }
+        for (const float nm : {200.0f, 400.0f, 600.0f}) for (const float ior : {1.33f, 2.0f}) for (const float deg : {0.0f, 30.0f}) {
+            Material g = {WHITE, BLACK, 0, 0, 1, 1.5f, BLACK, WHITE, 1}; g.film = nm, g.film_ior = ior;
+            const float si = sinf(deg * float(PI / 180)), ci = cosf(deg * float(PI / 180)), so = si * 1.5f, co = sqrtf(1 - so * so);
+            const Weights out = normalWeights(V(-so, 0, -co), UP, g, 1.0f, 1.5f), in = normalWeights(V(-si, 0, -ci), UP, g, 1.5f, 1.0f);
+            for (int k = 0; k < 3; k++) {
+                glass_diff = fmax(glass_diff, fabs(out.F[k] - in.F[k]));
+                energy_err = fmax(energy_err, fmax(fabs(out.F[k] + out.refract_weight[k] - 1), fabs(in.F[k] + in.refract_weight[k] - 1)));
+            }
+        }
+        const bool bad = !(worst <= 0.003 && glass_diff <= 1e-5 && energy_err <= 1e-5);
+        printf("thin film: worst %.5f, glass side diff %.2g, F+T err %.2g%s\n", worst, glass_diff, energy_err, verdict(bad));
+        failed |= bad;
+    }
     failed |= cornerNaNs();
     return failed;
 }
