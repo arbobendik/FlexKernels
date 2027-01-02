@@ -2557,9 +2557,10 @@ func lightSeen(in_dir: float3, HELD light: TreeSample, HELD_SURF surface: Surfac
                 if (fullTarget() && hidden != 0u) {
                     // A metal's slot 0 and glossy toon's slot 4 are glossy; a groove's further bounce by the kind it leaves by:
                     // through glass where it ends past the face, glossy where glass lets it back out
+                    let net_past: bool = select(refracted, past, further);
                     let i_lobe: uint = select(select(slotLobe(i), toonLobe(surface.material), i == 4u && !mixed),
-                        diffuseLobe(surface.material), i == 0u && !refracted && !mixed);
-                    var kind: uint = bounceKind(i_lobe, i == 0u && refracted);
+                        diffuseLobe(surface.material), i == 0u && !net_past && !mixed);
+                    var kind: uint = bounceKind(i_lobe, i == 0u && net_past);
                     if (further && (past || i == 1u)) kind = select(BOUNCE_GLOSSY, BOUNCE_TRANSMISSION, past);
                     rival = competing && metAlso(hidden >> 4u, kind);
                     hide = ((hidden >> (kind / 6u)) & 1u) != 0u;
