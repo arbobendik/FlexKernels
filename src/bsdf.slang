@@ -721,12 +721,6 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
     return transmission > 0.0f || rgb_to_greyscale(translucent) > 0.0f;
 }
 
-// What layers above a brushed metal add to its first bounce's reflection throughput
-[ForceInline] func brushedLayered(v: float3, l: float3, n_i: float3, n: float3, HELD w: Weights, HELD_MAT material: Material) -> float3 {
-    if (!metalLayered(material, w.gloss < 0.0f)) return float3(0.0f);
-    return w.brushed * ((metalUnder(v, l, n_i, n, coldCopy(material)) - 1.0f) / w.p_reflect);
-}
-
 // Each lobe toward out_dir: its throughput and PDF_lobe in the diffuse, refraction, reflection, sheen, toon and coat
 // slots (coat left 0 here, drawn in coatOn), PDF_lobe = 0 where it doesn't reach out_dir
 // out_dir across the face (refracted): the refraction, and the diffuse where translucent through the shading normal
@@ -739,7 +733,7 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
     let n_dot_v: float = dot(n, v);
     let n_i: float3 = facing(n, v);
     let n_i_dot_l: float = dot(n_i, out_dir);
-    let translucent: bool = isTranslucent(material);
+    let translucent: bool = translucencyUsed() && rgb_to_greyscale(material.translucent) > 0.0f;
     let through: bool = dot(n, out_dir) * n_dot_v < 0.0f;
     // Directions a lobe can't sample carry no throughput
     throughputs = {};
@@ -751,12 +745,21 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
     let alpha: float = material.roughness * material.roughness;
     let frame: AnisotropicFrame = anisotropicFrame(material, n);
     let sheen_profile: SheenProfile = sheenProfile(v, n_i, material);
+#ifdef FK_TOON
+    let toon: bool = isToon(material);
+#else
+    let toon: bool = false;
+#endif
     // The lobes reaching out_dir
     let diffuse_on: bool = (translucent && through) == refracted;
+    let toon_on: bool = !refracted && toon;
     // out_dir's half vector, facing n_i: refractive half-vector (eq. 16) refracted, else reflective half-vector
     var ggx_n: float3 = float3(0.0f);
-    if (refracted) ggx_n = crossedHalf(v, out_dir, n_i, eta_i, eta_o, material);
-    else ggx_n = reflectedHalf(in_dir, out_dir);
+    if (refracted) {
+        ggx_n = crossedHalf(v, out_dir, n_i, eta_i, eta_o, material);
+    } else {
+        ggx_n = reflectedHalf(in_dir, out_dir);
+    }
     let behind: bool = sideBehind(n, v, material, eta_i, eta_o);
     let w: Weights = lobeWeightsSide(in_dir, v, n_i, facets, ggx_n, frame, sheen_profile, material, eta_i, eta_o, behind);
     // Diffuse
@@ -767,49 +770,52 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
     // The VNDF's density of the half vector for the refraction and the reflection alone, where its lobe has a share
     if (select(w.p_reflect, w.p_refract, refracted) > 0.0f) {
         let pdf_h: float = vndfPDF(v, ggx_n, n_i, abs(n_dot_v), alpha, frame, w.v_dot_h);
-        let bounces: bool = bouncesOn(material, eta_i, eta_o);
-        var leaves: float = 1.0f;
-        var carried: float3 = float3(1.0f);
-        // The chance to leave from the facet's height is in the density, as sampleBSDF draws it
-        if (bounces) {
+        if (refracted) {
+            // Refraction
+            pdfs[1] = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o);
+            throughputs[1] = refractBSDF(select(maskingG1(out_dir, n_i, -1.0f, alpha, frame), 1.0f, eta_i == eta_o), material, w);
+            if (isThin(material)) {
+                pdfs[1] = thinPDF(v, out_dir, n_i, alpha, frame, material, w);
+                if (thinRound(material)) throughputs[1] = thinThroughput(v, out_dir, n_i, alpha, frame, material, w, pdfs[1]);
+            }
+        } else {
+            // Reflection at out_dir's reflective half vector
+            pdfs[2] = reflectPDF(pdf_h, w);
+            throughputs[2] = reflectBSDF(maskingG1(out_dir, n_i, 1.0f, alpha, frame), w);
+        }
+        if (bouncesOn(material, eta_i, eta_o)) {
+            // The chance to leave from the facet's height is in the density, as sampleBSDF draws it
+            var carried: float3 = float3(1.0f);
+            var leaves: float;
             if (refracted && thinBrushed(material)) {
                 leaves = leavingChance(facetHeight(random_state, maskingG1(v, n_i, 1.0f, alpha, frame), false),
                     thinMirror(out_dir, n_i), n_i, alpha, frame);
-            } else leaves = glassLeaving(w, random_state, v, out_dir, n_i, alpha, frame, refracted, carried);
-        }
-        if (refracted) {
-            // Refraction
-            var pdf: float = refractPDF(dot(out_dir, ggx_n), pdf_h, w, eta_i, eta_o);
-            if (isThin(material)) pdf = thinPDF(v, out_dir, n_i, alpha, frame, material, w);
-            pdfs[1] = pdf * leaves;
-            var g1: float = 1.0f;
-            if (!bounces && eta_i != eta_o) g1 = maskingG1(out_dir, n_i, -1.0f, alpha, frame);
-            throughputs[1] = refractBSDF(g1, material, w);
-            if (bounces && thinBrushed(material) && thinLayered(material))
-                throughputs[1] *= metalUnder(v, thinMirror(out_dir, n_i), n_i, n, coldCopy(material));
-            if (thinRound(material)) throughputs[1] = thinThroughput(v, out_dir, n_i, alpha, frame, material, w, pdfs[1]);
-        } else {
-            // Reflection at out_dir's reflective half vector
-            pdfs[2] = reflectPDF(pdf_h, w) * leaves;
-            var g1: float = 1.0f;
-            if (!bounces) g1 = maskingG1(out_dir, n_i, 1.0f, alpha, frame);
-            throughputs[2] = reflectBSDF(g1, w) * carried;
-            if (bounces) throughputs[2] += brushedLayered(v, out_dir, n_i, n, w, material);
-        }
-        // Exterior sheen over rough thick glass when leaving into air (matches sampleToward's sheen exit)
-        if (bounces && sheen_profile.on && !isThin(material) && material.transmission > 0.0f && eta_i != eta_o && refracted == behind) {
-            let sp: SheenProfile = sheenProfile(out_dir, select(n_i, negate(n_i), behind), material);
-            var pass: float3;
-            let p_back: float = sheenPick(material.sheen, sp.albedo, pass);
-            if (refracted) {
-                pdfs[1] *= 1.0f - p_back;
-                throughputs[1] = select(float3(0.0f), throughputs[1] * pass / max(1.0f - p_back, LEAST_NORMAL), p_back < 1.0f);
             } else {
-                let onward_glass: float3 = w.onward - w.brushed;
-                let p_gb: float = p_back * min(rgb_to_greyscale(onward_glass) / max(rgb_to_greyscale(w.F), LEAST_NORMAL), 1.0f);
-                pdfs[2] *= 1.0f - p_gb;
-                throughputs[2] = select(float3(0.0f), (throughputs[2] - onward_glass * ((1.0f - pass) / w.p_reflect))
-                    / max(1.0f - p_gb, LEAST_NORMAL), p_gb < 1.0f);
+                leaves = glassLeaving(w, random_state, v, out_dir, n_i, alpha, frame, refracted, carried);
+            }
+            pdfs[1] *= leaves;
+            pdfs[2] *= leaves;
+            if (w.p_refract > 0.0f) throughputs[1] = refractBSDF(1.0f, material, w);
+            if (refracted && w.p_refract > 0.0f && thinBrushed(material) && thinLayered(material))
+                throughputs[1] *= metalUnder(v, thinMirror(out_dir, n_i), n_i, n, coldCopy(material));
+            throughputs[2] = reflectBSDF(1.0f, w) * carried;
+            if (!refracted && w.p_reflect > 0.0f && metalLayered(material, w.gloss < 0.0f))
+                throughputs[2] += w.brushed * ((metalUnder(v, out_dir, n_i, n, coldCopy(material)) - 1.0f) / w.p_reflect);
+            // Exterior sheen over rough thick glass when leaving into air (matches sampleToward's sheen exit)
+            if (sheen_profile.on && !isThin(material) && material.transmission > 0.0f && eta_i != eta_o && refracted == behind) {
+                let sp: SheenProfile = sheenProfile(out_dir, select(n_i, negate(n_i), behind), material);
+                var pass: float3;
+                let p_back: float = sheenPick(material.sheen, sp.albedo, pass);
+                if (refracted) {
+                    pdfs[1] *= 1.0f - p_back;
+                    throughputs[1] = select(float3(0.0f), throughputs[1] * pass / max(1.0f - p_back, LEAST_NORMAL), p_back < 1.0f);
+                } else if (w.p_reflect > 0.0f) {
+                    let onward_glass: float3 = w.onward - w.brushed;
+                    let p_gb: float = p_back * min(rgb_to_greyscale(onward_glass) / max(rgb_to_greyscale(w.F), LEAST_NORMAL), 1.0f);
+                    pdfs[2] *= 1.0f - p_gb;
+                    throughputs[2] = select(float3(0.0f), (throughputs[2] - onward_glass * ((1.0f - pass) / w.p_reflect))
+                        / max(1.0f - p_gb, LEAST_NORMAL), p_gb < 1.0f);
+                }
             }
         }
     }
@@ -820,7 +826,7 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
     }
 #ifdef FK_TOON
     // Toon
-    if (!refracted && isToon(material) && w.p_toon > 0.0f) {
+    if (toon_on && w.p_toon > 0.0f) {
         let profile: ToonProfile = toonProfile(v, n_i, material);
         pdfs[4] = toonPDF(out_dir, n_i, profile, w);
         throughputs[4] = toonBSDF(out_dir, n_i, profile, w);
@@ -2442,12 +2448,8 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
 #endif
     // The VNDF's density of ggx_n, the refraction's and the reflection's
     let pdf_h: float = vndfPDF(v, ggx_n, n_i, n_i_dot_v, alpha, frame, w.v_dot_h);
-    let refracts: bool = u - toon_share < w.p_diffuse + w.p_refract;
-    var sampled: SampleBSDF;
-    // Refractive case, otherwise assume reflective case.
-    if (refracts) sampled = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
-    else sampled = reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
     // Rough glass and stretched metals, whose light another facet may stop
+    let refracts: bool = u - toon_share < w.p_diffuse + w.p_refract;
     if (bouncesOn(material, eta_i, eta_o) && (!refracts || eta_i != eta_o || thinBrushed(material))) {
         if (refracts && thinBrushed(material)) {
             let r_dir: float3 = normalize(reflect(in_dir, ggx_n));
@@ -2479,6 +2481,9 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
             toward.lit = up_to.lit;
             return out_s;
         }
+        var sampled: SampleBSDF;
+        if (refracts) sampled = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+        else sampled = reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
         var carried: float3;
         let leaves: float = glassLeaving(w, random_init, v, sampled.unit_direction, n_i, alpha, frame, refracts, carried);
         let random_g: Random = pcg(stream(random_state, STREAM_FACETS));
@@ -2491,7 +2496,9 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
         sampled.throughput = select(select(w.F * carried, onward, stopped) / w.p_reflect, refractBSDF(1.0f, material, w),
             refracts);
         if (!stopped) {
-            if (!refracts) sampled.throughput += brushedLayered(v, sampled.unit_direction, n_i, n, w, material);
+            if (!refracts && metalLayered(material, w.gloss < 0.0f))
+                sampled.throughput += w.brushed
+                    * ((metalUnder(v, sampled.unit_direction, n_i, n, coldCopy(material)) - 1.0f) / w.p_reflect);
             // Exterior sheen over rough thick glass when leaving into air: exit or scatter back down into bounceOn
             if (sheen_profile.on && !isThin(material) && material.transmission > 0.0f && eta_i != eta_o && refracts == behind) {
                 let n_air: float3 = select(n_i, negate(n_i), behind);
@@ -2519,21 +2526,27 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
         }
         return bounceOn<false>(sampled, height, random_g, n_i, alpha, frame, coldCopy(material), eta_i, eta_o, toward);
     }
-    if (refracts && thinRound(material)) {
-        let pick_t: Random = pcg(stream(random_state, STREAM_FACETS + 4u));
-        var dir: float3 = w.refracted;
-        if (pick_t.value < thinCosShare(material.roughness, n_i_dot_v)) {
-            let r1: Random = pcg(pick_t.state);
-            let r2: Random = pcg(r1.state);
-            let c: float3 = sampleCosWeightedHemisphere(r1.value, r2.value);
-            dir = tangentToWorld(float3(c.x, -c.y, c.z), n_i);
+    // Refractive case
+    if (u - toon_share < w.p_diffuse + w.p_refract) {
+        if (thinRound(material)) {
+            let pick_t: Random = pcg(stream(random_state, STREAM_FACETS + 4u));
+            var dir: float3 = w.refracted;
+            if (pick_t.value < thinCosShare(material.roughness, n_i_dot_v)) {
+                let r1: Random = pcg(pick_t.state);
+                let r2: Random = pcg(r1.state);
+                let c: float3 = sampleCosWeightedHemisphere(r1.value, r2.value);
+                dir = tangentToWorld(float3(c.x, -c.y, c.z), n_i);
+            }
+            let pdf: float = thinPDF(v, dir, n_i, alpha, frame, material, w);
+            return SampleBSDF(dir, thinThroughput(v, dir, n_i, alpha, frame, material, w, pdf),
+                random_state, true, LOBE_REFRACT, pdf);
         }
-        let pdf: float = thinPDF(v, dir, n_i, alpha, frame, material, w);
-        return SampleBSDF(dir, thinThroughput(v, dir, n_i, alpha, frame, material, w, pdf),
-            random_state, true, LOBE_REFRACT, pdf);
+        var sampled: SampleBSDF = refractSample(ggx_n, n_i, alpha, frame, material, w, pdf_h, eta_i, eta_o, random_state);
+        if (isThin(material)) sampled.pdf = thinPDF(v, sampled.unit_direction, n_i, alpha, frame, material, w);
+        return sampled;
     }
-    if (refracts && isThin(material)) sampled.pdf = thinPDF(v, sampled.unit_direction, n_i, alpha, frame, material, w);
-    return sampled;
+    // Otherwise assume reflective case.
+    return reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
 }
 
 // Rough glass and stretched metals: a bounce that another facet stops bounces on there, not lost: Smith's microsurface
