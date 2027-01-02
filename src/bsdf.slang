@@ -803,19 +803,13 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
                 throughputs[2] += w.brushed * ((metalUnder(v, out_dir, n_i, n, coldCopy(material)) - 1.0f) / w.p_reflect);
             // Exterior sheen over rough thick glass when leaving into air (matches sampleToward's sheen exit)
             if (sheen_profile.on && !isThin(material) && material.transmission > 0.0f && eta_i != eta_o && refracted == behind) {
-                let sp: SheenProfile = sheenProfile(out_dir, select(n_i, negate(n_i), behind), material);
-                var pass: float3;
-                let p_back: float = sheenPick(material.sheen, sp.albedo, pass);
-                if (refracted) {
-                    pdfs[1] *= 1.0f - p_back;
-                    throughputs[1] = select(float3(0.0f), throughputs[1] * pass / max(1.0f - p_back, LEAST_NORMAL), p_back < 1.0f);
-                } else if (w.p_reflect > 0.0f) {
-                    let onward_glass: float3 = w.onward - w.brushed;
-                    let p_gb: float = p_back * min(rgb_to_greyscale(onward_glass) / max(rgb_to_greyscale(w.F), LEAST_NORMAL), 1.0f);
-                    pdfs[2] *= 1.0f - p_gb;
-                    throughputs[2] = select(float3(0.0f), (throughputs[2] - onward_glass * ((1.0f - pass) / w.p_reflect))
-                        / max(1.0f - p_gb, LEAST_NORMAL), p_gb < 1.0f);
-                }
+                let r: float4 = sheenExitLobe(dot(select(n_i, negate(n_i), behind), out_dir), sheen_profile.row,
+                    material.sheen, select(throughputs[2], throughputs[1], refracted), select(pdfs[2], pdfs[1], refracted),
+                    w.onward - w.brushed, w.F, w.p_reflect, refracted);
+                throughputs[1] = select(throughputs[1], r.xyz, refracted);
+                pdfs[1] = select(pdfs[1], r.w, refracted);
+                throughputs[2] = select(r.xyz, throughputs[2], refracted);
+                pdfs[2] = select(r.w, pdfs[2], refracted);
             }
         }
     }
@@ -997,6 +991,32 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
         float3(0.0f), float3(1.0f));
 }
 
+struct LayeredTerms {
+    float3 again;
+    float3 F_gloss;
+    float3 F_clear;
+    float3 T_clear;
+}
+[noinline] func sheenLayerTerms(F_d: float3, G1_l: float, over: float3, behind: bool, rough_glass: bool,
+    transmission: float, albedo: float3) -> LayeredTerms {
+    var again: float3 = float3(1.0f);
+    if (!behind) again = layerAgain(F_d * G1_l, over);
+    var F_clear: float3 = F_d;
+    var T_clear: float3 = 1.0f - F_d;
+    if (!rough_glass && transmission > 0.0f) {
+        let clear: float3 = layerAgain(F_d, over);
+        let t0: float3 = 1.0f - F_d;
+        T_clear = t0 * select(float3(1.0f), over, behind) * clear;
+        F_clear = select(F_d * over * clear,
+            F_d + t0 * t0 * saturate(1.0f - over) * clear * albedo, behind);
+    }
+    let F_gloss: float3 = mix(F_d * select(over * again, float3(1.0f), behind), F_clear, transmission);
+    return LayeredTerms(again, F_gloss, F_clear, T_clear);
+}
+[noinline] func sheenRoughGlass(material: Material, eta_i: float, eta_o: float) -> bool {
+    return bouncesOn(material, eta_i, eta_o) && !isThin(material);
+}
+
 // The lobes' weights and shares of one half vector's terms, over lobeWeights' terms free of it
 [ForceInline] func facetWeights(half: HalfTerms, layered: bool, behind: bool, rough_glass: bool, material: Material,
     scale: float3, sheen_component: float, toon_component: float, rebound: float3, sheen: float3, toon: float3,
@@ -1008,15 +1028,9 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
     var F_clear: float3 = half.F_dielectric;
     var T_clear: float3 = 1.0f - half.F_dielectric;
     if (layered) {
-        if (!behind) again = layerAgain(half.F_dielectric * half.G1_l, half.over);
-        if (!rough_glass && material.transmission > 0.0f) {
-            let clear: float3 = layerAgain(half.F_dielectric, half.over);
-            let t0: float3 = 1.0f - half.F_dielectric;
-            T_clear = t0 * select(float3(1.0f), half.over, behind) * clear;
-            F_clear = select(half.F_dielectric * half.over * clear,
-                half.F_dielectric + t0 * t0 * saturate(1.0f - half.over) * clear * material.albedo, behind);
-        }
-        F_gloss = mix(F_gloss * select(half.over * again, float3(1.0f), behind), F_clear, material.transmission);
+        let lt: LayeredTerms = sheenLayerTerms(half.F_dielectric, half.G1_l, half.over, behind, rough_glass,
+            material.transmission, material.albedo);
+        again = lt.again; F_gloss = lt.F_gloss; F_clear = lt.F_clear; T_clear = lt.T_clear;
     }
     let F: float3 = mix(F_gloss, F_metal * lit, material.metallic) * scale;
     let brushed: float3 = select(0.0f, material.metallic, brushedMetal(material)) * F_metal * scale;
@@ -1141,7 +1155,30 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
 [ForceInline] func sheenPass(mu: float, HELD row: SheenRow, HELD_MAT material: Material) -> float3 {
     return saturate(1.0f - max(material.sheen, float3(0.0f)) * sheenAlbedo(mu, row));
 }
-func sheenExitPass(mu: float, row: SheenRow, material: Material) -> float3 { return sheenPass(mu, row, material); }
+[noinline] func sheenExitPass(mu: float, row: SheenRow, sheen: float3) -> float3 {
+    return saturate(1.0f - max(sheen, float3(0.0f)) * sheenAlbedo(mu, row));
+}
+[noinline] func sheenExitLobe(mu: float, row: SheenRow, sheen: float3, throughput: float3, pdf: float,
+    onward_glass: float3, F: float3, p_reflect: float, refracted: bool) -> float4 {
+    var pass: float3;
+    let p_back: float = sheenPick(sheen, sheenAlbedo(mu, row), pass);
+    if (refracted) {
+        return float4(select(float3(0.0f), throughput * pass / max(1.0f - p_back, LEAST_NORMAL), p_back < 1.0f),
+            pdf * (1.0f - p_back));
+    }
+    if (p_reflect > 0.0f) {
+        let p_gb: float = p_back * min(rgb_to_greyscale(onward_glass) / max(rgb_to_greyscale(F), LEAST_NORMAL), 1.0f);
+        return float4(select(float3(0.0f), (throughput - onward_glass * ((1.0f - pass) / p_reflect))
+            / max(1.0f - p_gb, LEAST_NORMAL), p_gb < 1.0f), pdf * (1.0f - p_gb));
+    }
+    return float4(throughput, pdf);
+}
+[noinline] func sheenExitAtten(dir: float3, n_air: float3, material: Material) -> float4 {
+    let sp: SheenProfile = sheenProfile(dir, n_air, material);
+    var pass: float3;
+    let exit_p: float = max(1.0f - sheenPick(material.sheen, sp.albedo, pass), 0.0f);
+    return float4(pass, exit_p);
+}
 [ForceInline] func sheenPick(sheen: float3, albedo: float, out pass: float3) -> float {
     let s: float3 = max(sheen, float3(0.0f));
     pass = saturate(1.0f - s * albedo);
@@ -1660,7 +1697,8 @@ func metalResidual(s: float, a_n: float4, K: float4x4) -> float4 {
     // => integral BSDF * n_dot_l dl = material.sheen * albedo, scale = 1 - material.sheen * albedo (exterior side only on thick glass)
     let layered: bool = sheen_profile.on;
     let sheen_behind: bool = behind && eta_i != eta_o;
-    let rough_glass: bool = BOUNCE && bouncesOn(material, eta_i, eta_o) && !isThin(material);
+    var rough_glass: bool = false;
+    if (BOUNCE && layered) rough_glass = sheenRoughGlass(coldCopy(material), eta_i, eta_o);
     var scale: float3 = float3(1.0f);
     var sheen_component: float = 0.0f;
     var sheen: float3 = float3(0.0f);
@@ -1701,7 +1739,7 @@ func metalResidual(s: float, a_n: float4, K: float4x4) -> float4 {
         var ht: HalfTerms = halfTerms(in_dir, v, n_i, half_v, frame, material, eta_i, eta_o, f0, eta_level,
             select(over, float3(1.0f), behind), layered);
         if (layered && sheen_behind && !rough_glass && length(ht.refracted) > 0.0f)
-            ht.over = sheenExitPass(max(-dot(n_i, ht.refracted), 0.0f), sheen_profile.row, coldCopy(material));
+            ht.over = sheenExitPass(max(-dot(n_i, ht.refracted), 0.0f), sheen_profile.row, material.sheen);
         var lit: float3 = float3(1.0f);
         if (under) lit = metalUnder(v, reflect(in_dir, half_v), n_i, n_i, coldCopy(material));
         var F_metal: float3 = float3(0.0f);
@@ -2374,9 +2412,15 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 }
 
 // Exterior sheen on a rough thick-glass ray leaving into air along ray.unit_direction (normal n_air):
-// returns true if scattered back down into the glass microsurface (ray updated to downward bounce), else attenuates exit
-func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_s: Random, glass_frac: float,
-    onward_glass: float3, p_reflect: float, refracts: bool, first: bool, out next_g: Random) -> bool {
+// back=true if scattered back down into the glass microsurface (ray updated to downward bounce), else attenuates exit
+struct SheenExit {
+    SampleBSDF ray;
+    Random next_g;
+    bool back;
+}
+[noinline] func sheenGlassExit(ray_in: SampleBSDF, n_air: float3, material: Material, r_s: Random, glass_frac: float,
+    onward_glass: float3, p_reflect: float, refracts: bool, first: bool) -> SheenExit {
+    var ray: SampleBSDF = ray_in;
     let sp: SheenProfile = sheenProfile(ray.unit_direction, n_air, material);
     let s: float3 = max(material.sheen, float3(0.0f));
     var pass: float3;
@@ -2388,14 +2432,13 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
         var sw: Weights = {}; sw.sheen = s * sp.most; sw.p_sheen_velvet = max(p_back, LEAST_NORMAL);
         let base_t: float3 = select(ray.throughput, onward_glass / max(glass_frac * p_reflect, LEAST_NORMAL), first && !refracts);
         ray.throughput = base_t * sheenVelvetBSDF(s_dir, ray.unit_direction, normalize(s_dir + ray.unit_direction), n_air, material, sw);
-        ray.unit_direction = negate(s_dir); ray.pdf = -LEAST_NORMAL; next_g = pcg(u2.state);
-        return true;
+        ray.unit_direction = negate(s_dir); ray.pdf = -LEAST_NORMAL;
+        return SheenExit(ray, pcg(u2.state), true);
     }
     ray.pdf *= 1.0f - p_gb;
     ray.throughput = select(ray.throughput * pass / max(1.0f - p_back, LEAST_NORMAL),
         (ray.throughput - onward_glass * ((1.0f - pass) / max(p_reflect, LEAST_NORMAL))) / max(1.0f - p_gb, LEAST_NORMAL), first && !refracts);
-    next_g = r_s;
-    return false;
+    return SheenExit(ray, r_s, false);
 }
 
 // SampleBSDF takes in incoming direction, surface normal, material and random state and returns an outgoing direction with throughput according to the BSDF for global illumination
@@ -2506,11 +2549,12 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
                 let n_air: float3 = select(n_i, negate(n_i), behind);
                 let onward_glass: float3 = w.onward - w.brushed;
                 let glass_frac: float = select(min(rgb_to_greyscale(onward_glass) / max(rgb_to_greyscale(w.F), LEAST_NORMAL), 1.0f), 1.0f, refracts);
-                var next_g: Random;
-                if (sheenGlassExit(sampled, n_air, coldCopy(material), pcg(stream(random_state, STREAM_FACETS + 5u)),
-                        glass_frac, onward_glass, w.p_reflect, refracts, true, next_g)) {
+                let se: SheenExit = sheenGlassExit(sampled, n_air, coldCopy(material), pcg(stream(random_state, STREAM_FACETS + 5u)),
+                    glass_frac, onward_glass, w.p_reflect, refracts, true);
+                sampled = se.ray;
+                if (se.back) {
                     sampled.refracted = behind;
-                    random_g = next_g;
+                    random_g = se.next_g;
                     metal = false;
                     sheen_back = true;
                 }
@@ -2519,17 +2563,21 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
         } else {
             height = facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), refracts);
         }
+        var b_toward: Toward = toward;
         if (metal) {
             // What layers pass of it where it leaves, and of what it sends the light sample
-            let before: float3 = toward.lit;
-            sampled = bounceOn<true>(sampled, height, random_g, n_i, alpha, frame, coldCopy(material), eta_i, eta_o, toward);
+            let before: float3 = b_toward.lit;
+            sampled = bounceOn<true>(sampled, height, random_g, n_i, alpha, frame, coldCopy(material), eta_i, eta_o, b_toward);
             if (metalLayered(material, w.gloss < 0.0f)) {
                 sampled.throughput *= metalUnder(v, sampled.unit_direction, n_i, n, coldCopy(material));
-                if (toward.density > 0.0f) toward.lit = before + (toward.lit - before) * metalUnder(v, toward.l, n_i, n, coldCopy(material));
+                if (b_toward.density > 0.0f) b_toward.lit = before + (b_toward.lit - before) * metalUnder(v, b_toward.l, n_i, n, coldCopy(material));
             }
+            toward = b_toward;
             return sampled;
         }
-        return bounceOn<false>(sampled, height, random_g, n_i, alpha, frame, coldCopy(material), eta_i, eta_o, toward);
+        sampled = bounceOn<false>(sampled, height, random_g, n_i, alpha, frame, coldCopy(material), eta_i, eta_o, b_toward);
+        toward = b_toward;
+        return sampled;
     }
     // Refractive case
     if (u - toon_share < w.p_diffuse + w.p_refract) {
@@ -2666,10 +2714,9 @@ struct Toward {
         if (bounce > 0u && random_g.value < chance) {
             ray.pdf = min(ray.pdf * chance, -LEAST_NORMAL);
             if (sheened && in_air) {
-                var next_g: Random;
-                if (sheenGlassExit(ray, n, material, pcg(random_g.state), 1.0f, float3(0.0f), 1.0f, true, false, next_g)) {
-                    height = 1.0f; random_g = next_g; continue;
-                }
+                let se: SheenExit = sheenGlassExit(ray, n, material, pcg(random_g.state), 1.0f, float3(0.0f), 1.0f, true, false);
+                ray = se.ray;
+                if (se.back) { height = 1.0f; random_g = se.next_g; continue; }
                 ray.pdf = min(ray.pdf, -LEAST_NORMAL);
             }
             ray.lobe = select(LOBE_REFLECT, LOBE_REFRACT, ray.refracted);
@@ -2686,14 +2733,11 @@ struct Toward {
                 let F: float3 = facetFresnel<METAL>(material, half, beyond);
                 let pdf: float = facetPDF(v, h, toward.l, n, alpha, frame, eta_a, eta_b)
                     * leavingChance(select(height, 1.0f - height, beyond), toward.l, select(n, negate(n), beyond), alpha, frame);
-                var pass_l: float3 = float3(1.0f);
-                var exit_p: float = 1.0f;
-                if (sheened && (in_air != beyond)) {
-                    let sp_l: SheenProfile = sheenProfile(toward.l, select(n, negate(n), beyond), material);
-                    exit_p = max(1.0f - sheenPick(material.sheen, sp_l.albedo, pass_l), 0.0f);
-                }
-                let ratio: float = select(0.0f, pdf * exit_p * select(rgb_to_greyscale(F), 1.0f, METAL) / toward.density, toward.competing);
-                toward.lit += ray.throughput * F * select(float3(1.0f), sqrt(material.albedo), beyond) * pass_l
+                var exit_atten: float4 = float4(1.0f);
+                if (sheened && (in_air != beyond))
+                    exit_atten = sheenExitAtten(toward.l, select(n, negate(n), beyond), material);
+                let ratio: float = select(0.0f, pdf * exit_atten.w * select(rgb_to_greyscale(F), 1.0f, METAL) / toward.density, toward.competing);
+                toward.lit += ray.throughput * F * select(float3(1.0f), sqrt(material.albedo), beyond) * exit_atten.xyz
                     * (pdf / select(1.0f + ratio * ratio, toward.density * (1.0f + ratio), toward.sky));
             }
         }
