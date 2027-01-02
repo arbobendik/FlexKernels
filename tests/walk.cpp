@@ -264,16 +264,34 @@ SampleBSDF HookScene_sampleHair_0(V hair, V albedo, V tint, V in_dir, uint32_t s
     sampled.random_state = v.state;
     return sampled;
 }
-Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V, uint32_t, float) {
+// Sun: irradiance 1 along -x, a delta light 1e4 along +x of intensity 1e8
+static bool sun = false; static const V SUN(1e4f, 0, 0); static V sun_pos = SUN; static float sun_intensity = 1e8f;
+static bool delta_custom = false;
+static V delta_spot_axis(0, 0, -1), delta_custom_rgb(0, 0, 0);
+static float delta_spot_cos = -1.0f;
+static long delta_lsa_calls = 0, delta_lsa_bad = 0;
+Surface HookScene_lightSurfaceAt_0(Hit hit, V point, uint32_t state, V dir, uint32_t, float length) {
+    if (delta_custom) {
+        delta_lsa_calls++;
+        const float dlen = sqrtf(dotv(dir, dir)), poff = sqrtf(dotv(point - lamp_pos, point - lamp_pos));
+        delta_lsa_bad += !hit.is_point_light || fabsf(dlen - 1.0f) > 1e-4f || !(length > 0)
+            || (lamp_radius == 0 && poff > 1e-5f);
+        Surface lamp = {};
+        if (dotv(scaled(dir, -1), delta_spot_axis) >= delta_spot_cos) lamp.material.emissive = delta_custom_rgb;
+        return lamp;
+    }
     if (lamp_sampled) {
         Surface lamp = {};
         lamp.material.emissive = scaled(ONE, lamp_glow);
         return lamp;
     }
+    if (hit.is_point_light) {
+        Surface lamp = {};
+        lamp.material.emissive = scaled(ONE, sun_intensity);
+        return lamp;
+    }
     return sceneSurfaceAt(hit, point, state);
 }
-// Sun: irradiance 1 along -x, a delta light 1e4 along +x of intensity 1e8
-static bool sun = false; static const V SUN(1e4f, 0, 0); static V sun_pos = SUN; static float sun_intensity = 1e8f;
 static int light_reads = 0;
 Vector<uint32_t, 4> HookScene_lightNode_0(uint32_t) {
     if (mesh_light != 0xFFFFFFFFu) return Vector<uint32_t, 4>(1, MESH_INST, mesh_light, 0);
@@ -290,6 +308,7 @@ uint32_t HookScene_lightSlot_0(Hit hit) {
 static bool slot_leaf = false;
 bool HookScene_slotLeaf_0(uint32_t, uint32_t, Vector<uint32_t, 4>) { return !tree_empty && (slot_leaf || lamp_sampled || mesh_light != 0xFFFFFFFFu); }
 Light HookScene_light_0(uint32_t) {
+    if (delta_custom) return Light{lamp_pos, 0, ZERO, 0, lamp_radius};
     return lamp_sampled ? Light{lamp_pos, 0, ONE, 1, lamp_radius} : Light{sun_pos, 0, ONE, sun_intensity, 0};
 }
 static Matrix<float, 3, 3> triMat(const V v[3]) { return Matrix<float, 3, 3>(v[0].x, v[0].y, v[0].z, v[1].x, v[1].y, v[1].z, v[2].x, v[2].y, v[2].z); }
@@ -1045,7 +1064,7 @@ static void hiddenKinds(int& failed) {
         // a grey ball, a mirror and rough metal, fog, and skin, diffuse by its kind but for its face's reflection, left out
         // where it has one. The light of a lamp hidden from glossy rays is the open lamp's
         for (const float radius : {2.0f, 0.2f, 0.0f}) {  // Of no size, no ray meets it, nor does a mirror
-            lamp_radius = radius, lamp_glow = 25 / (radius * radius);
+            lamp_radius = radius, lamp_glow = radius > 0 ? 25 / (radius * radius) : 25.0f;
             printf("  radius %.2f\n", radius);
             for (int body = 0; body < (bounces > 0 ? 7 : 3); body++) {
                 const char* names[] = {"  matte", "  mirror", "  rough metal", "  fog", "  skin", "  skin, smooth face",
@@ -2825,6 +2844,91 @@ static void scaledReconnection(int& failed) {
 
 // Translucent diffuse reflection vs diffuse transmission report distinct lobes (0 vs 7) across surfaceAtPath,
 // env_map_sample (escape and sky NEE), calculatePointLightContrib, and ReSTIR replay
+static void deltaPointLamp(int& failed) {
+    // FCPT #418 Option A: exact delta point/spot when variance == 0, calling lightSurfaceAt even with zeroed FKLight,
+    // razor 1-pixel shadow edge, invisible in camera/mirrors, SMS caustic with lightSurfaceAt, radius > 0 unchanged
+    const Medium none = {ZERO, ZERO};
+    const auto kept = std::make_tuple(scene, mesh, mesh_lo, mesh_hi, mesh_mat, camera_fog, world, sky, cdf, sun,
+        lamp_pos, lamp_radius, lamp_glow, lamp_sampled, lamp_soft, bounces, manifold_on, summing, resampled);
+    camera_fog = world = none; sky = 0; cdf = sun = lamp_soft = manifold_on = resampled = false;
+    summing = lamp_sampled = delta_custom = true; bounces = 1;
+    auto addQuad = [](V p00, V p10, V p11, V p01, V n) {
+        mesh.push_back({{p00, p10, p11}, {n, n, n}}); mesh.push_back({{p00, p11, p01}, {n, n, n}});
+        for (const V p : {p00, p10, p11, p01}) for (int a = 0; a < 3; a++)
+            mesh_lo[a] = fminf(mesh_lo[a], p[a] - 1e-4f), mesh_hi[a] = fmaxf(mesh_hi[a], p[a] + 1e-4f);
+    };
+    auto evalRay = [](V cam, V dir, int N, V& mean) {
+        const Hit h = HookScene_traverseInstanceBVH_0(Ray{cam, dir}, true, 1e30f, true, NO_HIT, true);
+        const Domain dom = {cam, cam + scaled(dir, h.distance), h};
+        double s[3] = {};
+        for (int i = 0; i < N; i++) {
+            Reservoir path = {}; path.seed = hash(7 * uint32_t(i) + 19), path.path = stratumOf(i);
+            Selection sel = {}; sel.random_state = hash(7 * uint32_t(i) + 23); sel.sums = true;
+            walk_hook(dom, path, false, 1, &sel);
+            for (int c = 0; c < 3; c++) s[c] += sel.color[c];
+        }
+        mean = V(float(s[0] / N), float(s[1] / N), float(s[2] / N));
+    };
+    // 1. Sharp shadow edge: floor z=0, knife-edge occluder at z=1 covering x>=0, delta lamp at (0,0,2) with zeroed FKLight
+    scene = {}; mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+    mesh_mat = lambert(0.8f, 0);
+    addQuad(V(-2, -2, 0), V(2, -2, 0), V(2, 2, 0), V(-2, 2, 0), V(0, 0, 1));
+    addQuad(V(0, -2, 1), V(2, -2, 1), V(2, 2, 1), V(0, 2, 1), V(0, 0, 1));
+    lamp_pos = V(0, 0, 2); lamp_radius = 0; delta_spot_axis = V(0, 0, -1); delta_spot_cos = -1.0f;
+    delta_custom_rgb = V(12.0f, 6.0f, 3.0f); delta_lsa_calls = delta_lsa_bad = 0;
+    V lit_c, shd_c;
+    evalRay(V(-1e-3f, 0, 0.5f), V(0, 0, -1), 32, lit_c);
+    evalRay(V(1e-3f, 0, 0.5f), V(0, 0, -1), 32, shd_c);
+    const float d2 = 4.0f + 1e-6f, cos_l = 2.0f / sqrtf(d2), f_ref = (0.8f / 3.14159265f) * cos_l / d2;
+    const bool sharp_ok = delta_lsa_calls > 0 && delta_lsa_bad == 0
+        && fabsf(lit_c.x - 12.0f * f_ref) < 2e-3f && fabsf(lit_c.y - 6.0f * f_ref) < 2e-3f
+        && fabsf(lit_c.z - 3.0f * f_ref) < 2e-3f && shd_c.x == 0.0f && shd_c.y == 0.0f && shd_c.z == 0.0f;
+    failed += !sharp_ok;
+    printf("delta point sharp edge + lightSurfaceAt: lit=(%.4f,%.4f,%.4f) ref=(%.4f,%.4f,%.4f) shd=%.5f calls=%ld bad=%ld%s\n",
+        lit_c.x, lit_c.y, lit_c.z, 12 * f_ref, 6 * f_ref, 3 * f_ref, shd_c.x, delta_lsa_calls, delta_lsa_bad, sharp_ok ? "" : "  FAILED");
+    // 2. Spot cone via lightSurfaceAt at radius=0 (inside cone lit, outside cone 0)
+    mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+    addQuad(V(-4, -4, 0), V(4, -4, 0), V(4, 4, 0), V(-4, 4, 0), V(0, 0, 1));
+    delta_spot_cos = 0.85f; delta_lsa_calls = delta_lsa_bad = 0;
+    V in_c, out_c;
+    evalRay(V(0.5f, 0, 0.5f), V(0, 0, -1), 16, in_c);   // cos = 2/sqrt(4.25) = 0.970 >= 0.85
+    evalRay(V(1.6f, 0, 0.5f), V(0, 0, -1), 16, out_c);  // cos = 2/sqrt(6.56) = 0.781 < 0.85
+    const float in_ref = (0.8f / 3.14159265f) * (2.0f / sqrtf(4.25f)) / 4.25f;
+    const bool spot_ok = delta_lsa_calls > 0 && delta_lsa_bad == 0
+        && fabsf(in_c.x - 12.0f * in_ref) < 2e-3f && out_c.x == 0.0f && out_c.y == 0.0f && out_c.z == 0.0f;
+    failed += !spot_ok;
+    printf("delta spot cone lightSurfaceAt: in=%.4f ref=%.4f out=%.5f%s\n", in_c.x, 12 * in_ref, out_c.x, spot_ok ? "" : "  FAILED");
+    // 3. Zero-radius invisible to exact dead-center rayLight; positive radius still hits
+    const Light dl = {V(0, 0, 2), 0, ZERO, 0, 0}, fl = {V(0, 0, 2), 0, ZERO, 0, 0.05f};
+    const Ray aim_c = {V(0, 0, 0), V(0, 0, 1)};
+    const float t_delta = rayLight(dl, Vector<float, 4>(0, 0, 0, 0), Vector<float, 4>(0, 0, 0, 0), aim_c, 1e9f, 0);
+    const float t_finite = rayLight(fl, Vector<float, 4>(0, 0, 0, 0), Vector<float, 4>(0, 0, 0, 0), aim_c, 1e9f, 0);
+    const bool ray_ok = t_delta >= 1e9f && fabsf(t_finite - 1.95f) < 1e-4f;
+    failed += !ray_ok;
+    printf("rayLight delta miss vs finite hit: t_delta=%g t_finite=%.4f%s\n", t_delta, t_finite, ray_ok ? "" : "  FAILED");
+    // 4. SMS caustic through flat glass slab from delta spot lamp with zeroed FKLight (inside vs outside cone)
+    mesh.clear(); mesh_lo = V(1e9f, 1e9f, 1e9f); mesh_hi = V(-1e9f, -1e9f, -1e9f);
+    mesh_mat = dielectric(1.5f); scene = {{V(0, 0, -0.01f), 0.01f, false, lambert(0.8f, 0), 1, false, none}};
+    addQuad(V(-1, -1, 0.12f), V(1, -1, 0.12f), V(1, 1, 0.12f), V(-1, 1, 0.12f), V(0, 0, -1));
+    addQuad(V(-1, -1, 0.125f), V(-1, 1, 0.125f), V(1, 1, 0.125f), V(1, -1, 0.125f), V(0, 0, 1));
+    lamp_pos = V(0, 0, 0.7f); lamp_radius = 0; bounces = 2; manifold_on = true;
+    delta_spot_axis = V(0, 0, -1); delta_spot_cos = 0.9f; delta_custom_rgb = V(10.0f, 5.0f, 2.5f);
+    delta_lsa_calls = delta_lsa_bad = 0;
+    V sms_in, sms_out;
+    evalRay(V(0, 0, 0.05f), V(0, 0, -1), 1 << 12, sms_in);
+    delta_spot_axis = V(1, 0, 0); // Aim cone away from floor: SMS must get 0 via lightSurfaceAt
+    evalRay(V(0, 0, 0.05f), V(0, 0, -1), 1 << 10, sms_out);
+    const double deff = (0.7 - 0.005) + 0.005 / 1.5, sms_ref = (0.8 / 3.141592653589793) * 0.96 * 0.96 * 10.0 / (deff * deff);
+    const bool sms_ok = delta_lsa_calls > 0 && delta_lsa_bad == 0 && fabsf(sms_in.x - float(sms_ref)) < 0.05f * sms_ref
+        && fabsf(sms_in.y - 0.5f * float(sms_ref)) < 0.05f * sms_ref && sms_out.x == 0.0f;
+    failed += !sms_ok;
+    printf("delta spot SMS lightSurfaceAt: in=(%.4f,%.4f) ref=%.4f out=%.5f bad=%ld%s\n",
+        sms_in.x, sms_in.y, sms_ref, sms_out.x, delta_lsa_bad, sms_ok ? "" : "  FAILED");
+    delta_custom = false;
+    std::tie(scene, mesh, mesh_lo, mesh_hi, mesh_mat, camera_fog, world, sky, cdf, sun,
+        lamp_pos, lamp_radius, lamp_glow, lamp_sampled, lamp_soft, bounces, manifold_on, summing, resampled) = kept;
+}
+
 static void translucentLobes(int& failed) {
     Material leaf = lambert(0.5f, 0);
     leaf.translucent = scaled(ONE, 0.5f);
@@ -5702,5 +5806,6 @@ int main(int argc, char** argv) {
     coated(failed);
     translucentLobes(failed);
     glossyToonLobes(failed);
+    deltaPointLamp(failed);
     return failed;
 }
