@@ -1088,15 +1088,63 @@ func reliefAhead(m: float3, G: float3, height: float, d: float3) -> float {
     }
     return stops;
 }
-// The chance that a groove shows a view along dir smooth_n, its other side where turned, and, unless whole, lets it leave from
+// The chance that a groove shows a view along dir smooth_n, its other side where turned, and lets it leave from
 // there along d: of above = 1 - s even in [0, min(1, 2 / x)], x smooth_n's share, what reliefStopsAt passes; without one 1, the other side 0
-func reliefLeaving(HELD_SURF surface: Surface, dir: float3, d: float3, turned: bool, whole: bool) -> float {
+func reliefLeaving(HELD_SURF surface: Surface, dir: float3, d: float3, turned: bool) -> float {
     var G: float3; var shown: float;
     if (!reliefShown(surface, dir, G, shown, true)) return select(1.0f, 0.0f, turned);
     let along: float = dot(surface.smooth_n, d) * select(1.0f, -1.0f, dot(surface.smooth_n, G) < 0.0f);
     let ratio: float = dot(G, d) / select(along, LEAST_NORMAL, along == 0.0f); let part: float = max(1.0f, 0.5f * shown);
-    return clamp(select(shown, shown - 1.0f, turned), 0.0f, 1.0f) * select(select(1.0f - clamp((1.0f - ratio) * part, 0.0f, 1.0f),
-        clamp(ratio * part, 0.0f, 1.0f), along >= 0.0f), 1.0f, whole);
+    return clamp(select(shown, shown - 1.0f, turned), 0.0f, 1.0f) * select(1.0f - clamp((1.0f - ratio) * part, 0.0f, 1.0f),
+        clamp(ratio * part, 0.0f, 1.0f), along >= 0.0f);
+}
+// Intersect affine groove height h = A h_0 + B with hitting (leave=false) or leaving (leave=true) the opposite wall
+[ForceInline] func reliefBound(m: float3, G: float3, d: float3, leave: bool, inout lo: float, inout hi: float, inout A: float, inout B: float) -> bool {
+    let md: float = dot(m, d); let toward: float = md - dot(G, d);
+    if (!(toward > 0.0f)) return leave;
+    if (!(md > 0.0f)) { A = 0.0f; B = 0.0f; return !leave; }
+    let alpha: float = md / toward; let bound: float = 1.0f / alpha;
+    if (A != 0.0f) {
+        let cut: float = (bound - B) / A;
+        if ((A > 0.0f) == leave) lo = max(lo, cut); else hi = min(hi, cut);
+    } else if ((B > bound) != leave) return false;
+    if (!leave) { A *= alpha; B *= alpha; }
+    return lo < hi;
+}
+[ForceInline] func reliefBounceF(HELD mat: Material, d: float3, m: float3, eta: float2) -> float3 {
+    return lobeWeights(d, -d, m, facetsAt(d, m, m, mat), m, anisotropicFrame(mat, m), sheenProfile(-d, m, mat), mat, eta.x, eta.y).F;
+}
+// Exact groove probability and Fresnel product for a smooth multi-bounce sequence (pre_R reflections, optional T, post_R reflections)
+func reliefGrooveWeight(HELD_SURF surface: Surface, dir: float3, wo: float3, turned: bool, bounces: uint, refr: bool, ior: float) -> float3 {
+    if (bounces == 0u) return float3(reliefLeaving(surface, dir, wo, turned));
+    var G: float3; var shown: float;
+    if (!reliefShown(surface, dir, G, shown, true)) return float3(0.0f);
+    let p_side: float = clamp(select(shown, shown - 1.0f, turned), 0.0f, 1.0f);
+    if (!(p_side > 0.0f)) return float3(0.0f);
+    let part: float = max(1.0f, 0.5f * shown); var lo: float = 1.0f - 1.0f / part; var hi: float = 1.0f;
+    var A: float = 1.0f; var B: float = 0.0f;
+    let started_in: bool = surface.material.transmission > 0.0f && dot(surface.smooth_n, G) < 0.0f;
+    var m: float3 = select(surface.smooth_n, -surface.smooth_n, started_in);
+    let eta_in: float2 = select(float2(1.0f, ior), float2(ior, 1.0f), started_in);
+    let pre_R: uint = bounces & 3u; let post_R: uint = (bounces >> 2u) & 3u;
+    var d: float3 = dir; var F_prod: float3 = float3(1.0f);
+    for (var k: uint = 0u; k < pre_R; k++) {
+        let cos_i: float = -dot(m, d); if (!(cos_i > 0.0f)) return float3(0.0f);
+        F_prod *= reliefBounceF(surface.material, d, m, eta_in); d += 2.0f * cos_i * m;
+        if (!reliefBound(m, G, d, false, lo, hi, A, B)) return float3(0.0f); m = G - m;
+    }
+    if (refr) {
+        m = -m; G = -G; A = -A; B = 1.0f - B; d = wo; var mw: float3 = select(m, G - m, (post_R & 1u) != 0u);
+        for (var k: uint = 0u; k < post_R; k++) { d -= 2.0f * dot(d, mw) * mw; mw = G - mw; }
+        if (!(dot(m, d) > 0.0f)) return float3(0.0f);
+        for (var k: uint = 0u; k < post_R; k++) {
+            if (!reliefBound(m, G, d, false, lo, hi, A, B)) return float3(0.0f); m = G - m;
+            let cos_r: float = -dot(m, d); if (!(cos_r > 0.0f)) return float3(0.0f);
+            F_prod *= reliefBounceF(surface.material, d, m, eta_in.yx); d += 2.0f * cos_r * m;
+        }
+    } else d = wo;
+    if (!reliefBound(m, G, d, true, lo, hi, A, B)) return float3(0.0f);
+    return F_prod * (p_side * (hi - lo) * part);
 }
 [ForceInline] func reliefTurned(n: float3, g: float3) -> float3 { return 2.0f * dot(n, g) * g - n; }
 [ForceInline] func reliefNormal(HELD surface: Surface) -> float3 { return reliefNormalAt(surface.smooth_n, surfaceRelief(surface)); }
@@ -3116,7 +3164,16 @@ struct ManifoldStep {
     float3 p, dp_du, dp_dv;
     float4 b_prev, b_next;
 }
-struct ManifoldShade { float3 n_s, n_g, n_i, v_p, wo_p, h; float2 eta; float3 smooth_n; } // smooth_n: n_s without its bump
+struct ManifoldShade { float3 n_s, n_g, n_i, v_p, wo_p, h; float2 eta; float3 smooth_n; bool same_geom; } // smooth_n: n_s without its bump
+
+[ForceInline] func reliefReflectDeriv(inout u: float3, inout du: float3, inout dv: float3, inout dl: float3,
+    m: float3, dm_du: float3, dm_dv: float3, dm_dl: float3) {
+    let ud: float = dot(u, m);
+    du -= 2.0f * ((dot(du, m) + dot(u, dm_du)) * m + ud * dm_du);
+    dv -= 2.0f * ((dot(dv, m) + dot(u, dm_dv)) * m + ud * dm_dv);
+    dl -= 2.0f * ((dot(dl, m) + dot(u, dm_dl)) * m + ud * dm_dl);
+    u -= 2.0f * ud * m;
+}
 
 // ref_t in {ref, ref.yxz}: min max_j |ref_t . n_j| over the triangle's vertex normals, constant per triangle
 func manifoldFrameRef(ref: float3, vn: float3x3) -> float3 {
@@ -3140,7 +3197,7 @@ func unitDeriv(u: float3, d_raw: float3, inv_l: float) -> float3 {
 // Half-vector constraint C(p) = (s.h - m.x, t.h - m.y), 2x2 diagonal Jacobian and off-diagonal chain blocks
 func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float3x3, L_vec: float3, is_distant: bool,
     refracting: bool, ior: float, ref: float3, m_local: float2, has_prev: bool, pdu: float3, pdv: float3,
-    has_next: bool, ndu: float3, ndv: float3, turned: bool, out r: ManifoldStep, out facing: bool) -> bool {
+    has_next: bool, ndu: float3, ndv: float3, turned: bool, bounces: uint, out r: ManifoldStep, out facing: bool) -> bool {
     r = {}; facing = false;
     let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
     r.dp_du = tri[1]; r.dp_dv = tri[2];
@@ -3156,30 +3213,31 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
     var inv_nl: float = rsqrt(n_len2); var n_s: float3 = n_raw * inv_nl;
     let to_x: float3 = x - r.p; let d1_2: float = dot(to_x, to_x);
     if (!(d1_2 > 1e-12f)) return false;
-    r.d1 = sqrt(d1_2); let inv_d1: float = 1.0f / r.d1; let v_p: float3 = to_x * inv_d1;
+    r.d1 = sqrt(d1_2); let inv_d1: float = 1.0f / r.d1; var v_p: float3 = to_x * inv_d1; let v_orig: float3 = v_p;
+    var n1: float3 = n_s; var dn1_du: float3 = float3(0.0f); var dn1_dv: float3 = float3(0.0f); var dn1_dl: float3 = float3(0.0f);
+    var b_seq: uint = 0u;
     if (scene.manifoldNormalUsed()) {
         // Shaded at the length d1 = |x - p|, d d1 / du = -v_p . dp/du
         let mapped: float4x4 = scene.manifoldNormal(Hit(hit.uv, hit.instance_index, hit.triangle_index, 0u, 0.0f), r.d1);
         if (dot(mapped[0].xyz, mapped[0].xyz) > 0.0f) {
-            let g: float3 = n_s; let m_du: float3 = mapped[1].xyz - mapped[3].xyz * dot(v_p, r.dp_du);
-            let m_dv: float3 = mapped[2].xyz - mapped[3].xyz * dot(v_p, r.dp_dv);
-            if (turned) {
+            b_seq = bounces;
+            let g: float3 = n_s; let n_p: float3 = mapped[0].xyz; let m_dl: float3 = mapped[3].xyz;
+            let m_du: float3 = mapped[1].xyz - m_dl * dot(v_p, r.dp_du); let m_dv: float3 = mapped[2].xyz - m_dl * dot(v_p, r.dp_dv);
+            if (turned || bounces != 0u) {
                 let dg_du: float3 = unitDeriv(g, dn_raw_du, inv_nl); let dg_dv: float3 = unitDeriv(g, dn_raw_dv, inv_nl);
-                n_s = mapped[0].xyz;
-                dn_raw_du = reliefTurned(m_du, g) + 2.0f * (dot(n_s, dg_du) * g + dot(n_s, g) * dg_du);
-                dn_raw_dv = reliefTurned(m_dv, g) + 2.0f * (dot(n_s, dg_dv) * g + dot(n_s, g) * dg_dv);
-                n_s = reliefTurned(n_s, g); dn_dl = reliefTurned(mapped[3].xyz, g);
-            } else {
-                n_s = mapped[0].xyz; dn_raw_du = m_du; dn_raw_dv = m_dv; dn_dl = mapped[3].xyz;
-            }
+                let dt_du: float3 = reliefTurned(m_du, g) + 2.0f * (dot(n_p, dg_du) * g + dot(n_p, g) * dg_du);
+                let dt_dv: float3 = reliefTurned(m_dv, g) + 2.0f * (dot(n_p, dg_dv) * g + dot(n_p, g) * dg_dv);
+                let n_t: float3 = reliefTurned(n_p, g); let dt_dl: float3 = reliefTurned(m_dl, g);
+                n_s = select(n_p, n_t, turned); dn_raw_du = select(m_du, dt_du, turned); dn_raw_dv = select(m_dv, dt_dv, turned); dn_dl = select(m_dl, dt_dl, turned);
+                n1 = select(n_t, n_p, turned); dn1_du = select(dt_du, m_du, turned); dn1_dv = select(dt_dv, m_dv, turned); dn1_dl = select(dt_dl, m_dl, turned);
+            } else { n_s = n_p; dn_raw_du = m_du; dn_raw_dv = m_dv; dn_dl = m_dl; }
             inv_nl = 1.0f;
         }
     }
-    let n_dot_v: float = dot(n_s, v_p); let side: float = select(-1.0f, 1.0f, n_dot_v >= 0.0f);
-    let n_i: float3 = n_s * side;
-    let eta: float2 = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
-    let dv_du: float3 = unitDeriv(v_p, -r.dp_du, inv_d1); let dv_dv: float3 = unitDeriv(v_p, -r.dp_dv, inv_d1);
-    var wo_p: float3; var d2: float = 0.0f; var dwo_du: float3 = float3(0.0f); var dwo_dv: float3 = float3(0.0f);
+    let pre_R: uint = b_seq & 3u; let post_R: uint = (b_seq >> 2u) & 3u;
+    let n0: float3 = n_s; let dn0_du: float3 = dn_raw_du; let dn0_dv: float3 = dn_raw_dv; let dn0_dl: float3 = dn_dl;
+    var dv_du: float3 = unitDeriv(v_p, -r.dp_du, inv_d1); var dv_dv: float3 = unitDeriv(v_p, -r.dp_dv, inv_d1); var dv_dl: float3 = float3(0.0f);
+    var wo_p: float3; var d2: float = 0.0f; var dwo_du: float3 = float3(0.0f); var dwo_dv: float3 = float3(0.0f); var dwo_dl: float3 = float3(0.0f);
     if (is_distant) {
         wo_p = L_vec;
     } else {
@@ -3188,6 +3246,17 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
         d2 = sqrt(d2_2); let inv_d2: float = 1.0f / d2; wo_p = to_l * inv_d2;
         dwo_du = unitDeriv(wo_p, -r.dp_du, inv_d2); dwo_dv = unitDeriv(wo_p, -r.dp_dv, inv_d2);
     }
+    let wo_orig: float3 = wo_p;
+    if (b_seq != 0u) {
+        for (var k: uint = 0u; k < pre_R; k++) reliefReflectDeriv(v_p, dv_du, dv_dv, dv_dl, select(n0, n1, (k & 1u) != 0u),
+            select(dn0_du, dn1_du, (k & 1u) != 0u), select(dn0_dv, dn1_dv, (k & 1u) != 0u), select(dn0_dl, dn1_dl, (k & 1u) != 0u));
+        for (var k: uint = pre_R + post_R; k > pre_R; k--) reliefReflectDeriv(wo_p, dwo_du, dwo_dv, dwo_dl, select(n0, n1, (k & 1u) != 0u),
+            select(dn0_du, dn1_du, (k & 1u) != 0u), select(dn0_dv, dn1_dv, (k & 1u) != 0u), select(dn0_dl, dn1_dl, (k & 1u) != 0u));
+        if ((pre_R & 1u) != 0u) { n_s = n1; dn_raw_du = dn1_du; dn_raw_dv = dn1_dv; dn_dl = dn1_dl; }
+    }
+    let n_dot_v: float = dot(n_s, v_p); let side: float = select(-1.0f, 1.0f, n_dot_v >= 0.0f);
+    let n_i: float3 = n_s * side;
+    let eta: float2 = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
     let sgn: float = select(-1.0f, 1.0f, eta.x > eta.y);
     let h_raw: float3 = select(v_p + wo_p, sgn * (eta.x * v_p + eta.y * wo_p), refracting);
     let dh_raw_du: float3 = select(dv_du + dwo_du, sgn * (eta.x * dv_du + eta.y * dwo_du), refracting);
@@ -3212,18 +3281,24 @@ func manifoldEval<S: IScene>(scene: S, x: float3, hit: ManifoldPoint, tri: float
     // d/dL alike by wo, d2, eta.y; dC_i / d(u, v)_j = (gs, gt) . (dp_j/du, dp_j/dv): b_prev (j = i - 1), b_next (j = i + 1)
     let a_s: float3 = unitDeriv(h, s, inv_hl); let a_t: float3 = unitDeriv(h, t, inv_hl);
     if (has_prev) {
+        var a_sv: float3 = a_s; var a_tv: float3 = a_t;
+        for (var k: uint = pre_R; k > 0u; k--) { let m: float3 = select(n0, n1, ((k - 1u) & 1u) != 0u); a_sv -= 2.0f * dot(a_sv, m) * m; a_tv -= 2.0f * dot(a_tv, m) * m; }
         let c_v: float = select(1.0f, sgn * eta.x, refracting) * inv_d1;
-        var gx_s: float3 = unitDeriv(v_p, a_s, c_v); var gx_t: float3 = unitDeriv(v_p, a_t, c_v);
+        var gx_s: float3 = unitDeriv(v_orig, a_sv, c_v); var gx_t: float3 = unitDeriv(v_orig, a_tv, c_v);
         if (scene.manifoldNormalUsed()) {
-            // And by the normal's length d1, d d1 / dx = v_p
-            let dC_dl: float2 = manifoldDeriv(n_s, n_i, side, inv_nl, dn_dl, r_dot_n, ref_t, s, t, inv_sl, h, float3(0.0f));
-            gx_s += dC_dl.x * v_p; gx_t += dC_dl.y * v_p;
+            // And by the normal's length d1, d d1 / dx = v_orig
+            let dh_dl: float3 = select(float3(0.0f), unitDeriv(h, select(dv_dl + dwo_dl,
+                sgn * (eta.x * dv_dl + eta.y * dwo_dl), refracting), inv_hl), b_seq != 0u);
+            let dC_dl: float2 = manifoldDeriv(n_s, n_i, side, inv_nl, dn_dl, r_dot_n, ref_t, s, t, inv_sl, h, dh_dl);
+            gx_s += dC_dl.x * v_orig; gx_t += dC_dl.y * v_orig;
         }
         r.b_prev = float4(dot(gx_s, pdu), dot(gx_s, pdv), dot(gx_t, pdu), dot(gx_t, pdv));
     }
     if (has_next) {
+        var a_sw: float3 = a_s; var a_tw: float3 = a_t;
+        for (var k: uint = pre_R + 1u; k <= pre_R + post_R; k++) { let m: float3 = select(n0, n1, (k & 1u) != 0u); a_sw -= 2.0f * dot(a_sw, m) * m; a_tw -= 2.0f * dot(a_tw, m) * m; }
         let c_w: float = select(1.0f, sgn * eta.y, refracting) / d2;
-        let gl_s: float3 = unitDeriv(wo_p, a_s, c_w); let gl_t: float3 = unitDeriv(wo_p, a_t, c_w);
+        let gl_s: float3 = unitDeriv(wo_orig, a_sw, c_w); let gl_t: float3 = unitDeriv(wo_orig, a_tw, c_w);
         r.b_next = float4(dot(gl_s, ndu), dot(gl_s, ndv), dot(gl_t, ndu), dot(gl_t, ndv));
     }
     return true;
@@ -3284,7 +3359,7 @@ struct ManifoldChain {
     ManifoldPoint hits[MANIFOLD_CHAIN];
     float2 m[MANIFOLD_CHAIN]; float ior[MANIFOLD_CHAIN]; float alpha[MANIFOLD_CHAIN]; float dist[MANIFOLD_CHAIN];
     uint material[MANIFOLD_CHAIN];
-    uint flags, k; float wavelength; float3 spectral_weight;
+    uint flags, k, bounces; float wavelength; float3 spectral_weight;
 }
 func manifoldHit(HELD c: ManifoldChain, i: uint) -> Hit {
     let pt: ManifoldPoint = c.hits[i];
@@ -3300,6 +3375,7 @@ func manifoldOutward(HELD c: ManifoldChain, i: uint) -> float { return select(1.
 static const uint MANIFOLD_TURNED = 0x3F0000u;
 [ForceInline] func manifoldGrooved<S: IScene>(scene: S) -> bool { return scene.reliefUsed() && scene.manifoldNormalUsed(); }
 func manifoldTurned<S: IScene>(scene: S, HELD c: ManifoldChain, i: uint) -> bool { return manifoldGrooved(scene) && ((c.flags >> (i + 16u)) & 1u) != 0u; }
+func manifoldBounces<S: IScene>(scene: S, HELD c: ManifoldChain, i: uint) -> uint { return select(0u, (c.bounces >> (4u * i)) & 15u, manifoldGrooved(scene)); }
 
 // The kind of the ray that leaves caster i - 1, or x, whose lobes the solver sums and takes for diffuse ones
 func manifoldKind(HELD c: ManifoldChain, i: uint, x_is_surface: bool) -> uint {
@@ -3336,7 +3412,7 @@ func manifoldTriangle<S: IScene>(scene: S, x: float3, hit: ManifoldPoint) -> flo
         }
         var st: ManifoldStep; var face: bool;
         if (!manifoldEval(scene, prev, c.hits[i], tri, next, is_distant && last, manifoldRefracts(c, i), c.ior[i],
-            ref, c.m[i], i > 0u, pdu, pdv, !last, ndu, ndv, manifoldTurned(scene, c, i), st, face)) return false;
+            ref, c.m[i], i > 0u, pdu, pdv, !last, ndu, ndv, manifoldTurned(scene, c, i), manifoldBounces(scene, c, i), st, face)) return false;
         err2 += dot(st.C, st.C); facing = facing && face;
         steps[i] = st; tri = next_tri;
     }
@@ -3495,21 +3571,30 @@ func manifoldRadius(HELD st: ManifoldStep) -> float {
 }
 // Recompute shading geometry on one converged hit in registers (never stored in ManifoldStep[])
 func manifoldShade<S: IScene>(scene: S, prev: float3, hit: Hit, next: float3, is_distant: bool, refracting: bool,
-    ior: float, outward: float, turned: bool) -> ManifoldShade {
+    ior: float, outward: float, turned: bool, bounces: uint) -> ManifoldShade {
     let tri: float3x3 = scene.worldTriangle(hit.instance_index, hit.triangle_index);
     let vn: float3x3 = scene.worldNormals(hit.instance_index, hit.triangle_index);
     let p: float3 = tri[0] + hit.uv.x * (tri[1] - tri[0]) + hit.uv.y * (tri[2] - tri[0]);
     let n_g: float3 = normalize(cross(tri[1] - tri[0], tri[2] - tri[0])) * outward;
-    let to_x: float3 = prev - p; let d1: float = length(to_x); let v_p: float3 = to_x / d1;
+    let to_x: float3 = prev - p; let d1: float = length(to_x); var v_p: float3 = to_x / d1;
     var smooth_n: float3;
-    let n_s: float3 = manifoldNormalAt(scene, vn, hit, d1, smooth_n, turned);
+    let n0: float3 = manifoldNormalAt(scene, vn, hit, d1, smooth_n, turned);
+    var n_s: float3 = n0;
+    var wo_p: float3 = select(normalize(next - p), next, is_distant);
+    let same_geom: bool = dot(n_g, v_p) * dot(n_g, wo_p) > 0.0f;
+    if (bounces != 0u) {
+        let n1: float3 = reliefTurned(n0, smooth_n);
+        let pre_R: uint = bounces & 3u; let post_R: uint = (bounces >> 2u) & 3u;
+        for (var k: uint = 0u; k < pre_R; k++) { let m: float3 = select(n0, n1, (k & 1u) != 0u); v_p -= 2.0f * dot(v_p, m) * m; }
+        for (var k: uint = pre_R + post_R; k > pre_R; k--) { let m: float3 = select(n0, n1, (k & 1u) != 0u); wo_p -= 2.0f * dot(wo_p, m) * m; }
+        if ((pre_R & 1u) != 0u) n_s = n1;
+    }
     let n_dot_v: float = dot(n_s, v_p);
     let n_i: float3 = select(-n_s, n_s, n_dot_v >= 0.0f);
     let eta: float2 = float2(select(1.0f, ior, n_dot_v < 0.0f), select(ior, 1.0f, n_dot_v < 0.0f));
-    let wo_p: float3 = select(normalize(next - p), next, is_distant);
     let sgn: float = select(-1.0f, 1.0f, eta.x > eta.y);
     let h: float3 = normalize(select(v_p + wo_p, sgn * (eta.x * v_p + eta.y * wo_p), refracting));
-    return ManifoldShade(n_s, n_g, n_i, v_p, wo_p, h, eta, smooth_n);
+    return ManifoldShade(n_s, n_g, n_i, v_p, wo_p, h, eta, smooth_n, same_geom);
 }
 
 // BSDF * |cos| / D(h) at caster vertex p*, matching bsdf.slang for smooth and rough refraction/reflection
@@ -3517,7 +3602,7 @@ func manifoldBSDFWeight(HELD st: ManifoldShade, HELD mat: Material, refracting: 
     let n_i_dot_v: float = dot(st.n_i, st.v_p); let v_dot_h: float = dot(st.v_p, st.h);
     let n_i_dot_l: float = dot(st.n_i, st.wo_p); let l_dot_h: float = dot(st.wo_p, st.h);
     if (!(n_i_dot_v > 0.0f) || !(v_dot_h > 0.0f)) return float3(0.0f);
-    let same_geom: bool = dot(st.n_g, st.v_p) * dot(st.n_g, st.wo_p) > 0.0f;
+    let same_geom: bool = st.same_geom;
     if (refracting && (same_geom || !(n_i_dot_l < 0.0f) || !(l_dot_h < 0.0f))) return float3(0.0f);
     if (!refracting && (!same_geom || !(n_i_dot_l > 0.0f))) return float3(0.0f);
     if (refracting && st.eta.x * st.eta.x * (1.0f - v_dot_h * v_dot_h) >= st.eta.y * st.eta.y) return float3(0.0f);
@@ -3793,6 +3878,22 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
             }
             side_w = float(sets) / p_turn;
         } else side_w = 1.0f / (1.0f - p_turn);
+        // For lights no path meets, unbiasedly sample multi-bounce groove sequences on smooth bumped casters
+        if (unmet) {
+            let modes_r: uint[3] = { 4u, 1u, 5u };
+            for (var i: uint = 0u; i < c.k; i++) {
+                if (((bumped >> i) & 1u) != 0u && c.alpha[i] <= 0.01f) {
+                    let p_multi: float = 0.30f;
+                    if (random(rng) < p_multi) {
+                        let refr_i: bool = manifoldRefracts(c, i);
+                        let count: uint = select(2u, 3u, refr_i);
+                        let pick: uint = min(uint(random(rng) * float(count)), count - 1u);
+                        c.bounces |= select(pick + 1u, modes_r[pick], refr_i) << (4u * i);
+                        side_w *= float(count) / p_multi;
+                    } else side_w /= (1.0f - p_multi);
+                }
+            }
+        }
     }
     var star_det: float = 0.0f; var star: float3[MANIFOLD_CHAIN] = {}; var doubt: float[MANIFOLD_CHAIN] = {};
     var d0: float = 0.0f;
@@ -3842,23 +3943,26 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
         let refr: bool = manifoldRefracts(c, i);
         let prev_p: float3 = x + select(float3(0.0f), star[max(i, 1u) - 1u], i > 0u); let p: float3 = x + star[i];
         let next_p: float3 = select(x + star[min(i + 1u, c.k - 1u)], L_vec, i + 1u == c.k);
-        let sh: ManifoldShade = manifoldShade(scene, prev_p, hit_star, next_p, is_distant && i + 1u == c.k,
-            refr, c.ior[i], manifoldOutward(c, i), manifoldTurned(scene, c, i));
+        let b_i: uint = manifoldBounces(scene, c, i);
+        let dist_last: bool = is_distant && i + 1u == c.k;
+        let sh: ManifoldShade = manifoldShade(scene, prev_p, hit_star, next_p, dist_last,
+            refr, c.ior[i], manifoldOutward(c, i), manifoldTurned(scene, c, i), b_i);
         shading = hash(shading);
-        let wi_x: float3 = -sh.v_p;
+        let wi_x: float3 = select(-sh.v_p, normalize(p - prev_p), b_i != 0u);
+        let wo_orig: float3 = select(sh.wo_p, select(normalize(next_p - p), next_p, dist_last), b_i != 0u);
         let seg1: float3 = p - p_start;
         var surf_p: Surface = scene.manifoldSurfaceAt(hit_star, p, shading, wi_x, length(seg1));
         let ior_p: float = wavelengthIor(surf_p.material, c.wavelength);
         if (surf_p.skip || !manifoldEligible(surf_p.material)
             || (surf_p.material.transmission > 0.0f && surf_p.material.ior != 1.0f) != refr
             || ior_p != c.ior[i] || surf_p.material.roughness * surf_p.material.roughness != c.alpha[i]) return float3(0.0f);
-        var leave: float = 1.0f;
+        var leave: float3 = float3(1.0f);
         if (manifoldGrooved(scene)) {
-            // What bounces from side to side is the paths', but of a light that none meets nor samples (neeDecision): the sides' own
+            // What bounces from side to side is the paths' for finite lights, and sampled groove chains for unmet ones
             facingRay(surf_p, wi_x); surf_p.relief_n = sh.smooth_n; let turned: bool = manifoldTurned(scene, c, i);
             if (turned) surf_p.smooth_n = reliefTurned(surf_p.smooth_n, sh.smooth_n);
-            leave = reliefLeaving(surf_p, wi_x, sh.wo_p, turned, unmet && c.alpha[c.k - 1u] <= 0.01f);
-            if (!(leave > 0.0f)) return float3(0.0f);
+            leave = reliefGrooveWeight(surf_p, wi_x, wo_orig, turned, b_i, refr, c.ior[i]);
+            if (all(leave == float3(0.0f))) return float3(0.0f);
         }
         let w_p: float3 = manifoldBSDFWeight(sh, surf_p.material, refr, shading) * (surfaceCoverage(surf_p) * leave);
         if (all(w_p == float3(0.0f))) return float3(0.0f);
@@ -3868,15 +3972,15 @@ func manifoldSeed<S: IScene>(scene: S, HELD solve: ManifoldAim, inout rng: uint)
         if (all(t1 == float3(0.0f))) return float3(0.0f);
         seg1_len = length(seg1);
         if (surf_p.material.transmission > 0.0f && dot(wi_x, sh.n_g) > 0.0f) f *= beerLambert(seg1_len, surf_p.material.absorption);
-        let g_gen: float = abs(dot(sh.n_g, sh.v_p)) / select(1.0f, det_area, i == 0u);
+        let g_gen: float = abs(dot(sh.n_g, wi_x)) / select(1.0f, det_area, i == 0u);
         f *= t1 * w_p * g_gen;
         let faced_n: float3 = select(sh.n_g, -sh.n_g, facingSign(surf_p.material.transmission, sh.n_g, wi_x) < 0.0f);
         var m_p: Medium = Medium(float3(0.0f), ext_1, 0.0f);
         crossMediumFace(scene, surf_p, faced_n, hit_star, wi_x,
-            (dot(sh.wo_p, sh.n_g) > 0.0f) == (dot(sh.n_g, faced_n) > 0.0f), m_p, fill_1);
+            (dot(wo_orig, sh.n_g) > 0.0f) == (dot(sh.n_g, faced_n) > 0.0f), m_p, fill_1);
         ext_1 = m_p.extinction;
         // On the side of the face that wo_p leaves by, also where the shaded normal points through it
-        let along: bool = (dot(sh.n_g, sh.wo_p) > 0.0f) == (dot(sh.n_g, sh.n_s) > 0.0f);
+        let along: bool = (dot(sh.n_g, wo_orig) > 0.0f) == (dot(sh.n_g, sh.n_s) > 0.0f);
         p_start = p + abs(surf_p.geometry_offset) * select(-sh.n_s, sh.n_s, along);
         left = hit_star; lobe_p = select(LOBE_REFLECT, LOBE_REFRACT, refr); surface = true;
     }
