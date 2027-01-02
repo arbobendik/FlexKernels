@@ -1409,6 +1409,12 @@ public interface IScene {
     // launches; what a path of it tells: that it met such glass, then that it parted too wide
     public bool foresees(uint item) { return false; }
     public void foretell(uint item, bool wide) {}
+    // Optional exact analytic free-flight (or survival weight replay to stop_t when replay_through); false leaves state
+    public bool analyticFlight(uint filling, bool is_alone, float3 origin, float3 direction, float distance,
+        float stop_t, bool replay_through, inout uint state, inout float along, inout float3 weight,
+        inout Medium medium) {
+        return false;
+    }
 #ifdef FK_RESTIR_PASSES
     SCENE_PASSES(SCENE_DECL, SCENE_DECL, SCENE_DECL)
     SCENE_REGEN(SCENE_DEF, SCENE_DEF, SCENE_DEF)
@@ -1443,6 +1449,19 @@ public struct HookScene : IScene {
     override public SampleBSDF connectHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, float3 out_dir);
     __target_intrinsic(wgsl, "SampleBSDF()")
     override public SampleBSDF sampleHair(float3 hair, float3 albedo, float3 tint, float3 in_dir, uint random_state);
+    __target_intrinsic(wgsl, "false")
+    override public bool analyticFlight(uint filling, bool is_alone, float3 origin, float3 direction, float distance,
+        float stop_t, bool replay_through, inout uint state, inout float along, inout float3 weight,
+        inout Medium medium);
+#else
+    [ForceInline] override public bool analyticFlight(uint filling, bool is_alone, float3 origin, float3 direction,
+        float distance, float stop_t, bool replay_through, inout uint state, inout float along, inout float3 weight,
+        inout Medium medium) {
+        __target_switch {
+        case cuda: __intrinsic_asm "fcptAnalyticFlight($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+        default: return false;
+        }
+    }
 #endif
 #ifdef FK_RESTIR_PASSES
     SCENE_PASSES(SCENE_HOOK, SCENE_CUDA, SCENE_BOOL)
@@ -1560,16 +1579,90 @@ float trackDual<S: IScene>(S scene, inout Medium medium, uint2 materials, float3
         depth = -log(1.0f - random(state));
     }
 }
+float3 analyticThrough<S: IScene>(S scene, uint filling, bool is_alone, float3 origin, float3 direction,
+    float distance, float stop_t, uint state_a0, inout Medium m_at) {
+    uint sa = state_a0;
+    float dt = stop_t;
+    float3 wt = float3(1.0f, 1.0f, 1.0f);
+    scene.analyticFlight(filling, is_alone, origin, direction, distance, stop_t, true, sa, dt, wt, m_at);
+    return wt;
+}
 float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 origin, float3 direction, float distance,
     inout uint state, inout float3 weight, inout float3 glowed, MediumRay ray, bool passing = false,
     bool absorbing = false) {
-    const uint material = select(UINT_MAX, materials.x, fillVarying(materials.x));
-    const bool alone = fillVarying(materials.y);
+    uint material = select(UINT_MAX, materials.x, fillVarying(materials.x));
+    bool alone = fillVarying(materials.y);
     const bool apart = material == UINT_MAX;  // The medium around constant
     float limit = distance, stored = 0;
     if (apart && !passing && any(medium.scatter > 0))
         limit = min(distance, scatterDistance(medium.scatter, 3 * random(state)));
     const float3 lost = medium.extinction - select(float3(0, 0, 0), medium.scatter, absorbing);
+    // Analytic free-flight and min-distance competition: skip DDA/null steps on analytic media and dual-grid overlap
+    bool ax = false, ay = false;
+    uint state_a0 = 0u;
+    float ta = distance;
+    float3 wa = float3(1.0f, 1.0f, 1.0f);
+    Medium ma = medium;
+    if (!passing && !absorbing) {
+        if (material != UINT_MAX) {
+            state_a0 = state;
+            ax = scene.analyticFlight(material, false, origin, direction, distance, distance, false, state, ta, wa, ma);
+        }
+        if (ax) {
+            if (!alone) {
+                weight = weight * wa;
+                if (ta < distance) medium = ma;
+                return ta;
+            }
+            const float clip_y = min(distance, ta);
+            float ty = clip_y;
+            float3 wy = float3(1.0f, 1.0f, 1.0f);
+            Medium my = medium;
+            if (scene.analyticFlight(materials.y, true, origin, direction, clip_y, clip_y, false, state, ty, wy, my)) {
+                if (ty < clip_y) {
+                    Medium mx_at = medium;
+                    weight = weight * wy * analyticThrough(scene, material, false, origin, direction, distance, ty, state_a0, mx_at);
+                    medium = Medium(mx_at.scatter, mx_at.extinction, my.g);
+                    return ty;
+                }
+                weight = weight * wa * wy;
+                if (ta < distance) medium = ma;
+                return ta;
+            }
+            limit = clip_y;
+            material = UINT_MAX;
+        } else if (alone) {
+            const float span_y = select(distance, limit, apart);
+            state_a0 = state;
+            ta = span_y;
+            ay = scene.analyticFlight(materials.y, true, origin, direction, span_y, span_y, false, state, ta, wa, ma);
+            if (ay) {
+                if (apart) {
+                    if (ta < limit) {
+                        weight = weight * wa * flightThrough(medium.scatter, lost, ta, false);
+                        medium.g = ma.g;
+                        return ta;
+                    }
+                    if (limit < distance) weight = weight * wa * flightWeight(medium.scatter, lost, limit, true);
+                    else weight = weight * wa * flightThrough(medium.scatter, lost, distance, false);
+                    return limit;
+                }
+                limit = min(distance, ta);
+                alone = false;
+            }
+        }
+        if ((ax || ay) && !(limit > 0.0f)) {
+            weight = weight * wa;
+            if (ta < distance) {
+                if (ay) {
+                    float3 ignore_glow;
+                    const Medium mx = scene.mediumAt(material, origin + direction * ta, direction, ray, ignore_glow);
+                    medium = Medium(mx.scatter, mx.extinction, ma.g);
+                } else medium = ma;
+            }
+            return ta;
+        }
+    }
     if (material != UINT_MAX) stored = scene.majorant(material);
     float added = 0;  // The volume alone's majorant, added to the bound of each cell; stored negative, a constant one's
     if (alone) added = scene.majorant(materials.y);
@@ -1578,7 +1671,7 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     const float majorant = abs(stored) + added;
     // majorant = extinction, every collision real: weight *= at.scatter / majorant, glowed += weight * glow / majorant
     // passing => weight *= exp(-majorant * distance)
-    if (stored < 0 && !alone && !absorbing) {
+    if (stored < 0 && !alone && !absorbing && !ay) {
         if (passing) {
             weight = weight * exp(-majorant * distance);
             return distance;
@@ -1635,7 +1728,7 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         }
         enter = 0, leave = 0;
     }
-    if (!apart && varies && c.w > 0 && leave > enter && enter < distance)
+    if (material != UINT_MAX && varies && c.w > 0 && leave > enter && enter < distance)
         return trackDual(scene, medium, materials, origin, direction, distance, state, weight, glowed, ray, passing,
             absorbing, stored, added, grid, n, cell, step, delta, next, c, e.xyz, enter, leave);
     float cell_bound = 0.0f;
@@ -1654,7 +1747,7 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
             }
             bound = cell_bound;
         }
-        if (adds && !(within && apart)) bound += added;
+        if (adds && !(within && (apart || ax))) bound += added;
         float end = select(select(1e30f, leave, along < leave), enter, along < enter);  // Where the bound changes
         if (within) end = min(end, first);
         else if (along < grid.x) end = min(end, grid.x);
@@ -1679,11 +1772,30 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         at.extinction = at.extinction + part.extinction;
         glow = weight * (glow + lone) / bound;
         if (apart) glow = glow * flightThrough(medium.scatter, lost, along, passing);
+        else if ((ax || ay) && any(glow != float3(0.0f))) {
+            Medium m_at = medium;
+            glow = glow * analyticThrough(scene, select(materials.y, materials.x, ax), !ax, origin, direction,
+                distance, along, state_a0, m_at);
+        }
         glowed = glowed + glow;
         const float mean = select(own + theirs, 0.0f, passing);
         if (random(state) * bound < mean) {
             const bool chosen = random(state) * mean < theirs;  // The volume alone's scattering
             weight = weight * select(at.scatter - part.scatter, part.scatter, chosen) / select(own, theirs, chosen);
+            if (ax) {
+                Medium mx_at = medium;
+                weight = weight * analyticThrough(scene, materials.x, false, origin, direction, distance, along,
+                    state_a0, mx_at);
+                medium = Medium(mx_at.scatter, mx_at.extinction, part.g);
+                return along;
+            }
+            if (ay) {
+                Medium my_at = medium;
+                weight = weight * analyticThrough(scene, materials.y, true, origin, direction, distance, along,
+                    state_a0, my_at);
+                medium = at;
+                return along;
+            }
             // Its own medium alone, the volume alone summed anew each segment; scattered by the volume alone, its g,
             // which a medium of no key (materials.x unset) keeps to its next face
             if (!apart) medium = Medium(at.scatter - part.scatter, at.extinction - part.extinction, at.g);
@@ -1695,6 +1807,17 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
             / (bound - mean);
         if (passing && all(weight == float3(0, 0, 0))) return distance;  // Ratio tracking passes nothing past a weight of 0
         depth = -log(1 - random(state));
+    }
+    if (ax || ay) {
+        weight = weight * wa;
+        if (ta < distance) {
+            if (ay) {
+                float3 ignore_glow;
+                const Medium mx = scene.mediumAt(material, origin + direction * ta, direction, ray, ignore_glow);
+                medium = Medium(mx.scatter, mx.extinction, ma.g);
+            } else medium = ma;
+        }
+        return ta;
     }
     if (!apart) return along;
     if (limit < distance) weight = weight * flightWeight(medium.scatter, lost, limit, true);
