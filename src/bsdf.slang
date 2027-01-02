@@ -954,6 +954,7 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
             refracted = normalize(refract(in_dir, ggx_n, eta));
         }
     }
+    if (material.specular_level < 0.0f) F_dielectric = float3(0.0f);
     // The reflection returns F_dielectric * G1_l, G1_l its masking toward reflect(in_dir, ggx_n): the diffuse's, the layers'
     // and a round metal's G2 denominator
     var G1_l: float = 0.0f;
@@ -1652,7 +1653,7 @@ func metalResidual(s: float, a_n: float4, K: float4x4) -> float4 {
 
 // r = sqrt(specular_level) * |eta_i - eta_o| / (eta_i + eta_o)
 [ForceInline] func glossR(HELD_MAT material: Material, eta_i: float, eta_o: float) -> float {
-    return min(sqrt(material.specular_level) * abs(eta_i - eta_o) / (eta_i + eta_o), 1.0f - BIAS);
+    return min(sqrt(max(material.specular_level, 0.0f)) * abs(eta_i - eta_o) / (eta_i + eta_o), 1.0f - BIAS);
 }
 
 // The weights and shares of the lobes at a vertex, each by the facets reaching out_dir through it
@@ -2476,6 +2477,7 @@ struct SheenExit { float3 dir; float3 throughput; float pdf; uint state; float v
 #else
     let toon_share: float = 0.0f;
 #endif
+    if (w.p_reflect + w.p_refract == 0.0f) return SampleBSDF(in_dir, float3(0.0f), random_state, false, LOBE_REFLECT, 0.0f);
     // The VNDF's density of ggx_n, the refraction's and the reflection's
     let pdf_h: float = vndfPDF(v, ggx_n, n_i, n_i_dot_v, alpha, frame, w.v_dot_h);
     // Rough glass and stretched metals, whose light another facet may stop
@@ -2727,6 +2729,7 @@ struct Toward {
         // Glass mirrors by the chance F, a metal always
         let F: float = select(rgb_to_greyscale(half.F_dielectric), 1.0f, METAL);
         let passes: bool = random_f.value >= F;
+        if (!METAL && passes && all(half.refracted == float3(0.0f))) break;
         let pick_f: float = select(F, 1.0f - F, passes);
         ray.throughput *= select(float3(1.0f), sqrt(material.albedo), passes) * facetFresnel<METAL>(material, half, passes)
             / pick_f;
