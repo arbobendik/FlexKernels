@@ -2260,8 +2260,8 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
         var over: float3 = select(2.0f * m, 2.0f * dot(n_c, g) * g, own);
         var m_s: float3 = select(m, g, own);
         state = pcg(state).state;
+        var bounce_out: bool = false;
         if (!within) {
-            var bounce_out: bool = false;
             if (above_sheen) {
                 above_sheen = false;
                 let w: float3 = negate(ray.unit_direction);
@@ -2318,113 +2318,110 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
                     bounce_out = true;
                 }
             }
-            if (bounce_out) {
-                if (own || !reliefNext(m, G, height, state, ray, i)) { exited = true; break; }
-                is_bounced = true;
-                flipped = !flipped;
-                above_sheen = sheened;
+            if (!bounce_out) {
+                ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
+                if (own && grooved) reliefPick(ray.unit_direction, state, !symmetric && i == 0u, m, G, height);
+            }
+        }
+        if (!bounce_out) {
+            // The bare base, met from within the coat or from inside glass
+            let along: float3 = ray.unit_direction;
+            let m_base: float3 = select(m, -m, in_glass);
+            bare.anisotropic_rotation = material.anisotropic_rotation * select(m_sign, -m_sign, in_glass);
+            let n_g: float = wavelengthIor(bare, wavelength);
+            let eta: float2 = select(wavelengthEta(bare, - dot(m_base, along), wavelength), select(float2(ior, n_g), float2(n_g, ior), in_glass), glass && !thin);
+            let facets: Facets = pathFacets(along, m_base, bare, state, wavelength);
+            let carried: float3 = ray.throughput;
+            for (var k: uint = 0u; k < 2u; k++) {
+                if (!(to[k].density > 0.0f)) continue;
+                let air_light: bool = dot(over, to[k].l) > 0.0f;
+                let beyond: bool = air_light == in_glass;
+                let past: bool = (started_in != back) != !air_light;
+                let h_k: uint = select(hidden.x, hidden.y, k == 1u);
+                if (air_light || both) {
+                    let flip: bool = !air_light;
+                    let m_l: float3 = select(m, -m, flip);
+                    let G_l: float3 = select(G, -G, flip);
+                    let h_l: float = select(height, 1.0f - height, flip);
+                    let c_l: float3 = select(c, -c, flip);
+                    let over_l: float3 = select(over, -over, flip);
+                    let m_s_l: float3 = select(m_s, -m_s, flip);
+                    if (!own && reliefAhead(m_l, G_l, h_l, to[k].l) > 0.0f) continue;
+                    var drop_other: bool;
+                    BDPT_ONLY(var way_bounced: bool;)
+                    let way: SampleBSDF = coatCross(negate(to[k].l), true, true, c_l, over_l, alpha_c, ior, stream(state, STREAM_COAT + 3u), hidden, drop_other BDPT_COMMA(way_bounced));
+#ifdef FK_BDPT
+                    let slots: uint = select(select(63u, select(sharp_slots, 63u, multi || way_bounced), mode == 2u), select(63u & ~sharp_slots, 0u, multi || way_bounced), mode == 1u);
+                    if (slots == 0u) continue;
+#endif
+                    let y: float3 = negate(way.unit_direction);
+                    if (!way.refracted || !(dot(m_l, y) > 0.0f) || (own && grooved && reliefAhead(m_l, G_l, h_l, y) > 0.0f)) continue;
+                    var w_nee: float3 = carried * coatTint(material, dot(m_s_l, y)) * way.throughput;
+                    if (sheened) w_nee *= sheenPass(max(dot(m_s_l, to[k].l), 0.0f), sheenRow(material), material);
+                    reliefSeen(along, y, m_base, bare, eta, beyond, past, facets, state, w_nee, coatFlux(over_l, ior, y, to[k].l), h_k, to[k], lit[k] BDPT_COMMA(slots));
+                } else if (glass || leaf) {
+#ifdef FK_BDPT
+                    let slots: uint = select(select(63u, select(sharp_slots, 63u, multi), mode == 2u), select(63u & ~sharp_slots, 0u, multi), mode == 1u);
+                    if (slots == 0u) continue;
+#endif
+                    if (grooved && reliefAhead(-m, -G, 1.0f - height, to[k].l) > 0.0f) continue;
+                    reliefSeen(along, to[k].l, m_base, bare, eta, beyond, past, facets, state, carried, 1.0f, h_k, to[k], lit[k] BDPT_COMMA(slots));
+                }
+            }
+            BDPT_ONLY(if (mode == 1u) return ray;)
+            ray = sampleBSDF(along, m_base, bare, eta.x, eta.y, facets, state, float2(0.0f));
+            ray.throughput *= carried;
+            if (i == 0u) first_delta = !(abs(ray.pdf) > 0.0f);
+            if (all(ray.throughput == float3(0.0f))) return ray;
+#ifdef FK_BDPT
+            if (abs(ray.pdf) > 0.0f && ((sharp_slots >> lobeSlot(ray.lobe)) & 1u) != 0u) multi = true;
+#endif
+            if ((glass || leaf) && (in_glass != ray.refracted)) {
+                if (both) {
+                    // Thin / translucent: coat mirrored on both faces, cross into the opposite face's coat
+                    back = !back;
+                    m = -m; G = -G; g = -g; n_c = -n_c; c = -c; over = -over; m_s = -m_s;
+                    m_sign = -m_sign;
+                    height = 1.0f - height;
+                } else {
+                    // Leaving toward the back / glass interior
+                    if (grooved) {
+                        m = -m; G = -G; height = 1.0f - height;
+                        if (reliefNext(m, G, height, state, ray, i)) {
+                            m = -m; G = -G; height = 1.0f - height;
+                            in_glass = true;
+                            flipped = !flipped;
+                            continue;
+                        }
+                    }
+                    back = true;
+                    exited = true;
+                    break;
+                }
+            }
+            in_glass = false;
+            if (own && grooved) {
+                if (reliefNext(m, G, height, state, ray, i)) continue;
+                if (all(ray.throughput == float3(0.0f))) return ray;
+            }
+            ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
+            var up_other: bool;
+            BDPT_ONLY(var up_bounced: bool;)
+            let up: SampleBSDF = coatCross(ray.unit_direction, false, false, c, over, alpha_c, ior, stream(state, STREAM_COAT + 5u), hidden, up_other BDPT_COMMA(up_bounced));
+            BDPT_ONLY(if (up_bounced) multi = true;)
+            if (own) own_out = select(0u, 4u, up_other);
+            let along_up: float3 = ray.unit_direction;
+            ray.unit_direction = up.unit_direction;
+            within = !up.refracted;
+            if (within) {
+                ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
+                if (i >= RELIEF_BOUNCES && !grooveRoulette(ray.throughput, state, 0.90f)) return ray;
+                if (own && grooved) reliefPick(ray.unit_direction, state, false, m, G, height);
                 continue;
             }
-            ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
-            if (own && grooved) reliefPick(ray.unit_direction, state, !symmetric && i == 0u, m, G, height);
+            ray.pdf = abs(ray.pdf) * coatFlux(over, ior, along_up, ray.unit_direction);
+            if (sheened && sheenBack(ray, m_s, material, state)) { first_delta = false; continue; }
         }
-        // The bare base, met from within the coat or from inside glass
-        let along: float3 = ray.unit_direction;
-        let m_base: float3 = select(m, -m, in_glass);
-        bare.anisotropic_rotation = material.anisotropic_rotation * select(m_sign, -m_sign, in_glass);
-        let n_g: float = wavelengthIor(bare, wavelength);
-        let eta: float2 = select(wavelengthEta(bare, - dot(m_base, along), wavelength), select(float2(ior, n_g), float2(n_g, ior), in_glass), glass && !thin);
-        let facets: Facets = pathFacets(along, m_base, bare, state, wavelength);
-        let carried: float3 = ray.throughput;
-        for (var k: uint = 0u; k < 2u; k++) {
-            if (!(to[k].density > 0.0f)) continue;
-            let air_light: bool = dot(over, to[k].l) > 0.0f;
-            let beyond: bool = air_light == in_glass;
-            let past: bool = (started_in != back) != !air_light;
-            let h_k: uint = select(hidden.x, hidden.y, k == 1u);
-            if (air_light || both) {
-                let flip: bool = !air_light;
-                let m_l: float3 = select(m, -m, flip);
-                let G_l: float3 = select(G, -G, flip);
-                let h_l: float = select(height, 1.0f - height, flip);
-                let c_l: float3 = select(c, -c, flip);
-                let over_l: float3 = select(over, -over, flip);
-                let m_s_l: float3 = select(m_s, -m_s, flip);
-                if (!own && reliefAhead(m_l, G_l, h_l, to[k].l) > 0.0f) continue;
-                var drop_other: bool;
-                BDPT_ONLY(var way_bounced: bool;)
-                let way: SampleBSDF = coatCross(negate(to[k].l), true, true, c_l, over_l, alpha_c, ior, stream(state, STREAM_COAT + 3u), hidden, drop_other BDPT_COMMA(way_bounced));
-#ifdef FK_BDPT
-                let slots: uint = select(select(63u, select(sharp_slots, 63u, multi || way_bounced), mode == 2u), select(63u & ~sharp_slots, 0u, multi || way_bounced), mode == 1u);
-                if (slots == 0u) continue;
-#endif
-                let y: float3 = negate(way.unit_direction);
-                if (!way.refracted || !(dot(m_l, y) > 0.0f) || (own && grooved && reliefAhead(m_l, G_l, h_l, y) > 0.0f)) continue;
-                var w_nee: float3 = carried * coatTint(material, dot(m_s_l, y)) * way.throughput;
-                if (sheened) w_nee *= sheenPass(max(dot(m_s_l, to[k].l), 0.0f), sheenRow(material), material);
-                reliefSeen(along, y, m_base, bare, eta, beyond, past, facets, state, w_nee, coatFlux(over_l, ior, y, to[k].l), h_k, to[k], lit[k] BDPT_COMMA(slots));
-            } else if (glass || leaf) {
-#ifdef FK_BDPT
-                let slots: uint = select(select(63u, select(sharp_slots, 63u, multi), mode == 2u), select(63u & ~sharp_slots, 0u, multi), mode == 1u);
-                if (slots == 0u) continue;
-#endif
-                if (grooved && reliefAhead(-m, -G, 1.0f - height, to[k].l) > 0.0f) continue;
-                reliefSeen(along, to[k].l, m_base, bare, eta, beyond, past, facets, state, carried, 1.0f, h_k, to[k], lit[k] BDPT_COMMA(slots));
-            }
-        }
-        BDPT_ONLY(if (mode == 1u) return ray;)
-        ray = sampleBSDF(along, m_base, bare, eta.x, eta.y, facets, state, float2(0.0f));
-        ray.throughput *= carried;
-        if (i == 0u) first_delta = !(abs(ray.pdf) > 0.0f);
-        if (all(ray.throughput == float3(0.0f))) return ray;
-#ifdef FK_BDPT
-        if (abs(ray.pdf) > 0.0f && ((sharp_slots >> lobeSlot(ray.lobe)) & 1u) != 0u) multi = true;
-#endif
-        if ((glass || leaf) && (in_glass != ray.refracted)) {
-            if (both) {
-                // Thin / translucent: coat mirrored on both faces, cross into the opposite face's coat
-                back = !back;
-                m = -m; G = -G; g = -g; n_c = -n_c; c = -c; over = -over; m_s = -m_s;
-                m_sign = -m_sign;
-                height = 1.0f - height;
-            } else {
-                // Leaving toward the back / glass interior
-                if (grooved) {
-                    m = -m; G = -G; height = 1.0f - height;
-                    if (reliefNext(m, G, height, state, ray, i)) {
-                        m = -m; G = -G; height = 1.0f - height;
-                        in_glass = true;
-                        flipped = !flipped;
-                        continue;
-                    }
-                }
-                back = true;
-                exited = true;
-                break;
-            }
-        }
-        in_glass = false;
-        if (own && grooved) {
-            if (reliefNext(m, G, height, state, ray, i)) continue;
-            if (all(ray.throughput == float3(0.0f))) return ray;
-        }
-        ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
-        var up_other: bool;
-        BDPT_ONLY(var up_bounced: bool;)
-        let up: SampleBSDF = coatCross(ray.unit_direction, false, false, c, over, alpha_c, ior, stream(state, STREAM_COAT + 5u), hidden, up_other BDPT_COMMA(up_bounced));
-        BDPT_ONLY(if (up_bounced) multi = true;)
-        if (own) own_out = select(0u, 4u, up_other);
-        let along_up: float3 = ray.unit_direction;
-        ray.unit_direction = up.unit_direction;
-        within = !up.refracted;
-        if (within) {
-            ray.throughput *= coatTint(material, dot(m_s, ray.unit_direction));
-            if (i >= RELIEF_BOUNCES && !grooveRoulette(ray.throughput, state, 0.90f)) return ray;
-            if (own && grooved) reliefPick(ray.unit_direction, state, false, m, G, height);
-            continue;
-        }
-        ray.pdf = abs(ray.pdf) * coatFlux(over, ior, along_up, ray.unit_direction);
-        if (sheened && sheenBack(ray, m_s, material, state)) { first_delta = false; continue; }
         if (own || !reliefNext(m, G, height, state, ray, i)) { exited = true; break; }
         is_bounced = true;
         flipped = !flipped;
