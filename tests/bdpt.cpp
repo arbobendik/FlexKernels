@@ -2029,7 +2029,7 @@ static int densities() {
         Material bm0 = metal(ONE, 0.4f); bm0.anisotropy = 0.5f, bm0.tangent = V(1, 0, 0);
         Material bm1 = bm0; bm1.sheen = ONE, bm1.sheen_roughness = 0.5f;
         const V vp = unit(V(0.5f, 0.2f, 0.8426f)), wo = unit(V(-0.4f, 0.3f, 0.866f)), h = unit(vp + wo);
-        ManifoldShade_0 ms{n, n, n, vp, wo, h, V2(1, 1)};
+        ManifoldShade_0 ms{n, n, n, vp, wo, h, V2(1, 1), n, true};
         const float w0 = manifoldBSDFWeight_0(&ms, &bm0, false, 7).x, w1 = manifoldBSDFWeight_0(&ms, &bm1, false, 7).x;
         const float due_s = 1.0f - sheenProfile(vp, n, bm1).albedo;
         failed += line("sms brushed metal sheen ratio", w1 / w0, 0, due_s, fabsf(w1 / w0 - due_s) < 1e-4f);
