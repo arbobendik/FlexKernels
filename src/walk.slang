@@ -1199,7 +1199,8 @@ func wrongSide(is_inside: bool, refracted: bool, dir: float3, geometry_n: float3
         "fcptMediumAt($0, $1, $2, $3, $4)") \
     X(void, scattered, (float3 scatter, float3 extinction), "", "fcptScattered($0, $1)") \
     /* A varying medium's point p in units of its majorant cells, w their count per axis, 0 for none; a cell's */ \
-    /* bound, ever above the extinction within it, its index x fastest */ \
+    /* bound, ever above the extinction within it and positive where it may glow (0 implies zero extinction and */ \
+    /* glow), its index x fastest */ \
     X(float4, majorantCells, (uint filling, float3 p), "vec4<f32>(0.0)", "fcptMajorantCells($0, $1)") \
     X(float, majorantCell, (uint filling, uint cell), "0.0", "fcptMajorantCell($0, $1)") \
     X(float3, hitPosition, (Hit hit), "hitPosition($0)", "fcptHitPosition($0)") \
@@ -1451,6 +1452,75 @@ float2 cellsSpan(float4 c, float3 d) {
 //   the volume alone's at t: it passed t, as passing d
 // flightWeight's terms, each at most 3 as e >= s; shadow rays draw none, exp(-e d). The draws depend on the uniforms
 // alone, not on the throughput, so a replay of the same uniforms meets the same collisions under the same PDF
+// Dual-grid DDA tracking when both x and y vary and y has a grid the ray hits: walks both grids to the earlier cell or
+// box boundary, carrying optical depth across bound changes, and skips a slot's mediumAt when its local bound is <= 0
+float trackDual<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 origin, float3 direction,
+    float distance, inout uint state, inout float3 weight, inout float3 glowed, MediumRay ray, bool passing,
+    bool absorbing, float stored, float added, float2 gx, int nx, int3 cx, int3 sx, float3 dx, float3 nx_t,
+    float4 cy, float3 ey, float enter, float leave) {
+    int3 cell_x = cx;
+    float3 next_x = nx_t;
+    const float3 dy = ey - cy.xyz;
+    const bool3 my = abs(dy) > 1e-30f;
+    const float3 vy = select(float3(1.0f), dy, my);
+    const float3 delta_y = select(float3(1e30f), abs(1.0f / vy), my);
+    const int3 step_y = select(int3(0), int3(sign(dy)), my);
+    const int ny = int(cy.w);
+    int3 cell_y = clamp(int3(floor(cy.xyz + dy * enter)), int3(0), int3(ny - 1));
+    float3 next_y = select(float3(1e30f), (float3(cell_y) + float3(dy > 0.0f) - cy.xyz) / vy, my);
+    float along = 0.0f;
+    for (float depth = -log(1.0f - random(state));;) {
+        const bool within_x = along >= gx.x && all(uint3(cell_x) < uint(nx));
+        const bool adds = along >= enter && along < leave;
+        const bool within_y = adds && all(uint3(cell_y) < uint(ny));
+        const float first_x = min(next_x.x, min(next_x.y, next_x.z));
+        const float first_y = min(next_y.x, min(next_y.y, next_y.z));
+        float bx = abs(stored), by = 0.0f;
+        if (within_x) bx = scene.majorantCell(materials.x, uint((cell_x.z * nx + cell_x.y) * nx + cell_x.x));
+        if (within_y) by = scene.majorantCell(materials.y, uint((cell_y.z * ny + cell_y.y) * ny + cell_y.x));
+        else if (adds) by = added;
+        const float bound = bx + by;
+        float end = select(select(1e30f, leave, along < leave), enter, along < enter);
+        if (within_x) end = min(end, first_x);
+        else if (nx > 0 && along < gx.x) end = min(end, gx.x);
+        if (within_y) end = min(end, first_y);
+        if (end < 1e30f && !(bound * (max(end, along) - along) > depth)) {
+            depth -= bound * (max(end, along) - along);
+            along = max(end, along);
+            if (!(along < distance)) return along;
+            if (within_x && end == first_x) {
+                cell_x += select(int3(0), sx, next_x == first_x);
+                next_x += select(float3(0.0f), dx, next_x == first_x);
+            }
+            if (within_y && end == first_y) {
+                cell_y += select(int3(0), step_y, next_y == first_y);
+                next_y += select(float3(0.0f), delta_y, next_y == first_y);
+            }
+            continue;
+        }
+        if (!(bound > 0.0f)) return distance;
+        along += depth / bound;
+        if (!(along < distance)) return along;
+        float3 glow = float3(0.0f, 0.0f, 0.0f), lone = float3(0.0f, 0.0f, 0.0f);
+        Medium at = {}, part = {};
+        if (bx > 0.0f) at = scene.mediumAt(materials.x, origin + direction * along, direction, ray, glow);
+        if (adds && by > 0.0f) part = scene.mediumAt(materials.y, origin + direction * along, direction, ray, lone);
+        const float own = (at.scatter.x + at.scatter.y + at.scatter.z) / 3.0f,
+            theirs = (part.scatter.x + part.scatter.y + part.scatter.z) / 3.0f;
+        glowed = glowed + weight * (glow + lone) / bound;
+        const float mean = select(own + theirs, 0.0f, passing);
+        if (random(state) * bound < mean) {
+            const bool chosen = random(state) * mean < theirs || !(own > 0.0f);
+            weight = weight * select(at.scatter, part.scatter, chosen) / select(own, theirs, chosen);
+            medium = Medium(at.scatter, at.extinction, select(at.g, part.g, chosen));
+            return along;
+        }
+        weight = weight * (float3(1.0f, 1.0f, 1.0f) * bound - (at.extinction + part.extinction)
+            + select(float3(0.0f, 0.0f, 0.0f), at.scatter + part.scatter, absorbing)) / (bound - mean);
+        if (passing && all(weight == float3(0.0f, 0.0f, 0.0f))) return distance;
+        depth = -log(1.0f - random(state));
+    }
+}
 float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 origin, float3 direction, float distance,
     inout uint state, inout float3 weight, inout float3 glowed, MediumRay ray, bool passing = false,
     bool absorbing = false) {
@@ -1491,12 +1561,14 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         c = scene.majorantCells(keyed, origin);
         e = scene.majorantCells(keyed, origin + direction);
     }
-    const float3 d = e.xyz - c.xyz, delta = abs(1 / d);
-    const int3 step = int3(sign(d));
+    const float3 d = e.xyz - c.xyz;
+    const bool3 move = abs(d) > 1e-30f;
+    const float3 v = select(float3(1.0f), d, move), delta = select(float3(1e30f), abs(1.0f / v), move);
+    const int3 step = select(int3(0), int3(sign(d)), move);
     const float2 grid = cellsSpan(c, d);
     const int n = int(select(0.0f, c.w, grid.y > grid.x));  // No cells for a ray that misses them
     int3 cell = clamp(int3(floor(c.xyz + d * grid.x)), int3(0), int3(n - 1));
-    float3 next = select(delta, (float3(cell) + float3(d > 0) - c.xyz) / d, d != 0);
+    float3 next = select(float3(1e30f), (float3(cell) + float3(d > 0.0f) - c.xyz) / v, move);
     // A varying volume alone adds only inside its own box, its cells' [0, w]: a face of it a ray misses (one within
     // MARGIN of a vertex) leaves its slot set past the box, where it adds nothing
     float enter = 0, leave = 1e30f;
@@ -1524,6 +1596,9 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         }
         enter = 0, leave = 0;
     }
+    if (!apart && varies && c.w > 0 && leave > enter && enter < distance)
+        return trackDual(scene, medium, materials, origin, direction, distance, state, weight, glowed, ray, passing,
+            absorbing, stored, added, grid, n, cell, step, delta, next, c, e.xyz, enter, leave);
     float along = 0;
     for (float depth = -log(1 - random(state));;) {
         const bool within = along >= grid.x && all(uint3(cell) < uint(n));  // A cell below 0 wraps past n
