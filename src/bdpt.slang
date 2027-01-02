@@ -453,8 +453,10 @@ func bdptSlotKind(i: uint, refracted: bool) -> uint {
         return;
     }
     for (var k: uint = 0u; k < 2u; k++) {
+        var aim: float4 = aim_forward;
+        if (k == 1u) aim = aim_reverse;
         let d: float3 = bdptDensity(scene, surface, select(in_dir, - out_dir, k == 1u),
-            select(out_dir, - in_dir, k == 1u), hero, k == 1u ? aim_reverse : aim_forward);
+            select(out_dir, - in_dir, k == 1u), hero, aim);
         if (k == 0u) forward = d;
         else reverse = d;
     }
