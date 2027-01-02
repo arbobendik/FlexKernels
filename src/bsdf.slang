@@ -525,6 +525,7 @@ extern public bool fkCoatUsed();
 extern public bool fkMixedMetalUsed();
 extern public bool fkRoughGlassUsed();
 extern public bool fkThinUsed();
+extern public bool fkPortalUsed();
 #ifdef FK_TOON
 extern public bool fkRoughDiffuseUsed();
 extern public bool fkFilmUsed();
@@ -557,6 +558,8 @@ FEATURE(filmUsed, false, ON_SPIRV(fkFilmUsed) case cuda: __requirePrelude("#ifnd
 #endif
 // Whether some surface is a sheet of no thickness (isThin)
 FEATURE(thinUsed, false, ON_SPIRV(fkThinUsed) ON_FCPT_CUDA("fcptThinUsed()") case cpp: return true;)
+// Whether some surface is a Ray Portal BSDF (isPortal)
+FEATURE(portalUsed, false, ON_SPIRV(fkPortalUsed) ON_FCPT_CUDA("fcptPortalUsed()") case cpp: return true;)
 // Whether glass absorbs by its material all the way through it; not on CUDA, whose media absorb by their extinction
 FEATURE(absorptiveUsed, false, ON_WGSL("(ABSORPTION)") case cpp: return true;)
 #define WGSL_OP(SIG, ASM, BODY) public SIG { __target_switch { case wgsl: __intrinsic_asm ASM; default: return BODY; } }
@@ -742,6 +745,7 @@ WGSL_OP(uint insertBits(uint e, uint newbits, uint offset, uint count), "insertB
     // Directions a lobe can't sample carry no throughput
     throughputs = {};
     pdfs = {};
+    if (isPortal(material)) return;
     // Refracted, the refraction and the diffuse of a translucent surface alone leave
     if (refracted && !(translucent && through) && !(material.transmission > 0.0f)) {
         return;
@@ -2357,6 +2361,10 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
 [ForceInline] public func isThin(material: Material) -> bool {
     return thinUsed() && material.dispersion < 0.0f;
 }
+// Ray Portal BSDF: ior < 0, coat_tint carries target position and coat_normal target direction (0 => incoming)
+[ForceInline] public func isPortal(material: Material) -> bool {
+    return portalUsed() && material.ior < 0.0f;
+}
 [ForceInline] func thinMirror(l: float3, n_i: float3) -> float3 { return l - 2.0f * dot(l, n_i) * n_i; }
 [ForceInline] func thinCosShare(r: float, vn: float) -> float {
     return clamp(metalShare(r, vn) * METAL_SCALE.y * r, 0.0f, 0.99f);
@@ -2509,6 +2517,11 @@ struct SheenExit { float3 dir; float3 throughput; float pdf; uint state; float v
 // sampleBSDF, and what it sends toward a light sample past the first bounce
 [ForceInline] func sampleToward(in_dir: float3, n: float3, HELD_MAT material: Material, eta_i: float, eta_o: float, facets: Facets,
     random_init: uint, inout toward: Toward) -> SampleBSDF {
+    if (isPortal(material)) {
+        var out_dir: float3 = in_dir;
+        if (dot(material.coat_normal, material.coat_normal) > 0.0f) out_dir = normalize(material.coat_normal);
+        return SampleBSDF(out_dir, material.albedo, random_init, true, LOBE_REFRACT, 0.0f);
+    }
     var random_state: uint = random_init;
     // Basic dot products
     let v: float3 = negate(in_dir);
@@ -2978,6 +2991,7 @@ func wavelengthIor(HELD_MAT material: Material, wavelength: float) -> float {
 
 // Decide between next event estimation and emission on the next hit, as the path tracer does
 [CudaDeviceExport] public func neeDecision(material: Material, n_dot_v: float, eta_i: float, eta_o: float) -> bool {
+    if (isPortal(material)) return false;
     // Calculate fresnel term
     let F_n: float3 = mix(float3(fresnel(abs(n_dot_v), eta_i, eta_o)), material.albedo, material.metallic);
     let F_n_greyscale: float = rgb_to_greyscale(F_n);

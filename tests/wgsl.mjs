@@ -401,6 +401,7 @@ export public bool fkRoughGlassUsed() { return true; }
 export public bool fkRoughDiffuseUsed() { return true; }
 export public bool fkFilmUsed() { return true; }
 export public bool fkThinUsed() { return true; }
+export public bool fkPortalUsed() { return true; }
 export public bool fkSheenUsed() { return true; }
 export public bool fkVelvetUsed() { return true; }
 export public bool fkAnisotropyUsed() { return true; }
