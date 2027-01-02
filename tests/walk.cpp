@@ -592,15 +592,30 @@ struct SFGrid {
     float global_bound = 0, tight = 0.5f, albedo = 0.7f;
     int n = 0;
     std::vector<float> cells;
+    float phase = 0.0f;
     float atBound(V p) const {
         if (n <= 0 || p.x < lo.x || p.y < lo.y || p.z < lo.z || p.x >= hi.x || p.y >= hi.y || p.z >= hi.z) return 0;
         auto idx = [&](float v, float a, float b) { return std::min(n - 1, std::max(0, int((v - a) / (b - a) * n))); };
         return cells[(idx(p.z, lo.z, hi.z) * n + idx(p.y, lo.y, hi.y)) * n + idx(p.x, lo.x, hi.x)];
     }
 };
-static bool sf_on = false;
+struct AFSpec {
+    bool enabled = false, has_rad = false;
+    V sigma_s = ZERO, sigma_t = ZERO, lo = ZERO, hi = ONE;
+    float phase = 0, p0 = 0, p1 = 0, p2 = 0, p3 = 0, r0 = 0, r1 = 0;
+    static float s5(float s) { return s * s * s * (s * (6 * s - 15) + 10); }
+    static float i5(float s) { return s * s * s * s * (s * (s - 3) + 2.5f); }
+    float ax(float u) const { return (u <= p0 || u >= p3) ? 0 : (u < p1 ? s5((u - p0) / (p1 - p0)) : (u > p2 ? 1 - s5((u - p2) / (p3 - p2)) : 1)); }
+    float rad(float r) const { return (!has_rad || r <= r0) ? 1 : (r >= r1 ? 0 : 1 - s5((r - r0) / (r1 - r0))); }
+    float eval(V p, bool clip_box) const {
+        if (clip_box && (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z)) return 0;
+        return ax(p.z) * rad(hypotf(p.x, p.y));
+    }
+};
+static bool sf_on = false, af_hook = false;
 static SFGrid sf_g[2];
-static uint64_t sf_maj[2] = {}, sf_ask[2] = {}, sf_reads[2] = {};
+static AFSpec af_s[2];
+static uint64_t sf_maj[2] = {}, sf_ask[2] = {}, sf_reads[2] = {}, af_calls[2] = {};
 static bool exact = false;  // The fog's extinction constant, as its majorant's sign tells
 float HookScene_majorant_0(uint32_t filling) {
     if (dual_grid) return dual_grid->s[filling & 1u].majorant;
@@ -618,10 +633,14 @@ Medium HookScene_mediumAt_0(uint32_t filling, V p, V, MediumRay ray, V* glow) {
     if (dual_grid) return dual_grid->calls[filling & 1u]++, dual_grid->s[filling & 1u].at(p, glow);
     if (sf_on && filling < 2) {
         sf_ask[filling]++;
+        if (af_s[filling].enabled) {
+            const float f = af_s[filling].eval(p, filling == 1);
+            return *glow = ZERO, Medium{scaled(af_s[filling].sigma_s, f), scaled(af_s[filling].sigma_t, f), af_s[filling].phase};
+        }
         const SFGrid& g = sf_g[filling];
         const float b = g.atBound(p);
         const V ext = scaled(g.tint, b * g.tight);
-        return *glow = b > 0 ? g.glow : ZERO, Medium{scaled(ext, g.albedo), ext, 0.0f};
+        return *glow = b > 0 ? g.glow : ZERO, Medium{scaled(ext, g.albedo), ext, g.phase};
     }
     if (deepening) return *glow = ZERO, Medium{ZERO, scaled(ONE, deepened(p.z))};
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
@@ -656,6 +675,104 @@ float HookScene_majorantCell_0(uint32_t filling, uint32_t cell) {
     }
     if (sf_on && filling < 2) return sf_reads[filling]++, sf_g[filling].cells[cell];
     return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2));
+}
+static float afRand(uint32_t& s) {
+    s = s * 747796405u + 2891336453u;
+    uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return float(((w >> 22u) ^ w) >> 8u) * (1.0f / 16777216.0f);
+}
+static bool afClip1(float u0, float du, float lo, float hi, float& t0, float& t1) {
+    if (fabsf(du) < 1e-20f) return u0 >= lo && u0 <= hi && t1 > t0;
+    float a = (lo - u0) / du, b = (hi - u0) / du;
+    t0 = fmaxf(t0, fminf(a, b)); t1 = fminf(t1, fmaxf(a, b));
+    return t1 > t0;
+}
+static bool afClipCyl(float px, float py, float dx, float dy, float R, float t0, float t1, float& ta, float& tb) {
+    float A = dx * dx + dy * dy;
+    if (A <= 1e-20f) { if (px * px + py * py > R * R) return false; ta = t0; tb = t1; return tb > ta; }
+    float tc = -(px * dx + py * dy) / A, cx = px + tc * dx, cy = py + tc * dy, h2 = R * R - (cx * cx + cy * cy);
+    if (h2 <= 0) return false;
+    float dt = sqrtf(h2 / A); ta = fmaxf(t0, tc - dt); tb = fminf(t1, tc + dt); return tb > ta;
+}
+static V afWeight(V ss, V st, float tau, bool scat) {
+    float m = fminf(ss.x, fminf(ss.y, ss.z));
+    if (scat) { m = 1e30f; if (ss.x > 0) m = fminf(m, ss.x); if (ss.y > 0) m = fminf(m, ss.y); if (ss.z > 0) m = fminf(m, ss.z); }
+    V sv(expf(-(ss.x - m) * tau), expf(-(ss.y - m) * tau), expf(-(ss.z - m) * tau));
+    V ps(3 * expf(-(st.x - m) * tau), 3 * expf(-(st.y - m) * tau), 3 * expf(-(st.z - m) * tau));
+    if (scat) { float d = ss.x * sv.x + ss.y * sv.y + ss.z * sv.z; return d > 0 ? V(ss.x * ps.x / d, ss.y * ps.y / d, ss.z * ps.z / d) : ZERO; }
+    float s = sv.x + sv.y + sv.z; return s > 0 ? scaled(ps, 1.0f / s) : ZERO;
+}
+static bool afRamp(float u0, float du, float ta, float tb, float lo, float hi, bool flip, float rem, float& th, float& dt_out) {
+    float dt = tb - ta, sa = fminf(fmaxf((u0 + du * ta - lo) / (hi - lo), 0.0f), 1.0f);
+    float sb = fminf(fmaxf((u0 + du * tb - lo) / (hi - lo), 0.0f), 1.0f);
+    if (flip) sa = 1 - sa, sb = 1 - sb;
+    float ds = sb - sa;
+    if (fabsf(ds) <= 1e-4f) { dt_out = AFSpec::s5(0.5f * (sa + sb)) * dt; if (rem < dt_out && dt_out > 0) { th = ta + dt * (rem / dt_out); return true; } return false; }
+    float ia = AFSpec::i5(sa), ib = AFSpec::i5(sb); dt_out = fmaxf((ib - ia) * (dt / ds), 0.0f);
+    if (!(rem < dt_out && dt_out > 0)) return false;
+    float y = fminf(fmaxf(ia + rem * (ds / dt), fminf(ia, ib)), fmaxf(ia, ib)), a = fminf(sa, sb), b = fmaxf(sa, sb);
+    float s = fminf(fmaxf(y < 0.2f ? sqrtf(sqrtf(0.4f * fmaxf(y, 0.0f))) : y + 0.5f, a), b);
+    for (int i = 0; i < 6; i++) { float e = AFSpec::i5(s) - y; if (fabsf(e) <= 1e-7f) break; (e < 0 ? a : b) = s; float d = AFSpec::s5(s); float c = d > 1e-12f ? s - e / d : -1; s = (c >= a && c <= b) ? c : 0.5f * (a + b); }
+    th = fminf(fmaxf(ta + ((s - sa) / ds) * dt, ta), tb); return true;
+}
+static bool afAxSample(const AFSpec& f, float u0, float du, float t0, float t1, float target, float& th, float& acc) {
+    acc = 0;
+    auto zone = [&](int z) -> bool {
+        float ta = t0, tb = t1, dt = 0;
+        if (z == 0 && f.p1 > f.p0 && afClip1(u0, du, f.p0, f.p1, ta, tb)) { if (afRamp(u0, du, ta, tb, f.p0, f.p1, false, target - acc, th, dt)) { acc = target; return true; } acc += dt; }
+        if (z == 1 && f.p2 > f.p1 && afClip1(u0, du, f.p1, f.p2, ta, tb)) { dt = tb - ta; if (target - acc < dt) { th = ta + (target - acc); acc = target; return true; } acc += dt; }
+        if (z == 2 && f.p3 > f.p2 && afClip1(u0, du, f.p2, f.p3, ta, tb)) { if (afRamp(u0, du, ta, tb, f.p2, f.p3, true, target - acc, th, dt)) { acc = target; return true; } acc += dt; }
+        return false;
+    };
+    return du >= 0 ? (zone(0) || zone(1) || zone(2)) : (zone(2) || zone(1) || zone(0));
+}
+static bool afAnn(const AFSpec& f, V o, V d, float s0, float s1b, float ss, bool rep, uint32_t& st, float& th, V& w) {
+    if (!(ss > s0)) return false;
+    float A = d.x * d.x + d.y * d.y, tc = A > 1e-20f ? fminf(fmaxf(-(o.x * d.x + o.y * d.y) / A, s0), s1b) : s0;
+    float rmin = hypotf(o.x + tc * d.x, o.y + tc * d.y), smax = fmaxf(f.sigma_t.x, fmaxf(f.sigma_t.y, f.sigma_t.z));
+    float b = smax * fminf(1.0f, f.rad(fmaxf(rmin - 1e-4f, f.r0)) + 1e-5f) * (1.0f + 1e-5f), ms = (f.sigma_s.x + f.sigma_s.y + f.sigma_s.z) / 3;
+    if (!(b > 0)) return false;
+    for (float t = s0; ;) {
+        t -= logf(fmaxf(1 - afRand(st), 1e-30f)) / b;
+        if (!(t < ss)) break;
+        float fv = f.ax(o.z + d.z * t) * f.rad(hypotf(o.x + d.x * t, o.y + d.y * t)), m = ms * fv, uc = afRand(st);
+        if (!rep && uc * b < m) { w = V(w.x * f.sigma_s.x / ms, w.y * f.sigma_s.y / ms, w.z * f.sigma_s.z / ms); th = t; return true; }
+        w = V(w.x * (b - f.sigma_t.x * fv) / (b - m), w.y * (b - f.sigma_t.y * fv) / (b - m), w.z * (b - f.sigma_t.z * fv) / (b - m));
+    }
+    return false;
+}
+bool HookScene_analyticFlight_0(uint32_t filling, bool is_alone, V o, V d, float dist, float stop_t, bool rep,
+    uint32_t* st, float* along, V* w_out, Medium* m_out) {
+    if (!sf_on || !af_hook || filling >= 2 || !af_s[filling].enabled) return false;
+    af_calls[filling]++;
+    const AFSpec& f = af_s[filling];
+    *along = dist; *w_out = ONE;
+    float t0 = 0, t1 = dist;
+    if (is_alone && (!afClip1(o.x, d.x, f.lo.x, f.hi.x, t0, t1) || !afClip1(o.y, d.y, f.lo.y, f.hi.y, t0, t1) || !afClip1(o.z, d.z, f.lo.z, f.hi.z, t0, t1))) return true;
+    if (!afClip1(o.z, d.z, f.p0, f.p3, t0, t1)) return true;
+    auto setM = [&](float t) { float fv = f.eval(o + scaled(d, t), is_alone); *m_out = Medium{scaled(f.sigma_s, fv), scaled(f.sigma_t, fv), f.phase}; };
+    auto core = [&](float a, float b, V& w) -> bool {
+        float u3 = 3 * afRand(*st);
+        if (rep) { float cb = fminf(b, stop_t), th = 0, tau = 0; if (cb > a) { afAxSample(f, o.z, d.z, a, cb, 1e38f, th, tau); V cw = afWeight(f.sigma_s, f.sigma_t, tau, false); w = V(w.x * cw.x, w.y * cw.y, w.z * cw.z); } return false; }
+        int c = std::min(int(u3), 2); float sc = c == 0 ? f.sigma_s.x : (c == 1 ? f.sigma_s.y : f.sigma_s.z);
+        float ts = sc > 0 ? -logf(fmaxf(1 - (u3 - c), 1e-30f)) / sc : 1e38f, th = dist, tau = 0;
+        bool sc_hit = afAxSample(f, o.z, d.z, a, b, ts, th, tau);
+        V cw = afWeight(f.sigma_s, f.sigma_t, tau, sc_hit); w = V(w.x * cw.x, w.y * cw.y, w.z * cw.z);
+        if (sc_hit) { *along = th; *w_out = w; setM(th); return true; }
+        return false;
+    };
+    V w = ONE; float th = dist;
+    if (!f.has_rad) { if (!core(t0, t1, w)) { *w_out = w; if (rep) setM(stop_t); } return true; }
+    float oa = t0, ob = t1, ia = oa, ib = oa;
+    if (!afClipCyl(o.x, o.y, d.x, d.y, f.r1, t0, t1, oa, ob)) { if (rep) setM(stop_t); return true; }
+    if (f.r0 > 0 && afClipCyl(o.x, o.y, d.x, d.y, f.r0, oa, ob, ia, ib)) {
+        if (ia > oa && stop_t > oa && afAnn(f, o, d, oa, ia, fminf(ia, stop_t), rep, *st, th, w)) { *along = th; *w_out = w; setM(th); return true; }
+        if (rep && !(stop_t > ia)) { *w_out = w; setM(stop_t); return true; }
+        if (ib > ia && stop_t > ia && core(ia, ib, w)) return true;
+        if (rep && !(stop_t > ib)) { *w_out = w; setM(stop_t); return true; }
+        if (ob > ib && stop_t > ib && afAnn(f, o, d, ib, ob, fminf(ob, stop_t), rep, *st, th, w)) { *along = th; *w_out = w; setM(th); return true; }
+    } else if (afAnn(f, o, d, oa, ob, fminf(ob, stop_t), rep, *st, th, w)) { *along = th; *w_out = w; setM(th); return true; }
+    *w_out = w; if (rep) setM(stop_t); return true;
 }
 
 // The stratum of sample i's wavelength in its path, as beginPath sets it, without which all would draw in the first
@@ -3443,9 +3560,82 @@ static void shadowFactored(int& failed) {
     sf_on = false;
 }
 
+// Exact analytic inverse-CDF free-flight and min-distance overlap competition vs brute-force DDA delta tracking
+static void analyticFlightTest(int& failed) {
+    const Medium clear = {ZERO, ZERO, 0.0f};
+    const Vector<uint32_t, 2> both(0, 1), only_x(0, 0xFFFFFFFFu), only_y(0xFFFFFFFFu, 1);
+    auto makeGrid = [](SFGrid& g, V lo, V hi, int n, float b, float tight, float alb, V tint, V glow, float ph) {
+        g = {lo, hi, tint, glow, b, tight, alb, n, std::vector<float>(size_t(n * n * n), b), ph};
+    };
+    auto runCase = [&](const char* name, Medium base, Vector<uint32_t, 2> mats, V ro, V rd, float dist,
+        unsigned N, bool zero_x, bool zero_y) {
+        struct Acc { double m[18] = {}, m2[18] = {}; uint64_t a0 = 0, a1 = 0; } st[2];
+        MediumRay mray = {false, 0, 0, dist, 0};
+        for (int k = 0; k < 2; k++) {
+            af_hook = (k == 1); sf_ask[0] = sf_ask[1] = af_calls[0] = af_calls[1] = 0;
+            for (unsigned i = 0; i < N; i++) {
+                uint32_t s = hash(i + 10007u); Medium med = base; V w = ONE, g = ZERO;
+                const float t = track_0(&med, mats, ro, rd, dist, &s, &w, &g, &mray, false, false);
+                const bool sc = t < dist;
+                double v[18] = {sc ? 0.0 : w.x, sc ? 0.0 : w.y, sc ? 0.0 : w.z, sc ? w.x : 0.0, sc ? w.y : 0.0,
+                    sc ? w.z : 0.0, sc ? w.x * t : 0.0, sc ? w.x * t * t : 0.0, sc ? w.x * med.g : 0.0, g.x, g.y, g.z,
+                    sc ? w.x * med.scatter.x : 0.0, sc ? w.y * med.scatter.y : 0.0, sc ? w.z * med.scatter.z : 0.0,
+                    sc ? w.x * med.extinction.x : 0.0, sc ? w.y * med.extinction.y : 0.0, sc ? w.z * med.extinction.z : 0.0};
+                for (int j = 0; j < 18; j++) st[k].m[j] += v[j], st[k].m2[j] += v[j] * v[j];
+            }
+            for (int j = 0; j < 18; j++) st[k].m[j] /= N, st[k].m2[j] = std::max(0.0, st[k].m2[j] / N - st[k].m[j] * st[k].m[j]);
+            st[k].a0 = sf_ask[0], st[k].a1 = sf_ask[1];
+        }
+        double max_z = 0; int max_j = -1;
+        for (int j = 0; j < 18; j++) {
+            double se = sqrt((st[0].m2[j] + st[1].m2[j]) / N), diff = fabs(st[0].m[j] - st[1].m[j]);
+            double z = se > 1e-12 ? diff / se : (diff > 1e-5 ? 99 : 0);
+            if (z > max_z) max_z = z, max_j = j;
+        }
+        bool bad = max_z > 3.5 || (zero_x && st[1].a0 != 0) || (zero_y && st[1].a1 != 0) || (af_calls[0] + af_calls[1] == 0);
+        failed += bad;
+        printf("analytic flight %-18s: T=(%.4f,%.4f) S=(%.4f,%.4f) E[t]=(%.3f,%.3f) max_z=%.2f(j=%d) asks=(%llu,%llu)->(%llu,%llu)%s\n",
+            name, st[0].m[0], st[1].m[0], st[0].m[3], st[1].m[3], st[0].m[6], st[1].m[6], max_z, max_j,
+            (unsigned long long)st[0].a0, (unsigned long long)st[0].a1,
+            (unsigned long long)st[1].a0, (unsigned long long)st[1].a1, bad ? "  FAILED" : "");
+    };
+    sf_on = true;
+    af_s[0] = {true, false, V(0.055f, 0.041f, 0.025f), V(0.060f, 0.054f, 0.052f), V(-20,-20,-5), V(20,20,25), 0.65f, -2, 2, 8, 18, 6, 12};
+    af_s[1] = {};
+    makeGrid(sf_g[0], V(-20,-20,-5), V(20,20,25), 4, 0.060f, 1, 1, ONE, ZERO, 0.65f);
+    const V ro(-14, 2, -3), rd = normv(V(1.0f, 0.1f, 0.7f));
+    const unsigned N = 1u << 18;
+    runCase("1d_standalone", clear, only_x, ro, rd, 32.0f, N, true, false);
+    af_s[0].has_rad = true;
+    runCase("cyl_annulus_core", clear, only_x, ro, rd, 32.0f, N, true, false);
+    makeGrid(sf_g[1], V(-12,-8,-4), V(12,10,20), 4, 0.12f, 0.5f, 0.75f, V(1.0f, 0.85f, 0.65f), ZERO, 0.72f);
+    runCase("rover_overlap", clear, both, ro, rd, 32.0f, N, true, false);
+    sf_g[1].glow = V(0.4f, 0.25f, 0.1f);
+    runCase("overlap_glow", clear, both, ro, rd, 32.0f, N, true, false);
+    sf_g[1].glow = ZERO;
+    af_s[1] = af_s[0]; af_s[1].phase = 0.72f; af_s[1].lo = V(-12,-8,-4); af_s[1].hi = V(12,10,20); af_s[0].enabled = false;
+    makeGrid(sf_g[0], V(-20,-20,-5), V(20,20,25), 4, 0.10f, 0.5f, 0.75f, V(1.0f, 0.82f, 0.68f), V(0.2f, 0.1f, 0.05f), 0.35f);
+    makeGrid(sf_g[1], V(-12,-8,-4), V(12,10,20), 4, 0.060f, 1, 1, ONE, ZERO, 0.72f);
+    runCase("varX_anaY_glow", clear, both, ro, rd, 32.0f, N, false, true);
+    runCase("constX_anaY", {V(0.025f, 0.020f, 0.015f), V(0.032f, 0.028f, 0.025f), 0.3f}, only_y, ro, rd, 32.0f, N, false, true);
+    af_s[0].enabled = true;
+    makeGrid(sf_g[0], V(-20,-20,-5), V(20,20,25), 4, 0.060f, 1, 1, ONE, ZERO, 0.65f);
+    runCase("dual_analytic", clear, both, ro, rd, 32.0f, N, true, true);
+    bool rep_bad = false; af_hook = true; MediumRay rr = {false, 0, 0, 32.0f, 0};
+    for (unsigned i = 0; i < 64; i++) {
+        uint32_t s0 = hash(i + 4242u), s1 = s0; Medium m0 = clear, m1 = clear; V w0 = ONE, w1 = ONE, g0 = ZERO, g1 = ZERO;
+        float t0 = track_0(&m0, both, ro, rd, 32.0f, &s0, &w0, &g0, &rr, false, false);
+        float t1 = track_0(&m1, both, ro, rd, 32.0f, &s1, &w1, &g1, &rr, false, false);
+        rep_bad |= t0 != t1 || w0.x != w1.x || w0.y != w1.y || w0.z != w1.z || m0.g != m1.g || s0 != s1;
+    }
+    failed += rep_bad; printf("analytic flight replay: %s\n", rep_bad ? "FAILED" : "bit-identical");
+    af_s[0] = af_s[1] = {}; af_hook = sf_on = false;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "media")) return dualGridMedia(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "analyticflight")) return analyticFlightTest(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "shadowfactor")) return shadowFactored(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "toon")) return glossyToonLobes(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "scaled")) return scaledReconnection(failed), failed;
@@ -6089,5 +6279,6 @@ int main(int argc, char** argv) {
     glossyToonLobes(failed);
     dualGridMedia(failed);
     shadowFactored(failed);
+    analyticFlightTest(failed);
     return failed;
 }
