@@ -1638,6 +1638,8 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     if (!apart && varies && c.w > 0 && leave > enter && enter < distance)
         return trackDual(scene, medium, materials, origin, direction, distance, state, weight, glowed, ray, passing,
             absorbing, stored, added, grid, n, cell, step, delta, next, c, e.xyz, enter, leave);
+    float cell_bound = 0.0f;
+    bool cell_loaded = false;
     float along = 0;
     for (float depth = -log(1 - random(state));;) {
         const bool within = along >= grid.x && all(uint3(cell) < uint(n));  // A cell below 0 wraps past n
@@ -1645,7 +1647,13 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         const float first = min(next.x, min(next.y, next.z));
         // Each cell's bound, and the whole's past them, with the volume alone's majorant added inside its box
         float bound = abs(stored);
-        if (within) bound = scene.majorantCell(keyed, uint((cell.z * n + cell.y) * n + cell.x));
+        if (within) {
+            if (!cell_loaded) {
+                cell_bound = scene.majorantCell(keyed, uint((cell.z * n + cell.y) * n + cell.x));
+                cell_loaded = true;
+            }
+            bound = cell_bound;
+        }
         if (adds && !(within && apart)) bound += added;
         float end = select(select(1e30f, leave, along < leave), enter, along < enter);  // Where the bound changes
         if (within) end = min(end, first);
@@ -1653,8 +1661,10 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
         if (end < 1e30f && !(bound * (max(end, along) - along) > depth)) {  // Through the cell or box, no collision
             depth -= bound * (max(end, along) - along), along = max(end, along);
             if (!(along < limit)) break;
-            if (within && end == first)
+            if (within && end == first) {
                 cell += select(int3(0), step, next == first), next += select(float3(0), delta, next == first);
+                cell_loaded = false;
+            }
             continue;
         }
         along += depth / bound;
@@ -1692,10 +1702,22 @@ float track<S: IScene>(S scene, inout Medium medium, uint2 materials, float3 ori
     return limit;
 }
 // T = exp(-extinction * (to - from)), absorbing alone exp(-(extinction - scatter) * (to - from))
-// Varying: ratio tracking
+// Varying: ratio tracking; without glow, two overlapping varying media factor as T(x + y) = T_x * T_y
 public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 origin, float3 direction, float from,
     float to, inout uint state, MediumRay ray, bool absorbing = false) {
     float3 glowed = float3(0, 0, 0);
+    if (scene.mediaUsed() && scene.varyingUsed() && fillVarying(material.x) && fillVarying(material.y)) {
+        float3 passed = float3(1.0f, 1.0f, 1.0f);
+        const float3 start = origin + direction * from;
+        const float span = to - from;
+        track(scene, medium, uint2(material.x, UINT_MAX), start, direction, span, state, passed, glowed, ray, true,
+            absorbing);
+        if (all(passed == float3(0.0f, 0.0f, 0.0f))) return passed;
+        Medium clear = Medium(float3(0.0f), float3(0.0f), 0.0f);
+        track(scene, clear, uint2(UINT_MAX, material.y), start, direction, span, state, passed, glowed, ray, true,
+            absorbing);
+        return passed;
+    }
     return passing(scene, medium, material, origin, direction, from, to, state, ray, absorbing, glowed);
 }
 public float3 passing<S: IScene>(S scene, Medium medium, uint2 material, float3 origin, float3 direction, float from,
@@ -6163,6 +6185,12 @@ public func restir_duplicates<S: IScene>(scene: S, global_invocation_id: uint3, 
 HOOK_EXPORT(passing, (medium: Medium, material: uint2, origin: float3, direction: float3, from: float, to: float,
     inout state: uint, ray: MediumRay, absorbing: bool, inout glowed: float3), float3, medium, material, origin,
     direction, from, to, state, ray, absorbing, glowed)
+// Transmittance only (no glow): factors two overlapping varying media as T_x * T_y
+[CudaDeviceExport] public func passing_shadow_hook(medium: Medium, material: uint2, origin: float3, direction: float3,
+    from: float, to: float, inout state: uint, ray: MediumRay, absorbing: bool) -> float3 {
+    HookScene scene;
+    return passing(scene, medium, material, origin, direction, from, to, state, ray, absorbing);
+}
 // SMS at vertex v, the scene's manifoldCallable on HookScene: CUDA's direct callable runs it;
 // manifold_refound_hook: whether it finds a path's light again, its manifoldRefound alike
 #define HOOK_CUDA_CPU(N, P, R, DEF, F, ...) [CudaDeviceExport] public func N P -> R { \
