@@ -30,7 +30,7 @@ static int kind_glowing = -1;  // The sphere that glows by the ray meeting it: 1
 struct Shape { V center; float radius; bool inward; Material material; float coverage; bool encloses;
     Medium volume; bool hidden = false; bool hair = false; float tilt = 0; V axis = V(0, 0, 1); float cap = -2;
     bool unshadowed = false; float opens = 0;  // Hidden from shadow rays alone; clear to rays longer than opens
-    uint32_t veiled = 0; };  // Hidden from diffuse (bit 0), glossy, transmitted and a medium's rays
+    uint32_t veiled = 0; uint32_t fills = 0xFFFFFFFFu; bool alone = false; };  // Hidden from diffuse (bit 0), glossy, transmitted and a medium's rays
 static float covers(const Shape& s, float length) { return s.opens > 0 ? !(length > s.opens) : s.coverage; }
 static std::vector<Shape> scene;
 static const Hit NO_HIT = {Vector<float, 2>(0, 0), 0xFFFFFFFFu, 0, 0, 0};
@@ -45,6 +45,8 @@ static bool checking = false;
 // let through halved; asked at a camera ray's hit, the walk hands surfaceAtPath the camera as its origin
 static bool passes_seen = false, passes_halve = false,
     lobes_alike = false;  // A world asked per lobe the same to each
+static bool volpass_mode = false, volpass_fast = false;
+static int volpass_surface_calls = 0;
 static int camera_hits = 0, camera_misfits = 0;
 static float halved(uint32_t depth) { return passes_halve && depth >> 16 ? 0.5f : 1.0f; }
 V HookScene_hitPosition_0(Hit hit);
@@ -226,7 +228,9 @@ Surface HookScene_surfaceAtPath_0(Hit hit, V origin, uint32_t state, float, uint
     // Smooth normal tilted toward +x by tilt
     const V x = V(1, 0, 0) - scaled(n, n.x);
     const V smooth = s.tilt == 0 ? n : scaled(n, cosf(s.tilt)) + scaled(x, sinf(s.tilt) / sqrtf(dotv(x, x)));
-    Surface surface = {smooth, n, shape_lift, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, 0xFFFFFFFFu};
+    Surface surface = {smooth, n, shape_lift, s.material, false, state, covers(s, hit.distance), s.encloses, s.volume, s.fills};
+    surface.alone = s.alone;
+    if (volpass_mode && s.fills != 0xFFFFFFFFu && s.coverage == 0.0f) volpass_surface_calls++;
     if (bumps) {
         const float to = pcg(hash(state ^ 0x5bd1e995u)).value < 0.5f ? bumps : -bumps;
         const V aside = V(1, 0, 0) - scaled(smooth, smooth.x);
@@ -581,6 +585,7 @@ V HookScene_manifoldSegment_0(Ray ray, float l, V* ext, Vector<uint32_t, 2>* fil
 // Asked of the face being left, the one shaded last
 static int outside_asked = 0, outside_misfits = 0;
 Medium HookScene_outsideMedium_0(Hit hit) {
+    if (volpass_mode) return world;
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return deepening ? Medium{ZERO, scaled(ONE, deepened(last_point.z))} : world;
 }
@@ -616,11 +621,27 @@ static bool sf_on = false, af_hook = false;
 static SFGrid sf_g[2];
 static AFSpec af_s[2];
 static uint64_t sf_maj[2] = {}, sf_ask[2] = {}, sf_reads[2] = {}, af_calls[2] = {};
+uint32_t HookScene_outsideAlone_0(Hit hit) {
+    if (volpass_mode && hit.instance_index < scene.size() && scene[hit.instance_index].fills == 2u) return 1u;
+    return 0xFFFFFFFFu;
+}
+bool HookScene_volumePass_0(Hit hit, V* face_n, uint32_t* fills, bool* alone) {
+    *face_n = ZERO; *fills = 0xFFFFFFFFu; *alone = false;
+    if (!volpass_fast || hit.instance_index >= scene.size()) return false;
+    const Shape& s = scene[hit.instance_index];
+    if (!s.encloses || s.coverage != 0.0f || s.fills == 0xFFFFFFFFu) return false;
+    const V p = HookScene_hitPosition_0(hit);
+    V n = scaled(p - s.center, (s.inward ? -1 : 1) / s.radius);
+    if (unit_normals) n = scaled(n, 1 / sqrtf(dotv(n, n)));
+    *face_n = n; *fills = s.fills; *alone = s.alone;
+    return true;
+}
 static bool exact = false;  // The fog's extinction constant, as its majorant's sign tells
 float HookScene_majorant_0(uint32_t filling) {
     if (dual_grid) return dual_grid->s[filling & 1u].majorant;
     majorants_of_none += filling == 0xFFFFFFFFu;
     if (sf_on && filling < 2) return sf_maj[filling]++, sf_g[filling].global_bound;
+    if (volpass_mode) return filling == 0u ? 0.3f : filling == 1u ? 0.9f : 0.6f;
     return exact ? -camera_fog.extinction.x : camera_fog.extinction.x;
 }
 static int tracked = 0, tracked_misfits = 0;
@@ -628,7 +649,10 @@ static int tracked = 0, tracked_misfits = 0;
 // Stepped: a white fog whose extinction 0.3 (1 + floor(z) + 2 floor(x)) steps from cell to cell of 2^3 unit cells, each
 // bound 1.25 times its own extinction where celled
 static bool stepped = false, celled = false;
-uint32_t HookScene_outsideFills_0(Hit) { return deepening ? 0 : 0xFFFFFFFFu; }
+uint32_t HookScene_outsideFills_0(Hit hit) {
+    if (volpass_mode) return 0xFFFFFFFFu;
+    return deepening ? 0 : 0xFFFFFFFFu;
+}
 Medium HookScene_mediumAt_0(uint32_t filling, V p, V, MediumRay ray, V* glow) {
     if (dual_grid) return dual_grid->calls[filling & 1u]++, dual_grid->s[filling & 1u].at(p, glow);
     if (sf_on && filling < 2) {
@@ -641,6 +665,12 @@ Medium HookScene_mediumAt_0(uint32_t filling, V p, V, MediumRay ray, V* glow) {
         const float b = g.atBound(p);
         const V ext = scaled(g.tint, b * g.tight);
         return *glow = b > 0 ? g.glow : ZERO, Medium{scaled(ext, g.albedo), ext, g.phase};
+    }
+    if (volpass_mode) {
+        const float s = filling == 0u ? 0.08f + 0.04f * sinf(p.x)
+            : filling == 1u ? 0.30f + 0.15f * cosf(p.y) : 0.20f + 0.10f * sinf(p.z);
+        *glow = filling == 0u ? V(0.01f, 0.005f, 0.002f) : ZERO;
+        return Medium{V(s * 0.8f, s * 0.6f, s * 0.4f), V(s, s * 0.9f, s * 0.8f), filling == 1u ? 0.4f : 0.0f};
     }
     if (deepening) return *glow = ZERO, Medium{ZERO, scaled(ONE, deepened(p.z))};
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
@@ -3632,11 +3662,123 @@ static void analyticFlightTest(int& failed) {
     af_s[0] = af_s[1] = {}; af_hook = sf_on = false;
 }
 
+static void volumePassFaces(int& failed) {
+    const Medium none = {ZERO, ZERO};
+    const auto saved = std::make_tuple(varying, beside, sky, bounces, fkBounceLimits, passes_seen, passes_halve,
+        subsurface, regen_restir, camera_fog, world);
+    auto run = [&](bool use_wave, int& vol_shades, int& vol_susp, int& total_susp, Vector<float, 4> out[RP * RS]) {
+        volpass_surface_calls = vol_susp = total_susp = 0;
+        memset(item_colors, 0, sizeof item_colors), memset(item_stores, 0, sizeof item_stores);
+        for (regen_frame = RF; regen_frame < RF + RS; regen_frame++) {
+            if (!use_wave) {
+                for (unsigned i = 0; i < RP; i++) restir_initial_hook(Vector<uint32_t, 3>(i % RW, i / RW, 0));
+            } else {
+                for (unsigned i = 0; i < RP; i++) wave_hook(i, false, 1);
+                for (unsigned stop = 2; stop < 64; stop++) {
+                    bool any = false;
+                    for (unsigned j = RP; j-- > 0;) if (wave_keys[j] != 0xFFFFFFFFu) {
+                        if (wave_keys[j] < scene.size() && scene[wave_keys[j]].fills != 0xFFFFFFFFu
+                            && scene[wave_keys[j]].coverage == 0.0f) vol_susp++;
+                        wave_hook(j, true, stop), any = true, total_susp++;
+                    }
+                    if (!any) break;
+                }
+            }
+        }
+        vol_shades = volpass_surface_calls;
+        memcpy(out, item_colors, sizeof item_colors);
+    };
+    auto check = [&](const char* name, bool require_zero_vol, bool check_wave) {
+        Vector<float, 4> ref[RP * RS], got[RP * RS];
+        int rs0 = 0, rv0 = 0, rt0 = 0, gs0 = 0, gv0 = 0, gt0 = 0;
+        volpass_fast = false; run(false, rs0, rv0, rt0, ref);
+        volpass_fast = true;  run(false, gs0, gv0, gt0, got);
+        int diff = 0;
+        float max_rel = 0.0f;
+        for (unsigned i = 0; i < RP * RS; i++) {
+            for (int c = 0; c < 3; c++) {
+                const float r = fabsf(ref[i][c] - got[i][c]) / fmaxf(1.0f, fmaxf(fabsf(ref[i][c]), fabsf(got[i][c])));
+                if (r > max_rel) max_rel = r;
+                if (!(r <= 1e-5f)) diff++;
+            }
+        }
+        int wdiff = 0, wbit = 0, wrs = 0, wrv = 0, wrt = 0, wgs = 0, wgv = 0, wgt = 0;
+        if (check_wave) {
+            Vector<float, 4> wref[RP * RS], wgot[RP * RS];
+            volpass_fast = false; run(true, wrs, wrv, wrt, wref);
+            volpass_fast = true;  run(true, wgs, wgv, wgt, wgot);
+            for (unsigned i = 0; i < RP * RS; i++) {
+                wbit += memcmp(&got[i], &wgot[i], sizeof got[i]) != 0;
+                for (int c = 0; c < 3; c++) {
+                    const float r = fabsf(wref[i][c] - wgot[i][c]) / fmaxf(1.0f, fmaxf(fabsf(wref[i][c]), fabsf(wgot[i][c])));
+                    if (!(r <= 1e-5f)) wdiff++;
+                }
+            }
+        }
+        const bool ok = diff == 0 && wdiff == 0 && wbit == 0 && (!require_zero_vol || (rs0 > 0 && gs0 == 0 && (!check_wave || (wrv > 0 && wgv == 0))));
+        failed += !ok;
+        printf("volpass %s: max_rel=%.2e wbit=%d shades %d->%d wave_vol_susp %d->%d (total %d->%d)%s\n",
+            name, max_rel, wbit, rs0, gs0, wrv, wgv, wrt, wgt, ok ? "" : "  FAILED");
+    };
+    volpass_mode = true, varying = true, beside = false, sky = 1, bounces = 8, regen_restir = false;
+    camera_fog = none, world = none, passes_seen = passes_halve = subsurface = false;
+    const Material vol_mat = lambert(0, 0);
+    // 1. Nested varying VOLUME_ONLY (outer + inner alone + nested alone) + diffuse ball
+    scene = {
+        {ZERO, 6.0f, false, vol_mat, 0.0f, true, none, false, false, 0, V(0, 0, 1), -2, false, 0, 0, 0u, false},
+        {ZERO, 2.2f, false, vol_mat, 0.0f, true, none, false, false, 0, V(0, 0, 1), -2, false, 0, 0, 1u, true},
+        {V(0, 0, 0.3f), 1.1f, false, vol_mat, 0.0f, true, none, false, false, 0, V(0, 0, 1), -2, false, 0, 0, 2u, true},
+        {V(0, 0, -0.5f), 0.7f, false, lambert(0.7f, 0.2f), 1.0f, false, none},
+    };
+    check("nested+surface", true, true);
+    // 2. Sky-only through nested volumes: zero total wave suspensions
+    scene.pop_back();
+    check("nested sky-only", true, true);
+    // 3. Constant volume (majorant=0 -> fills=NONE) + surface+volume (!VOLUME_ONLY)
+    scene = {
+        {ZERO, 6.0f, false, vol_mat, 0.0f, true, none, false, false, 0, V(0, 0, 1), -2, false, 0, 0, 0u, false},
+        {ZERO, 2.2f, false, vol_mat, 0.0f, true, {V(0.15f, 0.1f, 0.05f), V(0.2f, 0.15f, 0.1f), 0.0f}},
+        {V(0, 0, 0.2f), 1.0f, false, dielectric(1.4f), 1.0f, true, none, false, false, 0, V(0, 0, 1), -2, false, 0, 0, 1u, true},
+    };
+    check("const+surfvol", true, true);
+    // 4. Coincident face (VOLUME_ONLY sphere coplanar with diffuse/glossy sphere within COPLANAR_EPS)
+    Material glossy = lambert(0.8f, 0); glossy.roughness = 0.2f;
+    scene = {
+        {ZERO, 6.0f, false, vol_mat, 0.0f, true, none, false, false, 0, V(0, 0, 1), -2, false, 0, 0, 0u, false},
+        {ZERO, 2.0f, false, vol_mat, 0.0f, true, none, false, false, 0, V(0, 0, 1), -2, false, 0, 0, 1u, true},
+        {ZERO, 2.0f - 1e-6f, false, glossy, 1.0f, false, none},
+    };
+    check("coincident", true, true);
+    // 5. Transparent bounce limits 0, 1, and 8
+    scene = {
+        {ZERO, 6.0f, false, vol_mat, 0.0f, true, none, false, false, 0, V(0, 0, 1), -2, false, 0, 0, 0u, false},
+        {ZERO, 2.2f, false, vol_mat, 0.0f, true, none, false, false, 0, V(0, 0, 1), -2, false, 0, 0, 1u, true},
+        {V(0, 0, -0.5f), 0.7f, false, lambert(0.7f, 0.3f), 1.0f, false, none},
+    };
+    for (const uint32_t tlim : {0u, 1u, 8u}) {
+        fkBounceLimits = (0x1F7DF7DFu & ~(31u << 24)) | (tlim << 24);
+        char label[32]; snprintf(label, sizeof label, "trans_limit=%u", tlim);
+        check(label, true, true);
+    }
+    fkBounceLimits = 0x1F7DF7DFu;
+    // 6. Transparent Depth (RAY_LENGTH / passesSeen)
+    passes_seen = passes_halve = true;
+    check("passes_seen", true, true);
+    passes_seen = passes_halve = false;
+    // 7. Subsurface scattering inside camera medium: falls back cleanly, bit-equal
+    subsurface = true, varying = false, camera_fog = {scaled(ONE, 1.5f), scaled(ONE, 2.0f), 0x1p-11f};
+    check("subsurface", false, false);
+    volpass_mode = volpass_fast = false;
+    std::tie(varying, beside, sky, bounces, fkBounceLimits, passes_seen, passes_halve,
+        subsurface, regen_restir, camera_fog, world) = saved;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "media")) return dualGridMedia(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "analyticflight")) return analyticFlightTest(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "shadowfactor")) return shadowFactored(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "volpass")) return volumePassFaces(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "toon")) return glossyToonLobes(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "scaled")) return scaledReconnection(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
@@ -6280,5 +6422,6 @@ int main(int argc, char** argv) {
     dualGridMedia(failed);
     shadowFactored(failed);
     analyticFlightTest(failed);
+    volumePassFaces(failed);
     return failed;
 }
