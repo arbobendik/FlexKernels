@@ -1018,6 +1018,7 @@ static const uint RELIEF_MOST = 1024u;
         let up: float = - dot(G, dir);
         shown = - 2.0f * dot(surface.smooth_n, dir) / up * select(1.0f, sign(dot(surface.smooth_n, G)), glass);
         ok = up > 0.0f && !((glass && !(clear && surface.material.ior != 1.0f))
+            || isPortal(surface.material)
             || (dot(surface.material.coat_normal, surface.material.coat_normal) > 0.0f && !(coatUsed() && surface.material.coat > 0.0f))
             || dot(surfaceHair(surface), surfaceHair(surface)) > 0.0f);
     }
@@ -4984,6 +4985,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         var lit_n: float3 = float3(0.0f);
         var scatter: bool = false;
         var straight: bool = false;
+        var portal: bool = false;
         var unsampled: bool = false;  // Its ray one that no light sample stands for
         var geometry_density: float = 0.0f;
         let seen_b: uint = seenDepth(scene, b, spared, counts);
@@ -5064,7 +5066,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         let live: bool = b <= last_b && withinLimits(counts, limits);
         let passing: bool = !live && b < LAST_VERTEX + spared
             && extractBits(counts, BOUNCE_TRANSPARENT, 5u) <= extractBits(limits, BOUNCE_TRANSPARENT, 5u)
-            && (!scatter || (!hair && (mixed || (material.transmission > 0.0f && material.ior == 1.0f))));
+            && (!scatter || (!hair && (mixed || (material.transmission > 0.0f && (material.ior == 1.0f || isPortal(material))))));
         var facets: Facets = Facets(float3(0.0f), float3(0.0f), float3(0.0f));
         var nee: bool = scatter && live;
         var around: bool = takesAround(material);
@@ -5397,13 +5399,14 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 aim = scene.aim(ray.origin + surface.geometry_offset * select(1.0f, -1.0f, is_inside) * liftNormal(scene, surface));
                 if (!(dot(aim.xyz, surface.smooth_n) * n_dot_v > 0.0f)) aim.w = 0.0f;
             }
+            portal = !hair && isPortal(material);
             if (connect) {
                 if (is_inside != (extractBits(r.path, PATH_INSIDE, 1u) == 1u)) return fail;
                 if (rc == RC_SURFACE) reconnection = scene.hitPosition(rc_hit);
                 if (rc == RC_SURFACE)
                     dir = normalize(reconnection - (ray.origin + surface.geometry_offset * select(1.0f, -1.0f, is_inside != refracted) * liftNormal(scene, surface)));
                 // The path tracer samples again or mirrors directions sampled to the wrong side of the face, which no density reaches
-                if (!hair && wrongSide(is_inside, refracted, dir, surface.geometry_n)) return fail;
+                if (!hair && !portal && wrongSide(is_inside, refracted, dir, surface.geometry_n)) return fail;
             } else if (!arrived) {
                 if (hair) lobe = scene.sampleHair(surfaceHair(surface), material.albedo,
                     material.specular_tint, ray.unit_direction, surface.random_state);
@@ -5415,7 +5418,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 // No closure of any weight, or a hair sample of no density: the path ends
                 if (!(select(closure_total, lobe.pdf, hair) > 0.0f)) END_PATH(fail);
                 // Rays sampled to the wrong side of a leaning face are mirrored
-                wrong_side = !hair && wrongSide(is_inside, lobe.refracted, lobe.unit_direction, surface.geometry_n);
+                wrong_side = !hair && !portal && wrongSide(is_inside, lobe.refracted, lobe.unit_direction, surface.geometry_n);
                 if (wrong_side) lobe.unit_direction -= 2.0f * dot(lobe.unit_direction, surface.geometry_n) * surface.geometry_n;
                 lobe_index = lobe.lobe; dir = lobe.unit_direction; refracted = lobe.refracted;
                 if (wrong_side) lobe.pdf = 0.0f;
@@ -5473,8 +5476,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 || (lobe_index == LOBE_REFRACT && eta.x == eta.y)), !(bounced > 0.0f), grooved);
             straight = !hair && !grooved && lobe_index == LOBE_REFRACT && material.ior == 1.0f;
             unsampled = delta || wrong_side;
-            let unbent: bool = !hair && !grooved && lobe_index == LOBE_REFRACT && eta.x == eta.y;
-            if (!live && !straight) END_PATH(fail);
+            let unbent: bool = !hair && !grooved && !portal && lobe_index == LOBE_REFRACT && eta.x == eta.y;
+            if (!live && !straight && !portal) END_PATH(fail);
             // Translucent surfaces are thin, as in the path tracer: through is across the face, from inside toward its
             // normal, behind against it from either side
             let thin: bool = isTranslucent(material) && (lobe_index == LOBE_DIFFUSE || lobe_index == LOBE_DIFFUSE_TRANSMISSION);
@@ -5512,7 +5515,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     | select(VERTEX_SKY, 0u, hair), mis_pdf, ray.origin,
                     lit_n, select(surface.geometry_offset, - surface.geometry_offset, behind));
             } else if (wrong_side || !unbent) {
-                nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent) | select(0u, ~((1u << VERTEX_KIND) - 1u), scene.veiledUsed());
+                nee_vertex.flags &= select(0u, VERTEX_VIEWED, unbent || portal) | select(0u, ~((1u << VERTEX_KIND) - 1u), scene.veiledUsed());
                 if (!straight && (scene.passesSeen() || scene.lampsUsed() || scene.veiledUsed())) {
                     nee_vertex.origin = ray.origin;
                 }
@@ -5555,11 +5558,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 chain_throughput = throughput;
             }
             let told: uint = arrivalLobe(b, prev.lobe);
-            // Past a straight pass the ray stays of the kind it arrived as
-            prev = Vertex(select(lobe_index, prev.lobe, straight), select(0.0f, lobe.pdf, rough), abs(dot(surface.geometry_n, dir)), is_inside);
+            // Past a straight pass or portal the ray stays of the kind it arrived as
+            prev = Vertex(select(lobe_index, prev.lobe, straight || portal), select(0.0f, lobe.pdf, rough), abs(dot(surface.geometry_n, dir)), is_inside);
             // P_d's parting past this facet, none past a lobe wide enough to reconnect at; where it leaves the glass too wide,
             // P_d ends
-            if (scene.dispersionUsed() && any(parting != float3(0.0f)) && !straight) {
+            if (scene.dispersionUsed() && any(parting != float3(0.0f)) && !straight && !portal) {
                 let wide_part: bool = hair || rough || spread_out || bounced > 0.0f;
                 var part_mat: Material = material;
                 if (!wide_part && REGEN && wavelength > 0.0f)
@@ -5575,17 +5578,17 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                     parting = float3(0.0f);
                 }
             }
-            // Its bounce by kind, a transparent pass's apart
-            if (!straight && !inner) counts = taken(counts, bounceKind(lobe_index, through));
+            // Its bounce by kind, a transparent pass's or portal's apart
+            if (!straight && !portal && !inner) counts = taken(counts, bounceKind(lobe_index, through));
             // Omega = 1 / PDF ~= PI * theta^2 => spread += 2 * sqrt(1 / (PI * PDF)), at most PI; delta lobes keep it
             if (fullTarget()) spread += select(0.0f, min(2.0f * sqrt(1.0f / (PI * lobe.pdf)), PI), !delta);
-            if (refracted && !through) is_inside = !is_inside;
-            if (absorbs(scene, surface)) {
+            if (refracted && !through && !portal) is_inside = !is_inside;
+            if (absorbs(scene, surface) && !portal) {
                 // The glass's behind its face; before it, what the path came through, unknown where it came from behind
                 if (dot(dir, surface.geometry_n) < 0.0f) extinction_in = glassExtinction(material);
                 else if (dot(ray.unit_direction, surface.geometry_n) > 0.0f) extinction_in = float3(0.0f);
             }
-            if (scene.mediaUsed()) {
+            if (scene.mediaUsed() && !portal) {
                 let faced_n: float3 = select(surface.geometry_n, - surface.geometry_n, turned);
                 var cur_m: Medium = Medium(scatter_in, extinction_in, g_in);
                 if (straight && surfaceEncloses(surface)) coplanarRecord(cop, coplanar, cur_m, filling, faced_n);
@@ -5597,8 +5600,12 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             }
             let lift_n: float3 = lit_n;
             ray.unit_direction = dir;
-            ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(1.0f, -1.0f, is_inside != through) * lift_n;
-            if (scene.veiledUsed() && !straight && !unbent) {
+            if (portal) {
+                let moved: float3 = material.coat_tint - ray.origin;
+                if (dot(moved, moved) > 1e-9f) ray.origin = material.coat_tint;
+                else ray.origin += abs(surface.geometry_offset) * select(-1.0f, 1.0f, dot(dir, surface.geometry_n) > 0.0f) * surface.geometry_n;
+            } else ray.origin += select(surface.geometry_offset, 0.0f, straight) * select(1.0f, -1.0f, is_inside != through) * lift_n;
+            if (scene.veiledUsed() && !straight && !unbent && !portal) {
                 if (!nee_vertex.has(VERTEX_LIT)) { // No light sample's vertex, its rays start as the path's
                     nee_vertex.smooth_n = lift_n;
                     nee_vertex.offset = select(surface.geometry_offset, - surface.geometry_offset, is_inside != through);
@@ -5617,7 +5624,8 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
             var aimed: uint = 0u;
             if (scene.aimUsed()) aimed = select(select(0u, manifold_state & AIMED, straight || lobe_index == LOBE_REFRACT), AIMED,
                 aimed_here);
-            if (scene.manifoldUsed() && !straight) {
+            if (scene.manifoldUsed() && portal) manifold_state = 0u;
+            else if (scene.manifoldUsed() && !straight) {
                 // A ray redrawn past the face, x's or a caster's, which no SMS solution takes, leaves its light the path tracer's
                 if (manifold_from_x) {
                     manifold_state = select(0u, manifold_state + 1u, !wrong_side && lobe_index == select(LOBE_REFLECT, LOBE_REFRACT, caster_refracting));
@@ -5640,7 +5648,7 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
                 nee_vertex.flags &= ~VERTEX_SKY;
         }
         if (scene.shadowlessUsed() && (straight || !scatter) && !point_light_lighting) nee_vertex.flags |= VERTEX_PASSED;
-        if ((!scatter || straight) && !inner) {
+        if ((!scatter || straight || portal) && !inner) {
             counts = counted(counts, BOUNCE_TRANSPARENT);
             last_b = lastVertex(scene, counts, reservoirs) + spared;
         }
@@ -5693,11 +5701,11 @@ func walkPaths<S: IScene, let REGEN: bool, let RESAMPLE: bool = true, let REPLAY
         }
         if (unified_seg) {
             seg_pending = true;
-            seg_straight = straight;
+            seg_straight = straight || portal;
         } else {
             var ended: Shift = {};
             if (finishSegment<S, RESAMPLE>(scene, r, replay, stop, rc, end, end_type, scale, chain,
-                chain_throughput, is_inside, false, straight, reservoirs, filling, b, ray, hit,
+                chain_throughput, is_inside, false, straight || portal, reservoirs, filling, b, ray, hit,
                 throughput, density, weight, glowed, scatter_in, extinction_in, g_in, width, spread, prev,
                 nee_vertex, sel, wavelength, spectral_weight, limits, counts, manifold_state, trail, spared,
                 cop, ended)) {
