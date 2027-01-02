@@ -1,3 +1,4 @@
+#include <bit>
 #include <stdio.h>
 #include <math.h>
 #include <cmath>
@@ -341,6 +342,50 @@ static int testHomogFillingTag() {
     return failed;
 }
 
+static int testVolumePhases() {
+    auto pack = [](int k, float a, float b) {
+        const float y = k == 4 ? fmaxf(b, 0.0f) : fmaxf(b - 1.0f, 1e-3f);
+        const uint32_t hi = uint32_t(fminf(fmaxf((k == 4 ? (a / 0.999f + 1.0f) * 8190.0f : a / 0.499f * 16380.0f)
+            + 0.5f, 0.0f), 16380.0f)), lo = uint32_t(fminf(fmaxf(y / (y + (k == 4 ? 1.0f : 0.5f)) * 16380.0f + 0.5f,
+            0.0f), 16379.0f));
+        return std::bit_cast<float>((k == 4 ? 0x50000000u : 0x60000000u) | (hi << 14u) | lo);
+    };
+    const float ff = pack(5, 0.0183f, 1.33f), gs[] = {2.0f, -2.05f, -7.0f, pack(4, 0.0f, 500.0f),
+        pack(4, 0.01f, 10.0f), pack(4, 0.5f, 1.0f), pack(5, 0.1f, 1.33f), pack(5, 0.25f, 1.5f)};
+    int failed = 0;
+    const V dir(0.36f, 0.48f, 0.8f);
+    for (const float g : gs) {
+        double norm = 0.0, m1 = 0.0, m2 = 0.0, s1 = 0.0, s2 = 0.0;
+        int bad = 0;
+        for (int i = 0; i < 4000; i++) {
+            const double t = (i + 0.5) / 4000.0, s = 2.0 * exp(-15.5 * (1.0 - t)), ds = s * 15.5 / 4000.0;
+            const float p = phaseHG_0(g, float(1.0 - s));
+            if (!std::isfinite(p) || p < 0.0f) bad++;
+            const double w = 2.0 * M_PI * p * ds;
+            norm += w, m1 += w * (1.0 - s), m2 += w * (1.0 - s) * (1.0 - s);
+        }
+        for (uint32_t i = 0; i < 20000; i++) {
+            float pdf = 0.0f;
+            const V w = samplePhase_0(g, dir, (i + 1u) * 2654435761u, &pdf);
+            const float mu = dot_0(dir, w), ref = phaseHG_0(g, mu);
+            if (!std::isfinite(pdf) || !(pdf > 0.0f)
+                || (mu < 0.999f && fabsf(pdf - ref) > 2e-3f * fmaxf(ref, 1.0f))) bad++;
+            s1 += mu, s2 += double(mu) * mu;
+        }
+        const bool fail = bad != 0 || fabs(norm - 1.0) > 0.02 || fabs(s1 / 20000.0 - m1) > 0.015
+            || fabs(s2 / 20000.0 - m2) > 0.015;
+        if (fail) printf("  phase g=%g bad=%d norm=%.4f m1=%.4f/%.4f m2=%.4f/%.4f\n", g, bad, norm, s1 / 20000.0, m1,
+            s2 / 20000.0, m2);
+        failed += fail;
+    }
+    const float h = 1.5f * 0.33f * 0.33f, p0 = phaseHG_0(ff, 1.0f - h * 0.985f), p1 = phaseHG_0(ff, 1.0f - h * 1.015f),
+        pm = phaseHG_0(ff, 1.0f - h * 1.004f), pi_r = float(3.0 / (16.0 * M_PI));
+    failed += fabsf(phaseHG_0(2.0f, 0.0f) - pi_r) > 1e-5f || fabsf(phaseHG_0(2.0f, 1.0f) - 2.0f * pi_r) > 1e-5f
+        || fabsf(pm / (p0 + (p1 - p0) * (0.019f / 0.03f)) - 1.0f) > 0.05f;
+    printf("volume phases: %d failed%s\n", failed, failed ? "  FAILED" : "");
+    return failed;
+}
+
 int main() {
     using V = Vector<float, 3>;
     const V up(0, 0, 1), ZERO(0, 0, 0), ONE(1, 1, 1);
@@ -391,5 +436,6 @@ int main() {
         cases, turns, differ || turns ? "  FAILED" : "");
     const int suffix_failed = testFogSuffixReplay() + testCoatSkySuffixReplay();
     const int homog_failed = testHomogFillingTag();
-    return differ != 0 || turns != 0 || suffix_failed != 0 || homog_failed != 0;
+    const int phase_failed = testVolumePhases();
+    return differ != 0 || turns != 0 || suffix_failed != 0 || homog_failed != 0 || phase_failed != 0;
 }
