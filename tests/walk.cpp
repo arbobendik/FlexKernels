@@ -584,8 +584,12 @@ Medium HookScene_outsideMedium_0(Hit hit) {
     if (!manifold_on) outside_asked++, outside_misfits += hit.instance_index != last_shaded.instance_index;
     return deepening ? Medium{ZERO, scaled(ONE, deepened(last_point.z))} : world;
 }
+struct DualSlot { float majorant; int n; V origin, ux, uy, uz; float (*cell)(int, int, int); Medium (*at)(V, V*); };
+struct DualFixture { DualSlot s[2]; long calls[2] = {}; };
+static DualFixture* dual_grid = nullptr;
 static bool exact = false;  // The fog's extinction constant, as its majorant's sign tells
 float HookScene_majorant_0(uint32_t filling) {
+    if (dual_grid) return dual_grid->s[filling & 1u].majorant;
     majorants_of_none += filling == 0xFFFFFFFFu;
     return exact ? -camera_fog.extinction.x : camera_fog.extinction.x;
 }
@@ -595,7 +599,8 @@ static int tracked = 0, tracked_misfits = 0;
 // bound 1.25 times its own extinction where celled
 static bool stepped = false, celled = false;
 uint32_t HookScene_outsideFills_0(Hit) { return deepening ? 0 : 0xFFFFFFFFu; }
-Medium HookScene_mediumAt_0(uint32_t, V p, V, MediumRay ray, V* glow) {
+Medium HookScene_mediumAt_0(uint32_t filling, V p, V, MediumRay ray, V* glow) {
+    if (dual_grid) return dual_grid->calls[filling & 1u]++, dual_grid->s[filling & 1u].at(p, glow);
     if (deepening) return *glow = ZERO, Medium{ZERO, scaled(ONE, deepened(p.z))};
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
     const V step = scaled(ONE, 0.3f * (1 + floorf(p.z) + 2 * floorf(p.x)));
@@ -609,10 +614,20 @@ void HookScene_scattered_0(V scatter, V extinction) {
 }
 static unsigned keyless = 0;  // Cells asked of no key, which no medium has
 Vector<float, 4> HookScene_majorantCells_0(uint32_t filling, V p) {
+    if (dual_grid) {
+        const DualSlot& g = dual_grid->s[filling & 1u]; const V q = p - g.origin;
+        return Vector<float, 4>(dotv(q, g.ux), dotv(q, g.uy), dotv(q, g.uz), float(g.n));
+    }
     keyless += filling == 0xFFFFFFFFu;
     return Vector<float, 4>(p.x, p.y, p.z, celled ? 2 : 0);
 }
-float HookScene_majorantCell_0(uint32_t, uint32_t cell) { return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2)); }
+float HookScene_majorantCell_0(uint32_t filling, uint32_t cell) {
+    if (dual_grid) {
+        const DualSlot& g = dual_grid->s[filling & 1u]; const uint32_t n = uint32_t(g.n);
+        return g.cell(int(cell % n), int(cell / n % n), int(cell / (n * n)));
+    }
+    return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2));
+}
 
 // The stratum of sample i's wavelength in its path, as beginPath sets it, without which all would draw in the first
 static uint32_t stratumOf(uint32_t i) { return (i * 79u % 128) << 25; }
@@ -3088,8 +3103,178 @@ static void mappedGlass(int& failed) {
     lamp_pos = LAMP, cdf = true, sun_rad = 0, sky = 1, bounces = 8;
 }
 
+static void dualGridMedia(int& failed) {
+    auto refInt = [](const DualFixture& f, V o, V dir, float d, double T[3], double G[3], double S[3]) {
+        const int K = 16000;
+        const double dt = double(d) / K;
+        double tau[3] = {};
+        for (int c = 0; c < 3; c++) G[c] = S[c] = 0;
+        auto inBox = [](const DualSlot& g, V p) {
+            if (g.n <= 0) return true;
+            const V q = p - g.origin;
+            const float a = dotv(q, g.ux), b = dotv(q, g.uy), c = dotv(q, g.uz);
+            return a >= 0 && a < g.n && b >= 0 && b < g.n && c >= 0 && c < g.n;
+        };
+        for (int k = 0; k < K; k++) {
+            const V p = o + scaled(dir, float((k + 0.5) * dt));
+            V gx = ZERO, gy = ZERO;
+            const Medium mx = f.s[0].at(p, &gx);
+            const Medium my = inBox(f.s[1], p) ? f.s[1].at(p, &gy) : Medium{ZERO, ZERO, 0};
+            for (int c = 0; c < 3; c++) {
+                const double e = double(mx.extinction[c]) + my.extinction[c], sc = double(mx.scatter[c]) + my.scatter[c];
+                const double tr = exp(-tau[c] - 0.5 * e * dt);
+                G[c] += tr * (double(gx[c]) + gy[c]) * dt, S[c] += tr * sc * dt, tau[c] += e * dt;
+            }
+        }
+        for (int c = 0; c < 3; c++) T[c] = exp(-tau[c]);
+    };
+    auto run = [](DualFixture& f, V o, V dir, float d, unsigned N, double pass[3], double var[3], double pglow[3],
+        double scat[3], double dglow[3], long pcalls[2], float* g_seen = nullptr) {
+        dual_grid = &f; f.calls[0] = f.calls[1] = 0;
+        double s2[3] = {};
+        for (int c = 0; c < 3; c++) pass[c] = pglow[c] = 0;
+        const Vector<uint32_t, 2> keys(0u, 1u);
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t st = hash(i + 1u); V g = ZERO;
+            const V tr = passing_hook(Medium{ZERO, ZERO}, keys, o, dir, 0, d, &st, MediumRay{false, 0, 0, d, 0}, false, &g);
+            for (int c = 0; c < 3; c++) pass[c] += double(tr[c]) / N, s2[c] += double(tr[c]) * tr[c] / N, pglow[c] += double(g[c]) / N;
+        }
+        pcalls[0] = f.calls[0], pcalls[1] = f.calls[1];
+        for (int c = 0; c < 3; c++) var[c] = fmax(s2[c] - pass[c] * pass[c], 0.0);
+        if (scat) {
+            for (int c = 0; c < 3; c++) scat[c] = dglow[c] = 0;
+            for (unsigned i = 0; i < N; i++) {
+                uint32_t st = hash(i + N + 1u); V w = ONE, g = ZERO; Medium at = {}; MediumRay ray = {false, 0, 0, d, 0};
+                const float t = track_0(&at, keys, o, dir, d, &st, &w, &g, &ray, false, false);
+                if (g_seen && t < d) *g_seen = at.g;
+                for (int c = 0; c < 3; c++) { if (t < d) scat[c] += double(w[c]) / N; dglow[c] += double(g[c]) / N; }
+            }
+        }
+        dual_grid = nullptr;
+    };
+    auto maxErr3 = [](const double a[3], const double b[3]) {
+        return fmax(fabs(a[0] - b[0]), fmax(fabs(a[1] - b[1]), fabs(a[2] - b[2])));
+    };
+    const unsigned N = 1u << 16;
+    // 1. Dense-core localized y (16^3 on [1,7]^3, mostly empty/halo) inside outer x (4^3 on [0,8]^3)
+    auto coreAt = [](V p, V* g) -> Medium {
+        const int ix = int(floorf((p.x - 1) * (16.0f / 6))), iy = int(floorf((p.y - 1) * (16.0f / 6))),
+            iz = int(floorf((p.z - 1) * (16.0f / 6)));
+        if (iz == 8 && ix >= 7 && ix <= 8 && iy >= 7 && iy <= 8) return *g = V(0.8f, 0.4f, 0.2f), Medium{V(2.4f, 1.2f, 0.45f), V(3.0f, 1.8f, 0.9f), 0.7f};
+        if (iz >= 5 && iz <= 10) return *g = V(0.02f, 0.01f, 0.005f), Medium{V(0.04f, 0.02f, 0.01f), V(0.05f, 0.03f, 0.015f), 0.4f};
+        return *g = ZERO, Medium{ZERO, ZERO, 0};
+    };
+    const DualSlot bgX = {0.04f, 4, ZERO, V(0.5f, 0, 0), V(0, 0.5f, 0), V(0, 0, 0.5f),
+        [](int, int, int) { return 0.04f; },
+        [](V, V* g) { *g = V(0.05f, 0.02f, 0.01f); return Medium{V(0.02f, 0.01f, 0.005f), V(0.03f, 0.02f, 0.01f), 0.2f}; }};
+    DualFixture fWhole = {{bgX, {3.0f, 1, V(1, 1, 1), V(1.0f / 6, 0, 0), V(0, 1.0f / 6, 0), V(0, 0, 1.0f / 6),
+        [](int, int, int) { return 3.0f; }, coreAt}}};
+    DualFixture fDual = {{bgX, {3.0f, 16, V(1, 1, 1), V(16.0f / 6, 0, 0), V(0, 16.0f / 6, 0), V(0, 0, 16.0f / 6),
+        [](int ix, int iy, int iz) { return (iz == 8 && ix >= 7 && ix <= 8 && iy >= 7 && iy <= 8) ? 3.0f : (iz >= 5 && iz <= 10) ? 0.06f : 0.0f; }, coreAt}}};
+    double refT[3], refG[3], refS[3], pW[3], vW[3], gW[3], sW[3], dgW[3], pD[3], vD[3], gD[3], sD[3], dgD[3], pE[3], vE[3], gE[3];
+    long cW[2], cD[2], cEmpty[2];
+    refInt(fDual, V(3.8f, 3.8f, 0), V(0, 0, 1), 8, refT, refG, refS);
+    run(fWhole, V(3.8f, 3.8f, 0), V(0, 0, 1), 8, N, pW, vW, gW, sW, dgW, cW);
+    run(fDual, V(3.8f, 3.8f, 0), V(0, 0, 1), 8, N, pD, vD, gD, sD, dgD, cD);
+    run(fDual, V(2.0f, 2.0f, 1.0f), V(0, 0, 1), 1.5f, 4096, pE, vE, gE, nullptr, nullptr, cEmpty);
+    const double candR = double(cW[0]) / fmax(double(cD[0]), 1.0),
+        callR = double(cW[0] + cW[1]) / fmax(double(cD[0] + cD[1]), 1.0),
+        effR = ((vW[0] + vW[1] + vW[2]) * double(cW[0] + cW[1])) / fmax((vD[0] + vD[1] + vD[2]) * double(cD[0] + cD[1]), 1e-12);
+    const double eT = maxErr3(pD, refT), eG = fmax(maxErr3(gD, refG), maxErr3(dgD, refG)), eS = maxErr3(sD, refS);
+    const bool bad1 = eT > 0.008 || eG > 0.02 || eS > 0.01 || candR < 8.0 || callR < 10.0 || effR < 6.0 || cEmpty[1] != 0 || cEmpty[0] == 0;
+    failed += bad1;
+    printf("dual-grid dense core: err T=%.4f G=%.4f S=%.4f, cand %.2fx (%.2f->%.2f/ray), calls %.2fx, equal-error %.2fx, empty y=%ld x=%ld%s\n",
+        eT, eG, eS, candR, double(cW[0]) / N, double(cD[0]) / N, callR, effR, cEmpty[1], cEmpty[0], bad1 ? "  FAILED" : "");
+    // 2. Staggered shifted + rotated x (4^3) and axis-aligned y (3^3), origin inside both, exiting into x fallback
+    DualFixture fStag = {{
+        {0.8f, 4, V(-1, -1, -1), V(0.8f, 0.6f, 0), V(-0.6f, 0.8f, 0), V(0, 0, 1),
+            [](int ix, int iy, int iz) { return 0.12f * (1 + ix + (iy & 1) + (iz & 1)); },
+            [](V p, V* g) -> Medium {
+                const V q = p - V(-1, -1, -1); const float a = dotv(q, V(0.8f, 0.6f, 0)), b = dotv(q, V(-0.6f, 0.8f, 0)), c = q.z;
+                if (a >= 0 && a < 4 && b >= 0 && b < 4 && c >= 0 && c < 4) {
+                    const float s = 0.1f * (1 + int(floorf(a)) + (int(floorf(b)) & 1) + (int(floorf(c)) & 1));
+                    return *g = V(0.1f, 0.05f, 0.02f), Medium{V(0.7f * s, 0.5f * s, 0.3f * s), V(s, 0.7f * s, 0.4f * s), 0.3f};
+                }
+                return *g = V(0.05f, 0.05f, 0.05f), Medium{V(0.3f, 0.2f, 0.1f), V(0.5f, 0.35f, 0.2f), 0.1f};
+            }},
+        {0.9f, 3, V(-0.3f, -0.2f, 0.1f), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1),
+            [](int ix, int iy, int iz) { return (ix == 0 && iy == 0 && iz == 0) ? 0.0f : 0.22f * (1 + ix + (iz & 1)); },
+            [](V p, V* g) -> Medium {
+                const int ix = int(floorf(p.x + 0.3f)), iy = int(floorf(p.y + 0.2f)), iz = int(floorf(p.z - 0.1f));
+                if (ix == 0 && iy == 0 && iz == 0) return *g = ZERO, Medium{ZERO, ZERO, 0};
+                const float s = 0.18f * (1 + ix + (iz & 1));
+                return *g = V(0.2f, 0.1f, 0.05f), Medium{V(0.6f * s, 0.4f * s, 0.2f * s), V(s, 0.8f * s, 0.5f * s), 0.6f};
+            }}}};
+    refInt(fStag, V(0.2f, 0.3f, 0.4f), V(0.48f, 0.36f, 0.8f), 3.5f, refT, refG, refS);
+    run(fStag, V(0.2f, 0.3f, 0.4f), V(0.48f, 0.36f, 0.8f), 3.5f, N, pD, vD, gD, sD, dgD, cD);
+    const bool bad2 = maxErr3(pD, refT) > 0.008 || maxErr3(gD, refG) > 0.015 || maxErr3(sD, refS) > 0.01 || maxErr3(dgD, refG) > 0.015;
+    failed += bad2;
+    printf("dual-grid staggered/rotated: err T=%.4f G=%.4f S=%.4f%s\n", maxErr3(pD, refT), maxErr3(gD, refG), maxErr3(sD, refS), bad2 ? "  FAILED" : "");
+    // 3. Tied/axis-aligned planes (+z, -z from upper face, -z from interior tied plane) with zero dx, dy
+    DualFixture fTied = {{
+        {0.8f, 4, ZERO, V(1, 0, 0), V(0, 1, 0), V(0, 0, 1),
+            [](int, int, int iz) { return 0.15f * (iz + 1); },
+            [](V p, V* g) { const float s = 0.12f * (std::clamp(int(floorf(p.z)), 0, 3) + 1); *g = V(0.1f, 0.2f, 0.3f); return Medium{V(s, 0.7f * s, 0.4f * s), V(s, 0.8f * s, 0.5f * s), 0.2f}; }},
+        {0.9f, 4, ZERO, V(1, 0, 0), V(0, 1, 0), V(0, 0, 1),
+            [](int, int, int iz) { return iz == 1 ? 0.0f : 0.2f * (4 - iz); },
+            [](V p, V* g) { const int iz = std::clamp(int(floorf(p.z)), 0, 3); if (iz == 1) return *g = ZERO, Medium{ZERO, ZERO, 0}; const float s = 0.16f * (4 - iz); *g = V(0.3f, 0.1f, 0.05f); return Medium{V(0.5f * s, s, 0.6f * s), V(0.8f * s, s, 0.7f * s), 0.5f}; }}}};
+    const struct { V o, d; float len; } tiedRays[3] = {{V(0.5f, 0.5f, 0), V(0, 0, 1), 4}, {V(0.5f, 0.5f, 4), V(0, 0, -1), 4}, {V(0.5f, 0.5f, 2), V(0, 0, -1), 2}};
+    double tiedErr = 0;
+    for (const auto& r : tiedRays) {
+        refInt(fTied, r.o, r.d, r.len, refT, refG, refS);
+        run(fTied, r.o, r.d, r.len, N, pD, vD, gD, sD, dgD, cD);
+        tiedErr = fmax(tiedErr, fmax(maxErr3(pD, refT), fmax(maxErr3(sD, refS), 0.5 * maxErr3(gD, refG))));
+    }
+    failed += tiedErr > 0.008;
+    printf("dual-grid tied/axis-aligned: worst err %.4f%s\n", tiedErr, tiedErr > 0.008 ? "  FAILED" : "");
+    // 4. Outside-box gap: x on [0,2]^3 (fallback 0.9 outside), gap [2,3], y on [3,5]^3 (empty iz=1)
+    static long gap_oob_y = 0;
+    DualFixture fGap = {{
+        {0.9f, 2, ZERO, V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), [](int, int, int) { return 0.25f; },
+            [](V p, V* g) { const bool in = p.z >= 0 && p.z < 2; const float s = in ? 0.2f : 0.7f; *g = V(0.1f, 0.05f, 0.02f); return Medium{V(s, 0.6f * s, 0.3f * s), V(s, 0.7f * s, 0.4f * s), 0}; }},
+        {0.6f, 2, V(0, 0, 3), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), [](int, int, int iz) { return iz == 0 ? 0.6f : 0.0f; },
+            [](V p, V* g) { if (!(p.z >= 3.0f && p.z <= 4.0f)) gap_oob_y++; if (p.z >= 4.0f) return *g = ZERO, Medium{ZERO, ZERO, 0}; *g = V(0.2f, 0.1f, 0.05f); return Medium{V(0.4f, 0.3f, 0.2f), V(0.5f, 0.4f, 0.3f), 0.5f}; }}}};
+    refInt(fGap, V(0.5f, 0.5f, -1), V(0, 0, 1), 7, refT, refG, refS);
+    gap_oob_y = 0;
+    run(fGap, V(0.5f, 0.5f, -1), V(0, 0, 1), 7, N, pD, vD, gD, sD, dgD, cD);
+    const bool bad4 = maxErr3(pD, refT) > 0.008 || maxErr3(gD, refG) > 0.015 || maxErr3(sD, refS) > 0.01 || gap_oob_y != 0;
+    failed += bad4;
+    printf("dual-grid outside-box gap: err T=%.4f G=%.4f S=%.4f, oob y=%ld%s\n", maxErr3(pD, refT), maxErr3(gD, refG), maxErr3(sD, refS), gap_oob_y, bad4 ? "  FAILED" : "");
+    // 5. Glow-only y cell (ext=0, glow=(2,1,0.5), floor bound=0.5) inside empty x cell (bx=0); plus empty-x scatter g
+    DualFixture fGlow = {{
+        {0.5f, 2, ZERO, V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), [](int, int, int) { return 0.0f; }, [](V, V* g) { *g = ZERO; return Medium{ZERO, ZERO, 0}; }},
+        {0.5f, 2, ZERO, V(1, 0, 0), V(0, 1, 0), V(0, 0, 1), [](int, int, int) { return 0.5f; }, [](V, V* g) { *g = V(2.0f, 1.0f, 0.5f); return Medium{ZERO, ZERO, 0}; }}}};
+    run(fGlow, V(0.5f, 0.5f, 0), V(0, 0, 1), 2, N, pD, vD, gD, nullptr, nullptr, cD);
+    const double glowT[3] = {1, 1, 1}, glowG[3] = {4, 2, 1};
+    fGlow.s[1].at = [](V, V* g) { *g = ZERO; return Medium{V(0.5f, 0.5f, 0.5f), V(0.5f, 0.5f, 0.5f), 0.75f}; };
+    float gSeen = -1; long cScat[2];
+    run(fGlow, V(0.5f, 0.5f, 0), V(0, 0, 1), 2, 4096, pW, vW, gW, sD, dgD, cScat, &gSeen);
+    const bool bad5 = maxErr3(pD, glowT) > 1e-6 || maxErr3(gD, glowG) > 0.04 || cD[0] != 0 || cD[1] == 0 || cScat[0] != 0 || fabsf(gSeen - 0.75f) > 1e-6f;
+    failed += bad5;
+    printf("dual-grid glow-only & empty-x: err T=%.1e G=%.4f, x calls=%ld, g=%.2f%s\n", maxErr3(pD, glowT), maxErr3(gD, glowG), cD[0], gSeen, bad5 ? "  FAILED" : "");
+    // 6. Constant-alone y control (majorant < 0) in varying gridded x, and exact-gray x (majorant < 0, n=0) with gridded y
+    DualFixture fConst = {{bgX, {-0.5f, 2, V(1, 1, 1), V(1, 0, 0), V(0, 1, 0), V(0, 0, 1),
+        [](int, int, int) { return 0.5f; }, [](V, V* g) { *g = ZERO; return Medium{ZERO, V(0.5f, 0.25f, 0.1f), 0}; }}}};
+    refInt(fConst, V(1.5f, 1.5f, 0), V(0, 0, 1), 4, refT, refG, refS);
+    run(fConst, V(1.5f, 1.5f, 0), V(0, 0, 1), 4, N, pD, vD, gD, nullptr, nullptr, cD);
+    DualFixture fGray = {{
+        {-0.3f, 0, ZERO, ZERO, ZERO, ZERO, nullptr, [](V, V* g) { *g = ZERO; return Medium{V(0.3f, 0.3f, 0.3f), V(0.3f, 0.3f, 0.3f), 0}; }},
+        {0.6f, 4, V(1, 1, 1), V(2, 0, 0), V(0, 2, 0), V(0, 0, 2),
+            [](int, int, int iz) { return iz < 2 ? 0.0f : 0.6f; },
+            [](V p, V* g) { *g = ZERO; return p.z < 2.0f ? Medium{ZERO, ZERO, 0} : Medium{V(0.4f, 0.2f, 0.05f), V(0.6f, 0.3f, 0.1f), 0.3f}; }}}};
+    refInt(fGray, V(1.5f, 1.5f, 0), V(0, 0, 1), 4, refT, refG, refS);
+    run(fGray, V(1.5f, 1.5f, 0), V(0, 0, 1), 4, N, pW, vW, gW, nullptr, nullptr, cW);
+    run(fGray, V(1.5f, 1.5f, 1.0f), V(0, 0, 1), 0.9f, 4096, gW, vW, dgW, nullptr, nullptr, cEmpty);
+    double refC[3]; refInt(fConst, V(1.5f, 1.5f, 0), V(0, 0, 1), 4, refC, refG, refS);
+    const bool bad6 = maxErr3(pD, refC) > 0.006 || cD[1] != long(N) || maxErr3(pW, refT) > 0.008 || cEmpty[1] != 0;
+    failed += bad6;
+    printf("dual-grid constant-alone/exact-gray: const err=%.4f (y calls=%ld/%u), gray err=%.4f (empty y=%ld)%s\n",
+        maxErr3(pD, refC), cD[1], N, maxErr3(pW, refT), cEmpty[1], bad6 ? "  FAILED" : "");
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
+    if (argc > 1 && !strcmp(argv[1], "media")) return dualGridMedia(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "toon")) return glossyToonLobes(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "scaled")) return scaledReconnection(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
@@ -5730,5 +5915,6 @@ int main(int argc, char** argv) {
     coated(failed);
     translucentLobes(failed);
     glossyToonLobes(failed);
+    dualGridMedia(failed);
     return failed;
 }
