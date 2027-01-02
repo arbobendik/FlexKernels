@@ -2486,19 +2486,21 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
         else sampled = reflectSample(in_dir, ggx_n, n_i, alpha, frame, w, pdf_h, random_state);
         var carried: float3;
         let leaves: float = glassLeaving(w, random_init, v, sampled.unit_direction, n_i, alpha, frame, refracts, carried);
-        let random_g: Random = pcg(stream(random_state, STREAM_FACETS));
+        var random_g: Random = pcg(stream(random_state, STREAM_FACETS));
         let stopped: bool = random_g.value >= leaves;
         sampled.pdf *= leaves;
         // Stopped, it goes on as a stretched metal's or as glass's by their shares of onward, a round metal's part ends
         let share: float = rgb_to_greyscale(w.brushed) / max(rgb_to_greyscale(w.onward), LEAST_NORMAL);
-        let metal: bool = !refracts && pcg(stream(random_state, STREAM_FACETS + 3u)).value < share;
+        var metal: bool = !refracts && pcg(stream(random_state, STREAM_FACETS + 3u)).value < share;
         let onward: float3 = select((w.onward - w.brushed) / (1.0f - share), w.brushed / share, metal);
         sampled.throughput = select(select(w.F * carried, onward, stopped) / w.p_reflect, refractBSDF(1.0f, material, w),
             refracts);
+        var height: float = 1.0f;
         if (!stopped) {
             if (!refracts && metalLayered(material, w.gloss < 0.0f))
                 sampled.throughput += w.brushed
                     * ((metalUnder(v, sampled.unit_direction, n_i, n, coldCopy(material)) - 1.0f) / w.p_reflect);
+            var sheen_back: bool = false;
             // Exterior sheen over rough thick glass when leaving into air: exit or scatter back down into bounceOn
             if (sheen_profile.on && !isThin(material) && material.transmission > 0.0f && eta_i != eta_o && refracts == behind) {
                 let n_air: float3 = select(n_i, negate(n_i), behind);
@@ -2508,12 +2510,15 @@ func sheenGlassExit(inout ray: SampleBSDF, n_air: float3, material: Material, r_
                 if (sheenGlassExit(sampled, n_air, coldCopy(material), pcg(stream(random_state, STREAM_FACETS + 5u)),
                         glass_frac, onward_glass, w.p_reflect, refracts, true, next_g)) {
                     sampled.refracted = behind;
-                    return bounceOn<false>(sampled, 1.0f, next_g, n_i, alpha, frame, coldCopy(material), eta_i, eta_o, toward);
+                    random_g = next_g;
+                    metal = false;
+                    sheen_back = true;
                 }
             }
-            return sampled;
+            if (!sheen_back) return sampled;
+        } else {
+            height = facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), refracts);
         }
-        let height: float = facetHeight(random_init, maskingG1(v, n_i, 1.0f, alpha, frame), refracts);
         if (metal) {
             // What layers pass of it where it leaves, and of what it sends the light sample
             let before: float3 = toward.lit;
