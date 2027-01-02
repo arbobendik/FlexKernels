@@ -117,6 +117,11 @@ static Vector<float, 3> missed_color(0, 0, 0);
 Vector<float, 3> HookScene_missed_0(Vector<int32_t, 2>, Domain, float scale) {
     return missed_paths++, Vector<float, 3>(missed_color.x * scale, missed_color.y * scale, missed_color.z * scale);
 }
+// The world by FlexCudaPT's Ray Depth, FlexKernels' depth and 2: 0.5 to a camera's ray, 1, and 1 to all others
+Vector<uint32_t, 2> HookScene_environmentMapSize_0() { return Vector<uint32_t, 2>(2, 2); }
+Vector<float, 3> HookScene_env_map_sample_0(Vector<float, 3>, uint32_t depth, uint32_t) {
+    return depth + 2 == 1 ? Vector<float, 3>(0.5f, 0.5f, 0.5f) : Vector<float, 3>(1, 1, 1);
+}
 static int add_calls = 0;
 void HookScene_addColor_0(Vector<int32_t, 2> p, Vector<float, 4> color) { add_calls++, added[p.y * W + p.x] = color; }
 void HookScene_storeReservoirInitial_0(Vector<int32_t, 2> p, Reservoir r, Hit hit) {
@@ -465,12 +470,25 @@ int main() {
     missed_color = Vector<float, 3>(0.5f, 0.5f, 0.5f), all_miss = true, add_calls = 0;
     initial_pass();
     int seen = 0;
-    for (const auto& c : added) seen += fabsf(c.x - 0.5f) < 1e-6f;
+    for (int i = 0; i < W * H; i++) seen += added[i].x == 0 && fabsf(stored[i].f.x * stored[i].w - 0.5f) < 1e-6f
+        && (stored[i].path >> 10 & 3) == 0 && (stored[i].path >> 12 & 7) == 3;
     path_glow = missed_color = Vector<float, 3>(0, 0, 0), all_miss = false;
     const bool shared = glowing == W * H && seen == W * H && glow_calls == W * H && add_calls == W * H;
     failed += !shared;
-    printf("initial colour: %d of %d pixels add the glow once, %d of %d their missed paths' colour, %d and %d "
+    printf("initial colour: %d of %d pixels add the glow once, %d of %d resample their missed paths' colour, %d and %d "
         "calls%s\n", glowing, W * H, seen, W * H, glow_calls, add_calls, shared ? "" : "  FAILED");
+    // A sample of the sky shifted where its camera ray misses sees it at the camera's depth, as missed does, none else does
+    Domain miss = domainOf(Vector<int32_t, 2>(3, 2), 1);
+    miss.hit.instance_index = 0xFFFFFFFFu;
+    Reservoir light = {};
+    light.w = 1, light.path = 3u << 12;
+    const Shift sky = passShift_0(&miss, &light);
+    light.path |= 1u << 10;
+    const Shift none = passShift_0(&miss, &light);
+    const bool met = sky.f.x == 0.5f && sky.jac == 1 && none.jac == 0;
+    failed += !met;
+    printf("sky sample shifted to a missing camera ray: %.2f of 0.50, one reconnecting %.2f%s\n", sky.f.x, none.f.x,
+        met ? "" : "  FAILED");
     // Count and prepass trace no target, an unchanged view none at all; a target missing at the shift runs none
     unchanged = false, scenes = true, moved = 1;
     using Pass = void (*)(Vector<uint32_t, 3>, uint32_t);
