@@ -3127,10 +3127,13 @@ public func closureWeight(offset: uint, k: uint) -> float {
 // lobes as BSDF weighs them by the microfacets sampleBSDF draws for it from random_state, as a material's light sample
 // weighs its own, so a light sample's terms match what sampling the closure reaches
 // => f = sum_k w_k sum_i throughput_ki PDF_ki, density = sum_k w_k / W sum_i PDF_ki, W = sum_k w_k
+[ForceInline] func clearGlass(HELD_MAT m: Material, refracted: bool, clear_r: float) -> bool {
+    return clear_r >= 0.0f && refracted && m.transmission > 0.0f && m.roughness <= clear_r;
+}
 // rough: whether any one's facets bounce on (bouncesOn)
 [ForceInline] func closuresLobes<let TERMS: bool = true>(in_dir: float3, out_dir: float3, n: float3, offset: uint, count: uint,
     wavelength: float, refracted: bool, random_state: uint, out terms: float3[6], out pdfs: float[6],
-    out density: float, out rough: bool) {
+    out density: float, out rough: bool, clear_r: float = -1.0f) {
     let flipped: bool = (count & CLOSURE_FLIP) != 0u;
     let n_count: uint = count & ~CLOSURE_FLIP;
     terms = {};
@@ -3150,7 +3153,9 @@ public func closureWeight(offset: uint, k: uint) -> float {
         float lp[6];
         BSDF(in_dir, out_dir, n, material, eta.x, eta.y, refracted,
             pathFacets(in_dir, n, material, random_state, wavelength), random_state, throughputs, lp);
-        if (TERMS && bouncesOn(material, eta.x, eta.y)) rough = true;
+        let clear_hit: bool = clearGlass(material, refracted, clear_r);
+        if (clear_hit) throughputs[1] = float3(0.0f);
+        if (TERMS && !clear_hit && bouncesOn(material, eta.x, eta.y)) rough = true;
         let weight: float = closureWeight(offset, k);
         // The facet drawn made a mirrored ray's direction and has nothing to do with a light sample's: a round metal's
         // diffuse and rebound lobe counts by the view alone, so that both weigh alike for any Metallic above 0
@@ -3171,7 +3176,7 @@ public func closureWeight(offset: uint, k: uint) -> float {
                     || (i == 4u && toonLobe(material) == LOBE_TOON_GLOSSY);
                 if (TERMS) { if (glossy) terms[2] += weight * throughputs[i] * lp[i]; else terms[i] += weight * throughputs[i] * lp[i]; }
                 let p: float = weight / total * lp[i];
-                if (TERMS) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
+                if (TERMS && !(clear_hit && i == 1u)) { if (glossy) pdfs[2] += p; else pdfs[i] += p; }
                 if (!(round_metal && i == 0u)) density += p;
             }
         }
