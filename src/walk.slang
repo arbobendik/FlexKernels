@@ -3191,8 +3191,9 @@ func manifoldBSDFWeight(HELD st: ManifoldShade, HELD mat: Material, refracting: 
     if (!refracting && (!same_geom || !(n_i_dot_l > 0.0f))) return float3(0.0f);
     if (refracting && st.eta.x * st.eta.x * (1.0f - v_dot_h * v_dot_h) >= st.eta.y * st.eta.y) return float3(0.0f);
     let alpha: float = mat.roughness * mat.roughness; let frame: AnisotropicFrame = anisotropicFrame(mat, st.n_i);
+    let sp: SheenProfile = sheenProfile(st.v_p, st.n_i, mat);
     let w: Weights = lobeWeights(-st.v_p, st.v_p, st.n_i, facetsAt(-st.v_p, st.n_i, st.h, mat), st.h, frame,
-        sheenProfile(st.v_p, st.n_i, mat), mat, st.eta.x, st.eta.y);
+        sp, mat, st.eta.x, st.eta.y);
     let g1_v: float = maskingG1(st.v_p, st.n_i, 1.0f, alpha, frame);
     var g1_l: float = maskingG1(st.wo_p, st.n_i, select(1.0f, -1.0f, refracting), alpha, frame);
     var carried: float3 = float3(1.0f);
@@ -3202,7 +3203,10 @@ func manifoldBSDFWeight(HELD st: ManifoldShade, HELD mat: Material, refracting: 
     if (refracting) {
         let denom: float = st.eta.x * v_dot_h + st.eta.y * l_dot_h;
         let jac_ho: float = st.eta.y * st.eta.y * abs(l_dot_h) / max(denom * denom, LEAST_NORMAL);
-        return w.refract_weight * sqrt(mat.albedo) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
+        var f_m: float3 = w.refract_weight * sqrt(mat.albedo) * (g1_v * g1_l * v_dot_h / n_i_dot_v * jac_ho);
+        if (sp.on && bouncesOn(mat, st.eta.x, st.eta.y) && !isThin(mat) && st.eta.y == 1.0f && st.eta.x != 1.0f)
+            f_m *= sheenExitAtten(max(dot(negate(st.n_i), st.wo_p), 0.0f), sp.row.velvet, sp.row.j, float2(sp.row.t, sp.row.most), mat.sheen).xyz;
+        return f_m;
     }
     return w.F * carried * (g1_v * g1_l / (4.0f * n_i_dot_v));
 }
