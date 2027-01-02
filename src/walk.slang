@@ -2121,14 +2121,6 @@ func facetsToward(in_dir: float3, dir: float3, HELD_SURF surface: Surface, wavel
     return ray;
 }
 // Sheen over a ray leaving a coat: true if scattered back down into it
-[ForceInline] func sheenPick(sheen: float3, albedo: float, out pass: float3) -> float {
-    let s: float3 = max(sheen, float3(0.0f));
-    pass = saturate(1.0f - s * albedo);
-    let p_raw: float = rgb_to_greyscale(s) * albedo;
-    let p_pass: float = rgb_to_greyscale(pass);
-    return select(select(p_raw, p_raw / max(p_raw + p_pass, LEAST_NORMAL),
-        p_raw >= 1.0f - BIAS || any(s > float3(1.0f))), 1.0f, p_raw > 0.0f && !(p_pass > 0.0f));
-}
 [ForceInline] func sheenBack(inout ray: SampleBSDF, m_s: float3, material: Material, state: uint) -> bool {
     let sp: SheenProfile = sheenProfile(ray.unit_direction, m_s, material);
     var pass: float3;

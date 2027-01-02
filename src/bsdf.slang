@@ -995,6 +995,23 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
     return metalFresnelOf(material.albedo, material.specular_tint, v_dot_h);
 }
 
+struct LayeredTerms { float3 again; float3 F_gloss; float3 F_clear; float3 T_clear; }
+[noinline] func sheenLayerTerms(F_d: float3, G1_l: float, over: float3, behind: bool, rough_glass: bool,
+    transmission: float, albedo: float3) -> LayeredTerms {
+    var again: float3 = float3(1.0f); var F_clear: float3 = F_d; var T_clear: float3 = 1.0f - F_d;
+    if (!behind) again = layerAgain(F_d * G1_l, over);
+    if (!rough_glass && transmission > 0.0f) {
+        let clear: float3 = layerAgain(F_d, over); let t0: float3 = 1.0f - F_d;
+        T_clear = t0 * select(float3(1.0f), over, behind) * clear;
+        F_clear = select(F_d * over * clear, F_d + t0 * t0 * saturate(1.0f - over) * clear * albedo, behind);
+    }
+    return LayeredTerms(again, mix(F_d * select(over * again, float3(1.0f), behind), F_clear, transmission), F_clear, T_clear);
+}
+[noinline] func sheenRoughGlass(tr: float, met: float, r: float, aniso: float, disp: float, eta_i: float, eta_o: float) -> bool {
+    return roughGlassUsed() && !(thinUsed() && disp < 0.0f) && ((tr * (1.0f - met) > 0.0f && r > 0.0f && eta_i != eta_o)
+        || (anisotropyUsed() && met > 0.0f && aniso != 0.0f && r > 0.0f));
+}
+
 // The lobes' weights and shares of one half vector's terms, over lobeWeights' terms free of it
 [ForceInline] func facetWeights(half: HalfTerms, layered: bool, material: Material, scale: float3,
     sheen_component: float, toon_component: float, rebound: float3, sheen: float3, toon: float3, lit: float3,
@@ -1121,6 +1138,31 @@ public uint insertBits(uint e, uint newbits, uint offset, uint count) {
 // The light at cosine mu that a sheen or a velvet passes
 [ForceInline] func sheenPass(mu: float, HELD row: SheenRow, HELD_MAT material: Material) -> float3 {
     return saturate(1.0f - max(material.sheen, float3(0.0f)) * sheenAlbedo(mu, row));
+}
+[noinline] func sheenExitAtten(mu: float, velvet: bool, j: uint, tm: float2, sheen: float3) -> float4 {
+    var pass: float3; let exit_p: float = max(1.0f - sheenPick(sheen, sheenAlbedoOf(mu, velvet, j, tm), pass), 0.0f); return float4(pass, exit_p);
+}
+[noinline] func sheenExitLobe(mu: float, velvet: bool, j: uint, tm: float2, sheen: float3, throughput: float3,
+    pdf: float, onward_glass: float3, F: float3, p_reflect: float, refracted: bool) -> float4 {
+    var pass: float3; let p_back: float = sheenPick(sheen, sheenAlbedoOf(mu, velvet, j, tm), pass);
+    var out_t: float3 = throughput; var out_p: float = pdf;
+    if (refracted) {
+        out_t = select(float3(0.0f), throughput * pass / max(1.0f - p_back, LEAST_NORMAL), p_back < 1.0f);
+        out_p = pdf * (1.0f - p_back);
+    } else if (p_reflect > 0.0f) {
+        let p_gb: float = p_back * min(rgb_to_greyscale(onward_glass) / max(rgb_to_greyscale(F), LEAST_NORMAL), 1.0f);
+        out_t = select(float3(0.0f), (throughput - onward_glass * ((1.0f - pass) / p_reflect)) / max(1.0f - p_gb, LEAST_NORMAL), p_gb < 1.0f);
+        out_p = pdf * (1.0f - p_gb);
+    }
+    return float4(out_t, out_p);
+}
+[ForceInline] func sheenPick(sheen: float3, albedo: float, out pass: float3) -> float {
+    let s: float3 = max(sheen, float3(0.0f));
+    pass = saturate(1.0f - s * albedo);
+    let p_raw: float = rgb_to_greyscale(s) * albedo;
+    let p_pass: float = rgb_to_greyscale(pass);
+    return select(select(p_raw, p_raw / max(p_raw + p_pass, LEAST_NORMAL),
+        p_raw >= 1.0f - BIAS || s.x > 1.0f || s.y > 1.0f || s.z > 1.0f), 1.0f, p_raw > 0.0f && !(p_pass > 0.0f));
 }
 
 // What a surface's own coat and sheen pass of its emission toward v, for a host to weigh it by before mixing it with others':
@@ -1836,20 +1878,23 @@ TABLED([ForceInline]) func sheenRow(HELD_MAT material: Material) -> SheenRow {
 }
 
 // The albedo at cosine mu of the row's sheen, 0 without
-TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
-    if (!row.on) return 0.0f;
+[ForceInline] func sheenAlbedoOf(mu: float, velvet: bool, j: uint, tm: float2) -> float {
     let x: float = clamp(sqrt(max(mu, 0.0f)), 0.0f, 1.0f) * float(SHEEN_NODES - 1u);
     let i: uint = min(uint(x), SHEEN_NODES - 2u);
-    let k: uint = i * SHEEN_NODES + row.j;
+    let k: uint = i * SHEEN_NODES + j;
     let u: float = x - float(i);
-    if (row.velvet) {
+    if (velvet) {
         let a: float = VELVET_ALBEDO[k] + (VELVET_ALBEDO[k + SHEEN_NODES] - VELVET_ALBEDO[k]) * u;
         let b: float = VELVET_ALBEDO[k + 1u] + (VELVET_ALBEDO[k + SHEEN_NODES + 1u] - VELVET_ALBEDO[k + 1u]) * u;
-        return (a + (b - a) * row.t) * row.most;
+        return (a + (b - a) * tm.x) * tm.y;
     }
     let a: float = SHEEN_ALBEDO[k] + (SHEEN_ALBEDO[k + SHEEN_NODES] - SHEEN_ALBEDO[k]) * u;
     let b: float = SHEEN_ALBEDO[k + 1u] + (SHEEN_ALBEDO[k + SHEEN_NODES + 1u] - SHEEN_ALBEDO[k + 1u]) * u;
-    return exp(a + (b - a) * row.t + row.most);
+    return exp(a + (b - a) * tm.x + tm.y);
+}
+TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
+    if (!row.on) return 0.0f;
+    return sheenAlbedoOf(mu, row.velvet, row.j, float2(row.t, row.most));
 }
 
 [CudaDeviceExport] public func sheenProfile(v: float3, n_i: float3, material: Material) -> SheenProfile {
@@ -1876,22 +1921,26 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     // D = exp(-n_dot_h^2 / (sin2 * s^2)) / (PI * s^2 * sin2^2), V = G / (4 * n_dot_l * n_dot_v)
     // G = min(1, 2 * n_dot_h * n_dot_v / v_dot_h, 2 * n_dot_h * n_dot_l / v_dot_h)
     // => throughput = sheen * f * n_dot_l * 2 * PI / p_sheen_velvet, f holding D * V
+    return sheenVelvetEval(l, v, h, n_i, isVelvet(material), material.sheen_roughness, w.sheen, w.p_sheen_velvet);
+}
+[ForceInline] func sheenVelvetEval(l: float3, v: float3, h: float3, n_i: float3, velvet: bool, sheen_roughness: float,
+    sheen: float3, p_sheen_velvet: float) -> float3 {
     let n_dot_h: float = dot(n_i, h);
     let n_dot_l: float = max(dot(n_i, l), 0.0f);
     let n_dot_v: float = max(dot(n_i, v), 0.0f);
     var f: float = 0.0f;
-    if (isVelvet(material)) {
-        let s2: float = max(material.sheen_roughness, 0.01f) * max(material.sheen_roughness, 0.01f);
+    if (velvet) {
+        let s2: float = max(sheen_roughness, 0.01f) * max(sheen_roughness, 0.01f);
         let sin2: float = max(1.0f - n_dot_h * n_dot_h, BIAS);
         f = exp(- n_dot_h * n_dot_h / (sin2 * s2)) / (PI * s2 * sin2 * sin2)
             * min(1.0f, 2.0f * n_dot_h * min(n_dot_l, n_dot_v) / max(abs(dot(h, v)), BIAS))
             / max(4.0f * n_dot_l * n_dot_v, BIAS);
     } else {
-        let inv_r: float = 1.0f / max(material.sheen_roughness, SHEEN_LEAST);
+        let inv_r: float = 1.0f / max(sheen_roughness, SHEEN_LEAST);
         f = (2.0f + inv_r) * pow(max(1.0f - n_dot_h * n_dot_h, 0.0f), 0.5f * inv_r) * 0.5f * INV_PI
             / max(4.0f * (n_dot_l + n_dot_v - n_dot_l * n_dot_v), BIAS);
     }
-    return w.sheen * (f * n_dot_l * 2.0f * PI / w.p_sheen_velvet);
+    return sheen * (f * n_dot_l * 2.0f * PI / p_sheen_velvet);
 }
 
 // Sheen case of sampleBSDF
@@ -2217,6 +2266,33 @@ TABLED([ForceInline]) func sheenAlbedo(mu: float, row: SheenRow) -> float {
     // PDF = PDF_REFLECT
     // => PDF = G1_v * D / (4 * v_dot_n)
     return select(0.0f, w.p_reflect * pdf_h / (4.0f * w.v_dot_h), pdf_h > 0.0f);
+}
+
+// Exterior sheen on a rough thick-glass ray leaving into air along dir (normal n_air):
+// back=true if scattered back down into the glass microsurface (dir/throughput updated), else attenuates exit
+struct SheenExit { float3 dir; float3 throughput; float pdf; uint state; float val; bool back; }
+[noinline] func sheenGlassExit(dir: float3, throughput: float3, pdf: float, n_air: float3, velvet: bool, j: uint,
+    tm: float2, sheen: float3, sheen_roughness: float, r_state: uint, r_val: float, glass_frac: float,
+    onward_glass: float3, p_reflect: float, refracts: bool, first: bool) -> SheenExit {
+    let s: float3 = max(sheen, float3(0.0f)); var pass: float3;
+    let p_back: float = sheenPick(s, sheenAlbedoOf(dot(n_air, dir), velvet, j, tm), pass);
+    let p_gb: float = p_back * glass_frac;
+    var out_dir: float3 = dir; var out_t: float3 = throughput; var out_pdf: float = pdf;
+    var out_state: uint = r_state; var out_val: float = r_val; var back: bool = false;
+    if (r_val < p_gb) {
+        let u1: Random = pcg(r_state); let u2: Random = pcg(u1.state);
+        let s_dir: float3 = sheenDirection(float2(u1.value, u2.value), n_air);
+        let base_t: float3 = select(throughput, onward_glass / max(glass_frac * p_reflect, LEAST_NORMAL), first && !refracts);
+        out_t = base_t * sheenVelvetEval(s_dir, dir, normalize(s_dir + dir), n_air, velvet, sheen_roughness,
+            s * select(exp(tm.y), tm.y, velvet), max(p_back, LEAST_NORMAL));
+        out_dir = negate(s_dir); out_pdf = -LEAST_NORMAL; back = true;
+        let ng: Random = pcg(u2.state); out_state = ng.state; out_val = ng.value;
+    } else {
+        out_pdf = pdf * (1.0f - p_gb);
+        out_t = select(throughput * pass / max(1.0f - p_back, LEAST_NORMAL),
+            (throughput - onward_glass * ((1.0f - pass) / max(p_reflect, LEAST_NORMAL))) / max(1.0f - p_gb, LEAST_NORMAL), first && !refracts);
+    }
+    return SheenExit(out_dir, out_t, out_pdf, out_state, out_val, back);
 }
 
 // SampleBSDF takes in incoming direction, surface normal, material and random state and returns an outgoing direction with throughput according to the BSDF for global illumination
