@@ -5794,9 +5794,31 @@ func passWalk<S: IScene, let RESAMPLE: bool = true>(scene: S, dom: Domain, r: Re
     default: return walk<S, RESAMPLE>(scene, dom, r, replay, scale, sel);
     }
 }
+// Whether a camera ray that misses can take path, one of the sky behind clear glass alone; none on wgsl, where a pixel's
+// samples hit or miss alike and the host draws a missed one's sky itself
+func missTakes(path: uint) -> bool {
+    __target_switch {
+    case wgsl: return false;
+    default: return extractBits(path, PATH_RC, 2u) == RC_NONE && extractBits(path, PATH_TYPE, 3u) == END_ENV;
+    }
+}
+// Sky seen by a camera ray that misses, without side effects; blind rays and transparent film see none
+func missedSky<S: IScene>(scene: S, dom: Domain) -> float3 {
+#ifdef FK_PASS_KERNELS
+    return float3(0.0f);
+#else
+    if (dom.spread < 0.0f || scene.clears(0.0f) || all(dom.x1 == dom.x0)) return float3(0.0f);
+    return environment(scene, normalize(dom.x1 - dom.x0), UINT_MAX, LOBE_NONE);
+#endif
+}
+func missShift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
+    if (r.w <= 0.0f || !missTakes(r.path)) return Shift(float3(0.0f), 0.0f);
+    return Shift(missedSky(scene, dom), 1.0f);
+}
 func passShift<S: IScene>(scene: S, dom: Domain, r: Reservoir) -> Shift {
     var sel: Selection = emptySelection();
     if (r.w <= 0.0f) return Shift(float3(0.0f), 0.0f);
+    if (dom.hit.instance_index == UINT_MAX) return missShift(scene, dom, r);
     return passWalk(scene, dom, r, true, 0.0f, sel);
 }
 
@@ -5817,7 +5839,9 @@ public func temporalJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout jo
             return job.r.w > 0.0f;
         }
         job.r = scene.loadReservoirPrevious(q);
-        return job.r.w > 0.0f && scene.storedDomainInitial(p, job.r.seed, job.dom);
+        if (!(job.r.w > 0.0f)) return false;
+        let hit: bool = scene.storedDomainInitial(p, job.r.seed, job.dom);
+        return hit || (job.dom.hit.instance_index == UINT_MAX && missTakes(job.r.path));
     }
     job.r = scene.loadReservoirInitial(p);
     if (!target && scene.previousScenes()) return job.r.w > 0.0f;
@@ -5836,6 +5860,7 @@ func temporalShiftAt<S: IScene>(scene: S, p: int2, q: int2, t: uint, out radianc
     default: if (t == 1u) return scene.shiftPrevious(job.dom, job.r);
         var sel: Selection = emptySelection();
         if (job.r.w <= 0.0f) return Shift(float3(0.0f), 0.0f);
+        if (job.dom.hit.instance_index == UINT_MAX) return missShift(scene, job.dom, job.r);
         let shifted: Shift = passWalk(scene, job.dom, job.r, true, select(0.0f, 1.0f, scene.previousScenes()), sel);
         radiance = sel.r.radiance;
         return shifted;
@@ -5850,9 +5875,11 @@ public func spatialJob<S: IScene>(scene: S, p: int2, q: int2, t: uint, inout job
         job.r.path = head.y; job.r.w = asfloat(head.z);
         return job.r.w > 0.0f && all(q >= int2(0)) && all(q < int2(scene.renderSize()));
     }
-    if (!(asfloat(head.z) > 0.0f) || !scene.storedDomainTemporal(q, head.x, job.dom)) return false;
-    // Without a reconnection vertex or direction a replay reads the seed and the path alone
+    if (!(asfloat(head.z) > 0.0f)) return false;
     let rc: uint = extractBits(head.y, PATH_RC, 2u);
+    let hit: bool = scene.storedDomainTemporal(q, head.x, job.dom);
+    if (!hit && (job.dom.hit.instance_index != UINT_MAX || !missTakes(head.y))) return false;
+    // Without a reconnection vertex or direction a replay reads the seed and the path alone
     if (rc == RC_SURFACE || rc == RC_ENV) job.r = scene.loadReservoirTemporal(p);
     else { job.r.seed = head.x; job.r.path = head.y; job.r.w = asfloat(head.z); }
     return true;
@@ -6098,7 +6125,19 @@ public func restir_initial<S: IScene, let STORE: bool = true>(scene: S, global_i
     for (var i: uint = 0u; i < scene.samples(); i += select(1u, 0u, again)) {
         let k: uint = scene.frame() * scene.samples() + i;
         if (!again && partingDue(scene, k)) scene.addParting(p, float4(0.0f, 0.0f, 0.0f, 1.0f));
-        if (!again && !beginPath(scene, p, pixel, k, dom, scale, r, path, seen)) continue;
+        if (!again) {
+            var miss: float3 = float3(0.0f);
+            if (!beginPath(scene, p, pixel, k, dom, scale, r, path, miss)) {
+                let sky: Reservoir = withEnd(r, END_ENV, 0u, miss / scale);
+                if (initial.sums || !missTakes(sky.path)) seen += miss;
+                else {
+                    offer(initial, sky, miss);
+                    if (scene.dispersionUsed()) initial.color = float3(0.0f);
+                    if (STORE && initial.r.seed == r.seed) hit = path.hit;
+                }
+                continue;
+            }
+        }
         let end: float = passWalk<S, STORE>(scene, path, r, false, scale, initial).jac;
         if (scene.dispersionUsed()) {
             var told: float3 = float3(0.0f);
@@ -6451,6 +6490,10 @@ func wave<S: IScene>(scene: S, path: uint, resume: bool, stop: uint) {
         sel.r.seed = stream(pixel_seed, 0u);
         if (partingDue(scene, scene.frame() * scene.samples())) scene.addParting(p, float4(0.0f, 0.0f, 0.0f, 1.0f));
         run = beginPath(scene, p, path, scene.frame() * scene.samples(), dom, scale, r, dom, seen);
+        if (!run && !sel.sums) {
+            offer(sel, withEnd(r, END_ENV, 0u, seen / scale), seen);
+            seen = float3(0.0f);
+        }
     }
     // Resumed, a vertex further each, a part begun at a later wave too; to its end in the last
     wave.stop = select(stop, select(wave.s.b + 1u, stop, stop == UINT_MAX), resume);
