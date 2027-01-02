@@ -945,8 +945,8 @@ static void buildLightTree() {
     else buildNode(ids, 0, 0);
     start_cdf.clear(), start_slots.clear();
     double total = 0, sum = 0;
-    const auto starts = [&](const Emitter& e) {  // No light path starts at the sun or a lamp without size, as FCPT has it
-        return e.slot != (sun == NONE ? NONE : lampSlot(sun)) && !(e.leaf.x == 2 && e.leaf.w == 0 && !(lamps[e.leaf.y].r > 0));
+    const auto starts = [&](const Emitter& e) {  // Every emitter but the sun starts light subpaths
+        return e.slot != (sun == NONE ? NONE : lampSlot(sun));
     };
     for (const Emitter& e : emitters) if (starts(e)) total += e.b.phi;
     for (const Emitter& e : emitters)
@@ -1010,6 +1010,7 @@ static const double LAMP_BIAS = 0.0000152587890625;  // FK's BIAS, rayLight's le
 static double hitLamp(const Lamp& l, const double o[3], const double d[3], double gone = 0) {
     const double c[3] = {l.c.x, l.c.y, l.c.z}, L[3] = {c[0] - o[0], c[1] - o[1], c[2] - o[2]};
     if (l.shape == 0) {
+        if (!(l.r > 0)) return -1;
         const double tca = L[0] * d[0] + L[1] * d[1] + L[2] * d[2];
         const double perp[3] = {L[0] - tca * d[0], L[1] - tca * d[1], L[2] - tca * d[2]};
         const double d2 = perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2], r2 = double(l.r) * l.r;
@@ -1018,6 +1019,7 @@ static double hitLamp(const Lamp& l, const double o[3], const double d[3], doubl
         return tca - thc > LAMP_BIAS ? tca - thc : tca + thc > LAMP_BIAS ? tca + thc : -1;
     }
     if (l.shape == 3) {
+        if (!(l.r > 0)) return -1;
         // A soft lamp's disk facing the point gone before the ray's origin (rayLight's): across n at the centre, within
         // the radius
         const double n[3] = {L[0] + gone * d[0], L[1] + gone * d[1], L[2] + gone * d[2]};
@@ -1330,8 +1332,8 @@ U4 HookScene_lightTrail_0(uint32_t j) {
 }
 bool HookScene_slotLeaf_0(uint32_t n, uint32_t j, U4) { return nodes[n].leaf.x != 0 && nodes[n].slot == j; }
 Light HookScene_light_0(uint32_t k) {
-    const Lamp& l = lamps[k];  // One without size of intensity L
-    return Light{l.c, 0, l.r > 0 ? ZERO : l.L, 1, l.r};
+    const Lamp& l = lamps[k];  // Zeroed color/intensity, matching FCPT: emission comes from lightSurfaceAt
+    return Light{l.c, 0, ZERO, 0, l.r};
 }
 uint32_t HookScene_triangleOffset_0(uint32_t instance) { return offsets[instance]; }
 // H's sky by the ray's kind and depth, as a world reading Light Path: camera rays (LOBE_NONE) 5 times, glossy ones half
@@ -2743,6 +2745,144 @@ static int coatRoughness() {
     camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, paths = saved_p;
     return failed;
 }
+// FCPT #418 Option A: exact delta point/spot lamps (r == 0) in PT and BDPT (light subpaths, MIS, sharp shadow,
+// fog/glass/rough metal/mirror, and r > 0 finite sphere control)
+static int bdptDeltaLamp() {
+    int failed = 0;
+    const Camera saved_cam = camera;
+    const uint32_t saved_w = W, saved_h = H, saved_b = bounces, saved_lb = light_bounces, saved_lp = light_paths, saved_p = paths;
+    const uint32_t saved_sw = sky_w, saved_sh = sky_h, saved_sun = sun;
+    const float saved_psky = p_sky, saved_psun = p_sun;
+    const V saved_env = environment_color;
+    const bool saved_vol = volumes;
+    const Medium saved_med = camera_medium;
+    W = H = 16, bounces = 6, light_bounces = 6, light_paths = 0, paths = 1, sky_w = sky_h = 0, p_sky = p_sun = 0, environment_color = ZERO;
+    const Material wall = lambert(V(0.75f, 0.75f, 0.75f)), red = lambert(V(0.75f, 0.15f, 0.15f)), blue = lambert(V(0.15f, 0.25f, 0.75f));
+    const Material rmet = metal(V(0.85f, 0.85f, 0.85f), 0.25f), mir = metal(V(0.9f, 0.9f, 0.9f), 0.0f);
+    Material rglass = glass(1.5f); rglass.roughness = 0.35f;
+    auto buildBox = [&](bool with_objs, bool with_fog, Lamp lamp) {
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear(), sun = NONE;
+        volumes = with_fog;
+        camera_medium = with_fog ? Medium{V(0.15f, 0.15f, 0.15f), V(0.25f, 0.25f, 0.25f), 0.2f} : Medium{ZERO, ZERO};
+        offsets.push_back(0);
+        addQuad(0, V(-1, -1, 0), V(-1, 1, 0), V(-1, 1, 2), V(-1, -1, 2), red, V(1, 0, 0));
+        addQuad(0, V(1, -1, 0), V(1, -1, 2), V(1, 1, 2), V(1, 1, 0), blue, V(-1, 0, 0));
+        addQuad(0, V(-1, -1, 0), V(1, -1, 0), V(1, -1, 2), V(-1, -1, 2), wall, V(0, 1, 0));
+        addQuad(0, V(-1, -1, 0), V(1, -1, 0), V(1, 1, 0), V(-1, 1, 0), wall, V(0, 0, 1));
+        addQuad(0, V(-1, -1, 2), V(-1, 1, 2), V(1, 1, 2), V(1, -1, 2), wall, V(0, 0, -1));
+        addQuad(0, V(-1, 1, 0), V(1, 1, 0), V(1, 1, 2), V(-1, 1, 2), with_objs && lamp.r > 0 ? mir : wall, V(0, -1, 0));
+        if (with_objs) {
+            offsets.push_back(uint32_t(tris.size()));
+            addBox(1, V(-0.45f, 0.0f, 0.35f), V(0.28f, 0.28f, 0.35f), 0.3f, rmet);
+            offsets.push_back(uint32_t(tris.size()));
+            addBox(2, V(0.45f, 0.0f, 0.35f), V(0.28f, 0.28f, 0.35f), -0.3f, rglass);
+        }
+        if (with_fog) {
+            const uint32_t fi = uint32_t(offsets.size()), f0 = uint32_t(tris.size());
+            addBox(fi, V(0, 0, 1), V(2, 2, 2), 0, glass(1.0f));
+            for (uint32_t i = f0; i < tris.size(); i++) tris[i].encloses = true, tris[i].volume = camera_medium;
+        }
+        offsets.push_back(uint32_t(tris.size()));
+        for (size_t i = 0; i + 1 < offsets.size(); i++) boxes.push_back(boundsOf(offsets[i], offsets[i + 1]));
+        offsets.pop_back();
+        lamps.push_back(lamp);
+        buildLightTree();
+        camera = {V(0, -0.92f, 1.0f), V(1, 0, 0), V(0, 0, 1), V(0, 1, 0)};
+        start_center = V(0, 0, 1), start_extent = 3, start_camera = camera.origin, bundle_dirs.clear();
+        lamp_off = lamp_starts = lamp_behind = 0;
+    };
+    struct Case { const char* name; bool objs; bool fog; Lamp lamp; };
+    const float spot30 = cosf(30.0f * PI_F / 180.0f);
+    const Case CASES[] = {
+        {"delta point diffuse", false, false, {V(0.2f, 0.1f, 1.6f), ZERO, ZERO, 0, 0, V(18, 15, 12)}},
+        {"finite r=0.05 diffuse", false, false, {V(0.2f, 0.1f, 1.6f), ZERO, ZERO, 0.05f, 0, scaled(V(18, 15, 12), 1 / (PI_F * 0.05f * 0.05f))}},
+        {"delta spot diffuse", false, false, {V(0.0f, 0.1f, 1.7f), ZERO, ZERO, 0, 0, V(30, 24, 18), unit(V(0.2f, 0.1f, -1)), spot30}},
+        {"finite r=0.05 spot diffuse", false, false, {V(0.0f, 0.1f, 1.7f), ZERO, ZERO, 0.05f, 0, scaled(V(30, 24, 18), 1 / (PI_F * 0.05f * 0.05f)), unit(V(0.2f, 0.1f, -1)), spot30}},
+        {"delta point fog+glass+metal", true, true, {V(0.15f, -0.55f, 1.85f), ZERO, ZERO, 0, 0, V(18, 15, 12)}},
+        {"delta spot fog+glass+metal", true, true, {V(0.0f, -0.1f, 1.7f), ZERO, ZERO, 0, 0, V(30, 24, 18), unit(V(0.1f, 0.2f, -1)), spot30}},
+        {"finite r=0.15 control (visible)", true, false, {V(0.0f, 0.2f, 1.3f), ZERO, ZERO, 0.15f, 0, scaled(V(18, 15, 12), 1 / (PI_F * 0.15f * 0.15f))}},
+    };
+    double prev_mse = 0;
+    for (size_t ci = 0; ci < std::size(CASES); ci++) {
+        const Case& tc = CASES[ci];
+        buildBox(tc.objs, tc.fog, tc.lamp);
+        const uint32_t nspp = BDPT_STRATEGY == 3 ? 512u : 128u;
+        if (BDPT_STRATEGY == 3 && (tc.objs || tc.lamp.r > 0)) continue;
+        const Image pt = render(0, nspp), bd = render(1, nspp);
+        const double pm = pt.whole[0].mean(), pe = pt.whole[0].se(), bm = bd.whole[0].mean(), be = bd.whole[0].se();
+        const double se = hypot(pe, be), z = (bm - pm) / fmax(se, 1e-12);
+        double pt_mse = 0, bd_mse = 0;
+        for (uint32_t i = 0; i < W * H; i++) pt_mse += pt.pixel[i].se() * pt.pixel[i].se(), bd_mse += bd.pixel[i].se() * bd.pixel[i].se();
+        // Compare delta MSE against matching finite r=0.05 sphere MSE (not >2x worse) and PT unbiasedness
+        const double mse_ratio = bd_mse / fmax(pt_mse, 1e-12);
+        const double vs_finite = (ci == 1 || ci == 3) ? prev_mse / fmax(bd_mse, 1e-12) : 0.0;
+        if (ci == 0 || ci == 2) prev_mse = bd_mse;
+        const bool ok = pm > 0.05 && std::isfinite(bm) && fabs(bm - pm) < 4.0 * se + 0.015 * pm
+            && (BDPT_STRATEGY == 3 || (ci != 1 && ci != 3) || vs_finite < 1.8)
+            && lamp_starts > 0 && lamp_off == 0 && lamp_behind == 0;
+        char label[128];
+        snprintf(label, sizeof label, "%s (z=%+.2f pixMseR=%.2f d/f=%.2f starts=%ld off=%ld beh=%ld)",
+            tc.name, z, mse_ratio, vs_finite, lamp_starts, lamp_off, lamp_behind);
+        failed += line(label, bm, se, pm, ok);
+    }
+    if (BDPT_STRATEGY == 0) {
+    // Sharp shadow edge in BDPT: floor z=0, knife-edge blocker at z=1 covering x>=0, delta lamp at (0,0,2)
+    tris.clear(), offsets.clear(), lamps.clear(), boxes.clear(), sun = NONE, volumes = false, camera_medium = {ZERO, ZERO};
+    W = H = 8, bounces = 1, light_bounces = 1;
+    offsets.push_back(0);
+    addQuad(0, V(-2, -2, 0), V(2, -2, 0), V(2, 2, 0), V(-2, 2, 0), wall, V(0, 0, 1));
+    addQuad(0, V(0, -2, 1), V(2, -2, 1), V(2, 2, 1), V(0, 2, 1), lambert(ZERO), V(0, 0, 1));
+    offsets.push_back(uint32_t(tris.size()));
+    boxes.push_back(boundsOf(0, uint32_t(tris.size())));
+    offsets.pop_back();
+    lamps.push_back({V(0, 0, 2), ZERO, ZERO, 0, 0, V(16, 16, 16)});
+    buildLightTree();
+    camera = {V(0, 0, 0.5f), V(0.04f, 0, 0), V(0, 0.04f, 0), V(0, 0, -1)};
+    start_center = V(0, 0, 1), start_extent = 4, start_camera = camera.origin, bundle_dirs.clear();
+    lamp_off = lamp_starts = lamp_behind = 0;
+    const Image spt = render(0, 64), sbd = render(1, 64);
+    double lit_pt = 0, lit_bd = 0, shd_pt = 0, shd_bd = 0;
+    for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
+        const double p = spt.pixel[y * W + x].mean(), b = sbd.pixel[y * W + x].mean();
+        if (x < W / 2) lit_pt += p, lit_bd += b;
+        else shd_pt += p, shd_bd += b;
+    }
+    lit_pt /= (W * H / 2), lit_bd /= (W * H / 2);
+    const bool sh_ok = lit_pt > 0.5 && fabs(lit_bd - lit_pt) < 0.05 * lit_pt && shd_pt == 0 && shd_bd == 0
+        && lamp_starts > 0 && lamp_off == 0;
+    failed += line("delta point sharp edge PT vs BDPT", lit_bd, 0, lit_pt, sh_ok);
+    // Analytic mirror caustic: vertical perfect mirror at y=1 equals virtual mirrored delta lamp at (0,1.3,0.7)
+    auto buildMir = [&](bool with_mirror) {
+        tris.clear(), offsets.clear(), lamps.clear(), boxes.clear(), sun = NONE, volumes = false, camera_medium = {ZERO, ZERO};
+        W = H = 16, bounces = 2, light_bounces = 2;
+        offsets.push_back(0);
+        addQuad(0, V(-2, -2, 0), V(2, -2, 0), V(2, 1, 0), V(-2, 1, 0), wall, V(0, 0, 1));
+        if (with_mirror) addQuad(0, V(-4, 1, 0), V(4, 1, 0), V(4, 1, 4), V(-4, 1, 4), metal(ONE, 0.0f), V(0, -1, 0));
+        offsets.push_back(uint32_t(tris.size()));
+        boxes.push_back(boundsOf(0, uint32_t(tris.size())));
+        offsets.pop_back();
+        lamps.push_back({V(0, 0.7f, 0.7f), ZERO, ZERO, 0, 0, V(16, 16, 16)});
+        if (!with_mirror) lamps.push_back({V(0, 1.3f, 0.7f), ZERO, ZERO, 0, 0, V(16, 16, 16)});
+        buildLightTree();
+        camera = {V(0, 0, 1.0f), V(0.9f, 0, 0), V(0, 0.9f, 0), V(0, 0, -1)};
+        start_center = V(0, 0, 1), start_extent = 5, start_camera = camera.origin, bundle_dirs.clear();
+        lamp_off = lamp_starts = lamp_behind = 0;
+    };
+    buildMir(true);
+    const Image mpt = render(0, 32), mbd = render(1, 256);
+    buildMir(false);
+    const Image mref = render(0, 32);
+    const double mb = mbd.whole[0].mean(), mr = mref.whole[0].mean(), mse = hypot(mbd.whole[0].se(), mref.whole[0].se());
+    const double mz = (mb - mr) / fmax(mse, 1e-12);
+    char mlabel[128];
+    snprintf(mlabel, sizeof mlabel, "delta point mirror caustic (z=%+.2f pt=%.3f)", mz, mpt.whole[0].mean());
+    failed += line(mlabel, mb, mse, mr, mb > 1.15 * mpt.whole[0].mean() && fabs(mb - mr) < 4.0 * mse);
+    }
+    camera = saved_cam, W = saved_w, H = saved_h, bounces = saved_b, light_bounces = saved_lb, light_paths = saved_lp, paths = saved_p;
+    sky_w = saved_sw, sky_h = saved_sh, sun = saved_sun, p_sky = saved_psky, p_sun = saved_psun, environment_color = saved_env;
+    volumes = saved_vol, camera_medium = saved_med;
+    return failed;
+}
 int main(int argc, char** argv) {
     std::string scenes = "abcde", mode = "compare", out = "../.agent/bdpt-images", rows = "all";
     uint32_t spp = 256;
@@ -2777,7 +2917,7 @@ int main(int argc, char** argv) {
         lambert(V(0.7f, 0.5f, 0.3f)), glass(1.0f, V(0.6f, 0.85f, 0.75f)), metal(V(0.9f, 0.9f, 0.9f), 0.6f)};
     closure_weights = {0.5f, 0.5f, 0.2f, 0.8f, 0.4f, 0.27f, 0.33f};
     fkClosureMaterial = mixMaterial, fkClosureWeight = mixWeight;
-    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() + apartCoat() + coatRoughness() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() + farCamera() : 0);
+    int failed = ranks() + densities() + smsCoat() + (BDPT_STRATEGY == 0 ? mixedDispersion() + thinIor1() + anisoReciprocity() + bdptVeils() + apartCoat() + coatRoughness() : 0) + (BDPT_STRATEGY == 0 || BDPT_STRATEGY == 3 ? bdptDeltaLamp() : 0) + shearedLights() + (mode == "compare" && BDPT_STRATEGY == 0 ? heard(spp) + bouncedWorld() + hairBounced() + farCamera() : 0);
     const Camera asked_camera = camera;
     double brace_pt = NAN, brace_pt_se = 0, brace_bd = NAN, brace_bd_se = 0;
     for (const char scene : scenes) {
