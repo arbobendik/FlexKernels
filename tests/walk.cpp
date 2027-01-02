@@ -587,10 +587,25 @@ Medium HookScene_outsideMedium_0(Hit hit) {
 struct DualSlot { float majorant; int n; V origin, ux, uy, uz; float (*cell)(int, int, int); Medium (*at)(V, V*); };
 struct DualFixture { DualSlot s[2]; long calls[2] = {}; };
 static DualFixture* dual_grid = nullptr;
+struct SFGrid {
+    V lo = ZERO, hi = ONE, tint = ONE, glow = ZERO;
+    float global_bound = 0, tight = 0.5f, albedo = 0.7f;
+    int n = 0;
+    std::vector<float> cells;
+    float atBound(V p) const {
+        if (n <= 0 || p.x < lo.x || p.y < lo.y || p.z < lo.z || p.x >= hi.x || p.y >= hi.y || p.z >= hi.z) return 0;
+        auto idx = [&](float v, float a, float b) { return std::min(n - 1, std::max(0, int((v - a) / (b - a) * n))); };
+        return cells[(idx(p.z, lo.z, hi.z) * n + idx(p.y, lo.y, hi.y)) * n + idx(p.x, lo.x, hi.x)];
+    }
+};
+static bool sf_on = false;
+static SFGrid sf_g[2];
+static uint64_t sf_maj[2] = {}, sf_ask[2] = {}, sf_reads[2] = {};
 static bool exact = false;  // The fog's extinction constant, as its majorant's sign tells
 float HookScene_majorant_0(uint32_t filling) {
     if (dual_grid) return dual_grid->s[filling & 1u].majorant;
     majorants_of_none += filling == 0xFFFFFFFFu;
+    if (sf_on && filling < 2) return sf_maj[filling]++, sf_g[filling].global_bound;
     return exact ? -camera_fog.extinction.x : camera_fog.extinction.x;
 }
 static int tracked = 0, tracked_misfits = 0;
@@ -601,6 +616,13 @@ static bool stepped = false, celled = false;
 uint32_t HookScene_outsideFills_0(Hit) { return deepening ? 0 : 0xFFFFFFFFu; }
 Medium HookScene_mediumAt_0(uint32_t filling, V p, V, MediumRay ray, V* glow) {
     if (dual_grid) return dual_grid->calls[filling & 1u]++, dual_grid->s[filling & 1u].at(p, glow);
+    if (sf_on && filling < 2) {
+        sf_ask[filling]++;
+        const SFGrid& g = sf_g[filling];
+        const float b = g.atBound(p);
+        const V ext = scaled(g.tint, b * g.tight);
+        return *glow = b > 0 ? g.glow : ZERO, Medium{scaled(ext, g.albedo), ext, 0.0f};
+    }
     if (deepening) return *glow = ZERO, Medium{ZERO, scaled(ONE, deepened(p.z))};
     tracked++, tracked_misfits += ray.camera != (ray.lobe == 3u);
     const V step = scaled(ONE, 0.3f * (1 + floorf(p.z) + 2 * floorf(p.x)));
@@ -619,6 +641,12 @@ Vector<float, 4> HookScene_majorantCells_0(uint32_t filling, V p) {
         return Vector<float, 4>(dotv(q, g.ux), dotv(q, g.uy), dotv(q, g.uz), float(g.n));
     }
     keyless += filling == 0xFFFFFFFFu;
+    if (sf_on && filling < 2) {
+        const SFGrid& g = sf_g[filling];
+        if (g.n <= 0) return Vector<float, 4>(0, 0, 0, 0);
+        return Vector<float, 4>((p.x - g.lo.x) / (g.hi.x - g.lo.x) * g.n, (p.y - g.lo.y) / (g.hi.y - g.lo.y) * g.n,
+            (p.z - g.lo.z) / (g.hi.z - g.lo.z) * g.n, float(g.n));
+    }
     return Vector<float, 4>(p.x, p.y, p.z, celled ? 2 : 0);
 }
 float HookScene_majorantCell_0(uint32_t filling, uint32_t cell) {
@@ -626,6 +654,7 @@ float HookScene_majorantCell_0(uint32_t filling, uint32_t cell) {
         const DualSlot& g = dual_grid->s[filling & 1u]; const uint32_t n = uint32_t(g.n);
         return g.cell(int(cell % n), int(cell / n % n), int(cell / (n * n)));
     }
+    if (sf_on && filling < 2) return sf_reads[filling]++, sf_g[filling].cells[cell];
     return 1.25f * 0.3f * (1 + cell / 4 + 2 * (cell % 2));
 }
 
@@ -3272,9 +3301,152 @@ static void dualGridMedia(int& failed) {
         maxErr3(pD, refC), cD[1], N, maxErr3(pW, refT), cEmpty[1], bad6 ? "  FAILED" : "");
 }
 
+// Factored shadow transmittance T_x * T_y on Rover-like overlapping varying media, glowing/absorbing/early-out/replay
+// controls, and same-cell bound caching
+static void shadowFactored(int& failed) {
+    const Medium clear = {ZERO, ZERO, 0.0f};
+    const Vector<uint32_t, 2> both(0, 1), only_x(0, 0xFFFFFFFFu);
+    auto zeroCounters = []() { sf_maj[0] = sf_maj[1] = sf_ask[0] = sf_ask[1] = sf_reads[0] = sf_reads[1] = 0; };
+    auto setUniform = [](SFGrid& g, V lo, V hi, int n, float b, float tight, float albedo, V tint, V glow) {
+        g = {lo, hi, tint, glow, b, tight, albedo, n, std::vector<float>(size_t(n * n * n), b)};
+    };
+    sf_on = true;
+    // 1. Rover-like overlap: DesertAir (0.0003-0.0024) + SandstormVDB (0.010-0.055 bulk, peak 0.496, 26% empty)
+    sf_g[0] = {ZERO, V(200, 200, 200), V(1.0f, 0.896f, 0.867f), ZERO, 0.0024f, 0.5f, 0.85f, 8, std::vector<float>(512)};
+    for (int i = 0; i < 512; i++) sf_g[0].cells[i] = 0.0003f + 0.0021f * float((i * 23 + 5) % 17) / 16.0f;
+    sf_g[1] = {V(80, 80, 80), V(120, 120, 120), V(1.0f, 0.82f, 0.65f), ZERO, 0.496f, 0.5f, 0.7f, 8, std::vector<float>(512)};
+    for (int i = 0; i < 512; i++) {
+        if ((i * 37 + 11) % 100 < 26) sf_g[1].cells[i] = 0.0f;
+        else if (i == 0 || i == 511) sf_g[1].cells[i] = 0.496f;
+        else sf_g[1].cells[i] = 0.010f + 0.045f * float((i * 29 + 3) % 17) / 16.0f;
+    }
+    const V ro(10, 17, 13), rd = normv(V(1.0f, 0.92f, 0.86f));
+    const float dist = 200.0f;
+    const MediumRay mray = {false, 0, 0, dist, 0};
+    double tau[3] = {};
+    const int STEPS = 60000;
+    for (int k = 0; k < STEPS; k++) {
+        const V p = ro + scaled(rd, float((k + 0.5) * dist / STEPS));
+        const float bx = sf_g[0].atBound(p), by = sf_g[1].atBound(p);
+        for (int c = 0; c < 3; c++)
+            tau[c] += (double(bx) * sf_g[0].tight * sf_g[0].tint[c] + double(by) * sf_g[1].tight * sf_g[1].tint[c])
+                * (double(dist) / STEPS);
+    }
+    const double ref[3] = {exp(-tau[0]), exp(-tau[1]), exp(-tau[2])};
+    const unsigned N = 1u << 15;
+    struct Stat { double mean[3] = {}, var = 0, ax = 0, ay = 0, rx = 0, ry = 0, ops = 0; } st[2];
+    for (int mode = 0; mode < 2; mode++) {
+        zeroCounters();
+        double sum[3] = {}, sum2 = 0;
+        for (unsigned i = 0; i < N; i++) {
+            uint32_t s = hash(i + 1u); V g = ZERO;
+            const V t = mode == 0 ? passing_hook(clear, both, ro, rd, 0, dist, &s, mray, false, &g)
+                : passing_shadow_hook(clear, both, ro, rd, 0, dist, &s, mray, false);
+            for (int c = 0; c < 3; c++) sum[c] += t[c];
+            sum2 += double(t.x) * t.x;
+        }
+        for (int c = 0; c < 3; c++) st[mode].mean[c] = sum[c] / N;
+        st[mode].var = std::max(0.0, sum2 / N - st[mode].mean[0] * st[mode].mean[0]);
+        st[mode].ax = double(sf_ask[0]) / N, st[mode].ay = double(sf_ask[1]) / N;
+        st[mode].rx = double(sf_reads[0]) / N, st[mode].ry = double(sf_reads[1]) / N;
+        st[mode].ops = 88.0 * st[mode].ax + 265.0 * st[mode].ay;
+    }
+    const double rv0 = st[0].var / (ref[0] * ref[0]), rv1 = st[1].var / (ref[0] * ref[0]);
+    const double eff = (st[0].ops * rv0) / std::max(1e-12, st[1].ops * rv1);
+    bool rover_bad = st[1].ax > 0.25 * st[0].ax || (st[1].ax + st[1].ay) > 0.65 * (st[0].ax + st[0].ay) || eff < 1.2;
+    for (int c = 0; c < 3; c++)
+        rover_bad |= fabs(st[0].mean[c] - ref[c]) > 0.006 || fabs(st[1].mean[c] - ref[c]) > 0.006;
+    failed += rover_bad;
+    printf("shadow factored Rover: ref=(%.4f,%.4f,%.4f) joint=(%.4f,%.4f,%.4f) rv=%.4f ask=(%.2f,%.2f) ops=%.0f; "
+        "fact=(%.4f,%.4f,%.4f) rv=%.4f ask=(%.2f,%.2f) reads=(%.1f,%.1f) ops=%.0f eq-err=%.2fx%s\n",
+        ref[0], ref[1], ref[2], st[0].mean[0], st[0].mean[1], st[0].mean[2], rv0, st[0].ax, st[0].ay, st[0].ops,
+        st[1].mean[0], st[1].mean[1], st[1].mean[2], rv1, st[1].ax, st[1].ay, st[1].rx, st[1].ry, st[1].ops, eff,
+        rover_bad ? "  FAILED" : "");
+    // 2. Seeded replay identity on Rover fixture
+    bool replay_bad = false;
+    for (unsigned i = 0; i < 64; i++) {
+        uint32_t s0 = hash(i + 9001u), s1 = s0;
+        const V t0 = passing_shadow_hook(clear, both, ro, rd, 0, dist, &s0, mray, false);
+        const V t1 = passing_shadow_hook(clear, both, ro, rd, 0, dist, &s1, mray, false);
+        replay_bad |= t0.x != t1.x || t0.y != t1.y || t0.z != t1.z || s0 != s1;
+    }
+    failed += replay_bad;
+    printf("shadow factored replay: %s\n", replay_bad ? "FAILED" : "bit-identical");
+    // 3. Glowing & absorbing dual-varying controls: passing_hook keeps exact glow; passing_shadow_hook keeps exact T
+    setUniform(sf_g[0], ZERO, V(2, 2, 2), 2, 0.4f, 0.5f, 0.6f, V(1.0f, 0.8f, 0.6f), V(0.5f, 0.3f, 0.1f));
+    setUniform(sf_g[1], ZERO, V(2, 2, 2), 2, 1.2f, 0.5f, 0.7f, V(1.0f, 0.7f, 0.5f), V(0.9f, 0.6f, 0.2f));
+    const V gro(0.1f, 0.2f, 0.0f), grd(0.48f, 0.36f, 0.8f);
+    const float gd = 2.0f;
+    const MediumRay gray = {false, 0, 0, gd, 0};
+    double gt_j[3] = {}, gg_j[3] = {}, gt_f[3] = {}, gt_a[3] = {};
+    zeroCounters();
+    for (unsigned i = 0; i < N; i++) {
+        uint32_t s = hash(i + 100u); V g = ZERO;
+        const V t = passing_hook(clear, both, gro, grd, 0, gd, &s, gray, false, &g);
+        for (int c = 0; c < 3; c++) gt_j[c] += t[c] / N, gg_j[c] += g[c] / N;
+    }
+    const uint64_t glow_calls_j = sf_ask[0] + sf_ask[1];
+    zeroCounters();
+    for (unsigned i = 0; i < N; i++) {
+        uint32_t s = hash(i + 100u);
+        const V t = passing_shadow_hook(clear, both, gro, grd, 0, gd, &s, gray, false);
+        for (int c = 0; c < 3; c++) gt_f[c] += t[c] / N;
+    }
+    const uint64_t glow_calls_f = sf_ask[0] + sf_ask[1];
+    for (unsigned i = 0; i < N / 2; i++) {
+        uint32_t s = hash(i + 200u);
+        const V t = passing_shadow_hook(clear, both, gro, grd, 0, gd, &s, gray, true);
+        for (int c = 0; c < 3; c++) gt_a[c] += t[c] / (N / 2);
+    }
+    bool ctrl_bad = glow_calls_f >= glow_calls_j * 7 / 10;
+    for (int c = 0; c < 3; c++) {
+        const double ex = sf_g[0].global_bound * sf_g[0].tight * sf_g[0].tint[c];
+        const double ey = sf_g[1].global_bound * sf_g[1].tight * sf_g[1].tint[c];
+        const double te = exp(-(ex + ey) * gd), ge = (sf_g[0].glow[c] + sf_g[1].glow[c]) * (1.0 - te) / (ex + ey);
+        const double ta = exp(-(ex * (1.0 - sf_g[0].albedo) + ey * (1.0 - sf_g[1].albedo)) * gd);
+        ctrl_bad |= fabs(gt_j[c] - te) > 0.006 || fabs(gg_j[c] - ge) > 0.015 || fabs(gt_f[c] - te) > 0.006
+            || fabs(gt_a[c] - ta) > 0.006;
+    }
+    failed += ctrl_bad;
+    printf("shadow factored glow+abs controls: calls %llu vs %llu, glow_r=%.4f T_r=%.4f T_abs_r=%.4f%s\n",
+        (unsigned long long)glow_calls_f, (unsigned long long)glow_calls_j, gg_j[0], gt_f[0], gt_a[0],
+        ctrl_bad ? "  FAILED" : "");
+    // 4. T_x == 0 early-out: skips tracking y and even majorant(y)
+    setUniform(sf_g[0], ZERO, V(4, 4, 4), 2, 0.8f, 1.0f, 0.0f, ONE, ZERO);
+    setUniform(sf_g[1], ZERO, V(4, 4, 4), 2, 0.5f, 0.5f, 0.0f, ONE, ZERO);
+    unsigned zeros = 0, leaked_y = 0;
+    for (unsigned i = 0; i < 1024; i++) {
+        zeroCounters(); uint32_t s = hash(i + 500u);
+        const V t = passing_shadow_hook(clear, both, V(0.5f, 0.5f, 0.0f), V(0, 0, 1), 0, 4.0f, &s, {false, 0, 0, 4.0f, 0}, false);
+        if (t.x == 0.0f && t.y == 0.0f && t.z == 0.0f && sf_ask[0] > 0) zeros++, leaked_y += sf_ask[1] > 0 || sf_maj[1] > 0;
+    }
+    const bool eo_bad = zeros < 200 || leaked_y > 0;
+    failed += eo_bad;
+    printf("shadow factored T_x==0 early-out: %u zeros, %u leaked y%s\n", zeros, leaked_y, eo_bad ? "  FAILED" : "");
+    // 5. Rank 4 same-cell bound cache: 1 majorantCell read per visited cell despite many null steps
+    setUniform(sf_g[0], ZERO, V(2, 2, 2), 1, 8.0f, 0.0625f, 0.5f, ONE, ZERO);
+    uint64_t ca[2] = {}, cr[2] = {};
+    for (int k = 0; k < 2; k++) {
+        zeroCounters();
+        for (unsigned i = 0; i < 256; i++) {
+            uint32_t s = hash(i + 700u); Medium m = clear; V w = ONE, g = ZERO; MediumRay r = {false, 0, 0, 1.5f, 0};
+            if (k == 0) passing_shadow_hook(clear, only_x, V(0.5f, 0.5f, 0.0f), V(0, 0, 1), 0, 1.5f, &s, r, false);
+            else track_0(&m, only_x, V(0.5f, 0.5f, 0.0f), V(0, 0, 1), 1.5f, &s, &w, &g, &r, false, false);
+        }
+        ca[k] = sf_ask[0], cr[k] = sf_reads[0];
+    }
+    const bool cache_bad = ca[0] < 5 * 256 || cr[0] != 256 || ca[1] < 2 * 256 || cr[1] != 256;
+    failed += cache_bad;
+    printf("same-cell bound cache: passing reads=%llu (asks=%llu), track reads=%llu (asks=%llu) of 256 cells%s\n",
+        (unsigned long long)cr[0], (unsigned long long)ca[0], (unsigned long long)cr[1], (unsigned long long)ca[1],
+        cache_bad ? "  FAILED" : "");
+    sf_on = false;
+}
+
 int main(int argc, char** argv) {
     int failed = 0;
     if (argc > 1 && !strcmp(argv[1], "media")) return dualGridMedia(failed), failed;
+    if (argc > 1 && !strcmp(argv[1], "shadowfactor")) return shadowFactored(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "toon")) return glossyToonLobes(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "scaled")) return scaledReconnection(failed), failed;
     if (argc > 1 && !strcmp(argv[1], "thinglass")) return thinGlass(failed), failed;
@@ -5916,5 +6088,6 @@ int main(int argc, char** argv) {
     translucentLobes(failed);
     glossyToonLobes(failed);
     dualGridMedia(failed);
+    shadowFactored(failed);
     return failed;
 }
